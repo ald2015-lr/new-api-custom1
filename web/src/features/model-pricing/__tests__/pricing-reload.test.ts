@@ -18,14 +18,18 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { expect, it } from 'vitest'
 
-import { buildPricingChanges, type ModelPricingConfig } from '../api'
+import type { ModelPricingConfig } from '../api'
 import {
   applyModelPrices,
   PRICING_KEYS,
   type PricingOptions,
   type PricingValues,
 } from '../pricing'
-import { carryPriceDraft, modelsStoredBy } from '../pricing-reload'
+import {
+  carryPriceDraft,
+  replacedPrices,
+  sameModelPricing,
+} from '../pricing-reload'
 
 const EMPTY = Object.fromEntries(
   PRICING_KEYS.map((key) => [key, '{}'])
@@ -50,35 +54,25 @@ const drafted = (from: ModelPricingConfig, prices: Record<string, number>) =>
 
 const before = config({ a: price(1), b: price(2), c: price(3) })
 
-it('recognizes a stored save by the prices it sent', () => {
-  const save = buildPricingChanges(
-    before,
-    before.options,
-    drafted(before, { a: 10, b: 20, new: 5 })
-  )
-  const stored = config({
-    a: price(10),
-    b: price(20),
-    c: price(3),
-    new: price(5),
-  })
+it('remembers the former price of the saved models that have another one now', () => {
+  const now = config({ a: price(10), b: price(2), new: price(5) })
 
-  expect(modelsStoredBy(save, before, stored)).toEqual(['a', 'b', 'new'])
-  expect(modelsStoredBy(save, before, before)).toEqual([])
-  // Somebody else changed one of the models instead.
-  expect(
-    modelsStoredBy(
-      save,
-      before,
-      config({ a: price(7), b: price(2), c: price(3) })
-    )
-  ).toEqual([])
+  const replaced = replacedPrices(['a', 'b', 'c', 'new'], before, now)
+
+  expect([...replaced.keys()]).toEqual(['a', 'c', 'new'])
+  expect(replaced.get('a')?.configured).toEqual(price(1))
+  expect(replaced.get('new')).toEqual({
+    configured: {},
+    effective: {},
+    version: '{}',
+  })
 })
 
-it('names the models a reset changed', () => {
-  expect(
-    modelsStoredBy('all', before, config({ b: price(2), c: price(9) }))
-  ).toEqual(['a', 'c'])
+it('remembers every saved model while the prices after the save are not known', () => {
+  expect([...replacedPrices(['a', 'new'], before, null).keys()]).toEqual([
+    'a',
+    'new',
+  ])
 })
 
 it('keeps unsaved changes and drops the one somebody else overtook', () => {
@@ -114,4 +108,36 @@ it('keeps a later edit of a model the page itself had saved', () => {
 
   expect(carried.dropped).toEqual([])
   expect(JSON.parse(carried.draft.ModelPrice)).toEqual({ a: 11, b: 2, c: 3 })
+})
+
+it('names the models a save of the page changed although their change was withdrawn', () => {
+  const carried = carryPriceDraft({
+    before,
+    saved: before.options,
+    draft: drafted(before, { b: 20 }),
+    now: config({ a: price(10), b: price(20), c: price(3) }),
+    own: new Set(['a', 'b']),
+  })
+
+  // b has the price the page still wants to save.
+  expect(carried.late).toEqual(['a'])
+  expect(JSON.parse(carried.draft.ModelPrice)).toEqual({ a: 10, b: 20, c: 3 })
+})
+
+it.each([
+  [
+    'the same prices in another order',
+    { c: price(3), b: price(2), a: price(1) },
+    true,
+  ],
+  ['another price', { a: price(1), b: price(2), c: price(4) }, false],
+  ['a model less', { a: price(1), b: price(2) }, false],
+  ['another model', { a: price(1), b: price(2), d: price(3) }, false],
+])('compares two lists: %s', (_name, prices, isSame) => {
+  expect(sameModelPricing(before, config(prices))).toBe(isSame)
+})
+
+it('tells a list with a damaged price from one without', () => {
+  const problems = [{ key: 'ModelPrice', models: ['z'] }]
+  expect(sameModelPricing(before, { ...before, problems })).toBe(false)
 })

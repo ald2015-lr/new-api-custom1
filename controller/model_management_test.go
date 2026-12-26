@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -235,9 +236,10 @@ func TestModelPricingConversionDatabaseMatrix(t *testing.T) {
 					after, err = model.GetModelPricingSnapshot([]string{tc.name})
 					require.NoError(t, err)
 					assert.Equal(t, pricing, after.Entries[0].Configured)
+					require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{change}), "the same request again finds its prices stored")
+					change.Pricing["billing_setting.billing_mode"] = "ratio"
 					assert.ErrorIs(t, model.UpdateModelPricing([]model.ModelPricingChange{change}), model.ErrModelPricingConflict)
 					change.ExpectedVersion = after.Entries[0].Version
-					change.Pricing["billing_setting.billing_mode"] = "ratio"
 					require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{change}))
 					after, err = model.GetModelPricingSnapshot([]string{tc.name})
 					require.NoError(t, err)
@@ -523,9 +525,43 @@ func TestModelPricingConversionDatabaseMatrix(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, before.Entries, after.Entries, "a dry run must not write pricing")
 
+				// The preview has the prices it converts, to go back to and to
+				// refuse a conversion of others.
+				versions := map[string]string{}
+				for _, entry := range before.Entries {
+					if slices.Contains([]string{"bulk-per-call", "bulk-ratio", "claude-sonnet-5"}, entry.ModelName) {
+						versions[entry.ModelName] = entry.Version
+					}
+				}
+				require.Len(t, versions, 3)
+				previewed := map[string]string{}
+				for _, entry := range preview.Data.Entries {
+					previewed[entry.ModelName] = entry.Version
+				}
+				assert.Equal(t, versions, previewed)
+				require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{{ModelName: "bulk-per-call", ExpectedVersion: versions["bulk-per-call"], Pricing: model.PricingValues{"ModelPrice": 0.77}}}))
+				var refused struct {
+					Success bool
+					Data    struct{ Errors []model.ModelPricingRefusal }
+				}
+				recorder = modelManagementRequest(t, ConvertAllModelPricing, http.MethodPost, "/api/option/model_pricing/convert_all", map[string]any{"dry_run": false, "expected_versions": previewed}, &refused)
+				assert.Equal(t, http.StatusConflict, recorder.Code)
+				require.Len(t, refused.Data.Errors, 1)
+				assert.Equal(t, "bulk-per-call", refused.Data.Errors[0].ModelName)
+				unchanged, err := model.GetModelPricingSnapshot([]string{"bulk-per-call", "bulk-ratio"})
+				require.NoError(t, err)
+				assert.Equal(t, model.PricingValues{"ModelPrice": 0.77}, unchanged.Entries[0].Configured)
+				assert.Equal(t, versions["bulk-ratio"], unchanged.Entries[1].Version, "a refused conversion must not write pricing")
+				require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{{ModelName: "bulk-per-call", ExpectedVersion: unchanged.Entries[0].Version, Pricing: model.PricingValues{"ModelPrice": 0.35, "ModelRatio": 7.0}}}))
+
+				queries := 0
+				require.NoError(t, db.Callback().Query().After("gorm:query").Register("count_conversion_queries", func(*gorm.DB) { queries++ }))
 				var saved bulkResponse
-				modelManagementRequest(t, ConvertAllModelPricing, http.MethodPost, "/api/option/model_pricing/convert_all", map[string]any{"dry_run": false}, &saved)
+				modelManagementRequest(t, ConvertAllModelPricing, http.MethodPost, "/api/option/model_pricing/convert_all", map[string]any{"dry_run": false, "expected_versions": previewed}, &saved)
+				require.NoError(t, db.Callback().Query().Remove("count_conversion_queries"))
 				require.True(t, saved.Success, saved.Message)
+				assert.LessOrEqual(t, queries, 6, "the reads do not grow with the models: prices, enabled models, channels, metadata, the prices to change, and who did it")
+				assert.Len(t, saved.Data.Entries, 3)
 				assert.Equal(t, converted, saved.Data.Converted)
 				suspicious.Reconverted = true
 				assert.Equal(t, []model.ModelPricingSuspiciousExpression{suspicious}, saved.Data.Suspicious)
@@ -926,20 +962,16 @@ export function parseTaskResult() { return {}; }
 				invalid := other
 				invalid.Pricing = model.PricingValues{"ModelPrice": float64(-1)}
 				assert.Error(t, model.UpdateModelPricing([]model.ModelPricingChange{invalid}))
-				// A physical failure after earlier option writes must roll back all
-				// rows and leave the previously published runtime price intact.
-				writes := 0
-				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("fail_pricing_matrix", func(tx *gorm.DB) {
-					if tx.Statement.Table == "options" {
-						writes++
-						if writes == 3 {
-							tx.AddError(errors.New("injected write failure"))
-						}
+				// A physical failure of the last write, the sync task, must roll
+				// back all rows and leave the published runtime price intact.
+				require.NoError(t, db.Callback().Create().Before("gorm:create").Register("fail_pricing_matrix", func(tx *gorm.DB) {
+					if tx.Statement.Table == "system_tasks" {
+						tx.AddError(errors.New("injected write failure"))
 					}
 				}))
 				err = model.UpdateModelPricing([]model.ModelPricingChange{other})
 				require.Error(t, err)
-				require.NoError(t, db.Callback().Update().Remove("fail_pricing_matrix"))
+				require.NoError(t, db.Callback().Create().Remove("fail_pricing_matrix"))
 				after, err = model.GetModelPricingSnapshot([]string{"matrix-priced", "matrix-other"})
 				require.NoError(t, err)
 				assert.Equal(t, loaded.Entries, after.Entries)
@@ -971,6 +1003,88 @@ export function parseTaskResult() { return {}; }
 				}
 				assert.Equal(t, 1, successes)
 				assert.Equal(t, 1, conflicts)
+			})
+			t.Run("pricing_save_answers_with_the_saved_prices_or_every_refusal", func(t *testing.T) {
+				type saveResponse struct {
+					Success       bool
+					Message       string
+					MessageKey    string         `json:"message_key"`
+					MessageParams map[string]any `json:"message_params"`
+					Data          struct {
+						Entries []model.ModelPricingEntry
+						Errors  []model.ModelPricingRefusal
+					}
+				}
+				patch := func(changes ...model.ModelPricingChange) (int, saveResponse) {
+					var response saveResponse
+					recorder := modelManagementRequest(t, UpdateModelPricingConfig, http.MethodPatch, "/api/option/model_pricing", map[string]any{"changes": changes}, &response)
+					return recorder.Code, response
+				}
+				check := func(changes ...model.ModelPricingChange) []string {
+					var response struct {
+						Success bool
+						Data    model.ModelPricingCheck
+					}
+					modelManagementRequest(t, CheckModelPricingConfig, http.MethodPost, "/api/option/model_pricing/check", map[string]any{"changes": changes}, &response)
+					require.True(t, response.Success)
+					require.Len(t, response.Data.Entries, len(changes))
+					return response.Data.NotStored
+				}
+				empty := model.ModelPricingVersion(model.PricingValues{})
+				change := func(name string, pricing model.PricingValues) model.ModelPricingChange {
+					return model.ModelPricingChange{ModelName: name, ExpectedVersion: empty, Pricing: pricing}
+				}
+				good, taken := change("answer-good", model.PricingValues{"ModelPrice": 1.0}), change("answer-taken", model.PricingValues{"ModelPrice": 2.0})
+				assert.Equal(t, []string{"answer-good", "answer-taken"}, check(good, taken))
+				status, response := patch(taken)
+				require.Equal(t, http.StatusOK, status)
+				require.Len(t, response.Data.Entries, 1)
+				loaded, err := model.GetModelPricingSnapshot([]string{"answer-taken"})
+				require.NoError(t, err)
+				assert.Equal(t, loaded.Entries, response.Data.Entries, "the answer holds what a read would return")
+				assert.Equal(t, []string{"answer-good"}, check(good, taken))
+
+				status, response = patch(
+					good,
+					change("answer-negative", model.PricingValues{"ModelPrice": -1.0}),
+					change("answer-taken", model.PricingValues{"ModelPrice": 3.0}),
+					change("answer-expression", model.PricingValues{"billing_setting.billing_mode": "tiered_expr"}),
+				)
+				assert.Equal(t, http.StatusConflict, status)
+				assert.False(t, response.Success)
+				refused := map[string]string{}
+				for _, item := range response.Data.Errors {
+					assert.NotEmpty(t, item.Message)
+					refused[item.ModelName] = item.Code
+				}
+				assert.Equal(t, map[string]string{"answer-negative": "invalid", "answer-taken": "conflict", "answer-expression": "invalid"}, refused)
+				assert.Contains(t, response.Message, "answer-negative")
+				assert.Equal(t, []string{"answer-good"}, check(good, taken), "nothing is saved, and nothing is lost")
+
+				status, response = patch(change("answer-taken", model.PricingValues{"ModelPrice": 3.0}))
+				assert.Equal(t, http.StatusConflict, status)
+				assert.Contains(t, response.MessageKey, "were changed in the meantime")
+				assert.Contains(t, response.Message, "answer-taken")
+
+				intact, err := model.GetStoredOptionValue("CompletionRatio")
+				require.NoError(t, err)
+				require.NoError(t, db.Save(&model.Option{Key: "CompletionRatio", Value: "{"}).Error)
+				unsavable := model.PricingValues{"ModelRatio": 1.0, "CompletionRatio": 2.0}
+				status, response = patch(change("answer-good", unsavable), change("answer-other", unsavable))
+				require.NoError(t, db.Save(&model.Option{Key: "CompletionRatio", Value: intact}).Error)
+				assert.Equal(t, http.StatusBadRequest, status)
+				require.Len(t, response.Data.Errors, 2)
+				assert.Equal(t, "Nothing was saved: 2 models were refused. The first is answer-good: "+response.Data.Errors[0].Message, response.Message)
+				assert.Equal(t, map[string]any{
+					"key":    response.Data.Errors[0].MessageKey,
+					"params": map[string]any{"model": "answer-good", "key": "CompletionRatio"},
+				}, response.MessageParams["reason"], "the console translates the reason too")
+
+				reset := model.ModelPricingChange{ModelName: "answer-taken", ExpectedVersion: loaded.Entries[0].Version, Reset: true}
+				assert.Equal(t, []string{"answer-taken"}, check(reset))
+				status, _ = patch(reset)
+				assert.Equal(t, http.StatusOK, status)
+				assert.Empty(t, check(reset))
 			})
 			t.Run("task_usage_and_builtin_reset", func(t *testing.T) {
 				snapshot, err := model.GetModelPricingSnapshot([]string{"matrix-task"})
@@ -1611,18 +1725,14 @@ func TestModelDeletionDatabaseMatrix(t *testing.T) {
 						}, http.MethodPost, "/api/models/delete?remove_pricing=true", body, nil)
 						assert.Equal(t, http.StatusForbidden, recorder.Code, "pricing permissions cannot be bypassed through deletion")
 					}
-					updates := 0
-					require.NoError(t, db.Callback().Update().Before("gorm:update").Register("fail_deleted_pricing", func(tx *gorm.DB) {
-						if tx.Statement.Table == "options" {
-							updates++
-							if updates == 3 {
-								tx.AddError(errors.New("injected pricing deletion failure"))
-							}
+					require.NoError(t, db.Callback().Create().Before("gorm:create").Register("fail_deleted_pricing", func(tx *gorm.DB) {
+						if tx.Statement.Table == "system_tasks" {
+							tx.AddError(errors.New("injected pricing deletion failure"))
 						}
 					}))
 					_, err = model.DeleteModelMetadata([]int{metadata.Id}, removeChannels, true)
 					require.Error(t, err)
-					require.NoError(t, db.Callback().Update().Remove("fail_deleted_pricing"))
+					require.NoError(t, db.Callback().Create().Remove("fail_deleted_pricing"))
 					after, err := model.GetModelPricingSnapshot([]string{name, keep})
 					require.NoError(t, err)
 					assert.Equal(t, before, after, "partial option writes roll back")
@@ -1769,7 +1879,9 @@ func TestSharedModelPluginPricingDatabaseMatrix(t *testing.T) {
 			updated, err := model.GetModelPricingSnapshot([]string{name})
 			require.NoError(t, err)
 			assert.NotEqual(t, loaded.Entries[0].Version, updated.Entries[0].Version)
-			assert.ErrorIs(t, model.UpdateModelPricing([]model.ModelPricingChange{change}), model.ErrModelPricingConflict)
+			outdated := change
+			outdated.Pricing = loaded.Entries[0].Configured
+			assert.ErrorIs(t, model.UpdateModelPricing([]model.ModelPricingChange{outdated}), model.ErrModelPricingConflict)
 			// The legacy option API validates the full draft and cannot drop a required override.
 			response := modelManagementRequest(t, UpdateOption, http.MethodPut, "/api/option/", OptionUpdateRequest{Key: billing_setting.PluginBillingExprOption, Value: `{}`}, nil)
 			assert.Contains(t, response.Body.String(), `"success":false`)

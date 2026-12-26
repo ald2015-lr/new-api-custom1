@@ -25,16 +25,22 @@ import {
 } from '@tanstack/react-router'
 import {
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useReducer } from 'react'
 import { toast } from 'sonner'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import type { ModelPricingBulkConversion } from '@/features/model-pricing/api'
+import type {
+  ModelPricingBulkConversion,
+  ModelPricingProblem,
+} from '@/features/model-pricing/api'
+import type { PricingValues } from '@/features/model-pricing/pricing'
 import { api } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -86,7 +92,50 @@ const preview: ModelPricingBulkConversion = {
   ],
 }
 
-function renderCard(result: ModelPricingBulkConversion) {
+/** The page, whose settings are a new object each time they are read. */
+function Page() {
+  const [, readAgain] = useReducer((count: number) => count + 1, 0)
+  return (
+    <>
+      <button type='button' onClick={readAgain}>
+        Refresh settings
+      </button>
+      <RatioSettingsCard
+        modelDefaults={{
+          ModelPrice: '{}',
+          ModelRatio: '{}',
+          CacheRatio: '{}',
+          CreateCacheRatio: '{}',
+          CompletionRatio: '{}',
+          ImageRatio: '{}',
+          AudioRatio: '{}',
+          AudioCompletionRatio: '{}',
+          ExposeRatioEnabled: false,
+          BillingMode: '{}',
+          BillingExpr: '{}',
+          PluginBillingExpr: '{}',
+        }}
+        groupDefaults={{
+          GroupRatio: '{}',
+          TopupGroupRatio: '{}',
+          UserUsableGroups: '{}',
+          GroupGroupRatio: '{}',
+          AutoGroups: '[]',
+          MaxTokenAutoGroups: 0,
+          DefaultUseAutoGroup: false,
+          GroupSpecialUsableGroup: '{}',
+        }}
+        toolPricesDefault='{}'
+        visibleTabs={['models']}
+      />
+    </>
+  )
+}
+
+function renderCard(
+  result: ModelPricingBulkConversion,
+  problems?: ModelPricingProblem[]
+) {
   useAuthStore
     .getState()
     .auth.setUser({ id: 1, username: 'administrator', role: 100 })
@@ -95,7 +144,12 @@ function renderCard(result: ModelPricingBulkConversion) {
       success: true,
       data:
         url === '/api/option/model_pricing'
-          ? { entries: [], options: emptyOptions, empty_version: 'empty' }
+          ? {
+              entries: [],
+              options: emptyOptions,
+              empty_version: 'empty',
+              problems,
+            }
           : [],
       vendors: [],
     },
@@ -116,38 +170,7 @@ function renderCard(result: ModelPricingBulkConversion) {
   }))
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const router = createRouter({
-    routeTree: createRootRoute({
-      component: () => (
-        <RatioSettingsCard
-          modelDefaults={{
-            ModelPrice: '{}',
-            ModelRatio: '{}',
-            CacheRatio: '{}',
-            CreateCacheRatio: '{}',
-            CompletionRatio: '{}',
-            ImageRatio: '{}',
-            AudioRatio: '{}',
-            AudioCompletionRatio: '{}',
-            ExposeRatioEnabled: false,
-            BillingMode: '{}',
-            BillingExpr: '{}',
-            PluginBillingExpr: '{}',
-          }}
-          groupDefaults={{
-            GroupRatio: '{}',
-            TopupGroupRatio: '{}',
-            UserUsableGroups: '{}',
-            GroupGroupRatio: '{}',
-            AutoGroups: '[]',
-            MaxTokenAutoGroups: 0,
-            DefaultUseAutoGroup: false,
-            GroupSpecialUsableGroup: '{}',
-          }}
-          toolPricesDefault='{}'
-          visibleTabs={['models']}
-        />
-      ),
-    }),
+    routeTree: createRootRoute({ component: Page }),
     history: createMemoryHistory(),
   })
   render(
@@ -201,7 +224,8 @@ it('previews a dry run, then converts every listed model after confirmation and 
   )
   expect(post).toHaveBeenLastCalledWith(
     '/api/option/model_pricing/convert_all',
-    { dry_run: false }
+    { dry_run: false },
+    expect.anything()
   )
   expect(
     get.mock.calls.filter(([url]) => url === '/api/option/model_pricing').length
@@ -211,9 +235,10 @@ it('previews a dry run, then converts every listed model after confirmation and 
   )
 })
 
-it('asks for a reload when the conversion got no answer, and can then restore what it changed', async () => {
+it('waits for a list it can read when an older server does not answer a conversion with the prices, and can then restore them', async () => {
   const user = userEvent.setup()
-  const { get, post } = renderCard(preview)
+  const success = vi.spyOn(toast, 'success')
+  const { get } = renderCard(preview)
   const pricing = (ModelPrice: number, version: string) => ({
     data: {
       success: true,
@@ -235,27 +260,32 @@ it('asks for a reload when the conversion got no answer, and can then restore wh
     },
   })
   const answer = get.getMockImplementation()
-  const serve = (response: ReturnType<typeof pricing>) =>
+  const serve = (read: () => ReturnType<typeof pricing>) =>
     get.mockImplementation(async (url, config) =>
-      url === '/api/option/model_pricing' ? response : answer?.(url, config)
+      url === '/api/option/model_pricing' ? read() : answer?.(url, config)
     )
-  serve(pricing(0.35, 'before'))
+  serve(() => pricing(0.35, 'before'))
   await user.click(
     await screen.findByRole('button', { name: 'Convert all to expressions' })
   )
   const convert = await screen.findByRole('button', {
     name: 'Convert 2 models',
   })
-  serve(pricing(0.5, 'after'))
-  post.mockRejectedValueOnce(new Error('timeout of 60000ms exceeded'))
+  serve(() => {
+    throw new Error('Network Error')
+  })
   await user.click(convert)
 
   await waitFor(() =>
-    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(success).toHaveBeenCalledWith(
+      'Converted 2 models to billing expressions'
+    )
   )
-  await user.click(
-    await screen.findByRole('button', { name: 'Reload pricing' })
-  )
+  // The old prices must not pass for the saved ones.
+  const retry = await screen.findByRole('button', { name: /Retry|Try again/ })
+  expect(screen.queryByText('per-call-model')).not.toBeInTheDocument()
+  serve(() => pricing(0.5, 'after'))
+  await user.click(retry)
   await user.click(
     await screen.findByRole('button', {
       name: 'Restore prices from before the last save',
@@ -322,4 +352,213 @@ it('keeps the confirmation disabled and writes nothing when no model can be conv
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
   )
   expect(post).toHaveBeenCalledTimes(1)
+})
+
+it('ends a save with its answer while the lists are read again, and a new edit survives the refresh of the settings', async () => {
+  const user = userEvent.setup()
+  const success = vi.spyOn(toast, 'success')
+  const { get } = renderCard(preview)
+  const patch = vi.spyOn(api, 'patch').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        entries: [
+          {
+            model_name: 'priced',
+            version: 'v2',
+            configured: { ModelPrice: 2 },
+            effective: { ModelPrice: 2 },
+          },
+        ],
+      },
+    },
+  })
+  await user.click(
+    await screen.findByRole('button', { name: 'Switch to JSON' })
+  )
+  const prices = () =>
+    screen.getByRole('textbox', { name: 'Model fixed pricing' })
+  fireEvent.input(prices(), { target: { value: '{"priced":2}' } })
+  // The lists that are refreshed after the save never answer.
+  get.mockImplementation(() => new Promise(() => {}))
+  get.mockClear()
+  await user.click(screen.getByRole('button', { name: /Save model prices/ }))
+  await user.click(
+    await screen.findByRole('button', { name: 'Confirm and save' })
+  )
+
+  await waitFor(() =>
+    expect(success).toHaveBeenCalledWith('Model pricing saved')
+  )
+  expect(patch).toHaveBeenCalledWith(
+    '/api/option/model_pricing',
+    {
+      changes: [
+        {
+          model_name: 'priced',
+          expected_version: 'empty',
+          pricing: { ModelPrice: 2 },
+        },
+      ],
+    },
+    expect.anything()
+  )
+  expect(
+    get.mock.calls.filter(([url]) => url === '/api/option/model_pricing')
+  ).toHaveLength(1)
+
+  // Another edit is typed before the settings of the page arrive again.
+  fireEvent.input(prices(), { target: { value: '{"priced":2,"next":3}' } })
+  await user.click(screen.getByRole('button', { name: 'Refresh settings' }))
+  expect(prices()).toHaveValue('{"priced":2,"next":3}')
+  await user.click(screen.getByRole('button', { name: /Save model prices/ }))
+  await user.click(
+    await screen.findByRole('button', { name: 'Confirm and save' })
+  )
+  await waitFor(() => expect(patch).toHaveBeenCalledTimes(2))
+  expect(patch).toHaveBeenLastCalledWith(
+    '/api/option/model_pricing',
+    {
+      changes: [
+        {
+          model_name: 'next',
+          expected_version: 'empty',
+          pricing: { ModelPrice: 3 },
+        },
+      ],
+    },
+    expect.anything()
+  )
+})
+
+it('warns about unsaved prices only while there are any, and takes the converted prices from the answer', async () => {
+  const user = userEvent.setup()
+  const { get, post } = renderCard(preview)
+  await screen.findByRole('button', { name: 'Switch to JSON' })
+  // The saved prices can only come from the answers.
+  get.mockImplementation(() => new Promise(() => {}))
+  const entry = (configured: PricingValues, version: string) => ({
+    model_name: 'per-call-model',
+    version,
+    configured,
+    effective: configured,
+  })
+  const patch = vi.spyOn(api, 'patch').mockResolvedValue({
+    data: {
+      success: true,
+      data: { entries: [entry({ ModelPrice: 0.35 }, 'v2')] },
+    },
+  })
+  await user.click(
+    await screen.findByRole('button', { name: 'Switch to JSON' })
+  )
+  const prices = screen.getByRole('textbox', { name: 'Model fixed pricing' })
+  fireEvent.input(prices, { target: { value: '{"per-call-model":0.35}' } })
+  const openConversion = async () => {
+    await user.click(
+      screen.getByRole('button', { name: 'Convert all to expressions' })
+    )
+    return screen.findByRole('alertdialog', {
+      name: 'Convert all to expressions',
+    })
+  }
+  const warning = /Unsaved price edits on this page will be discarded/
+  const early = await openConversion()
+  expect(early).toHaveTextContent(warning)
+  await user.click(within(early).getByRole('button', { name: 'Cancel' }))
+
+  await user.click(screen.getByRole('button', { name: /Save model prices/ }))
+  await user.click(
+    await screen.findByRole('button', { name: 'Confirm and save' })
+  )
+  await waitFor(() => expect(patch).toHaveBeenCalledTimes(1))
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
+  const dialog = await openConversion()
+  expect(dialog).not.toHaveTextContent(warning)
+
+  const converted = {
+    'billing_setting.billing_mode': 'tiered_expr',
+    'billing_setting.billing_expr': 'tier("request", fixed(0.35))',
+  }
+  post.mockResolvedValueOnce({
+    data: {
+      success: true,
+      data: {
+        ...preview,
+        dry_run: false,
+        entries: [entry(converted, 'v3')],
+      },
+    },
+  })
+  await user.click(
+    within(dialog).getByRole('button', { name: 'Convert 2 models' })
+  )
+  await waitFor(() => expect(prices).toHaveValue('{}'))
+  expect(
+    await screen.findByRole('button', {
+      name: 'Restore prices from before the last save',
+    })
+  ).toBeEnabled()
+})
+
+it('lists every model because of which nothing was saved, and the stored prices that cannot be used', async () => {
+  const user = userEvent.setup()
+  renderCard(preview, [
+    { key: 'CompletionRatio', error: 'unexpected end of JSON input' },
+    { key: 'ModelRatio', models: ['broken'] },
+  ])
+  const problems = await screen.findByText('Some stored prices cannot be used')
+  const alert = problems.closest('[role="alert"]') as HTMLElement
+  expect(alert).toHaveTextContent('CompletionRatio: the stored setting')
+  expect(alert).toHaveTextContent('ModelRatio: the values of broken')
+
+  vi.spyOn(api, 'patch').mockResolvedValue({
+    data: {
+      success: false,
+      message: 'refused',
+      data: {
+        errors: [
+          {
+            model_name: 'a',
+            code: 'invalid',
+            message: 'model a: not a number',
+          },
+          {
+            model_name: 'b',
+            code: 'damaged',
+            message: 'damaged',
+            message_key:
+              'The price of {{model}} belongs in the setting {{key}}, whose stored value is damaged. Repair that setting first.',
+            message_params: { model: 'b', key: 'ModelPrice' },
+          },
+        ],
+      },
+    },
+  })
+  await user.click(screen.getByRole('button', { name: 'Switch to JSON' }))
+  fireEvent.input(
+    screen.getByRole('textbox', { name: 'Model fixed pricing' }),
+    { target: { value: '{"a":1,"b":2}' } }
+  )
+  await user.click(screen.getByRole('button', { name: /Save model prices/ }))
+  await user.click(
+    await screen.findByRole('button', { name: 'Confirm and save' })
+  )
+  const refusals = await screen.findByText(
+    'Nothing was saved because of these 2 models'
+  )
+  const list = refusals.closest('[role="alert"]') as HTMLElement
+  expect(
+    within(list)
+      .getAllByRole('listitem')
+      .map((item) => item.textContent)
+  ).toEqual([
+    'model a: not a number',
+    'The price of b belongs in the setting ModelPrice, whose stored value is damaged. Repair that setting first.',
+  ])
+  expect(
+    screen.getByRole('textbox', { name: 'Model fixed pricing' })
+  ).toHaveValue('{"a":1,"b":2}')
 })

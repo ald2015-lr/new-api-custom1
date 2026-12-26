@@ -1140,6 +1140,11 @@ export const STATIC_I18N_KEYS = [
   'Enter a whole number from -1 to 1000000000',
   'Keep at least one model, or restore the defaults',
   'At most 300 models',
+  // Saving model prices: server messages (message_key).
+  'The prices of {{models}} were changed in the meantime. Nothing was saved: reload the prices and make your change again.',
+  'The prices of {{models}} and {{count}} more models were changed in the meantime. Nothing was saved: reload the prices and make your change again.',
+  'Nothing was saved: {{count}} models were refused. The first is {{model}}: {{reason}}',
+  'The price of {{model}} belongs in the setting {{key}}, whose stored value is damaged. Repair that setting first.',
   // Registration anti-abuse: server messages (message_key), option range
   // messages shared with the settings forms, and audit templates.
   'Please complete the captcha.',

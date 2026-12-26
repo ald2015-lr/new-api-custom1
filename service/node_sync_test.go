@@ -376,6 +376,38 @@ func TestNodeSyncWithoutStartupRevisionsReportsEveryTopicUnapplied(t *testing.T)
 	assert.NotZero(t, NodeSyncStates()["alpha"].AppliedAt)
 }
 
+// A save writes its sync task inside its transaction. When another task got a
+// higher id before the commit, a node may have loaded the options for that one
+// without the save, so the node that saved adds another task, once.
+func TestNodeSyncRepeatsATaskThatWasOvertaken(t *testing.T) {
+	useNodeSync(t)
+	previousOptions, previousLink, previousFooter := common.OptionMap, common.TopUpLink, common.Footer
+	t.Cleanup(func() {
+		common.OptionMap, common.TopUpLink, common.Footer = previousOptions, previousLink, previousFooter
+	})
+	common.OptionMap = map[string]string{}
+	loads := 0
+	RegisterSyncTopic(model.SyncTopicOptions, func(context.Context) error { loads++; return nil })
+	applyStartupSyncRevisions()
+	syncNodeTopics(context.Background()) // forgets the saves of earlier tests
+
+	require.NoError(t, model.UpdateOptionsBulk(map[string]string{"TopUpLink": "https://one.example.com", "Footer": "one"}))
+	own := storedSyncTopics(t)[model.SyncTopicOptions]
+	loads = 0
+	require.True(t, syncNodeTopics(context.Background()))
+	assert.Equal(t, own, storedSyncTopics(t)[model.SyncTopicOptions], "still the newest: nothing to repeat")
+
+	require.NoError(t, model.UpdateOptionsBulk(map[string]string{"TopUpLink": "https://two.example.com", "Footer": "two"}))
+	model.BumpSyncTopic(model.SyncTopicOptions)
+	overtaking := storedSyncTopics(t)[model.SyncTopicOptions]
+	require.True(t, syncNodeTopics(context.Background()))
+	repeated := storedSyncTopics(t)[model.SyncTopicOptions]
+	assert.Greater(t, repeated, overtaking)
+	require.True(t, syncNodeTopics(context.Background()))
+	assert.Equal(t, repeated, storedSyncTopics(t)[model.SyncTopicOptions])
+	assert.Equal(t, 3, loads)
+}
+
 // An OAuth provider write and its topic bump share a transaction, as nothing
 // else reloads the providers on other nodes: a write whose bump fails is not
 // stored.

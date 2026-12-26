@@ -77,6 +77,7 @@ import {
 } from './model-pricing-sheet'
 import {
   buildModelRow,
+  getSnapshotSignature,
   isBasePricingUnset,
   type ModelPricingSnapshot,
   type ModelRow,
@@ -508,36 +509,40 @@ const ModelRatioVisualEditorComponent = forwardRef<
       filter.value.includes(PRICE_ATTENTION_FILTER)
   )
 
+  const showInEditor = useCallback((model: ModelRow) => {
+    const editableModel = model.draft ?? model.saved ?? model
+    let editBillingMode: PricingMode = 'per-token'
+    if (editableModel.billingMode === 'tiered_expr') {
+      editBillingMode = 'tiered_expr'
+    } else if (editableModel.price && editableModel.price !== '') {
+      editBillingMode = 'per-request'
+    }
+    setEditData({
+      name: editableModel.name,
+      price: editableModel.price,
+      ratio: editableModel.ratio,
+      cacheRatio: editableModel.cacheRatio,
+      createCacheRatio: editableModel.createCacheRatio,
+      completionRatio: editableModel.completionRatio,
+      imageRatio: editableModel.imageRatio,
+      audioRatio: editableModel.audioRatio,
+      audioCompletionRatio: editableModel.audioCompletionRatio,
+      billingMode: editBillingMode,
+      billingExpr: editableModel.billingExpr,
+      pluginBillingExpr: editableModel.pluginBillingExpr,
+      requestRuleExpr: editableModel.requestRuleExpr,
+    })
+  }, [])
+
   const handleEdit = useCallback(
     (model: ModelRow) => {
       // A pending deletion has no draft to edit; it offers undo instead.
       if (model.isDraftDeleted) return
-      const editableModel = model.draft ?? model.saved ?? model
-      let editBillingMode: PricingMode = 'per-token'
-      if (editableModel.billingMode === 'tiered_expr') {
-        editBillingMode = 'tiered_expr'
-      } else if (editableModel.price && editableModel.price !== '') {
-        editBillingMode = 'per-request'
-      }
-      setEditData({
-        name: editableModel.name,
-        price: editableModel.price,
-        ratio: editableModel.ratio,
-        cacheRatio: editableModel.cacheRatio,
-        createCacheRatio: editableModel.createCacheRatio,
-        completionRatio: editableModel.completionRatio,
-        imageRatio: editableModel.imageRatio,
-        audioRatio: editableModel.audioRatio,
-        audioCompletionRatio: editableModel.audioCompletionRatio,
-        billingMode: editBillingMode,
-        billingExpr: editableModel.billingExpr,
-        pluginBillingExpr: editableModel.pluginBillingExpr,
-        requestRuleExpr: editableModel.requestRuleExpr,
-      })
+      showInEditor(model)
       setEditorOpen(true)
       if (isMobile) setSheetOpen(true)
     },
-    [isMobile]
+    [isMobile, showInEditor]
   )
 
   const closeEditor = useCallback(() => {
@@ -551,6 +556,21 @@ const ModelRatioVisualEditorComponent = forwardRef<
   useEffect(() => {
     onEditorDirtyChange?.(editorShown && panelDirty)
   }, [editorShown, panelDirty, onEditorDirtyChange])
+
+  const editRow = editData
+    ? models.find((model) => model.name === editData.name)
+    : undefined
+  // The prices may be read again while an editor is open. It then has to show
+  // the new one, or the next edit would put the old one back.
+  useEffect(() => {
+    if (!editorShown || panelDirty || !editData) return
+    const price = editRow?.draft ?? editRow?.saved
+    if (!editRow || !price || editRow.isDraftDeleted) return
+    const isShown =
+      getSnapshotSignature(price) ===
+      getSnapshotSignature({ ...editData, hasConflict: false })
+    if (!isShown) showInEditor(editRow)
+  }, [editorShown, panelDirty, editData, editRow, showInEditor])
 
   const handleAdd = useCallback(() => {
     setEditData(null)
@@ -805,10 +825,12 @@ const ModelRatioVisualEditorComponent = forwardRef<
     }
 
     // Persist to the source model too, so targets never carry pricing the
-    // source itself would lose if the editor draft were abandoned.
-    persistPricingData(sourceData, [
-      ...new Set([sourceData.name, ...selectedNames]),
-    ])
+    // source itself would lose if the editor draft were abandoned. One that was
+    // only opened has that price already and is not part of the change.
+    const targets = new Set(selectedNames)
+    if (panelDirty || !editRow?.draft) targets.add(sourceData.name)
+    else targets.delete(sourceData.name)
+    persistPricingData(sourceData, [...targets])
     table.resetRowSelection()
     toast.success(
       t('Applied {{name}} pricing to {{count}} models', {
@@ -816,7 +838,16 @@ const ModelRatioVisualEditorComponent = forwardRef<
         count: selectedNames.length,
       })
     )
-  }, [editData, editorOpen, persistPricingData, selectedNames, t, table])
+  }, [
+    editData,
+    editRow,
+    editorOpen,
+    panelDirty,
+    persistPricingData,
+    selectedNames,
+    t,
+    table,
+  ])
 
   // An open editor writes its fields into the draft when the page is saved.
   // Its edits join the draft before a batch edit is worked out, and it closes
@@ -855,27 +886,17 @@ const ModelRatioVisualEditorComponent = forwardRef<
     )
   }
 
-  const editRow = editData
-    ? models.find((model) => model.name === editData.name)
-    : undefined
-  // The editor starts an unpriced model at 0. Opening one here, on the way to
-  // tick it, must not make it free when other changes are saved. Nor may only
-  // looking at a model on its way back to the built-in price fix that price.
-  const leavesOpenModelAlone =
-    filterMode === 'all' &&
-    !panelDirty &&
-    Boolean(
-      editData &&
-      (editRow?.returnsToBuiltin ||
-        (unpricedModels.has(editData.name) && !editRow?.draft))
-    )
+  // Only looking at a model must not save it with the others: the editor starts
+  // an unpriced one at 0 and writes a price in its own way, which the
+  // confirmation does not list but the server counts as a change.
+  const isOnlyViewed = filterMode === 'all' && !panelDirty
 
   useImperativeHandle(
     ref,
     () => ({
       commitOpenEditor: async () => {
         if (!editorOpen || !editorPanelRef.current) return true
-        if (leavesOpenModelAlone) return true
+        if (isOnlyViewed) return !editorPanelRef.current.hasInvalidInput()
         const data = await editorPanelRef.current.commitDraft()
         if (!data) return false
         persistPricingData(data)
@@ -884,7 +905,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       },
       closeEditor,
     }),
-    [editorOpen, leavesOpenModelAlone, persistPricingData, closeEditor]
+    [editorOpen, isOnlyViewed, persistPricingData, closeEditor]
   )
 
   const filteredRows = table.getFilteredRowModel()

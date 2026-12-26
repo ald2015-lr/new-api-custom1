@@ -141,7 +141,7 @@ describe('Epay signature type', () => {
     ).toBeVisible()
   })
 
-  it('saves both RSA keys before switching the signature type', async () => {
+  it('saves both RSA keys together with the signature type', async () => {
     const request = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
@@ -159,18 +159,20 @@ describe('Epay signature type', () => {
 
     await user.click(screen.getByRole('button', { name: 'Save all settings' }))
 
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(3))
-    expect(request.mock.calls.map((call) => call[1])).toEqual([
-      {
-        key: 'payment_setting.epay_merchant_private_key',
-        value: 'merchant-private-key',
-      },
-      {
-        key: 'payment_setting.epay_platform_public_key',
-        value: 'platform-public-key',
-      },
-      { key: 'payment_setting.epay_sign_type', value: 'RSA' },
-    ])
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    expect(request).toHaveBeenCalledWith('/api/option/', {
+      options: [
+        {
+          key: 'payment_setting.epay_merchant_private_key',
+          value: 'merchant-private-key',
+        },
+        {
+          key: 'payment_setting.epay_platform_public_key',
+          value: 'platform-public-key',
+        },
+        { key: 'payment_setting.epay_sign_type', value: 'RSA' },
+      ],
+    })
   })
 
   it('keeps saved RSA keys when switching back to MD5 with blank key fields', async () => {

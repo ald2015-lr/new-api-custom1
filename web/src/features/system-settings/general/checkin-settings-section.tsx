@@ -118,9 +118,7 @@ export function CheckinSettingsSection(props: { defaultValues: Values }) {
       return
     }
 
-    for (const update of changedFields) {
-      await updateOption.mutateAsync(update)
-    }
+    await updateOption.mutateAsync(changedFields)
 
     form.reset(values)
   }

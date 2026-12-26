@@ -261,18 +261,19 @@ describe('OAuth settings saves', () => {
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Reset' })).toBeDisabled()
     )
-    await waitFor(() => expect(api.put).toHaveBeenCalledTimes(4))
+    await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
     expect(api.put).toHaveBeenCalledWith('/api/option/', {
-      key: 'oidc.authorization_endpoint',
-      value: response.data.authorization_endpoint,
-    })
-    expect(api.put).toHaveBeenCalledWith('/api/option/', {
-      key: 'oidc.token_endpoint',
-      value: response.data.token_endpoint,
-    })
-    expect(api.put).toHaveBeenCalledWith('/api/option/', {
-      key: 'oidc.user_info_endpoint',
-      value: response.data.userinfo_endpoint,
+      options: expect.arrayContaining([
+        {
+          key: 'oidc.authorization_endpoint',
+          value: response.data.authorization_endpoint,
+        },
+        { key: 'oidc.token_endpoint', value: response.data.token_endpoint },
+        {
+          key: 'oidc.user_info_endpoint',
+          value: response.data.userinfo_endpoint,
+        },
+      ]),
     })
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled()

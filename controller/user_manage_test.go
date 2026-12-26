@@ -1231,7 +1231,7 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 func setupInviteAbuseControllerTest(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := setupManageUserTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Redemption{}, &model.InviteAbuseBan{}, &model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Redemption{}, &model.InviteAbuseBan{}, &model.Option{}, &model.SystemTask{}))
 	enabled, threshold, minRedeem := common.InviteAbuseBanEnabled, common.InviteAbuseBanThreshold, common.InviteAbuseBanMinRedeemQuota
 	exemptPaid := common.InviteAbuseBanExemptPaidInviter
 	registerEnabled, newUserQuota := common.RegisterEnabled, common.QuotaForNewUser

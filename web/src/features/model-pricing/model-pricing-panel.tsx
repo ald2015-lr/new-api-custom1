@@ -62,7 +62,9 @@ export function ModelPricingPanel(props: {
     (state) => state.currency
   )
   const canEdit = useCanEditModelPricing()
-  const query = useModelPricing([props.modelName], Boolean(props.modelName))
+  const query = useModelPricing([props.modelName], Boolean(props.modelName), {
+    staleTime: 0,
+  })
   const save = useSaveModelPricing()
   const [entry, setEntry] = useState<ModelPricingEntry | null>(null)
   const [resetOpen, setResetOpen] = useState(false)
@@ -79,20 +81,21 @@ export function ModelPricingPanel(props: {
   }, [entry])
 
   useEffect(() => {
+    if (!query.isFetchedAfterMount) return
     const loaded = query.data?.entries.find(
       (item) => item.model_name === props.modelName
     )
     if (loaded && (!entry || entry.model_name !== props.modelName)) {
       setEntry(loaded)
     }
-  }, [query.data, entry, props.modelName])
+  }, [query.data, query.isFetchedAfterMount, entry, props.modelName])
 
   const persist = async (reset = false) => {
     if (!entry) return
     try {
       const draft = reset ? null : await editor.current?.commitDraft()
       if (!reset && !draft) return
-      await save.mutateAsync([
+      const [saved] = await save.mutateAsync([
         {
           model_name: entry.model_name,
           expected_version: entry.version,
@@ -100,12 +103,7 @@ export function ModelPricingPanel(props: {
           reset,
         },
       ])
-      const refreshed = await query.refetch()
-      setEntry(
-        refreshed.data?.entries.find(
-          (item) => item.model_name === props.modelName
-        ) ?? null
-      )
+      setEntry(saved)
       setResetOpen(false)
       toast.success(t('Model pricing saved'))
     } catch (error) {
@@ -120,7 +118,7 @@ export function ModelPricingPanel(props: {
       </div>
     )
   }
-  if (query.isError) {
+  if (query.isError && !entry) {
     return (
       <ErrorState
         description={query.error.message}

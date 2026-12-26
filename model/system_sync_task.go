@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"slices"
 	"strings"
 
@@ -47,10 +48,15 @@ type SyncTaskPayload struct {
 // topic's data has committed. A failed bump is only logged: the periodic full
 // reloads still carry the change to the other nodes. Data that no periodic
 // reload covers bumps with bumpSyncTopic inside its write transaction.
+//
+// A request waits for the bump after its data is saved, so one that gets no
+// answer is given up.
 func BumpSyncTopic(topic string) {
 	task, err := newSyncTask(topic)
 	if err == nil {
-		err = autocommit(DB).Create(task).Error
+		ctx, cancel := context.WithTimeout(context.Background(), saveAnswerLimit)
+		defer cancel()
+		err = unprepared(ctx).Create(task).Error
 	}
 	if err != nil {
 		common.SysError(common.LogText("failed to bump sync topic %s: %v", topic, err))

@@ -133,7 +133,11 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 	db := LOG_DB
 	var row any = &entry
 	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		db = autocommit(db)
+		// The request waits for this row, and what it records is done. The
+		// driver of ClickHouse has a limit of its own.
+		limited, cancel := context.WithTimeout(context.Background(), saveAnswerLimit)
+		defer cancel()
+		db = autocommit(db.WithContext(limited))
 	} else {
 		encoded, err := common.Marshal(entry.Other)
 		if err != nil {
@@ -225,7 +229,9 @@ func RecordAuditLogForUsers(c *gin.Context, userIds []int, entry AuditLog) {
 				rows[i] = entry
 				rows[i].UserId, rows[i].Username, rows[i].EventId = userId, names[userId], common.NewRequestId()
 			}
-			err = autocommit(LOG_DB).Table("audit_logs").Create(&rows).Error
+			limited, cancel := context.WithTimeout(context.Background(), saveAnswerLimit)
+			err = autocommit(LOG_DB.WithContext(limited)).Table("audit_logs").Create(&rows).Error
+			cancel()
 		}
 		if err != nil {
 			unwritten := batch

@@ -126,16 +126,23 @@ describe('model pricing entry', () => {
     await user.type(price, '0')
     await user.click(screen.getByRole('button', { name: 'Save model prices' }))
     await waitFor(() =>
-      expect(patch).toHaveBeenCalledWith('/api/option/model_pricing', {
-        changes: [
-          {
-            model_name: 'channel-only',
-            expected_version: 'v1',
-            pricing: { ModelPrice: 0, 'billing_setting.billing_mode': 'ratio' },
-            reset: false,
-          },
-        ],
-      })
+      expect(patch).toHaveBeenCalledWith(
+        '/api/option/model_pricing',
+        {
+          changes: [
+            {
+              model_name: 'channel-only',
+              expected_version: 'v1',
+              pricing: {
+                ModelPrice: 0,
+                'billing_setting.billing_mode': 'ratio',
+              },
+              reset: false,
+            },
+          ],
+        },
+        expect.anything()
+      )
     )
     expect(put).not.toHaveBeenCalled()
     await user.click(screen.getByRole('tab', { name: 'Channels and groups' }))
@@ -651,16 +658,23 @@ describe('metadata editing', () => {
     expect(screen.getByPlaceholderText('0.01')).toHaveValue('0')
     await user.click(screen.getByRole('button', { name: 'Save model prices' }))
     await waitFor(() =>
-      expect(patch).toHaveBeenCalledWith('/api/option/model_pricing', {
-        changes: [
-          {
-            model_name: 'example-model',
-            expected_version: 'v1',
-            pricing: { ModelPrice: 0, 'billing_setting.billing_mode': 'ratio' },
-            reset: false,
-          },
-        ],
-      })
+      expect(patch).toHaveBeenCalledWith(
+        '/api/option/model_pricing',
+        {
+          changes: [
+            {
+              model_name: 'example-model',
+              expected_version: 'v1',
+              pricing: {
+                ModelPrice: 0,
+                'billing_setting.billing_mode': 'ratio',
+              },
+              reset: false,
+            },
+          ],
+        },
+        expect.anything()
+      )
     )
     version = 'v2'
     storedPrice = 2
@@ -674,16 +688,23 @@ describe('metadata editing', () => {
     await user.type(screen.getByPlaceholderText('0.01'), '0')
     await user.click(screen.getByRole('button', { name: 'Save model prices' }))
     await waitFor(() =>
-      expect(patch).toHaveBeenLastCalledWith('/api/option/model_pricing', {
-        changes: [
-          {
-            model_name: 'example-model',
-            expected_version: 'v2',
-            pricing: { ModelPrice: 0, 'billing_setting.billing_mode': 'ratio' },
-            reset: false,
-          },
-        ],
-      })
+      expect(patch).toHaveBeenLastCalledWith(
+        '/api/option/model_pricing',
+        {
+          changes: [
+            {
+              model_name: 'example-model',
+              expected_version: 'v2',
+              pricing: {
+                ModelPrice: 0,
+                'billing_setting.billing_mode': 'ratio',
+              },
+              reset: false,
+            },
+          ],
+        },
+        expect.anything()
+      )
     )
     expect(put).not.toHaveBeenCalled()
     expect(

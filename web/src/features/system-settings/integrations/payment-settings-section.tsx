@@ -815,9 +815,7 @@ export function PaymentSettingsSection({
       return
     }
 
-    for (const update of updates) {
-      await updateOption.mutateAsync(update)
-    }
+    if (updates.length > 0) await updateOption.mutateAsync(updates)
 
     if (!hasWaffoPancakeChanges) {
       return

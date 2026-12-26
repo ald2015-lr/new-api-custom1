@@ -21,7 +21,7 @@ import { useTranslation } from 'react-i18next'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 
-import { convertibleModelCount, type ModelPricingBulkConversion } from './api'
+import { convertibleModels, type ModelPricingBulkConversion } from './api'
 
 export function BulkPricingConversionDialog(props: {
   preview: ModelPricingBulkConversion
@@ -31,7 +31,7 @@ export function BulkPricingConversionDialog(props: {
   onConfirm: () => void
 }) {
   const { t } = useTranslation()
-  const count = convertibleModelCount(props.preview)
+  const count = convertibleModels(props.preview).length
 
   return (
     <ConfirmDialog

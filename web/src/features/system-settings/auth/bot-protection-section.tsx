@@ -96,14 +96,6 @@ const botProtectionSchema = z.object({
 
 type BotProtectionFormValues = z.infer<typeof botProtectionSchema>
 
-// Switches saved only after the settings they rely on in the same save.
-const ENABLE_LAST_KEYS = new Set([
-  'TurnstileCheckEnabled',
-  'RegisterIPRateLimitEnabled',
-  'PasswordResetEmailLimitEnabled',
-  'LoginLockoutEnabled',
-])
-
 type BotProtectionSectionProps = {
   defaultValues: BotProtectionFormValues
 }
@@ -282,17 +274,11 @@ export function BotProtectionSection({
       ([key, value]) =>
         value !== defaultValues[key as keyof BotProtectionFormValues]
     )
-    const enableUpdates = updates.filter(
-      ([key, value]) => ENABLE_LAST_KEYS.has(key) && value === true
+    if (updates.length === 0) return
+    // Together: a switch is never on without the settings it relies on.
+    await updateOption.mutateAsync(
+      updates.map(([key, value]) => ({ key, value: value ?? '' }))
     )
-    const orderedUpdates = [
-      ...updates.filter((update) => !enableUpdates.includes(update)),
-      ...enableUpdates,
-    ]
-
-    for (const [key, value] of orderedUpdates) {
-      await updateOption.mutateAsync({ key, value: value ?? '' })
-    }
   }
 
   return (

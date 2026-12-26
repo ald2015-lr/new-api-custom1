@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { isCancelledError } from '@tanstack/react-query'
-import { isCancel } from 'axios'
+import { isAxiosError, isCancel } from 'axios'
 import i18next from 'i18next'
 
 export const safeServerErrorMessage = Symbol('safeServerErrorMessage')
@@ -136,19 +136,6 @@ export function getServerErrorStatus(value: unknown): number | undefined {
   return undefined
 }
 
-/**
- * Whether a request failed without the server telling what became of it, such
- * as after a proxy timeout or a lost connection. What it asked for may have
- * been done.
- */
-export function isUnansweredRequest(value: unknown): boolean {
-  if (getServerErrorSources(value).some((source) => source.success === false)) {
-    return false
-  }
-  const status = getServerErrorStatus(value)
-  return status === undefined || status === 408 || status >= 500
-}
-
 function readHeader(headers: unknown, name: string): unknown {
   if (!isRecord(headers)) return undefined
   // AxiosHeaders and fetch Headers both look names up case-insensitively.
@@ -211,6 +198,22 @@ export function isServerErrorCancelled(value: unknown): boolean {
       isCancel(source) ||
       isCancelledError(source) ||
       source.name === 'AbortError'
+  )
+}
+
+/**
+ * Whether a request may have been carried out although it failed: no answer
+ * came, or one from a server in between, which has none of our fields.
+ */
+export function isAnswerMissing(error: unknown): boolean {
+  if (!isAxiosError(error) || error.code === 'ERR_CANCELED') return false
+  if (!error.response) return true
+  const answered =
+    typeof error.response.data === 'object' &&
+    error.response.data !== null &&
+    'success' in error.response.data
+  return (
+    !answered && (error.response.status >= 500 || error.response.status === 408)
   )
 }
 

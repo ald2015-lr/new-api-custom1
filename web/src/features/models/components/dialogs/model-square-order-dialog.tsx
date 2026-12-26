@@ -164,9 +164,7 @@ export function ModelSquareOrderDialog(props: ModelSquareOrderDialogProps) {
   // One toast for the whole order, however many settings changed
   const saveOrder = useMutation({
     mutationFn: async (changes: UpdateOptionRequest[]) => {
-      for (const change of changes) {
-        requireServerSuccess(await updateSystemOption(change))
-      }
+      requireServerSuccess(await updateSystemOption(changes))
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['pricing'] })

@@ -154,16 +154,13 @@ export function SystemInfoSection({ defaultValues }: SystemInfoSectionProps) {
       >,
       defaultValues: normalizedDefaults,
       onSubmit: async (_data, changedFields) => {
-        for (const [key, value] of Object.entries(changedFields)) {
-          let v = normalizeValue(value)
-          if (key === 'ServerAddress' || key === 'TaskPublicAddress') {
-            v = v.replace(/\/+$/, '')
-          }
-          await updateOption.mutateAsync({
-            key,
-            value: v,
-          })
-        }
+        const updates = Object.entries(changedFields).map(([key, value]) => {
+          const text = normalizeValue(value)
+          const isAddress =
+            key === 'ServerAddress' || key === 'TaskPublicAddress'
+          return { key, value: isAddress ? text.replace(/\/+$/, '') : text }
+        })
+        if (updates.length > 0) await updateOption.mutateAsync(updates)
       },
     })
 

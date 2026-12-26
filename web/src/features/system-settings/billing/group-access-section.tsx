@@ -183,9 +183,7 @@ export function GroupAccessSection(props: GroupAccessSectionProps) {
     }
 
     try {
-      for (const update of updates) {
-        await updateOption.mutateAsync(update)
-      }
+      await updateOption.mutateAsync(updates)
     } catch {
       // useUpdateOption already shows the server's reason; keep the edits.
       return

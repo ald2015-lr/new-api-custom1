@@ -132,7 +132,7 @@ describe('email delivery settings', () => {
     expect(request).not.toHaveBeenCalled()
   })
 
-  it('saves Resend credentials before activating it and ignores invalid inactive SMTP fields', async () => {
+  it('saves Resend credentials together with its activation and ignores invalid inactive SMTP fields', async () => {
     const request = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
@@ -151,12 +151,14 @@ describe('email delivery settings', () => {
     )
     await user.type(screen.getByLabelText('Resend API key'), 'test-key')
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(3))
-    expect(request.mock.calls.map((call) => call[1])).toEqual([
-      { key: 'ResendFrom', value: '"New API" <mail@example.com>' },
-      { key: 'ResendApiKey', value: 'test-key' },
-      { key: 'EmailProvider', value: 'resend' },
-    ])
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    expect(request).toHaveBeenCalledWith('/api/option/', {
+      options: [
+        { key: 'ResendFrom', value: '"New API" <mail@example.com>' },
+        { key: 'ResendApiKey', value: 'test-key' },
+        { key: 'EmailProvider', value: 'resend' },
+      ],
+    })
     await waitFor(() =>
       expect(screen.getByLabelText('Resend API key')).toHaveValue('')
     )
@@ -214,7 +216,7 @@ describe('email delivery settings', () => {
     })
   })
 
-  it('does not activate Resend if saving its credential fails', async () => {
+  it('sends the credential and the activation in one request, and keeps the typed key when it is refused', async () => {
     const request = vi.spyOn(api, 'put').mockResolvedValue({
       data: { success: false, message: 'Credential save rejected' },
     })
@@ -226,9 +228,13 @@ describe('email delivery settings', () => {
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled()
     )
-    expect(request.mock.calls.map((call) => call[1])).toEqual([
-      { key: 'ResendApiKey', value: 'test-key' },
-    ])
+    expect(request).toHaveBeenCalledWith('/api/option/', {
+      options: [
+        { key: 'ResendApiKey', value: 'test-key' },
+        { key: 'EmailProvider', value: 'resend' },
+      ],
+    })
+    expect(screen.getByLabelText('Resend API key')).toHaveValue('test-key')
   })
 
   it('rejects an empty Resend sender without submitting settings', async () => {
