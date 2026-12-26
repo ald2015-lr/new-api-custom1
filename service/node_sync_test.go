@@ -137,7 +137,7 @@ func TestNodeSyncReloadsTopicsWhoseRevisionChanged(t *testing.T) {
 func TestNodeSyncTopicsDoNotWaitForEachOther(t *testing.T) {
 	useNodeSync(t)
 	started, finish := make(chan struct{}, 2), make(chan struct{})
-	RegisterSyncTopic("slow", func(context.Context) error {
+	RegisterSyncTopic("channels", func(context.Context) error {
 		started <- struct{}{}
 		<-finish
 		return nil
@@ -150,11 +150,15 @@ func TestNodeSyncTopicsDoNotWaitForEachOther(t *testing.T) {
 	firstTick := make(chan bool, 1)
 	go func() { firstTick <- syncNodeTopics(context.Background()) }()
 	<-started
-	<-permissions
+	select {
+	case <-permissions:
+	case <-time.After(10 * time.Second):
+		t.Fatal("one topic waits for the other")
+	}
 
 	require.Eventually(t, func() bool { return NodeSyncStates()["permissions"].AppliedAt != 0 }, 10*time.Second, time.Millisecond)
 	model.BumpSyncTopic("permissions")
-	model.BumpSyncTopic("slow")
+	model.BumpSyncTopic("channels")
 	nextTick := make(chan bool, 1)
 	go func() { nextTick <- syncNodeTopics(context.Background()) }()
 	select {
@@ -164,13 +168,13 @@ func TestNodeSyncTopicsDoNotWaitForEachOther(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Error("the next tick waits for the slow topic")
 	}
-	assert.Empty(t, started, "the slow topic runs once at a time")
+	assert.Empty(t, started, "a topic runs once at a time")
 
 	close(finish)
 	assert.True(t, <-firstTick)
-	assert.Less(t, NodeSyncStates()["slow"].Revision, storedSyncTopics(t)["slow"])
+	assert.Less(t, NodeSyncStates()["channels"].Revision, storedSyncTopics(t)["channels"])
 	require.True(t, syncNodeTopics(context.Background()), "the write during the reload is applied afterwards")
-	assert.Equal(t, storedSyncTopics(t)["slow"], NodeSyncStates()["slow"].Revision)
+	assert.Equal(t, storedSyncTopics(t)["channels"], NodeSyncStates()["channels"].Revision)
 }
 
 func TestNodeSyncAppliesAnOptionAnotherNodeWrote(t *testing.T) {
