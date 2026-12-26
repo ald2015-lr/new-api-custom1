@@ -29,10 +29,6 @@ func VerifyLogin(c *gin.Context) {
 	if request.Method == "" {
 		request.Method = service.VerificationMethodTwoFA
 	}
-	if request.Method == service.VerificationMethodEmail {
-		verifyLoginEmail(c, request.FlowToken, request.Code)
-		return
-	}
 	if request.Method != service.VerificationMethodTwoFA {
 		writeSecurityOperationError(c, service.ErrProofMethod)
 		return

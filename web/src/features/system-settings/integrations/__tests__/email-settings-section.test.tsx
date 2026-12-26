@@ -237,6 +237,41 @@ describe('email delivery settings', () => {
     expect(screen.getByLabelText('Resend API key')).toHaveValue('test-key')
   })
 
+  it('saves with the code of the test email while sign-ins depend on these settings', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValueOnce({
+        data: {
+          success: false,
+          message: 'Enter the code.',
+          code: 'MAIL_TEST_CODE_REQUIRED',
+          data: {
+            flow_token: 'mail-test',
+            email: 'owner@example.com',
+            expires_at: 0,
+          },
+        },
+      })
+      .mockResolvedValue({ data: { success: true } })
+    document.elementFromPoint = () => null
+    const user = renderEmail()
+    const host = screen.getByRole('textbox', { name: 'SMTP Host' })
+    await user.clear(host)
+    await user.type(host, 'new.smtp.example.com')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await user.type(await screen.findByLabelText('Verification code'), '123456')
+
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    )
+    const change = { key: 'SMTPServer', value: 'new.smtp.example.com' }
+    expect(request.mock.calls.map((call) => call[1])).toEqual([
+      change,
+      { ...change, mail_test: { flow_token: 'mail-test', code: '123456' } },
+    ])
+  })
+
   it('rejects an empty Resend sender without submitting settings', async () => {
     const request = vi
       .spyOn(api, 'put')

@@ -30,8 +30,6 @@ var (
 	// (full-width digits, zero-width spaces), each of which would let one
 	// mailbox be registered under several "different" addresses.
 	accountEmailLocalPattern = regexp.MustCompile("^[a-z0-9!#$%&'*+/=?^_`{|}~.-]+$")
-	// accountEmailDomainPattern accepts ASCII letter-digit-hyphen labels only.
-	accountEmailDomainPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$`)
 	// qqNumberPattern is a QQ number: 5 to 11 ASCII digits without a leading 0
 	// (the sign-up page checks the same pattern).
 	qqNumberPattern = regexp.MustCompile(`^[1-9][0-9]{4,10}$`)
@@ -52,10 +50,59 @@ type EmailBindingData struct {
 	NotificationWarning bool   `json:"notification_warning"`
 }
 
+// AccountEmailPolicy is the set of settings that limits which addresses
+// accounts may have: the one in force (CurrentAccountEmailPolicy), or what it
+// would be after a change (With).
+type AccountEmailPolicy struct {
+	DomainsOnly  bool     // only addresses of Domains
+	Domains      []string // as common.ParseEmailDomains returns them
+	QQNumberOnly bool
+	NoAlias      bool
+}
+
+func CurrentAccountEmailPolicy() AccountEmailPolicy {
+	return AccountEmailPolicy{
+		DomainsOnly: common.EmailDomainRestrictionEnabled, Domains: common.EmailDomainWhitelist,
+		QQNumberOnly: common.EmailQQNumericOnlyEnabled, NoAlias: common.EmailAliasRestrictionEnabled,
+	}
+}
+
+// AccountEmailPolicyOptionKeys are the options AccountEmailPolicy is made of.
+var AccountEmailPolicyOptionKeys = []string{"EmailDomainRestrictionEnabled", "EmailDomainWhitelist", "EmailQQNumericOnlyEnabled", "EmailAliasRestrictionEnabled"}
+
+// With returns the policy after options, read as they are when saved options
+// are loaded. Other options are ignored.
+func (policy AccountEmailPolicy) With(options map[string]string) AccountEmailPolicy {
+	for key, value := range options {
+		switch key {
+		case "EmailDomainRestrictionEnabled":
+			policy.DomainsOnly = value == "true"
+		case "EmailDomainWhitelist":
+			policy.Domains, _ = common.ParseEmailDomains(value)
+		case "EmailQQNumericOnlyEnabled":
+			policy.QQNumberOnly = value == "true"
+		case "EmailAliasRestrictionEnabled":
+			policy.NoAlias = value == "true"
+		}
+	}
+	return policy
+}
+
+// AcceptsNothing reports a list of allowed domains without a domain.
+func (policy AccountEmailPolicy) AcceptsNothing() bool {
+	return policy.DomainsOnly && len(policy.Domains) == 0
+}
+
 // ValidateAccountEmail is shared by registration mail delivery, registration,
 // email binding and OAuth sign-up, so no path that stores an account email can
 // bypass the site's address format, domain, QQ number, alias and length rules.
 func ValidateAccountEmail(email string) (string, error) {
+	return CurrentAccountEmailPolicy().Validate(email)
+}
+
+// Validate returns the address as an account stores it, or why it cannot have
+// it.
+func (policy AccountEmailPolicy) Validate(email string) (string, error) {
 	// Non-ASCII characters are refused before the address is lowercased:
 	// strings.ToLower turns some of them into ASCII letters (the Kelvin sign
 	// into k, U+0130 into i), so the stored address would not be the one an
@@ -72,29 +119,25 @@ func ValidateAccountEmail(email string) (string, error) {
 	if len(parts) != 2 {
 		return "", ErrAccountEmailInvalid
 	}
-	if !accountEmailLocalPattern.MatchString(parts[0]) || !accountEmailDomainPattern.MatchString(parts[1]) {
+	if !accountEmailLocalPattern.MatchString(parts[0]) || !common.EmailDomainPattern.MatchString(parts[1]) {
 		return "", ErrAccountEmailInvalid
 	}
-	if common.EmailDomainRestrictionEnabled {
-		allowed := slices.Contains(common.EmailDomainWhitelist, parts[1])
-		if !allowed {
-			return "", ErrAccountEmailRestricted
-		}
+	if policy.DomainsOnly && !slices.Contains(policy.Domains, parts[1]) {
+		return "", ErrAccountEmailRestricted
 	}
 	// Checked before the alias rule: a numeric QQ address never has an alias
 	// character, and this message tells the user what to enter instead.
-	if common.EmailQQNumericOnlyEnabled && slices.Contains(qqNumericMailDomains, parts[1]) && !qqNumberPattern.MatchString(parts[0]) {
+	if policy.QQNumberOnly && slices.Contains(qqNumericMailDomains, parts[1]) && !qqNumberPattern.MatchString(parts[0]) {
 		return "", ErrAccountEmailQQNumberRequired
 	}
-	if common.EmailAliasRestrictionEnabled && strings.ContainsAny(parts[0], "+.") {
+	if policy.NoAlias && strings.ContainsAny(parts[0], "+.") {
 		return "", ErrAccountEmailRestricted
 	}
 	return email, nil
 }
 
-// AccountEmailRules are the settings that limit which addresses
-// ValidateAccountEmail accepts, as a page tells them to somebody who has to
-// choose one.
+// AccountEmailRules is an AccountEmailPolicy as a page tells it to somebody who
+// has to choose an address.
 type AccountEmailRules struct {
 	Domains  []string `json:"domains,omitempty"`   // the only ones accepted
 	QQNumber bool     `json:"qq_number,omitempty"` // qq.com takes the QQ number only
@@ -103,12 +146,13 @@ type AccountEmailRules struct {
 
 // CurrentAccountEmailRules returns nil when no such setting is on.
 func CurrentAccountEmailRules() *AccountEmailRules {
-	if !common.EmailDomainRestrictionEnabled && !common.EmailQQNumericOnlyEnabled && !common.EmailAliasRestrictionEnabled {
+	policy := CurrentAccountEmailPolicy()
+	if !policy.DomainsOnly && !policy.QQNumberOnly && !policy.NoAlias {
 		return nil
 	}
-	rules := &AccountEmailRules{QQNumber: common.EmailQQNumericOnlyEnabled, NoAlias: common.EmailAliasRestrictionEnabled}
-	if common.EmailDomainRestrictionEnabled {
-		rules.Domains = slices.DeleteFunc(slices.Clone(common.EmailDomainWhitelist), func(domain string) bool { return strings.TrimSpace(domain) == "" })
+	rules := &AccountEmailRules{QQNumber: policy.QQNumberOnly, NoAlias: policy.NoAlias}
+	if policy.DomainsOnly {
+		rules.Domains = policy.Domains
 		isNumeric := func(domain string) bool { return slices.Contains(qqNumericMailDomains, domain) }
 		rules.QQNumber = rules.QQNumber && slices.ContainsFunc(rules.Domains, isNumeric)
 		onlyNumbers := rules.QQNumber && !slices.ContainsFunc(rules.Domains, func(domain string) bool { return !isNumeric(domain) })
@@ -124,14 +168,19 @@ const (
 )
 
 // RefusedAccountEmail returns why the settings of today refuse an address that
-// an account already has, or "". Without such a setting every address stays,
-// and also with a list of domains that is empty: no other address would do.
+// an account already has, or "".
 func RefusedAccountEmail(email string) string {
-	rules := CurrentAccountEmailRules()
-	if strings.TrimSpace(email) == "" || rules == nil || common.EmailDomainRestrictionEnabled && len(rules.Domains) == 0 {
+	return CurrentAccountEmailPolicy().Refuses(email)
+}
+
+// Refuses returns why an address that an account already has would have to be
+// replaced, or "". Without a rule every address stays, and also when no address
+// at all would do.
+func (policy AccountEmailPolicy) Refuses(email string) string {
+	if strings.TrimSpace(email) == "" || policy.AcceptsNothing() || !policy.DomainsOnly && !policy.QQNumberOnly && !policy.NoAlias {
 		return ""
 	}
-	_, err := ValidateAccountEmail(email)
+	_, err := policy.Validate(email)
 	switch {
 	case err == nil:
 		return ""

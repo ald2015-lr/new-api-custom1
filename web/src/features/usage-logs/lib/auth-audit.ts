@@ -84,6 +84,8 @@ export function authAuditValueLabel(
     switch (value) {
       case 'sent':
         return t('email sent')
+      case 'unconfirmed':
+        return t('email sent, but not confirmed by the mail service')
       case 'not_registered':
         return t('no account uses this address')
       case 'send_failed':

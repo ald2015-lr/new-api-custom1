@@ -49,7 +49,7 @@ import type {
 import { OtpForm } from '../components/otp-form'
 
 const SEND = '/api/user/login/email/send'
-const VERIFY = '/api/user/login/verify'
+const VERIFY = '/api/user/login/email/verify'
 const MASKED = '***@example.com'
 
 const bundle: AuthBundle = {
@@ -129,7 +129,9 @@ function PrimaryLogin(props: { result: LoginChallenge }) {
   )
 }
 
-function renderStep(options: { challenge?: LoginChallenge } = {}) {
+function renderStep(
+  options: { challenge?: LoginChallenge; reloaded?: boolean } = {}
+) {
   const challenge = options.challenge ?? emailChallenge()
   const root = createRootRoute({ component: Outlet })
   const page = (path: string, component: () => React.ReactNode) =>
@@ -143,10 +145,12 @@ function renderStep(options: { challenge?: LoginChallenge } = {}) {
     ]),
     history: createMemoryHistory({ initialEntries: ['/otp'] }),
   })
-  useAuthStore.getState().auth.setPendingLoginVerification({
-    challenge,
-    redirectTo: '/pricing?view=grid',
-  })
+  if (!options.reloaded) {
+    useAuthStore.getState().auth.setPendingLoginVerification({
+      challenge,
+      redirectTo: '/pricing?view=grid',
+    })
+  }
   const app = (
     <StrictMode>
       <RouterProvider router={router} />
@@ -158,6 +162,15 @@ function renderStep(options: { challenge?: LoginChallenge } = {}) {
 
 const codeInput = () => screen.findByLabelText('Verification code')
 
+/** Loads the page again, as a phone does with a tab it dropped. */
+function reload() {
+  const kept = Object.entries({ ...window.sessionStorage })
+  cleanup()
+  for (const [key, value] of kept) window.sessionStorage.setItem(key, value)
+  useAuthStore.getState().auth.reset('complete')
+  return renderStep({ reloaded: true })
+}
+
 beforeEach(() => {
   useAuthStore.getState().auth.reset('complete')
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
@@ -167,6 +180,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup()
+  window.sessionStorage.clear()
   vi.useRealTimers()
   useAuthStore.getState().auth.reset('idle')
 })
@@ -195,11 +209,7 @@ describe('Email code of an account with an address', () => {
     )
     expect(useAuthStore.getState().auth.user?.id).toBe(42)
     expect(requests(post, VERIFY)).toEqual([
-      [
-        VERIFY,
-        { flow_token: 'login-flow', method: 'email', code: '123456' },
-        expect.anything(),
-      ],
+      [VERIFY, { flow_token: 'login-flow', code: '123456' }, expect.anything()],
     ])
   })
 
@@ -264,7 +274,7 @@ describe('Email code of an account with an address', () => {
     expect(requests(post, VERIFY)).toHaveLength(2)
   })
 
-  it('offers another try and the code input when the mail could not be sent', async () => {
+  it('offers another try, but no input for a code that was never sent, when the mail could not be sent', async () => {
     const failed = 'The sign-in code could not be sent.'
     const post = mockServer({
       send: [refusal('LOGIN_EMAIL_SEND_FAILED', failed), sent()],
@@ -273,18 +283,45 @@ describe('Email code of an account with an address', () => {
     const user = userEvent.setup()
 
     expect(await screen.findByRole('alert')).toHaveTextContent(failed)
-    expect(await codeInput()).toBeVisible()
+    expect(screen.queryByLabelText('Verification code')).not.toBeInTheDocument()
     expect(
       screen.getByText(/spam folder.*contact the administrator/)
     ).toBeVisible()
-    await user.click(screen.getByRole('button', { name: 'Send a new code' }))
+    await user.click(screen.getByRole('button', { name: 'Send code' }))
 
-    await waitFor(() =>
-      expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    )
-    expect(requests(post, SEND)).toHaveLength(2)
     const input = await codeInput()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(requests(post, SEND)).toHaveLength(2)
     await waitFor(() => expect(input).toHaveFocus())
+  })
+
+  it('takes the code of a mail that the mail server did not confirm, and waits before the next one', async () => {
+    mockServer({
+      send: [
+        {
+          success: true,
+          data: {
+            email: MASKED,
+            expires_at: now() + 600,
+            resend_at: now() + 60,
+            unconfirmed: true,
+          },
+        },
+      ],
+      verify: [signedIn],
+    })
+    const { router } = renderStep()
+    const user = userEvent.setup()
+
+    const input = await codeInput()
+    expect(screen.getByRole('status')).toHaveTextContent(
+      `If a code arrives at ${MASKED}, enter it here.`
+    )
+    expect(screen.getByRole('button', { name: /^New code in/ })).toBeDisabled()
+    await waitFor(() => expect(input).toHaveFocus())
+    await user.keyboard('123456')
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/pricing'))
   })
 
   it('accepts a code that arrived although the send request got no answer', async () => {
@@ -381,6 +418,107 @@ describe('Email code of an account with an address', () => {
   })
 })
 
+describe('Reloading the page of the email code', () => {
+  it('goes on with the code already sent and its wait, without another mail', async () => {
+    const post = mockServer({ send: [sent()], verify: [signedIn] })
+    renderStep()
+    await codeInput()
+
+    const { router } = reload()
+    const user = userEvent.setup()
+
+    expect(await codeInput()).toBeVisible()
+    expect(screen.getByRole('status')).toHaveTextContent(MASKED)
+    expect(screen.getByRole('button', { name: /^New code in/ })).toBeDisabled()
+    await user.type(await codeInput(), '123456')
+    await waitFor(() =>
+      expect(router.state.location.href).toBe('/pricing?view=grid')
+    )
+    expect(requests(post, SEND)).toHaveLength(1)
+    expect(requests(post, VERIFY)[0][1]).toEqual({
+      flow_token: 'login-flow',
+      code: '123456',
+    })
+    expect(window.sessionStorage).toHaveLength(0)
+  })
+
+  it('takes the code of a mail that was on its way', async () => {
+    const post = mockServer({ send: [new Promise(() => {}), sent()] })
+    renderStep()
+    await waitFor(() => expect(requests(post, SEND)).toHaveLength(1))
+
+    reload()
+
+    expect(await codeInput()).toBeVisible()
+    expect(screen.getByRole('status')).toHaveTextContent('If a code arrives')
+    expect(requests(post, SEND)).toHaveLength(1)
+    expect(
+      screen.getByRole('button', { name: 'Send a new code' })
+    ).toBeEnabled()
+  })
+
+  it('keeps the typed address and what the site accepts', async () => {
+    const post = mockServer({
+      send: [sent('mine@example.org'), sent('mine@example.org')],
+    })
+    renderStep({
+      challenge: emailChallenge({
+        email_required: true,
+        email_rules: { domains: ['example.org'] },
+      }),
+    })
+    const user = userEvent.setup()
+    await user.type(
+      await screen.findByLabelText('Email Address'),
+      'mine@example.org{Enter}'
+    )
+    await codeInput()
+
+    reload()
+
+    expect(await codeInput()).toBeVisible()
+    expect(screen.getByRole('status')).toHaveTextContent('mine@example.org')
+    await user.click(
+      screen.getByRole('button', { name: 'Use a different address' })
+    )
+    const field = await screen.findByLabelText('Email Address')
+    expect(field).toHaveValue('mine@example.org')
+    expect(field).toHaveAccessibleDescription('Accepted here: @example.org')
+    expect(requests(post, SEND)).toHaveLength(1)
+  })
+
+  it('says why it goes back to sign-in when the sign-in is too old', async () => {
+    const error = vi.spyOn(toast, 'error')
+    mockServer({ send: [sent()] })
+    renderStep()
+    await codeInput()
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31 * 60 * 1000)
+
+    const { router } = reload()
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/sign-in'))
+    expect(error).toHaveBeenCalledWith(
+      'Login flow expired. Please sign in again.',
+      expect.anything()
+    )
+    expect(window.sessionStorage).toHaveLength(0)
+  })
+
+  it('has nothing left to go on with once the page was left', async () => {
+    mockServer({ send: [sent()] })
+    const { router } = renderStep()
+    await codeInput()
+    await act(() => router.navigate({ to: '/sign-in' }))
+    expect(await screen.findByText('Sign-in page')).toBeVisible()
+
+    const again = reload()
+
+    await waitFor(() =>
+      expect(again.router.state.location.pathname).toBe('/sign-in')
+    )
+  })
+})
+
 describe('Waiting for the next email code', () => {
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
@@ -438,6 +576,36 @@ describe('Waiting for the next email code', () => {
         expect(screen.queryByRole('alert')).not.toBeInTheDocument()
       )
       expect(screen.getByRole('button', { name: 'Send code' })).toBeEnabled()
+    }
+  )
+
+  it.each([
+    ['of an account with an address', { email: MASKED }, true],
+    ['of an account without one', { email_required: true }, false],
+  ])(
+    'offers a new password when the codes %s are used up, if that can help',
+    async (_case, option, offered) => {
+      mockServer({
+        send: [
+          refusal('LOGIN_EMAIL_LIMIT', 'Too many codes.', {
+            retry_after: 3600,
+          }),
+        ],
+      })
+      renderStep({ challenge: emailChallenge(option) })
+      if (!offered) {
+        fireEvent.change(await screen.findByLabelText('Email Address'), {
+          target: { value: 'mine@example.com' },
+        })
+        fireEvent.click(screen.getByRole('button', { name: 'Send code' }))
+      }
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Too many codes.'
+      )
+      const link = screen.queryByRole('link', { name: 'Forgot password?' })
+      if (offered) expect(link).toHaveAttribute('href', '/forgot-password')
+      else expect(link).not.toBeInTheDocument()
     }
   )
 
@@ -529,6 +697,48 @@ describe('Email code of an account without an address', () => {
       screen.getByRole('button', { name: 'Enter the code already sent' })
     )
     expect(await codeInput()).toBeVisible()
+  })
+
+  it('stays with the address when its mail could not be sent, and resends to the one that got a code', async () => {
+    const post = mockServer({
+      send: [
+        sent('first@example.com', 0),
+        refusal('LOGIN_EMAIL_SEND_FAILED', 'Could not be sent.'),
+        sent('first@example.com'),
+      ],
+    })
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    renderStep({ challenge: noAddress() })
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    await user.type(
+      await screen.findByLabelText('Email Address'),
+      'first@example.com{Enter}'
+    )
+    await codeInput()
+    act(() => {
+      vi.setSystemTime(Date.now() + 60_000)
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    await user.click(
+      screen.getByRole('button', { name: 'Use a different address' })
+    )
+    const field = await screen.findByLabelText('Email Address')
+    await user.clear(field)
+    await user.type(field, 'second@example.com{Enter}')
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Could not be sent.'
+    )
+    expect(screen.getByLabelText('Email Address')).toBeVisible()
+    await user.click(
+      screen.getByRole('button', { name: 'Enter the code already sent' })
+    )
+    expect(screen.getByRole('status')).toHaveTextContent('first@example.com')
+    await user.click(screen.getByRole('button', { name: 'Send a new code' }))
+    await waitFor(() => expect(requests(post, SEND)).toHaveLength(3))
+    expect(requests(post, SEND)[2][1]).toMatchObject({
+      email: 'first@example.com',
+    })
   })
 
   it('asks for the address again when somebody else took it before the code was entered', async () => {
@@ -631,8 +841,8 @@ describe('Email code of an account whose address the site refuses', () => {
       { flow_token: 'login-flow', email: '123456789@qq.com' },
     ])
     expect(requests(post, VERIFY).map((call) => call[1])).toEqual([
-      { flow_token: 'login-flow', method: 'email', code: '111111' },
-      { flow_token: 'login-flow', method: 'email', code: '222222' },
+      { flow_token: 'login-flow', code: '111111' },
+      { flow_token: 'login-flow', code: '222222' },
     ])
   })
 

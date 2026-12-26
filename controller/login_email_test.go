@@ -69,7 +69,7 @@ func setupLoginEmailTest(t *testing.T) *loginEmailTest {
 		node := gin.New()
 		node.POST("/api/user/login", Login)
 		node.POST("/api/user/login/email/send", SendLoginEmailCode)
-		node.POST("/api/user/login/verify", VerifyLogin)
+		node.POST("/api/user/login/email/verify", VerifyLoginEmailCode)
 		node.POST("/api/user/register", Register)
 		// The end of every third-party callback.
 		node.GET("/api/oauth/:provider", func(c *gin.Context) {
@@ -102,6 +102,7 @@ type loginEmailAnswer struct {
 		ResendAt            int64  `json:"resend_at"`
 		RetryAfter          int64  `json:"retry_after"`
 		AttemptsLeft        int    `json:"attempts_left"`
+		Unconfirmed         bool   `json:"unconfirmed"`
 	} `json:"data"`
 	raw string
 }
@@ -155,7 +156,7 @@ func (browser *loginBrowser) send(flow, email string) loginEmailAnswer {
 }
 
 func (browser *loginBrowser) verify(flow, code string) loginEmailAnswer {
-	return browser.call(http.MethodPost, "/api/user/login/verify", map[string]string{"flow_token": flow, "method": "email", "code": code})
+	return browser.call(http.MethodPost, "/api/user/login/email/verify", map[string]string{"flow_token": flow, "code": code})
 }
 
 // signIn signs in with a code from the mail to receiver.
@@ -594,7 +595,7 @@ func TestLoginEmailCodeReplacesARefusedAddress(t *testing.T) {
 	assert.Contains(t, browser.login("mail-jana").raw, `"methods":[{"method":"email","available":true,"email":"***@qq.com"}]`)
 	browser.signIn("mail-jana", "letters@qq.com")
 	assert.NotEmpty(t, browser.login("mail-jana").Data.AccessToken, "a trusted browser")
-	common.EmailDomainRestrictionEnabled, common.EmailDomainWhitelist = true, []string{""}
+	common.EmailDomainRestrictionEnabled, common.EmailDomainWhitelist = true, nil
 	assert.NotContains(t, browserFor().login("mail-jana").raw, "email_change_required")
 	common.EmailDomainRestrictionEnabled = false
 
@@ -891,6 +892,54 @@ func TestLoginEmailCodeLimitsAndFailedMail(t *testing.T) {
 	}
 }
 
+// onMail runs change while a mail is on its way, before the mail server confirms
+// it, which it does not when change returns false.
+func (env *loginEmailTest) onMail(change func(receiver string) (confirm bool)) {
+	env.mailbox.mutex.Lock()
+	defer env.mailbox.mutex.Unlock()
+	env.mailbox.onMail = change
+}
+
+// Every mail that left counts and has its audit row, whatever became of the
+// step or of the answer of the mail server meanwhile.
+func TestLoginEmailCodeCountsEveryMailThatLeft(t *testing.T) {
+	env := setupLoginEmailTest(t)
+	createAuthGuardUser(t, env.db, "mail-lena", "lena@example.com", common.RoleCommonUser)
+	browser := env.browser(t, 0, authGuardTestIP)
+
+	// The server took the mail, but its answer got lost: the code works if the
+	// mail arrives, and the next one waits and counts as always.
+	env.onMail(func(string) bool { return false })
+	flow := browser.challenge("mail-lena")
+	sent := browser.send(flow, "")
+	require.True(t, sent.Success && sent.Data.Unconfirmed, sent.raw)
+	assert.InDelta(t, time.Now().Add(time.Minute).Unix(), sent.Data.ResendAt, 5)
+	assert.Equal(t, map[string]any{"method": "password", "email": "lena@example.com", "outcome": "unconfirmed"}, lastAuthGuardAudit(t, "user.login_email_code").Params)
+	assert.Equal(t, "LOGIN_EMAIL_WAIT", browser.send(flow, "").Code)
+	assert.NotEmpty(t, browser.verify(flow, env.mailbox.code(t, "lena@example.com")).Data.AccessToken)
+
+	// A step that is about to end gets no mail any more.
+	env.onMail(nil)
+	stranger := env.browser(t, 0, authGuardTestIP)
+	flow = stranger.challenge("mail-lena")
+	require.NoError(t, env.db.Model(&model.AuthFlow{}).Where("purpose = ? AND consumed_at IS NULL", model.AuthFlowPurposeLoginVerification).Update("expires_at", time.Now().Add(50*time.Second)).Error)
+	assert.Equal(t, "AUTH_FLOW_INVALID", stranger.send(flow, "").Code)
+	assert.Equal(t, 1, mailCount(env.mailbox, "lena@example.com"))
+
+	// Somebody with the password ends each step while its mail is on its way.
+	env.onMail(func(string) bool {
+		env.changeCode(t, func(code map[string]any) { code["attempts"] = 5 })
+		return true
+	})
+	for range 9 {
+		assert.Equal(t, "AUTH_FLOW_INVALID", stranger.send(stranger.challenge("mail-lena"), "").Code)
+	}
+	assert.Equal(t, map[string]any{"method": "password", "email": "lena@example.com", "outcome": "sent", "code_unusable": true}, lastAuthGuardAudit(t, "user.login_email_code").Params)
+	assert.Len(t, authGuardAudits(t, "user.login_email_code"), 10)
+	assert.Equal(t, "LOGIN_EMAIL_LIMIT", stranger.send(stranger.challenge("mail-lena"), "").Code)
+	assert.Equal(t, 10, mailCount(env.mailbox, "lena@example.com"))
+}
+
 // A locked account cannot finish a sign-in that a password started. Wrong mail
 // codes do not lock it.
 func TestLoginEmailCodeAndTheLoginLock(t *testing.T) {
@@ -1042,34 +1091,48 @@ func TestRegistrationWithAnEmailCodeTrustsTheBrowser(t *testing.T) {
 	assert.True(t, browser.login("unchecked").Data.RequireVerification)
 }
 
-// Nobody can turn the switch on, or break the mail settings while it is on,
-// with one request that would lock the users out.
+// allowSettings makes the fixture ready to save settings.
+func (env *loginEmailTest) allowSettings(t *testing.T) {
+	t.Helper()
+	require.NoError(t, env.db.AutoMigrate(&model.SystemTask{}, &model.SystemTaskLock{}))
+	initManageUserAuthz(t, env.db)
+}
+
+func (env *loginEmailTest) put(t *testing.T, admin *model.User, body string) loginEmailAnswer {
+	answer := loginEmailAnswer{raw: optionRequest(UpdateOption, http.MethodPut, "/api/option/", body, admin.Id, admin.Role).Body.String()}
+	assert.NoError(t, common.UnmarshalJsonStr(answer.raw, &answer), answer.raw)
+	return answer
+}
+
+// confirm repeats a save, a JSON object, with the code of the test email it was
+// answered with.
+func (env *loginEmailTest) confirm(t *testing.T, admin *model.User, body string, test loginEmailAnswer, code string) loginEmailAnswer {
+	t.Helper()
+	require.Equal(t, "MAIL_TEST_CODE_REQUIRED", test.Code, test.raw)
+	return env.put(t, admin, fmt.Sprintf(`%s,"mail_test":{"flow_token":%q,"code":%q}}`, strings.TrimSuffix(body, "}"), test.Data.FlowToken, code))
+}
+
+func storedOption(t *testing.T, key string) string {
+	t.Helper()
+	value, err := model.GetStoredOptionValue(key)
+	require.NoError(t, err)
+	return value
+}
+
+// Nobody can turn the switch on, or change the mail settings while it is on,
+// without having read a mail sent with exactly those settings.
 func TestLoginEmailCodeSwitchNeedsWorkingMail(t *testing.T) {
 	env := setupLoginEmailTest(t)
 	common.LoginEmailCodeEnabled = false
 	root := createAuthGuardUser(t, env.db, "mail-root", "", common.RoleRootUser)
-	require.NoError(t, env.db.AutoMigrate(&model.SystemTask{}))
-	router := gin.New()
-	router.PUT("/api/option/", func(c *gin.Context) {
-		c.Set("id", root.Id)
-		c.Set("role", common.RoleRootUser)
-	}, UpdateOption)
-	put := func(body string) loginEmailAnswer {
-		recorder := httptest.NewRecorder()
-		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(body)))
-		answer := loginEmailAnswer{raw: recorder.Body.String()}
-		require.NoError(t, common.UnmarshalJsonStr(answer.raw, &answer), answer.raw)
-		return answer
-	}
-	stored := func(key string) string {
-		value, err := model.GetStoredOptionValue(key)
-		require.NoError(t, err)
-		return value
-	}
+	env.allowSettings(t)
+	put := func(body string) loginEmailAnswer { return env.put(t, root, body) }
+	stored := func(key string) string { return storedOption(t, key) }
 	turnOn := []string{
 		`{"key":"LoginEmailCodeEnabled","value":true}`,
 		`{"key":"LoginEmailCodeEnabled","value":"true"}`,
 		`{"options":[{"key":"LoginEmailCodeTrustMinutes","value":45},{"key":"LoginEmailCodeEnabled","value":true}]}`,
+		`{"options":[{"key":"passkey.legacy_rp_ids","value":""},{"key":"LoginEmailCodeEnabled","value":true}]}`,
 	}
 	refused := func(why, message string) {
 		t.Helper()
@@ -1091,37 +1154,163 @@ func TestLoginEmailCodeSwitchNeedsWorkingMail(t *testing.T) {
 	common.SMTPPort = 1
 	refused("mail fails", "The test email to root@example.com could not be sent")
 	common.SMTPPort = port
-	turnOn = []string{`{"options":[{"key":"SMTPServer","value":"mail.example.com"},{"key":"LoginEmailCodeEnabled","value":true}]}`}
-	refused("with other mail settings", "Save the mail settings first")
-	assert.Empty(t, stored("SMTPServer"))
 	assert.Zero(t, mailCount(env.mailbox, "root@example.com"))
+	refused("nobody read the mail yet", "A test email with a code was sent to root@example.com.")
+	assert.Equal(t, len(turnOn), mailCount(env.mailbox, "root@example.com"))
 	for _, minutes := range []string{"-1", "1441", `"x"`, "1.5"} {
 		assert.False(t, put(`{"key":"LoginEmailCodeTrustMinutes","value":`+minutes+`}`).Success, minutes)
 	}
 
-	require.True(t, put(`{"options":[{"key":"LoginEmailCodeTrustMinutes","value":45},{"key":"LoginEmailCodeEnabled","value":true}]}`).Success)
+	body := turnOn[2]
+	test := put(body)
+	assert.Equal(t, "root@example.com", test.Data.Email, "a typing error in it has to be visible")
+	code := env.mailbox.code(t, "root@example.com")
+	assert.Equal(t, "MAIL_TEST_CODE_INVALID", env.confirm(t, root, body, test, otherCode(code)).Code)
+	common.SMTPFrom = "sender-2@example.com"
+	assert.Contains(t, env.confirm(t, root, body, test, code).Message, "This test email is no longer valid.", "other settings than those tested")
+	common.SMTPFrom = "sender@example.com"
+	require.NoError(t, env.db.Model(root).Update("email", "root-2@example.com").Error)
+	assert.Contains(t, env.confirm(t, root, body, test, code).Message, "This test email is no longer valid.", "another address")
+	require.NoError(t, env.db.Model(root).Update("email", "root@example.com").Error)
+	assert.Empty(t, stored("LoginEmailCodeEnabled"))
+	done := env.confirm(t, root, body, test, code)
+	require.True(t, done.Success, done.raw)
 	assert.Equal(t, "true", stored("LoginEmailCodeEnabled"))
 	assert.True(t, common.LoginEmailCodeEnabled)
 	assert.Equal(t, 45, common.LoginEmailCodeTrustMinutes)
-	assert.Equal(t, 1, mailCount(env.mailbox, "root@example.com"))
-	require.True(t, put(`{"key":"LoginEmailCodeEnabled","value":true}`).Success)
-	assert.Equal(t, 1, mailCount(env.mailbox, "root@example.com"), "it is on already")
+	mails := mailCount(env.mailbox, "root@example.com")
+	require.True(t, put(turnOn[0]).Success)
+	assert.Equal(t, mails, mailCount(env.mailbox, "root@example.com"), "it is on already")
 
-	// While it is on, mail settings that cannot send are put back.
-	common.OptionMap["SMTPPort"], common.OptionMap["SMTPFrom"] = fmt.Sprint(port), common.SMTPFrom
-	broken := put(`{"options":[{"key":"SMTPPort","value":1},{"key":"SMTPFrom","value":"other@example.com"}]}`)
-	assert.False(t, broken.Success)
-	assert.Contains(t, broken.Message, "The previous settings are back.")
+	// While it is on, new mail settings are tried before anything is saved,
+	// whatever else is in the request.
+	for _, body := range []string{
+		`{"options":[{"key":"SMTPPort","value":1},{"key":"SMTPFrom","value":"other@example.com"}]}`,
+		`{"options":[{"key":"SMTPPort","value":1},{"key":"passkey.legacy_rp_ids","value":""}]}`,
+	} {
+		broken := put(body)
+		assert.False(t, broken.Success, body)
+		assert.Contains(t, broken.Message, "mail settings are only saved after a test.")
+	}
 	assert.Equal(t, port, common.SMTPPort)
-	assert.Equal(t, fmt.Sprint(port), stored("SMTPPort"))
+	assert.Empty(t, stored("SMTPPort"))
 	assert.Equal(t, "sender@example.com", common.SMTPFrom)
-	require.True(t, put(`{"key":"SMTPFrom","value":"other@example.com"}`).Success)
+	assert.Equal(t, map[string]any{"key": "SMTPPort"}, lastAuthGuardAudit(t, "option.mail_test").Params)
+	body = `{"key":"SMTPFrom","value":"other@example.com"}`
+	test = put(body)
+	assert.Empty(t, stored("SMTPFrom"))
+	require.True(t, env.confirm(t, root, body, test, env.mailbox.code(t, "root@example.com")).Success)
 	assert.Equal(t, "other@example.com", stored("SMTPFrom"))
-	assert.Equal(t, 2, mailCount(env.mailbox, "root@example.com"))
+	mails = mailCount(env.mailbox, "root@example.com")
+	require.True(t, put(body).Success)
+	assert.Equal(t, mails, mailCount(env.mailbox, "root@example.com"), "nothing changes")
 
 	common.SMTPPort = 1
 	require.True(t, put(`{"key":"LoginEmailCodeEnabled","value":false}`).Success, "turning it off needs no mail")
 	assert.False(t, common.LoginEmailCodeEnabled)
 	require.True(t, put(`{"key":"SMTPPort","value":2}`).Success, "nor do mail settings while it is off")
 	common.SMTPPort = port
+}
+
+// An administrator below root cannot get rid of the pause of privileged
+// sign-ins, which his change of a trusted setting turned on, by having another
+// change of his refused at that moment.
+func TestRefusedMailSettingsKeepThePrivilegedSignInPause(t *testing.T) {
+	env := setupLoginEmailTest(t)
+	held, address, passkeys := common.PrivilegedSignInReviewRequired, system_setting.ServerAddress, *system_setting.GetPasskeySettings()
+	t.Cleanup(func() {
+		common.PrivilegedSignInReviewRequired, system_setting.ServerAddress = held, address
+		*system_setting.GetPasskeySettings() = passkeys
+	})
+	common.PrivilegedSignInReviewRequired = false
+	env.allowSettings(t)
+	admin := createAuthGuardUser(t, env.db, "mail-admin", "admin@example.com", common.RoleAdminUser)
+	require.NoError(t, model.UpdateOption("LoginEmailCodeEnabled", "true"))
+	trust := `{"key":"ServerAddress","value":"https://other.example.com"}`
+
+	// The other change is saved while the mail server takes its time to refuse
+	// the test email.
+	env.onMail(func(string) bool {
+		assert.False(t, common.PrivilegedSignInReviewRequired, "nothing is in force before the test")
+		assert.True(t, env.put(t, admin, trust).Success)
+		return true
+	})
+	body := `{"key":"SMTPFrom","value":"other@example.com"}`
+	test := env.put(t, admin, body)
+	env.onMail(nil)
+	assert.Equal(t, "MAIL_TEST_CODE_REQUIRED", test.Code, test.raw)
+	common.SMTPPort = 1
+	assert.False(t, env.put(t, admin, `{"key":"SMTPFrom","value":"third@example.com"}`).Success)
+	assert.True(t, common.PrivilegedSignInReviewRequired)
+	assert.Equal(t, "true", storedOption(t, model.PrivilegedSignInReviewOptionKey))
+	assert.Equal(t, "sender@example.com", common.SMTPFrom)
+}
+
+// The list of allowed domains is read the way people type it. What could lock
+// everybody out while the step is on is not saved, however it is typed.
+func TestLoginEmailCodeSurvivesMistypedEmailRules(t *testing.T) {
+	env := setupLoginEmailTest(t)
+	common.LoginEmailCodeEnabled = false
+	root := createAuthGuardUser(t, env.db, "mail-root", "100001@qq.com", common.RoleRootUser)
+	createAuthGuardUser(t, env.db, "mail-mona", "100002@qq.com", common.RoleCommonUser)
+	env.allowSettings(t)
+	put := func(body string) loginEmailAnswer { return env.put(t, root, body) }
+	asked := func(why string) {
+		t.Helper()
+		answer := env.browser(t, 0, authGuardTestIP).login("mail-mona")
+		require.True(t, answer.Data.RequireVerification, answer.raw)
+		assert.NotContains(t, answer.raw, "email_change_required", why)
+	}
+	turnOn := func(why string) {
+		t.Helper()
+		body := `{"key":"LoginEmailCodeEnabled","value":true}`
+		answer := env.confirm(t, root, body, put(body), env.mailbox.code(t, "100001@qq.com"))
+		require.True(t, answer.Success, "%s: %s", why, answer.raw)
+	}
+
+	// Lists that are in the database already, from before they were checked.
+	common.EmailDomainRestrictionEnabled = true
+	for _, list := range []string{"QQ.com", "@qq.com", "example.com, qq.com", "qq.com，foxmail.com", "qq.com;foxmail.com", "例子, qq.com"} {
+		require.NoError(t, model.UpdateOption("LoginEmailCodeEnabled", "false"))
+		require.NoError(t, model.UpdateOption("EmailDomainWhitelist", list))
+		turnOn(list)
+		asked(list)
+	}
+
+	// Saved now: in one form, and not at all if an entry is no domain.
+	require.True(t, put(`{"key":"EmailDomainWhitelist","value":" @QQ.com；Example.com，qq.com\nfoxmail.com "}`).Success)
+	assert.Equal(t, "qq.com,example.com,foxmail.com", storedOption(t, "EmailDomainWhitelist"))
+	mistyped := put(`{"key":"EmailDomainWhitelist","value":"qq.com,mona@qq.com,qq。com"}`)
+	assert.Equal(t, "These entries are not email domains: mona@qq.com, qq。com. Enter one domain per line, for example example.com.", mistyped.Message)
+	refused := func(body, message string) {
+		t.Helper()
+		answer := put(body)
+		assert.False(t, answer.Success, body)
+		assert.Contains(t, answer.Message, message, body)
+	}
+	refused(`{"options":[{"key":"EmailDomainRestrictionEnabled","value":true},{"key":"EmailDomainWhitelist","value":"mona@qq.com"}]}`, "These entries are not email domains: mona@qq.com.")
+	empty, own := "the list of allowed domains is empty", "do not accept your own address 100001@qq.com"
+	refused(`{"key":"EmailDomainWhitelist","value":""}`, empty)
+	refused(`{"options":[{"key":"EmailDomainWhitelist","value":""},{"key":"EmailDomainRestrictionEnabled","value":true}]}`, "Enter the allowed email domains first.")
+	refused(`{"key":"EmailDomainWhitelist","value":"qq.con"}`, own)
+	assert.Equal(t, "qq.com,example.com,foxmail.com", storedOption(t, "EmailDomainWhitelist"))
+	asked("after refused rules")
+	require.True(t, put(`{"key":"EmailDomainWhitelist","value":"qq.com"}`).Success)
+
+	// The same rules first, the switch second.
+	require.NoError(t, model.UpdateOption("LoginEmailCodeEnabled", "false"))
+	mails := mailCount(env.mailbox, "100001@qq.com")
+	require.True(t, put(`{"key":"EmailDomainWhitelist","value":"qq.con"}`).Success)
+	refused(`{"key":"LoginEmailCodeEnabled","value":true}`, own)
+	require.NoError(t, model.UpdateOption("EmailDomainWhitelist", ""))
+	refused(`{"key":"LoginEmailCodeEnabled","value":true}`, empty)
+	require.True(t, put(`{"key":"EmailDomainRestrictionEnabled","value":false}`).Success)
+	require.NoError(t, env.db.Model(root).Update("email", "letters@qq.com").Error)
+	require.True(t, put(`{"key":"EmailQQNumericOnlyEnabled","value":true}`).Success)
+	refused(`{"key":"LoginEmailCodeEnabled","value":true}`, "do not accept your own address letters@qq.com")
+	assert.Equal(t, mails, mailCount(env.mailbox, "100001@qq.com"), "no mail for a refused change")
+
+	// With a stronger second step the rules cannot lock the administrator out.
+	require.NoError(t, env.db.Create(&model.TwoFA{UserId: root.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+	assert.Equal(t, "MAIL_TEST_CODE_REQUIRED", put(`{"key":"LoginEmailCodeEnabled","value":true}`).Code)
 }

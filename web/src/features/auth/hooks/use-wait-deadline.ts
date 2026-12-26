@@ -24,8 +24,8 @@ import { useCallback, useEffect, useState } from 'react'
  * visible again, so a background or sleeping tab, whose timers the browser
  * slows down, never shows a wait longer than the real one.
  */
-export function useWaitDeadline() {
-  const [deadline, setDeadline] = useState<number | null>(null)
+export function useWaitDeadline(initialDeadline: number | null = null) {
+  const [deadline, setDeadline] = useState(initialDeadline)
   const [secondsLeft, setSecondsLeft] = useState(0)
 
   const start = useCallback((seconds: number) => {
@@ -55,5 +55,5 @@ export function useWaitDeadline() {
     }
   }, [deadline])
 
-  return { secondsLeft, active: secondsLeft > 0, start, stop }
+  return { deadline, secondsLeft, active: secondsLeft > 0, start, stop }
 }

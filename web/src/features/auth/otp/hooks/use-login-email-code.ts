@@ -35,7 +35,6 @@ import {
   LOGIN_EMAIL_CHANGED,
   LOGIN_EMAIL_CODE_INVALID,
   LOGIN_EMAIL_REQUIRED,
-  LOGIN_EMAIL_SEND_FAILED,
   LOGIN_LOCKED,
   readAuthGuardRefusal,
 } from '../../lib/auth-guard'
@@ -46,6 +45,11 @@ import {
   verifyLoginEmailCode,
   type LoginEmailCodeSent,
 } from '../api'
+import {
+  forgetLoginEmailStep,
+  saveLoginEmailStep,
+  type SavedLoginEmailStep,
+} from '../lib/saved-login-email-step'
 
 /** What went wrong last, and with which part of the step. */
 export type LoginEmailProblem = {
@@ -83,8 +87,8 @@ function resendSeconds(sent: LoginEmailCodeSent): number {
 }
 
 interface LoginEmailCodeOptions {
-  flowToken: string
-  option: LoginEmailOption
+  /** The step as it begins, or as it was before the page was loaded again. */
+  start: SavedLoginEmailStep
   onVerified: (bundle: AuthBundle) => Promise<void>
   /** The sign-in has to be started again. */
   onEnded: (error: unknown) => void
@@ -95,25 +99,25 @@ interface LoginEmailCodeOptions {
  * none or whose own the site refuses.
  */
 export function useLoginEmailCode(options: LoginEmailCodeOptions) {
+  const [start] = useState(options.start)
   // What the server asks for; its answers can change it.
-  const [option, setOption] = useState(options.option)
-  const flowToken = useRef(options.flowToken)
+  const [option, setOption] = useState(start.option)
+  const [flowToken, setFlowToken] = useState(start.flowToken)
   // The user types the address.
   const binding = option.email_required === true
-  const [step, setStep] = useState<'address' | 'code'>(
-    binding ? 'address' : 'code'
-  )
-  const [address, setAddress] = useState('')
-  /** Where the code goes, masked by the server. */
-  const [recipient, setRecipient] = useState(options.option.email ?? '')
+  const [step, setStep] = useState(start.step)
+  const [address, setAddress] = useState(start.address)
+  /** Where the code goes: as the server masks it, or as it was typed. */
+  const [recipient, setRecipient] = useState(start.recipient)
   /** Whether the mailbox holds a code of this sign-in. */
-  const [codeSent, setCodeSent] = useState<'no' | 'maybe' | 'yes'>('no')
+  const [codeSent, setCodeSent] = useState(start.codeSent)
   const [code, setCode] = useState('')
   // The code of an account with an address is requested at once.
-  const [sending, setSending] = useState(!binding)
+  const sendsFirst = start.step === 'code' && start.codeSent === 'no'
+  const [sending, setSending] = useState(sendsFirst)
   const [verifying, setVerifying] = useState(false)
   const [problem, setProblem] = useState<LoginEmailProblem | null>(null)
-  const wait = useWaitDeadline()
+  const wait = useWaitDeadline(start.nextMailAt)
 
   const mounted = useRef(true)
   const requesting = useRef(false)
@@ -125,6 +129,33 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
       verification.current?.abort()
     }
   }, [])
+
+  // For a reload of the page. A mail that is on its way then may arrive.
+  useEffect(() => {
+    saveLoginEmailStep({
+      ...start,
+      flowToken,
+      option,
+      step: sending ? 'code' : step,
+      address,
+      recipient: sending && binding ? address : recipient,
+      codeSent: sending ? 'maybe' : codeSent,
+      nextMailAt: wait.deadline,
+    })
+  }, [
+    start,
+    flowToken,
+    option,
+    step,
+    address,
+    recipient,
+    codeSent,
+    sending,
+    binding,
+    wait.deadline,
+  ])
+  // Not for anybody who comes to this tab after the page was left.
+  useEffect(() => forgetLoginEmailStep, [])
 
   /** The next code goes to an address that the user has to type. */
   const askForAddress = (next?: LoginEmailOption) => {
@@ -153,9 +184,8 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
     if (refusal?.code === LOGIN_EMAIL_REQUIRED) {
       askForAddress(refusal.emailOption)
     }
-    if (isAnswerMissing(error) || refusal?.code === LOGIN_EMAIL_SEND_FAILED) {
-      // The mail may have left all the same: with a slow mail server only the
-      // answer comes too late. The code works then.
+    if (isAnswerMissing(error)) {
+      // The mail may have left all the same. The code works then.
       setCodeSent('maybe')
       setStep('code')
       if (email) setRecipient(email)
@@ -171,10 +201,10 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
     setProblem(null)
     if (email) setAddress(email)
     try {
-      const sent = await sendLoginEmailCode(flowToken.current, email)
+      const sent = await sendLoginEmailCode(flowToken, email)
       if (!mounted.current) return
       setRecipient(sent.email)
-      setCodeSent('yes')
+      setCodeSent(sent.unconfirmed ? 'maybe' : 'yes')
       setCode('')
       setStep('code')
       setSending(false)
@@ -186,7 +216,7 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
     }
   }
 
-  const firstSend = useRef(!binding)
+  const firstSend = useRef(sendsFirst)
   const sendFirstCode = useEffectEvent(() => {
     if (!firstSend.current) return
     firstSend.current = false
@@ -230,7 +260,7 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
     setProblem(null)
     try {
       const result = await verifyLoginEmailCode(
-        flowToken.current,
+        flowToken,
         value,
         controller.signal
       )
@@ -238,11 +268,12 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
       if ('require_verification' in result) {
         // The site refuses the address the code went to.
         requesting.current = false
-        flowToken.current = result.flow_token
+        setFlowToken(result.flow_token)
         setVerifying(false)
         askForAddress(getLoginEmailOption(result))
         return
       }
+      forgetLoginEmailStep()
       // The step stays busy until the page is left.
       await options.onVerified(result)
     } catch (error) {
@@ -272,7 +303,7 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
     /** Mails a code to a newly typed address. */
     sendTo: (email: string) => void send(email),
     /** Mails a new code to the same address. */
-    resend: () => void send(binding ? address : undefined),
+    resend: () => void send(binding ? recipient : undefined),
     /** The typed code; a complete one is checked at once. */
     enterCode: (value: string) => {
       if (verifying) return

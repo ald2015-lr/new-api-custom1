@@ -34,6 +34,21 @@ export type UpdateOptionRequest = {
   value: string | boolean | number
 }
 
+/**
+ * A test email with a code, which the server sends before it saves settings that
+ * sign-ins with an email code depend on.
+ */
+export type MailTest = {
+  flow_token: string
+  email: string
+  expires_at: number
+}
+
+export type MailTestConfirmation = {
+  flow_token: string
+  code: string
+}
+
 export type UpdateOptionResponse = {
   success: boolean
   message: string

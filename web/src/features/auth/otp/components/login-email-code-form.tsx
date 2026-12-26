@@ -16,18 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { REGEXP_ONLY_DIGITS } from 'input-otp'
 import { Loader2 } from 'lucide-react'
-import { useEffect, useId, useRef } from 'react'
+import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
-import {
-  InputOTP,
-  InputOTPGroup,
-  InputOTPSlot,
-} from '@/components/ui/input-otp'
-import { Label } from '@/components/ui/label'
 
 import { OTP_LENGTH } from '../../constants'
 import { formatWait } from '../../lib/auth-guard'
@@ -37,17 +30,11 @@ import {
   LoginEmailHint,
   LoginEmailProblemAlert,
 } from './login-email-notes'
-
-/** The code in a pasted text: written `123 456`, or in a line of the mail. */
-function pastedCode(text: string): string {
-  const digits = text.normalize('NFKC').match(/\d+/g) ?? []
-  return digits.find((run) => run.length === OTP_LENGTH) ?? digits.join('')
-}
+import { MailedCodeInput } from './mailed-code-input'
 
 /** Asks for the mailed code and mails another one. */
 export function LoginEmailCodeForm(props: { email: LoginEmailCode }) {
   const { t } = useTranslation()
-  const inputId = useId()
   const input = useRef<HTMLInputElement>(null)
   const sendButton = useRef<HTMLButtonElement>(null)
   const { email } = props
@@ -56,11 +43,12 @@ export function LoginEmailCodeForm(props: { email: LoginEmailCode }) {
   const invalid = problem?.part === 'code'
 
   // Once a request is answered the next thing to use has the focus: the code,
-  // or the button that sends one.
+  // or the button that sends one if it can be used now.
   useEffect(() => {
     if (busy) return
-    if (codeSent === 'yes') input.current?.focus()
-    else sendButton.current?.focus()
+    const button = sendButton.current
+    if (codeSent === 'yes' || button?.disabled) input.current?.focus()
+    else button?.focus()
   }, [busy, codeSent])
 
   const recipient = { email: email.recipient }
@@ -101,31 +89,12 @@ export function LoginEmailCodeForm(props: { email: LoginEmailCode }) {
         <LoginEmailChangeNote option={email.option} />
       )}
       {codeSent !== 'no' && (
-        <div className='grid gap-2'>
-          <Label htmlFor={inputId}>{t('Verification code')}</Label>
-          <InputOTP
-            ref={input}
-            id={inputId}
-            maxLength={OTP_LENGTH}
-            pattern={REGEXP_ONLY_DIGITS}
-            pasteTransformer={pastedCode}
-            value={email.code}
-            onChange={email.enterCode}
-            aria-invalid={invalid}
-            containerClassName='w-full'
-          >
-            <InputOTPGroup className='min-w-0 flex-1'>
-              {Array.from({ length: OTP_LENGTH }, (_, index) => (
-                <InputOTPSlot
-                  key={index}
-                  index={index}
-                  aria-invalid={invalid}
-                  className='h-11 w-full max-w-11 text-lg'
-                />
-              ))}
-            </InputOTPGroup>
-          </InputOTP>
-        </div>
+        <MailedCodeInput
+          ref={input}
+          value={email.code}
+          onChange={email.enterCode}
+          invalid={invalid}
+        />
       )}
       <LoginEmailProblemAlert email={email} />
       {codeSent !== 'no' && (

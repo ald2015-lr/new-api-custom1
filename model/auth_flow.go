@@ -32,6 +32,7 @@ const (
 	AuthFlowPurposeEmailBinding      = "email_binding"
 	AuthFlowPurposePluginLogin       = "plugin_login"
 	AuthFlowPurposeLoginEmailTrust   = "login_email_trust"
+	AuthFlowPurposeMailTest          = "mail_test"
 	AuthFlowTokenBytes               = 32
 	AuthFlowDefaultCleanupRetention  = 24 * time.Hour
 )

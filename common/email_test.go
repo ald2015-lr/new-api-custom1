@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -28,6 +29,7 @@ type fakeSMTPServer struct {
 	advertiseSTARTTLS bool
 	authMechanisms    []string
 	hangUpAfterMail   bool
+	answerToMail      string // instead of taking the mail; "hang up" for no answer
 	messages          chan string
 	authCommands      chan string
 	startTLSCommands  chan string
@@ -191,6 +193,15 @@ func (s *fakeSMTPServer) serve() {
 				data.WriteString(dataLine)
 			}
 			s.messages <- data.String()
+			if s.answerToMail == "hang up" {
+				return
+			}
+			if s.answerToMail != "" {
+				if writeSMTPLine(rw, s.answerToMail) != nil {
+					return
+				}
+				continue
+			}
 			if err := writeSMTPLine(rw, "250 2.0.0 Queued"); err != nil || s.hangUpAfterMail {
 				return
 			}
@@ -370,7 +381,7 @@ func TestSMTPPlainAuthRejectsRemotePlaintextConnection(t *testing.T) {
 	client, err := smtp.NewClient(conn, SMTPServer)
 	require.NoError(t, err)
 
-	err = client.Auth(getSMTPAuth())
+	err = client.Auth(&smtpAutoAuth{settings: CurrentMailSettings()})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "unencrypted connection")
 
@@ -392,7 +403,7 @@ func TestNewSMTPClientHonorsExplicitStartTLSWhenPortIs465(t *testing.T) {
 	SMTPStartTLSEnabled = true
 	SMTPInsecureSkipVerify = true
 
-	client, err := newSMTPClient(fmt.Sprintf("%s:%d", server.host, server.port))
+	client, err := CurrentMailSettings().newSMTPClient(fmt.Sprintf("%s:%d", server.host, server.port))
 	require.NoError(t, err)
 	defer client.Close()
 
@@ -415,7 +426,7 @@ func TestNewSMTPClientKeepsImplicitTLSForLegacyPort465(t *testing.T) {
 	SMTPStartTLSEnabled = false
 	SMTPInsecureSkipVerify = true
 
-	client, err := newSMTPClient(fmt.Sprintf("%s:%d", server.host, server.port))
+	client, err := CurrentMailSettings().newSMTPClient(fmt.Sprintf("%s:%d", server.host, server.port))
 	require.NoError(t, err)
 	defer client.Close()
 }
@@ -579,6 +590,27 @@ func TestSendEmailSucceedsWhenTheServerHangsUpAfterTheMail(t *testing.T) {
 	require.Contains(t, <-server.messages, "<p>123456</p>")
 }
 
+// Only without an answer to the whole mail may it arrive after an error.
+func TestSendEmailTellsALostAnswerFromARefusal(t *testing.T) {
+	for answer, unconfirmed := range map[string]bool{"hang up": true, "550 5.7.1 Refused": false, "451 4.3.0 Try again later": false} {
+		t.Run(answer, func(t *testing.T) {
+			server := newFakeSMTPServer(t)
+			server.answerToMail = answer
+			defer server.close()
+			withSMTPSettings(t)
+
+			SMTPServer, SMTPPort = server.host, server.port
+			SMTPSSLEnabled, SMTPStartTLSEnabled = false, false
+			SMTPAccount, SMTPFrom, SMTPToken = "", "sender@example.com", ""
+
+			err := SendEmail("Verification", "receiver@example.com", "<p>123456</p>")
+			require.Error(t, err)
+			var lost *MailUnconfirmedError
+			require.Equal(t, unconfirmed, errors.As(err, &lost), "%v", err)
+		})
+	}
+}
+
 // A server that accepts the connection and stays silent ends the request at
 // the limit of the conversation, with and without TLS.
 func TestSendEmailGivesUpOnASilentServer(t *testing.T) {
@@ -602,6 +634,8 @@ func TestSendEmailGivesUpOnASilentServer(t *testing.T) {
 			var netErr net.Error
 			require.ErrorAs(t, err, &netErr)
 			require.True(t, netErr.Timeout())
+			var unconfirmed *MailUnconfirmedError
+			require.False(t, errors.As(err, &unconfirmed), "no mail was handed over")
 		case <-time.After(10 * time.Second):
 			t.Fatal("still waiting for the silent server")
 		}

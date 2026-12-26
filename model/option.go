@@ -65,6 +65,20 @@ func GetStoredOptionValue(key string) (string, error) {
 	return option.Value, nil
 }
 
+// GetStoredOptionValues returns the values that the options have in the
+// database; keys without one are missing.
+func GetStoredOptionValues(keys ...string) (map[string]string, error) {
+	var options []Option
+	if err := DB.Where(map[string]any{"key": keys}).Find(&options).Error; err != nil {
+		return nil, err
+	}
+	values := make(map[string]string, len(options))
+	for _, option := range options {
+		values[option.Key] = option.Value
+	}
+	return values, nil
+}
+
 func AllOption() ([]*Option, error) {
 	var options []*Option
 	var err error
@@ -317,8 +331,9 @@ func SyncOptions(frequency int) {
 	}
 }
 
-// validateOptions checks settings that are saved together.
-func validateOptions(values map[string]string) error {
+// ValidateOptions checks settings that are saved together; saving them does it
+// too.
+func ValidateOptions(values map[string]string) error {
 	for _, key := range slices.Sorted(maps.Keys(values)) {
 		if err := validateOptionValue(key, values[key]); err != nil {
 			return err
@@ -465,7 +480,7 @@ func UpdateOption(key string, value string) error {
 	if IsModelPricingOption(key) {
 		return UpdateModelPricingOptions(map[string]string{key: value})
 	}
-	if err := validateOptions(map[string]string{key: value}); err != nil {
+	if err := ValidateOptions(map[string]string{key: value}); err != nil {
 		return err
 	}
 	// Save to database first
@@ -508,7 +523,7 @@ func UpdateOptionsBulk(values map[string]string) error {
 			return err
 		}
 	}
-	if err := validateOptions(values); err != nil {
+	if err := ValidateOptions(values); err != nil {
 		return err
 	}
 	for key := range values {
@@ -682,7 +697,7 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	switch key {
 	case "EmailDomainWhitelist":
-		common.EmailDomainWhitelist = strings.Split(value, ",")
+		common.EmailDomainWhitelist, _ = common.ParseEmailDomains(value)
 	case "SMTPServer":
 		common.SMTPServer = value
 	case "SMTPPort":

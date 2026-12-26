@@ -38,6 +38,8 @@ export interface LoginEmailCodeSent {
   email: string
   expires_at: number
   resend_at: number
+  /** The mail service did not confirm the mail; its code works if it arrives. */
+  unconfirmed?: boolean
 }
 
 /**
@@ -66,8 +68,8 @@ export async function verifyLoginEmailCode(
   signal: AbortSignal
 ): Promise<AuthBundle | LoginChallenge> {
   const res = await api.post(
-    '/api/user/login/verify',
-    { flow_token: flowToken, method: 'email', code },
+    '/api/user/login/email/verify',
+    { flow_token: flowToken, code },
     { ...loginStepOptions, signal }
   )
   const result: unknown = requireServerSuccess(res.data).data

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"html"
@@ -32,6 +33,9 @@ const (
 	// loginEmailMaxAttempts wrong codes end the flow, however many codes were
 	// sent in it.
 	loginEmailMaxAttempts = 5
+	// loginEmailMinTime is what has to be left of the step for another code: the
+	// mail takes some of it, and somebody has to type the code.
+	loginEmailMinTime = time.Minute
 )
 
 var (
@@ -220,13 +224,18 @@ type LoginEmailSent struct {
 	Email     string `json:"email"`
 	ExpiresAt int64  `json:"expires_at"`
 	ResendAt  int64  `json:"resend_at"`
+	// Unconfirmed: the mail service took the mail, but its answer got lost or
+	// came too late. If the mail arrives, its code works.
+	Unconfirmed bool `json:"unconfirmed,omitempty"`
 }
 
 // SendCode mails a new code to the address that Address returned; it replaces
 // the one before it. The code is stored only once the mail is out: a code that
 // was never sent must not be there to be guessed, or failing mail would give
 // away five guesses per sign-in without a limit. After ErrLoginEmailDelivery
-// an earlier code still works and the next one need not wait.
+// an earlier code still works and the next one need not wait. Whenever the mail
+// may have left, the result is not nil, also together with an error (the step
+// ended or changed meanwhile): the mail counts then.
 func (login *LoginEmailVerification) SendCode(email string, isNew bool, lang string) (*LoginEmailSent, error) {
 	codes, err := generateEmailBindingCodes(false)
 	if err != nil {
@@ -234,6 +243,9 @@ func (login *LoginEmailVerification) SendCode(email string, isNew bool, lang str
 	}
 	// Taken before the mail, so that parallel requests send one.
 	now := time.Now()
+	if login.expiresAt.Sub(now) < loginEmailMinTime {
+		return nil, model.ErrAuthFlowExpired
+	}
 	reserved := now.Add(model.EmailBindingResendDelay).Unix()
 	if err := login.update(func(code *loginEmailCode) error {
 		if code.Attempts >= loginEmailMaxAttempts {
@@ -247,13 +259,22 @@ func (login *LoginEmailVerification) SendCode(email string, isNew bool, lang str
 	}); err != nil {
 		return nil, err
 	}
+	sent := &LoginEmailSent{Email: email}
+	if !isNew {
+		sent.Email = common.MaskEmail(email)
+	}
 	if err := login.mailCode(email, isNew, codes.New, lang); err != nil {
-		login.repair(func(code *loginEmailCode) {
-			if code.ResendAt == reserved {
-				code.ResendAt = 0
-			}
-		})
-		return nil, fmt.Errorf("%w (%w)", ErrLoginEmailDelivery, err)
+		var unconfirmed *common.MailUnconfirmedError
+		if !errors.As(err, &unconfirmed) {
+			login.repair(func(code *loginEmailCode) {
+				if code.ResendAt == reserved {
+					code.ResendAt = 0
+				}
+			})
+			return nil, fmt.Errorf("%w (%w)", ErrLoginEmailDelivery, err)
+		}
+		sent.Unconfirmed = true
+		common.SysError(common.LogText("sign-in email code: the mail service did not confirm the mail to user %d, which may arrive all the same: %v", login.Account.Id, err))
 	}
 	now = time.Now()
 	if err := login.update(func(code *loginEmailCode) error {
@@ -277,13 +298,9 @@ func (login *LoginEmailVerification) SendCode(email string, isNew bool, lang str
 		code.ResendAt = now.Add(model.EmailBindingResendDelay).Unix()
 		return nil
 	}); err != nil {
-		return nil, err
+		return sent, err
 	}
-	stored := login.payload.EmailCode
-	sent := &LoginEmailSent{Email: email, ExpiresAt: stored.ExpiresAt, ResendAt: stored.ResendAt}
-	if !isNew {
-		sent.Email = common.MaskEmail(email)
-	}
+	sent.ExpiresAt, sent.ResendAt = login.payload.EmailCode.ExpiresAt, login.payload.EmailCode.ResendAt
 	return sent, nil
 }
 
@@ -533,4 +550,102 @@ func LoginBrowserTrusted(c *gin.Context, account *model.User) (bool, error) {
 	}
 	return payload.Email != "" && payload.Email == model.NormalizeEmail(account.Email) && payload.AuthVersion == account.AuthVersion &&
 		flow.CreatedAt.Add(loginTrustDuration()).After(time.Now()), nil
+}
+
+// --- Test of mail settings ---
+
+// While sign-ins need a code by mail, mail settings are saved only by an
+// administrator who read a mail sent with them. That a mail service accepted
+// the mail does not say that it arrives: the address of the administrator may
+// be mistyped or no longer read, or the sender refused later on.
+
+var (
+	ErrMailTestCodeInvalid = errors.New("the code of the test email is wrong")
+	ErrMailTestInvalid     = errors.New("This test email is no longer valid. Save again to get a new one.")
+)
+
+type mailTestPayload struct {
+	Hash   string `json:"hash"`
+	Digest string `json:"digest"`
+}
+
+// MailTest is a test mail that waits for its code.
+type MailTest struct {
+	FlowToken string `json:"flow_token"`
+	Email     string `json:"email"`
+	ExpiresAt int64  `json:"expires_at"`
+}
+
+// mailTestDigest identifies what a test proves: these settings and this
+// receiver.
+func mailTestDigest(settings common.MailSettings, email string) (string, error) {
+	encoded, err := common.Marshal([]any{settings, email})
+	return hex.EncodeToString(common.Sha256Raw(encoded)), err
+}
+
+// StartMailTest mails a code to the administrator, with settings that need not
+// be saved yet. The error is that of the mail service.
+func StartMailTest(account *model.User, settings common.MailSettings, lang string) (*MailTest, error) {
+	email := model.NormalizeEmail(account.Email)
+	digest, err := mailTestDigest(settings, email)
+	if err != nil {
+		return nil, err
+	}
+	codes, err := generateEmailBindingCodes(false)
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]any{"SystemName": common.SystemName}
+	content := fmt.Sprintf("<p>%s</p><p>%s</p><p>%s</p>",
+		i18n.Translate(lang, i18n.MsgEmailLoginCodeTest, names),
+		i18n.Translate(lang, i18n.MsgEmailBindingCode, map[string]any{"Code": codes.New}),
+		i18n.Translate(lang, i18n.MsgEmailLoginCodeTestValidity, map[string]any{"Minutes": int(model.EmailBindingTTL / time.Minute)}))
+	var unconfirmed *common.MailUnconfirmedError // the code tells whether it arrived
+	if err := settings.Send(i18n.Translate(lang, i18n.MsgEmailLoginCodeTestSubject, names), email, content); err != nil && !errors.As(err, &unconfirmed) {
+		return nil, err
+	}
+	payload, err := common.Marshal(mailTestPayload{Hash: codes.NewHash, Digest: digest})
+	if err != nil {
+		return nil, err
+	}
+	expiresAt := time.Now().Add(model.EmailBindingTTL)
+	token, _, err := model.CreateAuthFlow(model.AuthFlowCreate{
+		Purpose: model.AuthFlowPurposeMailTest, UserId: account.Id, Payload: string(payload), ExpiresAt: expiresAt,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &MailTest{FlowToken: token, Email: email, ExpiresAt: expiresAt.Unix()}, nil
+}
+
+// FinishMailTest accepts the code of a test mail that was sent to the
+// administrator with exactly these settings, once. Wrong codes are not counted:
+// nobody but the administrator, who may change the settings anyway, can enter
+// them, and the code protects from a mistake, not from an attack.
+func FinishMailTest(account *model.User, settings common.MailSettings, token, code string) error {
+	match := model.AuthFlowMatch{Purpose: model.AuthFlowPurposeMailTest, UserId: account.Id}
+	flow, err := model.GetAuthFlow(token, match)
+	if err != nil {
+		return mailTestError(err)
+	}
+	digest, err := mailTestDigest(settings, model.NormalizeEmail(account.Email))
+	if err != nil {
+		return err
+	}
+	var payload mailTestPayload
+	if common.UnmarshalJsonStr(flow.Payload, &payload) != nil || payload.Digest != digest {
+		return ErrMailTestInvalid
+	}
+	if code, err = common.ValidateNumericCode(strings.TrimSpace(code)); err != nil || !common.ValidatePasswordAndHash(code, payload.Hash) {
+		return ErrMailTestCodeInvalid
+	}
+	_, err = model.ConsumeAuthFlow(token, match)
+	return mailTestError(err)
+}
+
+func mailTestError(err error) error {
+	if errors.Is(err, model.ErrAuthFlowInvalid) || errors.Is(err, model.ErrAuthFlowExpired) || errors.Is(err, model.ErrAuthFlowConsumed) {
+		return ErrMailTestInvalid
+	}
+	return err
 }

@@ -109,7 +109,12 @@ export function BasicAuthSection({
       }
     })
 
-    if (updates.length > 0) await updateOption.mutateAsync(updates)
+    if (updates.length === 0) return
+    try {
+      await updateOption.mutateAsync(updates)
+    } catch {
+      // Already shown by the mutation; the changes stay in the form.
+    }
   }
 
   return (

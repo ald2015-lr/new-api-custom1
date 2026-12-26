@@ -198,6 +198,7 @@ const (
 	MsgEmailLoginCodeAdviceAdd    = "email.login_code.advice_add"
 	MsgEmailLoginCodeTestSubject  = "email.login_code.test_subject"
 	MsgEmailLoginCodeTest         = "email.login_code.test"
+	MsgEmailLoginCodeTestValidity = "email.login_code.test_validity"
 
 	MsgEmailSecurityNoticeSubject = "email.security_notice.subject"
 	MsgEmailSecurityNoticeChanged = "email.security_notice.changed"

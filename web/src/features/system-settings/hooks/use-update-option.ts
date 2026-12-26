@@ -29,6 +29,7 @@ import {
   markServerErrorHandled,
 } from '@/lib/handle-server-error'
 import {
+  getServerErrorSources,
   isAnswerMissing,
   requireServerSuccess,
 } from '@/lib/server-error-message'
@@ -45,6 +46,7 @@ import {
   uploadNoticeImage,
 } from '../api'
 import type {
+  MailTest,
   UpdateOptionRequest,
   UpdateOptionResponse,
   UpdatePasskeyDomainsRequest,
@@ -100,21 +102,43 @@ function refreshStatusAfterSave(queryClient: QueryClient, savedKeys: string[]) {
   }
 }
 
-type SaveRequest = UpdateOptionRequest | UpdateOptionRequest[]
+export type SaveRequest = UpdateOptionRequest | UpdateOptionRequest[]
+
+/** Shows a failed save on the page and returns true, or leaves it to a toast. */
+export type PresentSaveError = (error: Error, request: SaveRequest) => boolean
+
+/** The test email whose code the refused save is waiting for. */
+function requiredMailTest(error: unknown): MailTest | undefined {
+  return getServerErrorSources(error).find(
+    (source) => source.code === 'MAIL_TEST_CODE_REQUIRED'
+  )?.data as MailTest | undefined
+}
 
 /**
  * Saves one option, or the options one save of a form changed: with one
  * request, all of them or none. A failure is reported as a toast, unless
- * `presentError` shows it on the page and returns true.
+ * `presentError` shows it on the page. `confirmMailTest` asks for the code of a
+ * test email and saves again with it (see useMailTestedUpdate).
  */
 export function useUpdateOption(
-  presentError?: (error: Error, request: SaveRequest) => boolean
+  presentError?: PresentSaveError,
+  confirmMailTest?: (
+    request: SaveRequest,
+    test: MailTest
+  ) => Promise<UpdateOptionResponse>
 ) {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: async (request: SaveRequest) =>
-      requireServerSuccess(await updateSystemOption(request)),
+    mutationFn: async (request: SaveRequest) => {
+      try {
+        return requireServerSuccess(await updateSystemOption(request))
+      } catch (error) {
+        const test = requiredMailTest(error)
+        if (!test || !confirmMailTest) throw error
+        return confirmMailTest(request, test)
+      }
+    },
     onSuccess: (data, variables) => {
       if (data.success) {
         // Always refresh system-options

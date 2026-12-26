@@ -2,9 +2,11 @@ package controller
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
+	"reflect"
 	"slices"
+	"strings"
+	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -111,7 +113,7 @@ func SendLoginEmailCode(c *gin.Context) {
 		return
 	}
 	sent, err := login.SendCode(email, isNew, service.AccountMailLanguage(c, userID))
-	if err != nil {
+	if sent == nil {
 		slot.Release(ctx)
 		writeLoginEmailError(c, login, err)
 		if errors.Is(err, service.ErrLoginEmailDelivery) {
@@ -120,14 +122,34 @@ func SendLoginEmailCode(c *gin.Context) {
 		}
 		return
 	}
-	recordLoginEmailAudit(c, login, "user.login_email_code", map[string]any{"email": email, "outcome": "sent"}, true)
-	common.ApiSuccess(c, sent)
+	// The mail is out: it counts and has its audit row, even if the step ended
+	// or changed while it was on its way.
+	params := map[string]any{"email": email, "outcome": "sent"}
+	if sent.Unconfirmed {
+		params["outcome"] = "unconfirmed"
+	}
+	if err != nil {
+		writeLoginEmailError(c, login, err)
+		params["code_unusable"] = true
+	} else {
+		common.ApiSuccess(c, sent)
+	}
+	recordLoginEmailAudit(c, login, "user.login_email_code", params, true)
 }
 
-// verifyLoginEmail finishes a sign-in with the code from the email, or asks for
-// another address when the site refuses the one the code proved.
-func verifyLoginEmail(c *gin.Context, flowToken, code string) {
-	login, err := service.RequireLoginEmailVerification(flowToken)
+// VerifyLoginEmailCode finishes a sign-in with the code from the email, or asks
+// for another address when the site refuses the one the code proved. It has a
+// route of its own, and with it a rate limit of its own.
+func VerifyLoginEmailCode(c *gin.Context) {
+	var request struct {
+		FlowToken string `json:"flow_token"`
+		Code      string `json:"code"`
+	}
+	if common.DecodeJson(c.Request.Body, &request) != nil || request.FlowToken == "" {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	login, err := service.RequireLoginEmailVerification(request.FlowToken)
 	if err != nil {
 		writeLoginEmailError(c, nil, err)
 		return
@@ -144,7 +166,7 @@ func verifyLoginEmail(c *gin.Context, flowToken, code string) {
 			return
 		}
 	}
-	attemptsLeft, err := login.CheckCode(code)
+	attemptsLeft, err := login.CheckCode(request.Code)
 	if err != nil {
 		params := map[string]any{"reason": "invalid_code", "attempts_left": attemptsLeft}
 		switch {
@@ -268,65 +290,148 @@ func recordLoginEmailAudit(c *gin.Context, login *service.LoginEmailVerification
 
 // --- Settings ---
 
-// sendLoginEmailTest mails the acting administrator, to prove that sign-in
-// codes can be delivered. Its errors are messages for the settings page.
-func sendLoginEmailTest(c *gin.Context) error {
-	if !common.MailServiceConfigured() {
-		return common.NewMessage("No mail service is set up. Without one nobody could sign in with an email code.")
+// Machine codes of a save that waits for the code of a test email (also read by
+// the web).
+const (
+	mailTestCodeRequired = "MAIL_TEST_CODE_REQUIRED"
+	mailTestCodeInvalid  = "MAIL_TEST_CODE_INVALID"
+)
+
+// MailTestConfirmation comes with the save that is repeated with the code of
+// the test email.
+type MailTestConfirmation struct {
+	FlowToken string `json:"flow_token"`
+	Code      string `json:"code"`
+}
+
+// loginEmailSettingsMutex holds the settings that sign-ins with a code depend on
+// still between their check and the save.
+var loginEmailSettingsMutex sync.Mutex
+
+// loginEmailSettingKeys are those settings: the switch, mail delivery, and
+// which addresses accounts may have.
+var loginEmailSettingKeys = slices.Concat([]string{operation_setting.LoginEmailCodeEnabledKey}, common.MailOptionKeys, service.AccountEmailPolicyOptionKeys)
+
+// checkLoginEmailSettings keeps the settings of a request from locking people
+// out of an email step that is on, or that the request turns on: broken mail
+// would stop everybody without two-factor authentication or a Passkey, and so
+// would rules that no address meets. New mail settings are tried before they
+// are saved, so none that fail are ever in force. When ok is false the request
+// has been answered and nothing may be saved.
+func checkLoginEmailSettings(c *gin.Context, values map[string]string, confirmation *MailTestConfirmation) (ok bool) {
+	// First: nobody should have to enter a code for values that cannot be saved.
+	if err := model.ValidateOptions(values); err != nil {
+		common.ApiError(c, err)
+		return false
+	}
+	// The database, not this node's copy: another node may have saved a moment
+	// ago.
+	stored, err := model.GetStoredOptionValues(loginEmailSettingKeys...)
+	if err != nil {
+		common.ApiError(c, err)
+		return false
+	}
+	wasOn := stored[operation_setting.LoginEmailCodeEnabledKey] == "true"
+	if value, changed := values[operation_setting.LoginEmailCodeEnabledKey]; changed && value != "true" || !changed && !wasOn {
+		return true
+	}
+	savedPolicy, savedMail := service.CurrentAccountEmailPolicy().With(stored), common.CurrentMailSettings().With(stored)
+	policy, mail := savedPolicy.With(values), savedMail.With(values)
+	newPolicy, newMail := !wasOn || !reflect.DeepEqual(policy, savedPolicy), !wasOn || mail != savedMail
+	if !newPolicy && !newMail {
+		return true
 	}
 	account, err := model.GetUserById(c.GetInt("id"), false)
 	if err != nil {
-		return err
+		common.ApiError(c, err)
+		return false
 	}
-	email := model.NormalizeEmail(account.Email)
-	if email == "" {
-		return common.NewMessage("Add an email address to your own account first: a test email is sent to it.")
+	if newPolicy {
+		if err := checkLoginEmailPolicy(account, policy); err != nil {
+			common.ApiError(c, err)
+			return false
+		}
 	}
-	lang, names := service.AccountMailLanguage(c, account.Id), map[string]any{"SystemName": common.SystemName}
-	if err := common.SendEmail(i18n.Translate(lang, i18n.MsgEmailLoginCodeTestSubject, names), email,
-		fmt.Sprintf("<p>%s</p>", i18n.Translate(lang, i18n.MsgEmailLoginCodeTest, names))); err != nil {
-		return common.NewMessage("The test email to {{email}} could not be sent: {{error}}", map[string]any{"email": email, "error": err.Error()})
+	if !newMail {
+		return true
 	}
-	return nil
+	unsaved := []string{}
+	for _, key := range common.MailOptionKeys {
+		if value, ok := values[key]; ok && value != stored[key] {
+			unsaved = append(unsaved, key)
+		}
+	}
+	return confirmMailSettings(c, account, mail, unsaved, wasOn, confirmation)
 }
 
-// checkLoginEmailCodeSwitch keeps the email step off unless a test email went
-// out for this request: with broken mail, everybody without two-factor
-// authentication or a Passkey would be locked out by one click. values are the
-// settings of the request.
-func checkLoginEmailCodeSwitch(c *gin.Context, values map[string]string) error {
-	// The database, not this node's copy: another node may have turned it off.
-	stored, err := model.GetStoredOptionValue(operation_setting.LoginEmailCodeEnabledKey)
-	if err != nil || stored == "true" {
-		return err
+// checkLoginEmailPolicy refuses rules that accept no address, and rules that
+// would make the acting administrator replace his own address at the next
+// sign-in: with a mistyped domain he could not, and nobody else could either.
+func checkLoginEmailPolicy(account *model.User, policy service.AccountEmailPolicy) error {
+	if policy.AcceptsNothing() {
+		return common.NewMessage("The email domain restriction is on, but the list of allowed domains is empty, so nobody could add an address at sign-in. Enter the allowed domains, or turn the restriction off.")
 	}
-	if len(changedMailOptions(values)) > 0 {
-		return common.NewMessage("Save the mail settings first, then turn on the email code at sign-in.")
-	}
-	return sendLoginEmailTest(c)
-}
-
-// changedMailOptions lists the mail service settings that values would change.
-func changedMailOptions(values map[string]string) []string {
-	common.OptionMapRWMutex.RLock()
-	defer common.OptionMapRWMutex.RUnlock()
-	return slices.DeleteFunc(slices.Clone(mailServiceOptionKeys), func(key string) bool {
-		value, ok := values[key]
-		return !ok || value == common.OptionMap[key]
-	})
-}
-
-// keepWorkingMailOptions tests mail settings that were saved a moment ago while
-// sign-in depends on them, and puts the previous settings of the request back
-// when they cannot send.
-func keepWorkingMailOptions(c *gin.Context, previous map[string]string) error {
-	err := sendLoginEmailTest(c)
-	if err == nil {
+	if policy.Refuses(account.Email) == "" {
 		return nil
 	}
-	if restoreErr := model.UpdateOptionsBulk(previous); restoreErr != nil {
-		logger.LogError(c.Request.Context(), common.LogText("sign-in email code: mail settings that cannot send were saved and could not be put back: %v", restoreErr))
+	state, err := model.GetUserVerificationState(account.Id)
+	if err != nil {
 		return err
 	}
-	return common.NewMessage("Sign-in asks for an email code, so mail settings are only kept when a test email can be sent. The previous settings are back. {{error}}", map[string]any{"error": err.Error()})
+	if state.HasTwoFA || state.HasPasskey {
+		return nil // no email step at his sign-in
+	}
+	return common.NewMessage("These email rules do not accept your own address {{email}}, so you could lock yourself out. Check the allowed domains and rules, change your address first, or set up two-factor authentication or a passkey.", map[string]any{"email": account.Email})
+}
+
+// confirmMailSettings lets mail settings pass that come with the code of a test
+// email that was sent with them. Otherwise it sends that email, to the address
+// of the acting administrator, and answers the request. unsaved are the options
+// of mail that only this request has.
+func confirmMailSettings(c *gin.Context, account *model.User, mail common.MailSettings, unsaved []string, isOn bool, confirmation *MailTestConfirmation) (ok bool) {
+	if confirmation != nil {
+		err := service.FinishMailTest(account, mail, confirmation.FlowToken, confirmation.Code)
+		switch {
+		case err == nil:
+			return true
+		case errors.Is(err, service.ErrMailTestCodeInvalid):
+			common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("The code is incorrect. Enter the code from the newest test email."), gin.H{"code": mailTestCodeInvalid})
+		case errors.Is(err, service.ErrMailTestInvalid):
+			common.ApiErrorT(c, service.ErrMailTestInvalid.Error())
+		default:
+			common.ApiError(c, err)
+		}
+		return false
+	}
+	if !mail.Configured() {
+		common.ApiErrorT(c, "No mail service is set up. Without one nobody could sign in with an email code.")
+		return false
+	}
+	if model.NormalizeEmail(account.Email) == "" {
+		common.ApiErrorT(c, "Add an email address to your own account first: a test email is sent to it.")
+		return false
+	}
+	test, err := service.StartMailTest(account, mail, service.AccountMailLanguage(c, account.Id))
+	if len(unsaved) > 0 {
+		// They have been used now, although they are not saved: the account and
+		// token of the mail service went to the server that they name.
+		tried := map[string]any{"key": strings.Join(unsaved, ", ")}
+		if err == nil {
+			recordManageAuditRow(c, 0, "option.mail_test", tried)
+		} else {
+			recordManageAuditFailure(c, 0, "option.mail_test", tried, http.StatusOK)
+		}
+	}
+	if err != nil {
+		params := map[string]any{"email": account.Email, "error": err.Error()}
+		if isOn {
+			common.ApiErrorT(c, "While sign-in asks for an email code, mail settings are only saved after a test. The test email to {{email}} could not be sent: {{error}}", params)
+		} else {
+			common.ApiErrorT(c, "The test email to {{email}} could not be sent: {{error}}", params)
+		}
+		return false
+	}
+	common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("A test email with a code was sent to {{email}}. Enter the code to save the change.", map[string]any{"email": test.Email}),
+		gin.H{"code": mailTestCodeRequired, "data": test})
+	return false
 }

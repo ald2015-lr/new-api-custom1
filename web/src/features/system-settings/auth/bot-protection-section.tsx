@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { useEffect, useId, type ChangeEvent, type ReactNode } from 'react'
 import { useForm, type Control, type Resolver } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -35,11 +36,15 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
+import { getPasskeyStatus } from '@/features/auth/passkey/api'
+import { get2FAStatus } from '@/features/security/api'
 import {
   getServerErrorMessage,
   getServerErrorSources,
   isAnswerMissing,
+  requireServerSuccess,
 } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { getClientIpDiagnostics } from '../api'
 import {
@@ -49,7 +54,7 @@ import {
 } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
-import { useUpdateOption } from '../hooks/use-update-option'
+import { useMailTestedUpdate } from '../hooks/use-mail-tested-update'
 import { integerRangeSchema } from '../utils/numeric-field'
 
 const botProtectionSchema = z.object({
@@ -270,14 +275,49 @@ function ClientIpDiagnostic() {
   )
 }
 
+/** Whether the administrator could sign in without mail; undefined if unknown. */
+function useSignsInWithoutMail(): boolean | undefined {
+  const userId = useAuthStore((state) => state.auth.user?.id)
+  const { data } = useQuery({
+    queryKey: ['system-settings', 'signs-in-without-mail', userId],
+    queryFn: async () => {
+      const [twoFactor, passkey] = await Promise.all([
+        get2FAStatus(),
+        getPasskeyStatus(),
+      ])
+      return twoFactor.enabled || requireServerSuccess(passkey).data?.enabled
+    },
+    retry: false,
+    meta: { errorToast: false },
+  })
+  return data
+}
+
 /** What the site owner has to know before every sign-in needs a mail. */
 function LoginEmailCodeNote(props: { id: string }) {
   const { t } = useTranslation()
+  const signsInWithoutMail = useSignsInWithoutMail()
   return (
     <Alert id={props.id} role='note'>
       <AlertTitle>{t('Before you turn this on')}</AlertTitle>
       <AlertDescription>
         <ul className='list-disc space-y-1 ps-4'>
+          <li>
+            {t(
+              'If the mail service breaks down or its quota is used up, nobody without two-factor authentication or a passkey can sign in, you included. Set one of them up for your own account first.'
+            )}
+            {signsInWithoutMail === false && (
+              <strong className='text-destructive block font-medium'>
+                {t('Your account has neither of them yet.')}{' '}
+                <Link to='/security'>{t('Set it up now')}</Link>
+              </strong>
+            )}
+          </li>
+          <li>
+            {t(
+              'With several servers, update all of them first, and check on each that it can send emails: the test email proves it only for this one. Sign-in pages opened before the update have to be refreshed.'
+            )}
+          </li>
           <li>
             {t(
               'Every such sign-in sends an email. Check that the daily quota of your mail service is large enough.'
@@ -310,7 +350,7 @@ function LoginEmailCodeNote(props: { id: string }) {
           </li>
           <li>
             {t(
-              'Saving it as on sends a test email to your own address first. If that fails, it stays off.'
+              'Saving it as on first sends a test email with a code to your own address. It stays off until you enter that code.'
             )}
           </li>
         </ul>
@@ -338,23 +378,27 @@ export function BotProtectionSection({
     form.reset(defaultValues)
   }, [defaultValues, form])
 
-  // The server turns the email code on only once a test mail has gone out. Its
+  // The server turns the email code on only with the code of a test mail. Its
   // refusal is shown at that switch, which is then off as before.
-  const updateOption = useUpdateOption((error, request) => {
-    const turnedOn = [request]
-      .flat()
-      .some((option) => option.key === 'LoginEmailCodeEnabled' && option.value)
-    const aboutTurnstile = getServerErrorSources(error).some(
-      (source) => source.message_key === TURNSTILE_INCOMPLETE
-    )
-    if (!turnedOn || aboutTurnstile || isAnswerMissing(error)) return false
-    form.setValue('LoginEmailCodeEnabled', false)
-    form.setError('LoginEmailCodeEnabled', {
-      type: 'server',
-      message: `${t('Nothing was saved.')} ${getServerErrorMessage(error)}`,
-    })
-    return true
-  })
+  const { updateOption, mailTestDialog } = useMailTestedUpdate(
+    (error, request) => {
+      const turnedOn = [request]
+        .flat()
+        .some(
+          (option) => option.key === 'LoginEmailCodeEnabled' && option.value
+        )
+      const aboutTurnstile = getServerErrorSources(error).some(
+        (source) => source.message_key === TURNSTILE_INCOMPLETE
+      )
+      if (!turnedOn || aboutTurnstile || isAnswerMissing(error)) return false
+      form.setValue('LoginEmailCodeEnabled', false)
+      form.setError('LoginEmailCodeEnabled', {
+        type: 'server',
+        message: `${t('Nothing was saved.')} ${getServerErrorMessage(error)}`,
+      })
+      return true
+    }
+  )
 
   const onSubmit = async (data: BotProtectionFormValues) => {
     const updates = Object.entries(data).filter(
@@ -374,6 +418,7 @@ export function BotProtectionSection({
 
   return (
     <SettingsSection title={t('Bot Protection')}>
+      {mailTestDialog}
       <Form {...form}>
         <SettingsForm onSubmit={form.handleSubmit(onSubmit)} autoComplete='off'>
           <SettingsPageFormActions

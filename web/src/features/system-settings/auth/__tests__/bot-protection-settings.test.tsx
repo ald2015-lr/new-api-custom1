@@ -541,12 +541,131 @@ describe('Email code on sign-in', () => {
       'refuse (allowed domains, QQ number only, no aliases) has to change it at its next sign-in',
       'can no longer read the old address, cannot sign in until an administrator changes it',
       'two-factor authentication or a passkey uses that instead',
-      'sends a test email to your own address first',
+      'It stays off until you enter that code.',
+      'nobody without two-factor authentication or a passkey can sign in, you included',
+      'With several servers, update all of them first',
     ]) {
       expect(emailSwitch()).toHaveAccessibleDescription(
         expect.stringContaining(text)
       )
     }
+  })
+
+  it.each([
+    ['has neither two-factor authentication nor a passkey', false, false, true],
+    ['has two-factor authentication', true, false, false],
+    ['has a passkey', false, true, false],
+  ])(
+    'when the own account %s, warns about it accordingly',
+    async (_case, twoFactor, passkey, warned) => {
+      vi.spyOn(api, 'get').mockImplementation(async (url) => {
+        if (url === '/api/user/2fa/status') {
+          return { data: { success: true, data: { enabled: twoFactor } } }
+        }
+        if (url === '/api/user/passkey') {
+          return { data: { success: true, data: { enabled: passkey } } }
+        }
+        return { data: { ip: '203.0.113.7', trusted_proxies_configured: true } }
+      })
+      await renderSettings()
+      expect(await screen.findByText('203.0.113.7')).toBeInTheDocument()
+
+      if (warned) {
+        expect(
+          await screen.findByText(/Your account has neither of them yet\./)
+        ).toBeVisible()
+        expect(
+          screen.getByRole('link', { name: 'Set it up now' })
+        ).toHaveAttribute('href', '/security')
+      } else {
+        await waitFor(() =>
+          expect(api.get).toHaveBeenCalledWith('/api/user/passkey')
+        )
+        expect(
+          screen.queryByText(/Your account has neither of them yet\./)
+        ).not.toBeInTheDocument()
+      }
+    }
+  )
+
+  describe('with a test email that has arrived', () => {
+    const required = {
+      success: false,
+      message: 'Enter the code.',
+      code: 'MAIL_TEST_CODE_REQUIRED',
+      data: {
+        flow_token: 'mail-test',
+        email: 'owner@example.com',
+        expires_at: 0,
+      },
+    }
+    const wrong = {
+      success: false,
+      message: 'The code is incorrect.',
+      message_key: 'The code is incorrect.',
+      code: 'MAIL_TEST_CODE_INVALID',
+    }
+    const change = { key: 'LoginEmailCodeEnabled', value: true }
+
+    beforeEach(() => {
+      // jsdom has no layout; the code input looks for password manager icons.
+      document.elementFromPoint = () => null
+    })
+
+    it('turns it on only with the code, and lets a wrong one be corrected', async () => {
+      const toastError = vi.spyOn(toast, 'error')
+      const put = vi
+        .spyOn(api, 'put')
+        .mockResolvedValueOnce({ data: required })
+        .mockResolvedValueOnce({ data: wrong })
+        .mockResolvedValue({ data: { success: true } })
+      const user = userEvent.setup()
+      await renderSettings()
+      await user.click(emailSwitch())
+      await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+      const dialog = await screen.findByRole('dialog', {
+        name: 'Enter the code from the test email',
+      })
+      expect(dialog).toHaveTextContent('owner@example.com')
+      const input = screen.getByLabelText('Verification code')
+      await waitFor(() => expect(input).toHaveFocus())
+      await user.keyboard('111111')
+      expect(await screen.findByRole('alert')).toHaveTextContent(wrong.message)
+      expect(input).toHaveValue('')
+      expect(input).toHaveAttribute('aria-invalid', 'true')
+      await waitFor(() => expect(input).toHaveFocus())
+      await user.keyboard('123456')
+
+      await waitFor(() => expect(dialog).not.toBeInTheDocument())
+      expect(put.mock.calls.map((call) => call[1])).toEqual([
+        change,
+        { ...change, mail_test: { flow_token: 'mail-test', code: '111111' } },
+        { ...change, mail_test: { flow_token: 'mail-test', code: '123456' } },
+      ])
+      expect(emailSwitch()).toBeChecked()
+      expect(toastError).not.toHaveBeenCalled()
+    })
+
+    it('stays off without the code and says that nothing was saved', async () => {
+      const put = vi.spyOn(api, 'put').mockResolvedValue({ data: required })
+      const user = userEvent.setup()
+      await renderSettings()
+      await user.click(emailSwitch())
+      await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+      await screen.findByRole('dialog')
+
+      await user.click(screen.getByRole('button', { name: 'Cancel' }))
+
+      expect(
+        await screen.findByText(
+          'Nothing was saved. The code from the test email was not entered.'
+        )
+      ).toBeVisible()
+      expect(emailSwitch()).not.toBeChecked()
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+      expect(put).toHaveBeenCalledTimes(1)
+    })
   })
 
   it('saves the switch together with the minutes, 0 included', async () => {

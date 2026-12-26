@@ -16,10 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Link } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 
 import { Alert, AlertDescription } from '@/components/ui/alert'
 
+import { LOGIN_EMAIL_LIMIT, readAuthGuardRefusal } from '../../lib/auth-guard'
 import type { LoginEmailOption } from '../../secure-verification/types'
 import type { LoginEmailCode } from '../hooks/use-login-email-code'
 import { loginEmailProblemText } from '../lib/login-email-problem'
@@ -27,13 +29,29 @@ import { loginEmailProblemText } from '../lib/login-email-problem'
 /** Why the last request failed; a wait is not shown longer than it lasts. */
 export function LoginEmailProblemAlert(props: { email: LoginEmailCode }) {
   const { t } = useTranslation()
-  const { problem, wait } = props.email
+  const { email } = props
+  const { problem, wait } = email
   // The address field shows its own refusals.
   if (!problem || problem.part === 'address') return null
   if (problem.timed && !wait.active) return null
+  // Whoever knows the password can use up the codes. A new password ends that
+  // and clears the limit; it needs the address the account has.
+  const offersReset =
+    readAuthGuardRefusal(problem.error)?.code === LOGIN_EMAIL_LIMIT &&
+    (!email.binding || email.option.email_change_required)
   return (
     <Alert variant='destructive'>
-      <AlertDescription>{loginEmailProblemText(t, problem)}</AlertDescription>
+      <AlertDescription>
+        <p>{loginEmailProblemText(t, problem)}</p>
+        {offersReset && (
+          <p>
+            {t(
+              'If you did not request them, somebody else may know your password. Reset it, then you can get a new code right away.'
+            )}{' '}
+            <Link to='/forgot-password'>{t('Forgot password?')}</Link>
+          </p>
+        )}
+      </AlertDescription>
     </Alert>
   )
 }

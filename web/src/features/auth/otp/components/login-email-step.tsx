@@ -21,31 +21,21 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { handleServerError } from '@/lib/handle-server-error'
-import {
-  useAuthStore,
-  type AuthBundle,
-  type PendingLoginVerification,
-} from '@/stores/auth-store'
+import { useAuthStore, type AuthBundle } from '@/stores/auth-store'
 
 import { useAuthRedirect } from '../../hooks/use-auth-redirect'
 import { readAuthGuardRefusal, serverText } from '../../lib/auth-guard'
-import type { LoginEmailOption } from '../../secure-verification/types'
 import { useLoginEmailCode } from '../hooks/use-login-email-code'
+import type { SavedLoginEmailStep } from '../lib/saved-login-email-step'
 import { LoginEmailAddressForm } from './login-email-address-form'
 import { LoginEmailCodeForm } from './login-email-code-form'
 
 /** The server's text for any ended flow; it does not say to sign in again. */
 const FLOW_EXPIRED = 'Verification flow expired'
 
-interface LoginEmailStepProps {
-  pending: PendingLoginVerification
-  option: LoginEmailOption
-}
-
 /** Finishes a sign-in with a code mailed to the address of the account. */
-export function LoginEmailStep(props: LoginEmailStepProps) {
+export function LoginEmailStep(props: { start: SavedLoginEmailStep }) {
   const { t } = useTranslation()
-  const pending = props.pending
   const { handleLoginSuccess, redirectToLogin } = useAuthRedirect()
   const initialSessionID = useRef(
     useAuthStore.getState().auth.session?.sid
@@ -54,12 +44,11 @@ export function LoginEmailStep(props: LoginEmailStepProps) {
   const completed = useRef(false)
 
   const email = useLoginEmailCode({
-    flowToken: pending.challenge.flow_token,
-    option: props.option,
+    start: props.start,
     onVerified: async (bundle: AuthBundle) => {
       if (useAuthStore.getState().auth.session?.sid !== initialSessionID) return
       completed.current = true
-      await handleLoginSuccess(bundle, pending.redirectTo)
+      await handleLoginSuccess(bundle, props.start.redirectTo)
       toast.success(t('Signed in'))
     },
     onEnded: (error: unknown) => {
@@ -74,11 +63,9 @@ export function LoginEmailStep(props: LoginEmailStepProps) {
   })
 
   useEffect(() => {
-    // Only this page may use the challenge; it is not kept in the browser.
-    if (useAuthStore.getState().auth.pendingLoginVerification === pending) {
-      useAuthStore.getState().auth.setPendingLoginVerification(null)
-    }
-  }, [pending])
+    // Only this page may use the challenge.
+    useAuthStore.getState().auth.setPendingLoginVerification(null)
+  }, [])
 
   const leaveOnOtherSession = useEffectEvent(() => {
     if (completed.current || sessionID === initialSessionID) return

@@ -97,11 +97,7 @@ var (
 		"oidc.client_id", "oidc.client_secret", "oidc.well_known", "oidc.authorization_endpoint", "oidc.token_endpoint", "oidc.user_info_endpoint",
 		"WeChatServerAddress", "WeChatServerToken",
 		"ServerAddress",
-	}, mailServiceOptionKeys...)
-	mailServiceOptionKeys = []string{
-		"EmailProvider", "SMTPServer", "SMTPPort", "SMTPAccount", "SMTPFrom", "SMTPToken", "SMTPSSLEnabled", "SMTPStartTLSEnabled",
-		"SMTPInsecureSkipVerify", "SMTPForceAuthLogin", "ResendApiKey", "ResendFrom",
-	}
+	}, common.MailOptionKeys...)
 )
 
 // optionKeyArea returns the area of an option key.
@@ -364,6 +360,9 @@ type OptionUpdateRequest struct {
 	Key     string         `json:"key"`
 	Value   any            `json:"value"`
 	Options []OptionUpdate `json:"options,omitempty"`
+	// MailTest is needed for some of the settings that sign-ins with an email
+	// code depend on (checkLoginEmailSettings).
+	MailTest *MailTestConfirmation `json:"mail_test,omitempty"`
 }
 
 type OptionUpdate struct {
@@ -544,12 +543,21 @@ func UpdateOption(c *gin.Context) {
 		announcementLimitMu.Lock()
 		defer announcementLimitMu.Unlock()
 	}
+	loginEmail := slices.ContainsFunc(updates, func(update OptionUpdate) bool { return slices.Contains(loginEmailSettingKeys, update.Key) })
+	if loginEmail {
+		// Held until the save, which must follow the check of all of them.
+		loginEmailSettingsMutex.Lock()
+		defer loginEmailSettingsMutex.Unlock()
+	}
 	for _, update := range updates {
 		value, ok := checkOptionUpdate(c, update.Key, values)
 		if !ok {
 			return
 		}
 		values[update.Key] = value
+	}
+	if loginEmail && !checkLoginEmailSettings(c, values, request.MailTest) {
+		return
 	}
 	saveOptionUpdates(c, updates, values)
 }
@@ -621,15 +629,19 @@ func checkOptionUpdate(c *gin.Context, key string, values map[string]string) (st
 			common.ApiErrorT(c, "Cannot enable {{provider}}. Enter the {{provider}} Client ID and Client Secret first.", map[string]any{"provider": "LinuxDO OAuth"})
 			return "", false
 		}
-	case operation_setting.LoginEmailCodeEnabledKey:
-		if value == "true" {
-			if err = checkLoginEmailCodeSwitch(c, values); err != nil {
-				common.ApiError(c, err)
-				return "", false
-			}
+	case "EmailDomainWhitelist":
+		// Addresses are compared with the domains exactly, so they are stored in
+		// one form, and what cannot be one is a mistake to correct.
+		domains, unusable := common.ParseEmailDomains(value)
+		if len(unusable) > 0 {
+			common.ApiErrorT(c, "These entries are not email domains: {{entries}}. Enter one domain per line, for example example.com.", map[string]any{"entries": strings.Join(unusable, ", ")})
+			return "", false
 		}
+		value = strings.Join(domains, ",")
 	case "EmailDomainRestrictionEnabled":
-		if value == "true" && len(common.EmailDomainWhitelist) == 0 && values["EmailDomainWhitelist"] == "" {
+		// Entries that are no domain have their own message, above.
+		domains, unusable := common.ParseEmailDomains(current("EmailDomainWhitelist", strings.Join(common.EmailDomainWhitelist, ",")))
+		if value == "true" && len(domains)+len(unusable) == 0 {
 			common.ApiErrorT(c, "Cannot enable the email domain restriction. Enter the allowed email domains first.")
 			return "", false
 		}
@@ -892,13 +904,6 @@ func saveOptionUpdates(c *gin.Context, updates []OptionUpdate, values map[string
 	if holdSignIns {
 		values[model.PrivilegedSignInReviewOptionKey] = "true"
 	}
-	mailChanged := len(changedMailOptions(values)) > 0
-	previous := make(map[string]string, len(values))
-	common.OptionMapRWMutex.RLock()
-	for key := range values {
-		previous[key] = common.OptionMap[key]
-	}
-	common.OptionMapRWMutex.RUnlock()
 	if slices.ContainsFunc(updates, func(update OptionUpdate) bool { return model.IsPasskeyDomainOption(update.Key) }) {
 		change, err := model.UpdatePasskeyDomainOptions(values, false, "")
 		if err != nil {
@@ -931,12 +936,6 @@ func saveOptionUpdates(c *gin.Context, updates []OptionUpdate, values map[string
 			common.ApiError(c, err)
 		}
 		return
-	}
-	if mailChanged && common.LoginEmailCodeEnabled {
-		if err := keepWorkingMailOptions(c, previous); err != nil {
-			common.ApiError(c, err)
-			return
-		}
 	}
 	// 出于安全考虑只记录被修改的配置项名称，不记录配置值（可能含密钥等敏感信息）。
 	for _, update := range updates {

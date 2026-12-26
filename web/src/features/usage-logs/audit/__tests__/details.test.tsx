@@ -1472,6 +1472,15 @@ describe('password reset and sign-in protection events', () => {
     [
       'user.login_email_code',
       {
+        method: 'password',
+        email: 'alice@example.com',
+        outcome: 'unconfirmed',
+      },
+      'Sign-in code to alice@example.com via Password: email sent, but not confirmed by the mail service',
+    ],
+    [
+      'user.login_email_code',
+      {
         method: 'oauth:github',
         email: 'alice@example.com',
         outcome: 'limit_reached',

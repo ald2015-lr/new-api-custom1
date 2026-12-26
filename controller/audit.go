@@ -60,6 +60,7 @@ var auditContentTemplates = map[string]string{
 	"user.login_email_changed":    "Changed the email address from ${from} to ${to} at sign-in via ${method}",
 	"user.login_unlock":           "Cleared the login lock of user ${username} (ID: ${id})",
 
+	"option.mail_test":                 "Tested mail settings that are not saved: ${key}",
 	"option.passkey_domains":           "Updated Passkey domains: removed ${domains}; affected ${known}; unknown ${unknown}",
 	"option.passkey_domains_confirmed": "Confirmed removal of Passkey domains: ${domains}; affected ${known}; unknown ${unknown}",
 	"option.passkey_domains_blocked":   "Passkey domain change blocked: ${domains}; affected ${known}; unknown ${unknown}",
