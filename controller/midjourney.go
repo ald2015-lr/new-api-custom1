@@ -309,10 +309,10 @@ func GetAllMidjourney(c *gin.Context) {
 
 	items, err := model.GetAllTasks(pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
 	if err != nil {
-		common.ApiError(c, err)
+		answerUsageError(c, err)
 		return
 	}
-	total, err := model.CountAllTasks(queryParams)
+	total, atLeast, err := model.CountAllTasks(queryParams)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -324,9 +324,8 @@ func GetAllMidjourney(c *gin.Context) {
 			items[i] = midjourney
 		}
 	}
-	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(items)
-	common.ApiSuccess(c, pageInfo)
+	common.ApiSuccess(c, newTaskPage(pageInfo, len(items), total, atLeast))
 }
 
 func GetUserMidjourney(c *gin.Context) {
@@ -342,10 +341,10 @@ func GetUserMidjourney(c *gin.Context) {
 
 	items, err := model.GetAllUserTask(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
 	if err != nil {
-		common.ApiError(c, err)
+		answerUsageError(c, err)
 		return
 	}
-	total, err := model.CountAllUserTask(userId, queryParams)
+	total, atLeast, err := model.CountAllUserTask(userId, queryParams)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -357,7 +356,6 @@ func GetUserMidjourney(c *gin.Context) {
 			items[i] = midjourney
 		}
 	}
-	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(items)
-	common.ApiSuccess(c, pageInfo)
+	common.ApiSuccess(c, newTaskPage(pageInfo, len(items), total, atLeast))
 }

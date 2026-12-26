@@ -848,10 +848,18 @@ func TestTaskListsReadNamesAtOnceAndReportErrors(t *testing.T) {
 	assert.Equal(t, []any{"alice", nil, "bob", "alice"}, names, "also of a deleted account")
 	assert.EqualValues(t, 3, counter.statements.Load(), "the list, its count and the names")
 
+	previousCap := model.LogCountCap
+	t.Cleanup(func() { model.LogCountCap = previousCap })
 	for name, list := range map[string]gin.HandlerFunc{"tasks": GetAllTask, "own tasks": GetUserTask, "drawings": GetAllMidjourney, "own drawings": GetUserMidjourney} {
 		answer := callLogHandler(t, list, 1, common.RoleRootUser, "page_size=-1")[0]
 		require.Equal(t, true, answer["success"], name)
-		assert.EqualValues(t, common.ItemsPerPage, answer["data"].(map[string]any)["page_size"], name)
+		data := answer["data"].(map[string]any)
+		assert.EqualValues(t, common.ItemsPerPage, data["page_size"], name)
+		assert.Equal(t, false, data["total_capped"], name)
+		model.LogCountCap = 1
+		data = callLogHandler(t, list, 1, common.RoleRootUser, "")[0]["data"].(map[string]any)
+		assert.Equal(t, []any{float64(len(data["items"].([]any))), true}, []any{data["total"], data["total_capped"]}, name)
+		model.LogCountCap = previousCap
 	}
 	require.NoError(t, db.Migrator().DropTable(&model.User{}))
 	assert.Equal(t, true, callLogHandler(t, GetAllTask, 9, common.RoleRootUser, "")[0]["success"], "without the names the list is still of use")
