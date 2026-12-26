@@ -286,9 +286,11 @@ func TestSystemTaskRunLastsAsLongAsItsLease(t *testing.T) {
 
 func TestLogCleanupGoesOnAfterErrors(t *testing.T) {
 	truncate(t)
-	previousPause, previousRetryPause := logCleanupPause, logCleanupRetryPause
-	logCleanupPause, logCleanupRetryPause = 0, time.Millisecond
-	t.Cleanup(func() { logCleanupPause, logCleanupRetryPause = previousPause, previousRetryPause })
+	previousPause, previousRetryPause, previousStateEvery := logCleanupPause, logCleanupRetryPause, logCleanupStateEvery
+	logCleanupPause, logCleanupRetryPause, logCleanupStateEvery = 0, time.Millisecond, time.Hour
+	t.Cleanup(func() {
+		logCleanupPause, logCleanupRetryPause, logCleanupStateEvery = previousPause, previousRetryPause, previousStateEvery
+	})
 	// The database fails the deletes and the savings of the progress whose
 	// number is listed.
 	failing, deletes, savings := map[int]bool{}, 0, 0
@@ -312,11 +314,7 @@ func TestLogCleanupGoesOnAfterErrors(t *testing.T) {
 	})
 	run := func() *model.SystemTask {
 		t.Helper()
-		logs := make([]model.Log, 9000)
-		for i := range logs {
-			logs[i] = model.Log{UserId: 1, CreatedAt: 1000}
-		}
-		require.NoError(t, model.LOG_DB.CreateInBatches(logs, 500).Error)
+		require.NoError(t, model.LOG_DB.Exec("INSERT INTO logs (user_id, created_at) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9000) SELECT 1, 1000 FROM n").Error)
 		// An older version stored batches of 100 with the task.
 		task, err := model.CreateSystemTask(model.SystemTaskTypeLogCleanup, LogCleanupPayload{TargetTimestamp: 2000, BatchSize: 100}, LogCleanupState{})
 		require.NoError(t, err)
@@ -336,7 +334,7 @@ func TestLogCleanupGoesOnAfterErrors(t *testing.T) {
 	assert.JSONEq(t, `{"deleted_count":9000}`, task.Result)
 	assert.JSONEq(t, `{"total":9000,"processed":9000,"progress":100,"remaining":0}`, task.State)
 	assert.Equal(t, 5+len(failing), deletes)
-	assert.LessOrEqual(t, savings, 4, "the progress is saved every 2 seconds, not with every batch")
+	assert.Equal(t, 2, savings, "at the beginning and the end, and not with every batch")
 
 	// An error that stays ends the task.
 	failing = map[int]bool{2: true, 3: true, 4: true, 5: true, 6: true}
