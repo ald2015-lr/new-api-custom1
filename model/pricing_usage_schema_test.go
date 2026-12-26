@@ -611,6 +611,7 @@ func TestModelPricingSnapshotListsUsedBuiltinPrices(t *testing.T) {
 	clearPricing()
 	t.Cleanup(clearPricing)
 	require.NoError(t, DB.Create(&Option{Key: "billing_setting.billing_mode", Value: `{"deepseek-v4-pro":"tiered_expr"}`}).Error)
+	insertPricingEndpointChannel(t, 950, constant.ChannelTypeOpenAI, dto.ChannelOtherSettings{})
 	insertPricingEndpointAbility(t, 950, "gpt-image-2")
 	require.NoError(t, DB.Create(&Ability{Group: "default", Model: "gpt-image-2.5-flare", ChannelId: 950, Enabled: false}).Error)
 

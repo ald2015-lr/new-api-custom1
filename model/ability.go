@@ -2,6 +2,8 @@ package model
 
 import (
 	"errors"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -38,6 +40,41 @@ func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
 		Where("abilities.enabled = ?", true).
 		Scan(&abilities).Error
 	return abilities, err
+}
+
+// enabledAbilitiesWithChannels is GetAllEnableAbilityWithChannels made from the
+// memory channel cache while it is on and loaded, in the same order.
+func enabledAbilitiesWithChannels() ([]AbilityWithChannel, error) {
+	if abilities, ok := cachedEnabledAbilities(); ok {
+		return abilities, nil
+	}
+	return GetAllEnableAbilityWithChannels()
+}
+
+func cachedEnabledAbilities() ([]AbilityWithChannel, bool) {
+	if !common.MemoryCacheEnabled {
+		return nil, false
+	}
+	channelSyncLock.RLock()
+	defer channelSyncLock.RUnlock()
+	snapshot := enabledModelsSnapshot.Load()
+	if channelsIDM == nil || snapshot == nil {
+		return nil, false
+	}
+	var abilities []AbilityWithChannel
+	for _, group := range slices.SortedFunc(maps.Keys(snapshot.byGroup), compareModelNames) {
+		for _, model := range snapshot.byGroup[group] {
+			for _, id := range slices.Sorted(slices.Values(group2model2channels[group][model])) {
+				channel := channelsIDM[id]
+				abilities = append(abilities, AbilityWithChannel{
+					Ability: Ability{Group: group, Model: model, ChannelId: id, Enabled: true,
+						Priority: channel.Priority, Weight: uint(channel.GetWeight()), Tag: channel.Tag},
+					ChannelType: channel.Type,
+				})
+			}
+		}
+	}
+	return abilities, true
 }
 
 func GetGroupEnabledModels(group string) []string {
@@ -246,147 +283,251 @@ func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {
 	return false
 }
 
-func (channel *Channel) AddAbilities(tx *gorm.DB) error {
-	models_ := strings.Split(channel.Models, ",")
-	groups_ := strings.Split(channel.Group, ",")
-	abilitySet := make(map[string]struct{})
-	abilities := make([]Ability, 0, len(models_))
-	for _, model := range models_ {
-		for _, group := range groups_ {
-			key := group + "|" + model
-			if _, exists := abilitySet[key]; exists {
+// abilityPair is a group and a model that the group can use on a channel.
+type abilityPair struct{ group, model string }
+
+// abilityPairs are the pairs of the channel's group list and model list, each
+// once, as the lists write them. The abilities table, the memory cache and the
+// price list all take a channel's pairs from here.
+func (channel *Channel) abilityPairs() []abilityPair {
+	models := channel.GetModels()
+	groups := strings.Split(channel.Group, ",")
+	pairs := make([]abilityPair, 0, len(models)*len(groups))
+	seen := make(map[abilityPair]struct{}, len(models)*len(groups))
+	for _, model := range models {
+		for _, group := range groups {
+			pair := abilityPair{group: group, model: model}
+			if _, ok := seen[pair]; ok {
 				continue
 			}
-			abilitySet[key] = struct{}{}
-			ability := Ability{
-				Group:     group,
-				Model:     model,
-				ChannelId: channel.Id,
-				Enabled:   channel.Status == common.ChannelStatusEnabled,
-				Priority:  channel.Priority,
-				Weight:    uint(channel.GetWeight()),
-				Tag:       channel.Tag,
-			}
-			abilities = append(abilities, ability)
+			seen[pair] = struct{}{}
+			pairs = append(pairs, pair)
 		}
 	}
-	if len(abilities) == 0 {
-		return nil
+	return pairs
+}
+
+// abilityFor is the ability the channel should have for pair.
+func (channel *Channel) abilityFor(pair abilityPair) Ability {
+	priority := channel.GetPriority()
+	return Ability{
+		Group:     pair.group,
+		Model:     pair.model,
+		ChannelId: channel.Id,
+		Enabled:   channel.Status == common.ChannelStatusEnabled,
+		Priority:  &priority,
+		Weight:    uint(channel.GetWeight()),
+		Tag:       channel.Tag,
 	}
-	// choose DB or provided tx
-	useDB := DB
-	if tx != nil {
-		useDB = tx
+}
+
+// abilityColumns are the columns every ability of a channel shares.
+type abilityColumns struct {
+	enabled  bool
+	priority int64
+	weight   uint
+	hasTag   bool
+	tag      string
+}
+
+func (ability *Ability) columns() (columns abilityColumns, complete bool) {
+	columns = abilityColumns{enabled: ability.Enabled, weight: ability.Weight}
+	if ability.Priority != nil {
+		columns.priority = *ability.Priority
 	}
-	for _, chunk := range lo.Chunk(abilities, 50) {
-		err := useDB.Clauses(clause.OnConflict{DoNothing: true}).Create(&chunk).Error
-		if err != nil {
+	if ability.Tag != nil {
+		columns.hasTag, columns.tag = true, *ability.Tag
+	}
+	return columns, ability.Priority != nil
+}
+
+func (columns abilityColumns) updates() map[string]any {
+	updates := map[string]any{"enabled": columns.enabled, "priority": columns.priority, "weight": columns.weight, "tag": nil}
+	if columns.hasTag {
+		updates["tag"] = columns.tag
+	}
+	return updates
+}
+
+// abilitiesPerInsert keeps one INSERT below the placeholder limits of SQLite
+// (32,766) and of MySQL and PostgreSQL (65,535), at seven a row.
+const abilitiesPerInsert = 1000
+
+func insertAbilities(tx *gorm.DB, abilities []Ability) error {
+	for chunk := range slices.Chunk(abilities, abilitiesPerInsert) {
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&chunk).Error; err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (channel *Channel) DeleteAbilities() error {
-	return DB.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error
+func addAbilitiesOf(tx *gorm.DB, channels []Channel) error {
+	var abilities []Ability
+	for i := range channels {
+		for _, pair := range channels[i].abilityPairs() {
+			abilities = append(abilities, channels[i].abilityFor(pair))
+		}
+	}
+	return insertAbilities(tx, abilities)
 }
 
-// UpdateAbilities updates abilities of this channel.
-// Make sure the channel is completed before calling this function.
-func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
-	isNewTx := false
-	// 如果没有传入事务，创建新的事务
+// AddAbilities adds the abilities of a new channel.
+func (channel *Channel) AddAbilities(tx *gorm.DB) error {
 	if tx == nil {
-		tx = DB.Begin()
-		if tx.Error != nil {
-			return tx.Error
-		}
-		isNewTx = true
-		defer func() {
-			if r := recover(); r != nil {
-				tx.Rollback()
-			}
-		}()
+		tx = DB
 	}
+	return addAbilitiesOf(tx, []Channel{*channel})
+}
 
-	// First delete all abilities of this channel
-	err := tx.Where("channel_id = ?", channel.Id).Delete(&Ability{}).Error
-	if err != nil {
-		if isNewTx {
-			tx.Rollback()
-		}
+// UpdateAbilities makes the stored abilities of the channel those its groups,
+// models, status, priority, weight and tag call for. With a tx, the caller has
+// read and locked the channel in it.
+func (channel *Channel) UpdateAbilities(tx *gorm.DB) error {
+	if tx != nil {
+		_, err := syncAbilities(tx, []*Channel{channel})
 		return err
 	}
+	return DB.Transaction(func(tx *gorm.DB) error {
+		_, err := syncAbilities(tx, []*Channel{channel})
+		return err
+	})
+}
 
-	// Then add new abilities
-	models_ := channel.GetModels()
-	groups_ := strings.Split(channel.Group, ",")
-	abilitySet := make(map[string]struct{})
-	abilities := make([]Ability, 0, len(models_))
-	for _, model := range models_ {
-		for _, group := range groups_ {
-			key := group + "|" + model
-			if _, exists := abilitySet[key]; exists {
+// syncAbilities compares the stored abilities of channels with those they
+// should have and writes only the differences: it deletes the rows of removed
+// models and groups, updates the shared columns of a channel in one statement
+// and inserts the missing rows. The channels are complete in the fields that
+// decide on abilities, and tx holds their rows locked, so nobody else changes
+// their abilities meanwhile.
+func syncAbilities(tx *gorm.DB, channels []*Channel) (changed bool, err error) {
+	if len(channels) == 0 {
+		return false, nil
+	}
+	ids := make([]int, len(channels))
+	for i, channel := range channels {
+		ids[i] = channel.Id
+	}
+	var rows []Ability
+	if err := tx.Where("channel_id IN ?", ids).Find(&rows).Error; err != nil {
+		return false, err
+	}
+	stored := make(map[int][]*Ability, len(channels))
+	for i := range rows {
+		stored[rows[i].ChannelId] = append(stored[rows[i].ChannelId], &rows[i])
+	}
+
+	var gone abilityDeletion
+	var missing []Ability
+	outdated := map[abilityColumns][]int{}
+	for _, channel := range channels {
+		pairs := channel.abilityPairs()
+		wanted := make(map[abilityPair]bool, len(pairs)) // pair -> has a row
+		for _, pair := range pairs {
+			wanted[pair] = false
+		}
+		template := channel.abilityFor(abilityPair{})
+		columns, _ := template.columns()
+		stale := false
+		for _, ability := range stored[channel.Id] {
+			pair := abilityPair{group: ability.Group, model: ability.Model}
+			if _, ok := wanted[pair]; !ok {
+				gone.add(channel.Id, pair)
 				continue
 			}
-			abilitySet[key] = struct{}{}
-			ability := Ability{
-				Group:     group,
-				Model:     model,
-				ChannelId: channel.Id,
-				Enabled:   channel.Status == common.ChannelStatusEnabled,
-				Priority:  channel.Priority,
-				Weight:    uint(channel.GetWeight()),
-				Tag:       channel.Tag,
+			wanted[pair] = true
+			current, complete := ability.columns()
+			stale = stale || !complete || current != columns
+		}
+		if stale {
+			outdated[columns] = append(outdated[columns], channel.Id)
+		}
+		for _, pair := range pairs {
+			if !wanted[pair] {
+				missing = append(missing, channel.abilityFor(pair))
 			}
-			abilities = append(abilities, ability)
 		}
 	}
 
-	if len(abilities) > 0 {
-		for _, chunk := range lo.Chunk(abilities, 50) {
-			err = tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&chunk).Error
-			if err != nil {
-				if isNewTx {
-					tx.Rollback()
+	// Deleted first: on MySQL a renamed model that differs in letter case only
+	// has the primary key of the old one.
+	if err := gone.run(tx); err != nil {
+		return false, err
+	}
+	for columns, ids := range outdated {
+		if err := tx.Model(&Ability{}).Where("channel_id IN ?", ids).Updates(columns.updates()).Error; err != nil {
+			return false, err
+		}
+	}
+	if err := insertAbilities(tx, missing); err != nil {
+		return false, err
+	}
+	return len(gone.keys) > 0 || len(outdated) > 0 || len(missing) > 0, nil
+}
+
+// abilityDeletion collects abilities to delete, by channel and group.
+type abilityDeletion struct {
+	keys   []abilityDeletionKey
+	models map[abilityDeletionKey][]string
+}
+
+type abilityDeletionKey struct {
+	channelID int
+	group     string
+}
+
+func (d *abilityDeletion) add(channelID int, pair abilityPair) {
+	key := abilityDeletionKey{channelID: channelID, group: pair.group}
+	if d.models == nil {
+		d.models = map[abilityDeletionKey][]string{}
+	}
+	if len(d.models[key]) == 0 {
+		d.keys = append(d.keys, key)
+	}
+	d.models[key] = append(d.models[key], pair.model)
+}
+
+// run deletes the collected abilities, up to about abilitiesPerInsert of them
+// a statement.
+func (d *abilityDeletion) run(tx *gorm.DB) error {
+	var conditions []string
+	var args []any
+	size := 0
+	flush := func() error {
+		if len(conditions) == 0 {
+			return nil
+		}
+		err := tx.Where(strings.Join(conditions, " OR "), args...).Delete(&Ability{}).Error
+		conditions, args, size = nil, nil, 0
+		return err
+	}
+	for _, key := range d.keys {
+		for models := range slices.Chunk(d.models[key], abilitiesPerInsert) {
+			conditions = append(conditions, "(channel_id = ? AND "+commonGroupCol+" = ? AND model IN ?)")
+			args = append(args, key.channelID, key.group, models)
+			if size += len(models); size >= abilitiesPerInsert {
+				if err := flush(); err != nil {
+					return err
 				}
-				return err
 			}
 		}
 	}
-
-	// 如果是新创建的事务，需要提交
-	if isNewTx {
-		return tx.Commit().Error
-	}
-
-	return nil
+	return flush()
 }
 
+// UpdateAbilityStatus enables or disables every ability of a channel.
 func UpdateAbilityStatus(channelId int, status bool) error {
-	return DB.Model(&Ability{}).Where("channel_id = ?", channelId).Select("enabled").Update("enabled", status).Error
-}
-
-func UpdateAbilityStatusByTag(tag string, status bool) error {
-	return DB.Model(&Ability{}).Where("tag = ?", tag).Select("enabled").Update("enabled", status).Error
-}
-
-func UpdateAbilityByTag(tag string, newTag *string, priority *int64, weight *uint) error {
-	ability := Ability{}
-	if newTag != nil {
-		ability.Tag = newTag
-	}
-	if priority != nil {
-		ability.Priority = priority
-	}
-	if weight != nil {
-		ability.Weight = *weight
-	}
-	return DB.Model(&Ability{}).Where("tag = ?", tag).Updates(ability).Error
+	return autocommit(DB).Model(&Ability{}).Where("channel_id = ?", channelId).Update("enabled", status).Error
 }
 
 var fixLock = sync.Mutex{}
 
+// FixAbility makes the abilities of every channel those its row calls for and
+// deletes those of channels that no longer exist, and returns how many
+// channels were done and how many failed. It compares and writes the
+// differences, a hundred channels at a time, so requests served from the
+// abilities table never find it empty; a channel whose abilities are right
+// costs no write.
 func FixAbility() (int, int, error) {
 	lock := fixLock.TryLock()
 	if !lock {
@@ -394,52 +535,64 @@ func FixAbility() (int, int, error) {
 	}
 	defer fixLock.Unlock()
 
-	// truncate abilities table
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		err := DB.Exec("DELETE FROM abilities").Error
-		if err != nil {
-			common.SysLog(common.LogText("Delete abilities failed: %s", err.Error()))
-			return 0, 0, err
-		}
-	} else {
-		err := DB.Exec("TRUNCATE TABLE abilities").Error
-		if err != nil {
-			common.SysLog(common.LogText("Truncate abilities failed: %s", err.Error()))
-			return 0, 0, err
-		}
-	}
-	var channels []*Channel
-	// Find all channels
-	err := DB.Model(&Channel{}).Find(&channels).Error
-	if err != nil {
+	var ids []int
+	if err := DB.Model(&Channel{}).Order("id").Pluck("id", &ids).Error; err != nil {
 		return 0, 0, err
 	}
-	if len(channels) == 0 {
-		return 0, 0, nil
-	}
-	successCount := 0
-	failCount := 0
-	for _, chunk := range lo.Chunk(channels, 50) {
-		ids := lo.Map(chunk, func(c *Channel, _ int) int { return c.Id })
-		// Delete all abilities of this channel
-		err = DB.Where("channel_id IN ?", ids).Delete(&Ability{}).Error
+	saved, failures := saveChannelBatches(ids, func(tx *gorm.DB, ids []int) ([]int, error) {
+		channels, err := lockChannelsForAbilities(tx, ids)
 		if err != nil {
-			common.SysLog(common.LogText("Delete abilities failed: %s", err.Error()))
-			failCount += len(chunk)
-			continue
+			return nil, err
 		}
-		// Then add new abilities
-		for _, channel := range chunk {
-			err = channel.AddAbilities(nil)
-			if err != nil {
-				common.SysLog(common.LogText("Add abilities for channel %d failed: %s", channel.Id, err.Error()))
-				failCount++
-			} else {
-				successCount++
-			}
+		changed, err := syncAbilities(tx, channels)
+		if err != nil || !changed {
+			return nil, err
 		}
+		return ids, nil
+	})
+	for _, failure := range failures {
+		common.SysLog(common.LogText("Add abilities for channel %d failed: %s", failure.ID, failure.Err.Error()))
 	}
-	InitChannelCache()
-	BumpSyncTopic(SyncTopicChannels)
-	return successCount, failCount, nil
+	orphans, err := deleteAbilitiesOfMissingChannels()
+	if err != nil {
+		common.SysLog(common.LogText("Delete abilities failed: %s", err.Error()))
+		return len(ids) - len(failures), len(failures), err
+	}
+	if orphans && len(saved) == 0 {
+		BumpSyncTopic(SyncTopicChannels)
+	}
+	ReloadChannelCacheInBackground()
+	return len(ids) - len(failures), len(failures), nil
+}
+
+// lockChannelsForAbilities reads the columns that decide on abilities and
+// locks the rows.
+func lockChannelsForAbilities(tx *gorm.DB, ids []int) ([]*Channel, error) {
+	var channels []*Channel
+	err := lockForUpdate(tx).Select("id", "status", "models", "group", "priority", "weight", "tag").
+		Where("id IN ?", ids).Order("id").Find(&channels).Error
+	return channels, err
+}
+
+func deleteAbilitiesOfMissingChannels() (deleted bool, err error) {
+	var ids, existing []int
+	if err := DB.Model(&Ability{}).Distinct().Pluck("channel_id", &ids).Error; err != nil {
+		return false, err
+	}
+	// Read second: a channel added in between has both.
+	if err := DB.Model(&Channel{}).Pluck("id", &existing).Error; err != nil {
+		return false, err
+	}
+	known := make(map[int]struct{}, len(existing))
+	for _, id := range existing {
+		known[id] = struct{}{}
+	}
+	ids = slices.DeleteFunc(ids, func(id int) bool { _, ok := known[id]; return ok })
+	for chunk := range slices.Chunk(ids, abilitiesPerInsert) {
+		if err := autocommit(DB).Where("channel_id IN ?", chunk).Delete(&Ability{}).Error; err != nil {
+			return deleted, err
+		}
+		deleted = true
+	}
+	return deleted, nil
 }

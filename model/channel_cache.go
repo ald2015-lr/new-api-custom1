@@ -1,149 +1,116 @@
 package model
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
 	"runtime/debug"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
-	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
-	"github.com/QuantumNous/new-api/logger"
 	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
-
-	"gorm.io/gorm/clause"
 )
 
-var group2model2channels map[string]map[string][]int // enabled channel
-var channelsIDM map[int]*Channel                     // all channels include disabled
+// The memory cache of the channels. The three maps change under
+// channelSyncLock; a cached channel itself never does, it is replaced by a
+// changed copy (but for the polling cursor, which has a lock of its own), so a
+// request keeps reading the channel it was given.
+var group2model2channels channelRoutes // enabled channels
+var channelsIDM map[int]*Channel       // all channels include disabled
 // channel2advancedCustomConfig caches parsed Advanced Custom (type 58) configs so
-// path-aware selection avoids re-parsing JSON per request. Refreshed on full sync.
+// path-aware selection avoids re-parsing JSON per request.
 var channel2advancedCustomConfig map[int]*kitdto.AdvancedCustomConfig
 var channelSyncLock sync.RWMutex
 
-// abilityPrimaryKeyOrder orders abilities by their primary key (group, model,
-// channel_id).
-var abilityPrimaryKeyOrder = clause.OrderBy{Columns: []clause.OrderByColumn{
-	{Column: clause.Column{Name: "group"}},
-	{Column: clause.Column{Name: "model"}},
-	{Column: clause.Column{Name: "channel_id"}},
-}}
+// channelRoutes lists the enabled channels that serve a model to a group, by
+// descending priority and then by id.
+type channelRoutes map[string]map[string][]int
 
-// channelCacheReloadLock runs one channel cache reload at a time, so a reload
-// that read the database earlier never publishes over a later one.
-var channelCacheReloadLock sync.Mutex
+// channelCacheReadLimit bounds the read of all channels: one connection that
+// hangs would keep every later reload waiting.
+const channelCacheReadLimit = 2 * time.Minute
 
-func InitChannelCache() {
-	channelCacheReloadLock.Lock()
-	defer channelCacheReloadLock.Unlock()
+// loadChannelCache reads all channels and puts them into the memory cache. The
+// abilities are not read: they are made from the channels, and there are many
+// times more of them. It runs through ReloadChannelCache, one at a time, so a
+// load that read the database earlier never replaces a later one.
+func loadChannelCache() error {
 	if !common.MemoryCacheEnabled {
-		InvalidatePricingCache()
-		rebuildTaskAliasView()
-		return
+		channelCacheEffect{pricing: true, aliases: true}.follow()
+		return nil
 	}
-	newChannelId2channel := make(map[int]*Channel)
-	newChannel2advancedCustomConfig := make(map[int]*kitdto.AdvancedCustomConfig)
+	channelSyncLock.RLock()
+	since := channelChangeCount
+	channelSyncLock.RUnlock()
+	ctx, cancel := context.WithTimeout(context.Background(), channelCacheReadLimit)
+	defer cancel()
 	// A failed query must not rebuild the cache from empty or partial data:
 	// keep serving the previous cache until the next sync succeeds.
 	var channels []*Channel
-	if err := DB.Find(&channels).Error; err != nil {
+	if err := DB.WithContext(ctx).Order("id").Find(&channels).Error; err != nil {
 		common.SysError(common.LogText("failed to load channels, keeping the previous channel cache: %s", err.Error()))
-		return
+		return err
 	}
+	byID := make(map[int]*Channel, len(channels))
+	configs := make(map[int]*kitdto.AdvancedCustomConfig)
+	routes := make(channelRoutes)
 	for _, channel := range channels {
-		newChannelId2channel[channel.Id] = channel
-		if channel.Type == constant.ChannelTypeAdvancedCustom {
-			if config := channel.GetOtherSettings().AdvancedCustom; config != nil {
-				newChannel2advancedCustomConfig[channel.Id] = config
-			}
-		}
-	}
-	// In primary key order, the order GetGroupEnabledModels' DISTINCT walks
-	// them in, so the per-group model lists of the snapshot below come out in
-	// the order that query returns them. The dialect quotes the columns.
-	var abilities []*Ability
-	if err := DB.Order(abilityPrimaryKeyOrder).Find(&abilities).Error; err != nil {
-		common.SysError(common.LogText("failed to load abilities, keeping the previous channel cache: %s", err.Error()))
-		return
-	}
-	groups := make(map[string]bool)
-	for _, ability := range abilities {
-		groups[ability.Group] = true
-	}
-	newGroup2model2channels := make(map[string]map[string][]int)
-	for group := range groups {
-		newGroup2model2channels[group] = make(map[string][]int)
-	}
-	for _, channel := range channels {
-		if channel.Status != common.ChannelStatusEnabled {
-			continue // skip disabled channels
-		}
-		groups := strings.SplitSeq(channel.Group, ",")
-		for group := range groups {
-			// The channels and abilities are read separately, so a channel
-			// can carry a group no ability lists yet (edited in between).
-			if newGroup2model2channels[group] == nil {
-				newGroup2model2channels[group] = make(map[string][]int)
-			}
-			models := channel.GetModels()
-			for _, model := range models {
-				if _, ok := newGroup2model2channels[group][model]; !ok {
-					newGroup2model2channels[group][model] = make([]int, 0)
-				}
-				newGroup2model2channels[group][model] = append(newGroup2model2channels[group][model], channel.Id)
-			}
-		}
-	}
-
-	// sort by priority
-	for group, model2channels := range newGroup2model2channels {
-		for model, channels := range model2channels {
-			sort.Slice(channels, func(i, j int) bool {
-				return newChannelId2channel[channels[i]].GetPriority() > newChannelId2channel[channels[j]].GetPriority()
-			})
-			newGroup2model2channels[group][model] = channels
-		}
-	}
-
-	swapChannelCache(newGroup2model2channels, newChannelId2channel, newChannel2advancedCustomConfig, buildEnabledAbilityModels(abilities))
-	// After the swap, so that a price list built from now on sees the new cache.
-	InvalidatePricingCache()
-	rebuildTaskAliasView()
-	common.SysLog(common.LogText("channels synced from database"))
-}
-
-// swapChannelCache installs a freshly built cache. The deferred unlock keeps
-// channelSyncLock from staying held if anything here panics. The enabled
-// models snapshot changes under the same lock, so CacheUpdateChannelStatus
-// always prunes the snapshot that belongs to the routing table it changes.
-func swapChannelCache(newGroup2model2channels map[string]map[string][]int, newChannelId2channel map[int]*Channel, newChannel2advancedCustomConfig map[int]*kitdto.AdvancedCustomConfig, enabledModels *enabledAbilityModels) {
-	channelSyncLock.Lock()
-	defer channelSyncLock.Unlock()
-	group2model2channels = newGroup2model2channels
-	enabledModelsSnapshot.Store(enabledModels)
-	//channelsIDM = newChannelId2channel
-	for i, channel := range newChannelId2channel {
 		if channel.ChannelInfo.IsMultiKey {
 			channel.Keys = channel.GetKeys()
-			if channel.ChannelInfo.MultiKeyMode == constant.MultiKeyModePolling {
-				if oldChannel, ok := channelsIDM[i]; ok {
-					// 存在旧的渠道，如果是多key且轮询，保留轮询索引信息
-					if oldChannel.ChannelInfo.IsMultiKey && oldChannel.ChannelInfo.MultiKeyMode == constant.MultiKeyModePolling {
-						channel.ChannelInfo.MultiKeyPollingIndex = oldChannel.ChannelInfo.MultiKeyPollingIndex
-					}
-				}
+		}
+		byID[channel.Id] = channel
+		if config := advancedCustomConfigOf(channel); config != nil {
+			configs[channel.Id] = config
+		}
+		if channel.Status != common.ChannelStatusEnabled {
+			continue
+		}
+		for _, pair := range channel.abilityPairs() {
+			if routes[pair.group] == nil {
+				routes[pair.group] = make(map[string][]int)
 			}
+			routes[pair.group][pair.model] = append(routes[pair.group][pair.model], channel.Id)
 		}
 	}
-	channelsIDM = newChannelId2channel
-	channel2advancedCustomConfig = newChannel2advancedCustomConfig
+	for _, models := range routes {
+		for _, ids := range models {
+			// The ids were added in order; equal priorities keep it.
+			slices.SortStableFunc(ids, func(a, b int) int { return cmp.Compare(byID[b].GetPriority(), byID[a].GetPriority()) })
+		}
+	}
+	swapChannelCache(routes, byID, configs, routes.enabledModels(), since)
+	// After the swap, so that a price list built from now on sees the new cache.
+	channelCacheEffect{pricing: true, aliases: true}.follow()
+	common.SysLog(common.LogText("channels synced from database"))
+	return nil
+}
+
+// swapChannelCache installs a freshly loaded cache, together with what this
+// node changed since the load began: its query may have read the database
+// before the change. The enabled models snapshot changes under the same lock,
+// so it always belongs to the routing table.
+func swapChannelCache(routes channelRoutes, byID map[int]*Channel, configs map[int]*kitdto.AdvancedCustomConfig, enabledModels *enabledAbilityModels, since uint64) {
+	channelSyncLock.Lock()
+	defer channelSyncLock.Unlock()
+	for id, channel := range byID {
+		channel.keepPollingIndex(channelsIDM[id])
+	}
+	group2model2channels, channelsIDM, channel2advancedCustomConfig = routes, byID, configs
+	enabledModelsSnapshot.Store(enabledModels)
+	for id, change := range recentChannelChanges {
+		if change.number <= since {
+			delete(recentChannelChanges, id)
+			continue
+		}
+		putCachedChannel(id, change.channel, change.config)
+	}
 }
 
 func SyncChannelCache(frequency int) {
@@ -345,74 +312,4 @@ func CacheGetChannelInfo(id int) (*ChannelInfo, error) {
 		return nil, fmt.Errorf("channel #%d no longer exists", id)
 	}
 	return &c.ChannelInfo, nil
-}
-
-func CacheUpdateChannelStatus(id int, status int) {
-	if !common.MemoryCacheEnabled {
-		return
-	}
-	channelSyncLock.Lock()
-	defer channelSyncLock.Unlock()
-	if channel, ok := channelsIDM[id]; ok {
-		channel.Status = status
-	}
-	if status != common.ChannelStatusEnabled {
-		// delete the channel from group2model2channels
-		unserved := make(map[string]map[string]bool) // group -> models left without an enabled channel
-		for group, model2channels := range group2model2channels {
-			for model, channels := range model2channels {
-				for i, channelId := range channels {
-					if channelId == id {
-						// remove the channel from the slice
-						group2model2channels[group][model] = append(channels[:i], channels[i+1:]...)
-						if len(group2model2channels[group][model]) == 0 {
-							if unserved[group] == nil {
-								unserved[group] = make(map[string]bool)
-							}
-							unserved[group][model] = true
-						}
-						break
-					}
-				}
-			}
-		}
-		// The abilities queries stop listing these models once the channel's
-		// abilities are disabled; an automatic disable reloads the cache only
-		// at the next periodic sync. Re-enabling waits for a reload, as the
-		// routing table does.
-		if snapshot := enabledModelsSnapshot.Load(); snapshot != nil && len(unserved) > 0 {
-			enabledModelsSnapshot.Store(snapshot.withoutUnservedModels(unserved))
-		}
-	}
-}
-
-func CacheUpdateChannel(channel *Channel) {
-	if !common.MemoryCacheEnabled {
-		return
-	}
-	channelSyncLock.Lock()
-	if channel == nil {
-		channelSyncLock.Unlock()
-		return
-	}
-
-	if channelsIDM == nil {
-		channelsIDM = make(map[int]*Channel)
-	}
-	if oldChannel, ok := channelsIDM[channel.Id]; ok {
-		logger.LogDebug(nil, "CacheUpdateChannel before: id=%d, name=%s, status=%d, polling_index=%d", channel.Id, channel.Name, channel.Status, oldChannel.ChannelInfo.MultiKeyPollingIndex)
-	}
-	channelsIDM[channel.Id] = channel
-	if channel2advancedCustomConfig == nil {
-		channel2advancedCustomConfig = make(map[int]*kitdto.AdvancedCustomConfig)
-	}
-	delete(channel2advancedCustomConfig, channel.Id)
-	if channel.Type == constant.ChannelTypeAdvancedCustom {
-		if config := channel.GetOtherSettings().AdvancedCustom; config != nil {
-			channel2advancedCustomConfig[channel.Id] = config
-		}
-	}
-	logger.LogDebug(nil, "CacheUpdateChannel after: id=%d, name=%s, status=%d, polling_index=%d", channel.Id, channel.Name, channel.Status, channel.ChannelInfo.MultiKeyPollingIndex)
-	channelSyncLock.Unlock()
-	InvalidatePricingCache()
 }

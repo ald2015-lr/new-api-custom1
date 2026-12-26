@@ -57,7 +57,7 @@ func setupModelListControllerTestDB(t *testing.T) *gorm.DB {
 	model.DB = db
 	model.LOG_DB = db
 
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Channel{}, &model.Ability{}, &model.Model{}, &model.Vendor{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Channel{}, &model.Ability{}, &model.Model{}, &model.Vendor{}, &model.SystemTask{}, &model.SystemTaskLock{}))
 
 	t.Cleanup(func() {
 		sqlDB, err := db.DB()
@@ -550,6 +550,7 @@ func TestGetUserModelsReadsTheMemoryCacheWhenOn(t *testing.T) {
 		// Leave an empty channel cache behind for the next tests.
 		common.MemoryCacheEnabled = true
 		db.Exec("DELETE FROM abilities")
+		db.Exec("DELETE FROM channels")
 		model.InitChannelCache()
 		common.MemoryCacheEnabled = originalMemoryCacheEnabled
 	})
@@ -560,13 +561,12 @@ func TestGetUserModelsReadsTheMemoryCacheWhenOn(t *testing.T) {
 		Group:    "default",
 		Status:   common.UserStatusEnabled,
 	}).Error)
-	require.NoError(t, db.Create(&[]model.Ability{
-		{Group: "default", Model: "gpt-4o", ChannelId: 1, Enabled: true},
-		{Group: "default", Model: "claude-sonnet-4", ChannelId: 2, Enabled: true},
-		{Group: "default", Model: "gpt-4o", ChannelId: 2, Enabled: true},
-		{Group: "default", Model: "disabled-model", ChannelId: 3, Enabled: false},
-		{Group: "vip", Model: "vip-model", ChannelId: 4, Enabled: true},
-	}).Error)
+	require.NoError(t, model.BatchInsertChannels([]model.Channel{
+		{Name: "one", Models: "gpt-4o", Group: "default", Status: common.ChannelStatusEnabled},
+		{Name: "two", Models: "claude-sonnet-4,gpt-4o", Group: "default", Status: common.ChannelStatusEnabled},
+		{Name: "off", Models: "disabled-model", Group: "default", Status: common.ChannelStatusManuallyDisabled},
+		{Name: "vip", Models: "vip-model", Group: "vip", Status: common.ChannelStatusEnabled},
+	}))
 	var abilityQueries atomic.Int32
 	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:count_ability_queries", func(tx *gorm.DB) {
 		if tx.Statement.Table == "abilities" {

@@ -66,11 +66,7 @@ func fetchCodexChannelModels(
 		if channel.Id <= 0 {
 			return nil, fmt.Errorf("codex channel credential expired; save the channel before retrying model fetch")
 		}
-		refreshedKey, _, refreshErr := RefreshCodexChannelCredential(
-			ctx,
-			channel.Id,
-			CodexCredentialRefreshOptions{ResetCaches: true},
-		)
+		refreshedKey, _, refreshErr := RefreshCodexChannelCredential(ctx, channel.Id)
 		if refreshErr != nil {
 			return nil, fmt.Errorf("failed to refresh Codex channel credential: %w", refreshErr)
 		}

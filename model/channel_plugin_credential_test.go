@@ -112,20 +112,15 @@ func TestUpdateChannelLocked(t *testing.T) {
 	})
 	assert.ErrorIs(t, err, failure)
 
-	_, err = UpdateChannelLocked(channel.Id, func(stored *Channel) error {
-		// A key write that skipped the lock lands while the plugin runs.
-		require.NoError(t, DB.Model(&Channel{}).Where("id = ?", stored.Id).Update("key", "edited").Error)
-		stored.Key = "third"
-		return nil
-	})
-	assert.ErrorIs(t, err, ErrChannelKeyChanged)
 	current, err := GetChannelById(channel.Id, true)
 	require.NoError(t, err)
-	assert.Equal(t, "edited", current.Key, "a lost race never overwrites the newer key")
+	assert.Equal(t, "second", current.Key)
 
+	// The row holds more than this node knows: only the changed columns are
+	// written, and the abilities follow the status in the same transaction.
+	require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{"key": "edited", "used_quota": 7}).Error)
 	_, err = UpdateChannelLocked(channel.Id, func(stored *Channel) error {
-		// The polling cursor moves while the status changes.
-		require.NoError(t, DB.Model(&Channel{}).Where("id = ?", stored.Id).Update("channel_info", ChannelInfo{MultiKeyPollingIndex: 3}).Error)
+		assert.Equal(t, "edited", stored.Key, "update sees the stored key, not the cached one")
 		stored.Status = common.ChannelStatusAutoDisabled
 		return nil
 	})
@@ -133,7 +128,7 @@ func TestUpdateChannelLocked(t *testing.T) {
 	current, err = GetChannelById(channel.Id, true)
 	require.NoError(t, err)
 	assert.Equal(t, common.ChannelStatusAutoDisabled, current.Status)
-	assert.Equal(t, 3, current.ChannelInfo.MultiKeyPollingIndex, "only the changed columns are written")
+	assert.Equal(t, int64(7), current.UsedQuota)
 	assert.Equal(t, "edited", current.Key)
 	var enabled []bool
 	require.NoError(t, DB.Model(&Ability{}).Where("channel_id = ?", channel.Id).Pluck("enabled", &enabled).Error)
@@ -316,7 +311,7 @@ func useScheduledChannelDatabase(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, anchor.Close()) })
 	}
-	tables := []any{&Channel{}, &Ability{}, &SystemTask{}}
+	tables := []any{&Channel{}, &Ability{}, &SystemTask{}, &SystemTaskLock{}}
 	require.NoError(t, db.AutoMigrate(tables...))
 	previousDB, previousType, previousMemory := DB, common.MainDatabaseType(), common.MemoryCacheEnabled
 	DB = db

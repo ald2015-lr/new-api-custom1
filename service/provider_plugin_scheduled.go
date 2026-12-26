@@ -331,6 +331,7 @@ func runScheduledPlugin(ctx context.Context, channel *model.Channel, plugin *jsp
 	var statusChanged, applied bool
 	var delay time.Duration
 	stored, err := model.UpdateScheduledChannelLocked(ctx, channel.Id, func(current *model.Channel) error {
+		statusChanged, applied, delay = false, false, 0 // it may run again
 		currentPlugin, ok := PluginOfChannel(current)
 		if !ok || currentPlugin != plugin || !scheduledChannelEligible(current) {
 			return nil

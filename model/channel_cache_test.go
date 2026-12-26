@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -50,44 +51,38 @@ func TestInitChannelCacheIndexesGroupsMissingFromAbilities(t *testing.T) {
 }
 
 // A failed query (e.g. a stalled database) must not rebuild the cache from an
-// empty result: the previous cache keeps serving requests.
+// empty result: the previous cache keeps serving requests, and the caller that
+// marks the change of another node as applied learns of the failure.
 func TestInitChannelCacheKeepsPreviousCacheWhenQueryFails(t *testing.T) {
-	for name, tables := range map[string][]any{
-		"channels query fails":  nil,
-		"abilities query fails": {&Channel{}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			useMemoryChannelCache(t)
-			channel := Channel{Id: 940101, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Name: "cached", Models: "gpt-4o", Group: "default"}
-			require.NoError(t, channel.Insert())
-			InitChannelCache()
+	useMemoryChannelCache(t)
+	channel := Channel{Id: 940101, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Name: "cached", Models: "gpt-4o", Group: "default"}
+	require.NoError(t, channel.Insert())
+	InitChannelCache()
 
-			broken, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
-			require.NoError(t, err)
-			require.NoError(t, broken.AutoMigrate(tables...))
-			originalDB := DB
-			DB = broken
-			restored := false
-			restore := func() {
-				if restored {
-					return
-				}
-				restored = true
-				DB = originalDB
-				if sqlDB, err := broken.DB(); err == nil {
-					_ = sqlDB.Close()
-				}
-			}
-			t.Cleanup(restore)
-			require.NotPanics(t, InitChannelCache)
-			restore()
-
-			selected, err := GetRandomSatisfiedChannel("default", "gpt-4o", 0, nil)
-			require.NoError(t, err)
-			require.NotNil(t, selected)
-			assert.Equal(t, channel.Id, selected.Id)
-		})
+	broken, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	originalDB := DB
+	DB = broken
+	restored := false
+	restore := func() {
+		if restored {
+			return
+		}
+		restored = true
+		DB = originalDB
+		if sqlDB, err := broken.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
 	}
+	t.Cleanup(restore)
+	require.NotPanics(t, InitChannelCache)
+	require.Error(t, ReloadChannelCache())
+	restore()
+
+	selected, err := GetRandomSatisfiedChannel("default", "gpt-4o", 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	assert.Equal(t, channel.Id, selected.Id)
 }
 
 func TestSyncChannelCacheOnceRecoversFromPanic(t *testing.T) {
@@ -464,9 +459,10 @@ func forEachChannelCacheDatabase(t *testing.T, test func(t *testing.T, dialect s
 				common.MemoryCacheEnabled = previousMemoryCache
 				assert.NoError(t, sqlDB.Close())
 			})
-			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}))
-			require.NoError(t, db.Exec("DELETE FROM abilities").Error)
-			require.NoError(t, db.Exec("DELETE FROM channels").Error)
+			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}, &SystemTaskLock{}, &Model{}, &Vendor{}))
+			for _, table := range []string{"abilities", "channels", "system_tasks", "system_task_locks", "models", "vendors"} {
+				require.NoError(t, db.Exec("DELETE FROM "+table).Error)
+			}
 			test(t, dialect)
 		})
 	}
@@ -482,42 +478,88 @@ func groupModelsInModelOrder(t *testing.T, group string) []string {
 	return models
 }
 
-// The memory cache lists what the abilities queries return: per group the
-// distinct models of the enabled abilities in the same order (the model
-// pickers list them as they come, and the dashboard takes the first), and the
-// same models over all groups. An edited channel writes its abilities again
-// after the others, and letter case orders models as the database does.
+// The memory cache is made from the channels alone and says what the abilities
+// table says: per group the distinct models of the enabled channels in the
+// database's own order (the model pickers list them as they come, and the
+// dashboard takes the first), the same models over all groups, the same
+// channels for a model, and the same price list, with a disabled channel,
+// groups with spaces and without a name, a model listed twice, models that
+// differ in letter case, an alias of a task model and a channel without models.
 func TestEnabledModelsCacheMatchesTheAbilitiesQueries(t *testing.T) {
 	forEachChannelCacheDatabase(t, func(t *testing.T, dialect string) {
-		require.NoError(t, DB.Create(&[]Ability{
-			{Group: "default", Model: "gpt-4o", ChannelId: 1, Enabled: true},
-			{Group: "default", Model: "gpt-4o", ChannelId: 2, Enabled: true},
-			{Group: "default", Model: "claude-sonnet-4", ChannelId: 2, Enabled: true},
-			{Group: "default", Model: "disabled-only", ChannelId: 3, Enabled: false},
-			{Group: "default", Model: "Qwen-Max", ChannelId: 3, Enabled: true},
-			{Group: "vip", Model: "gpt-4o", ChannelId: 4, Enabled: true},
-			{Group: "vip", Model: "vip-only", ChannelId: 4, Enabled: true},
-			{Group: "vip", Model: "disabled-only", ChannelId: 5, Enabled: false},
-		}).Error)
-		require.NoError(t, DB.Where("channel_id = ?", 1).Delete(&Ability{}).Error)
-		require.NoError(t, DB.Create(&[]Ability{
-			{Group: "default", Model: "gpt-4o", ChannelId: 1, Enabled: true},
-			{Group: "default", Model: "deepseek-chat", ChannelId: 1, Enabled: true},
-		}).Error)
-		InitChannelCache()
+		registerModelTestPlugin(t, dualPluginSource, "cache-dual")
+		high, setting, mapping, tag := int64(5), `{"task_plugin_key":"cache-dual"}`, `{"my-video":"dual-video"}`, "blue"
+		weight := uint(3)
+		for _, channel := range []Channel{
+			{Id: 78001, Models: "gpt-4o,deepseek-chat", Group: "default"},
+			{Id: 78002, Models: "gpt-4o,claude-sonnet-4,gpt-4o", Group: "default,default", Priority: &high, Weight: &weight, Tag: &tag},
+			{Id: 78003, Models: "disabled-only,gpt-4o", Group: "default,vip,off", Status: common.ChannelStatusManuallyDisabled},
+			{Id: 78004, Models: "Qwen-Max,gpt-4o-mini,gpt_oss,gpt-4.1", Group: "default, vip"},
+			{Id: 78005, Models: "gpt-4o,vip-only", Group: "vip"},
+			{Id: 78006, Models: "no-group-name", Group: "to be emptied"},
+			{Id: 78007, Models: "", Group: "empty"},
+			{Id: 78008, Models: "dual-video,my-video", Group: "default,vip", Type: constant.ChannelTypeTaskPlugin, Setting: &setting, ModelMapping: &mapping},
+		} {
+			channel.Name, channel.Key = fmt.Sprint(channel.Id), "sk-test"
+			if channel.Type == 0 {
+				channel.Type = constant.ChannelTypeOpenAI
+			}
+			if channel.Status == 0 {
+				channel.Status = common.ChannelStatusEnabled
+			}
+			require.NoError(t, channel.Insert())
+		}
+		// The column's default stands in for an empty group of a new channel.
+		require.NoError(t, DB.Model(&Channel{}).Where("id = ?", 78006).Update("group", "").Error)
+		require.NoError(t, (&Channel{Id: 78006}).UpdateAbilities(nil))
+		require.NoError(t, (&Channel{Id: 78006, Name: "no group"}).Update())
+		// An edited channel writes its abilities again after the others.
+		require.NoError(t, (&Channel{Id: 78001, Models: "gpt-4o,deepseek-chat,o3"}).Update())
+		require.NoError(t, ReloadChannelCache())
 
-		for _, group := range []string{"default", "vip"} {
+		for _, group := range []string{"default", "vip", " vip", "off", "empty", "missing"} {
 			cached := GetGroupEnabledModelsCached(group)
-			assert.Equal(t, groupModelsInModelOrder(t, group), cached, group)
+			assert.ElementsMatch(t, GetGroupEnabledModels(group), cached, group)
 			// PostgreSQL's plain DISTINCT has no defined order.
 			if dialect != "postgres" {
-				assert.Equal(t, GetGroupEnabledModels(group), cached, group)
+				assert.Equal(t, groupModelsInModelOrder(t, group), append([]string{}, cached...), group)
+			}
+			for _, model := range append(cached, "disabled-only") {
+				var ids []int
+				require.NoError(t, DB.Model(&Ability{}).Where(map[string]any{"group": group, "model": model, "enabled": true}).
+					Order("priority DESC, channel_id").Pluck("channel_id", &ids).Error)
+				routed, ok := CacheGetGroupModelChannelIDs(group, model)
+				require.True(t, ok)
+				assert.Equal(t, ids, append([]int{}, routed...), "%s %s", group, model)
 			}
 		}
-		assert.ElementsMatch(t, []string{"Qwen-Max", "claude-sonnet-4", "deepseek-chat", "gpt-4o"}, GetGroupEnabledModelsCached("default"))
-		assert.Equal(t, []string{"gpt-4o", "vip-only"}, GetGroupEnabledModelsCached("vip"))
-		assert.Empty(t, GetGroupEnabledModelsCached("missing"))
+		assert.Equal(t, []string{"no-group-name"}, GetGroupEnabledModelsCached(""))
 		assert.ElementsMatch(t, GetEnabledModels(), GetEnabledModelsCached())
+
+		fromTable, err := GetAllEnableAbilityWithChannels()
+		require.NoError(t, err)
+		fromCache, err := enabledAbilitiesWithChannels()
+		require.NoError(t, err)
+		require.Len(t, fromCache, len(fromTable))
+		for _, ability := range fromTable {
+			assert.Contains(t, fromCache, ability)
+		}
+		prices := map[bool]map[string]Pricing{}
+		for _, memoryCache := range []bool{true, false} {
+			common.MemoryCacheEnabled = memoryCache
+			InvalidatePricingCache()
+			rebuildTaskAliasView()
+			prices[memoryCache] = map[string]Pricing{}
+			for _, price := range GetPricing() {
+				slices.Sort(price.EnableGroup)
+				price.PricingVersion = "" // on the first entry of an unordered list
+				prices[memoryCache][price.ModelName] = price
+			}
+		}
+		common.MemoryCacheEnabled = true
+		assert.Equal(t, prices[false], prices[true])
+		assert.Contains(t, prices[true], "my-video")
+		assert.NotEmpty(t, prices[true]["my-video"].SupportedEndpointTypes)
 	})
 }
 
@@ -562,32 +604,36 @@ func TestEnabledModelsCacheDropsAnAutomaticallyDisabledChannel(t *testing.T) {
 	})
 }
 
-// While the memory cache is on, the lists come from the last channel cache
-// reload without a query, and callers get copies; while it is off they are
-// read from the database.
-func TestEnabledModelsCacheServesTheLastReloadWithoutQueries(t *testing.T) {
+// While the memory cache is on, a reload and the lists made from it never read
+// the abilities, callers get copies, and a change of this node shows at once;
+// while it is off the lists are read from the database.
+func TestEnabledModelsCacheServesWithoutAbilityQueries(t *testing.T) {
 	resetPricingEndpointTestTables(t)
 	// Rebuild the cache from the emptied tables when the test ends.
 	t.Cleanup(func() { common.MemoryCacheEnabled = true })
-	require.NoError(t, DB.Create(&Ability{Group: "default", Model: "gpt-4o", ChannelId: 1, Enabled: true}).Error)
-	InitChannelCache()
+	add := func(id int, model string) {
+		t.Helper()
+		require.NoError(t, (&Channel{Id: id, Name: model, Status: common.ChannelStatusEnabled, Models: model, Group: "default"}).Insert())
+	}
 	queries := countAbilityQueries(t)
-
-	require.NoError(t, DB.Create(&Ability{Group: "default", Model: "gpt-4.1", ChannelId: 2, Enabled: true}).Error)
-	assert.Equal(t, []string{"gpt-4o"}, GetGroupEnabledModelsCached("default"), "a new ability shows after the next reload")
+	add(1, "gpt-4o")
+	InitChannelCache()
+	assert.Equal(t, []string{"gpt-4o"}, GetGroupEnabledModelsCached("default"))
 	assert.Equal(t, []string{"gpt-4o"}, GetEnabledModelsCached())
-	assert.Zero(t, queries.Load(), "no query while the memory cache is on")
+	assert.Len(t, GetPricing(), 1)
 
 	models := GetGroupEnabledModelsCached("default")
 	models[0] = "changed"
 	assert.Equal(t, []string{"gpt-4o"}, GetGroupEnabledModelsCached("default"), "callers get a copy")
 
-	InitChannelCache()
+	add(2, "gpt-4.1")
 	assert.ElementsMatch(t, []string{"gpt-4o", "gpt-4.1"}, GetGroupEnabledModelsCached("default"))
+	assert.Len(t, GetPricing(), 2)
+	InitChannelCache()
+	assert.Zero(t, queries.Load(), "no query of the abilities while the memory cache is on")
 
 	common.MemoryCacheEnabled = false
-	queries.Store(0)
-	require.NoError(t, DB.Create(&Ability{Group: "default", Model: "o3", ChannelId: 3, Enabled: true}).Error)
+	add(3, "o3")
 	assert.ElementsMatch(t, []string{"gpt-4o", "gpt-4.1", "o3"}, GetGroupEnabledModelsCached("default"))
 	assert.ElementsMatch(t, []string{"gpt-4o", "gpt-4.1", "o3"}, GetEnabledModelsCached())
 	assert.EqualValues(t, 2, queries.Load(), "the database is read while the memory cache is off")

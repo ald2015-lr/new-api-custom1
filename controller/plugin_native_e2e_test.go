@@ -555,7 +555,7 @@ func TestGeminiFreeKeyChannelHidesFreeTierErrorsOfVeo(t *testing.T) {
 	// a goroutine of its own.
 	database, err := gorm.Open(sqlite.Open("file:gemini_free_key_veo?mode=memory&cache=shared"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Task{}, &model.Log{}))
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.Log{}))
 	model.DB, model.LOG_DB = database, database
 	common.MemoryCacheEnabled, common.RedisEnabled = false, false
 	constant.ErrorLogEnabled, common.RetryTimes, common.AutomaticDisableChannelEnabled = true, 0, true

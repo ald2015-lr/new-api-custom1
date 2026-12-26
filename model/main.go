@@ -344,6 +344,9 @@ func migrateDB() error {
 	if err := migrateTokenModelLimitsToText(); err != nil {
 		return err
 	}
+	if err := migrateChannelGroupLength(); err != nil {
+		return err
+	}
 	if err := migrateOptionPrimaryKey(DB); err != nil {
 		common.SysError(common.LogText("failed to migrate options primary key: %s", err.Error()))
 	}
@@ -761,6 +764,34 @@ func migrateTokenModelLimitsToText() error {
 		}
 		common.SysLog(common.LogText("Successfully migrated %s.%s to text", tableName, columnName))
 	}
+	return nil
+}
+
+// migrateChannelGroupLength widens channels.group, which held 64 characters: a
+// channel in many groups could not be saved. MySQL and PostgreSQL change only
+// the table's definition (MySQL copies a table whose character set needs at
+// most three bytes per character; channels is small). Safe to run every time:
+// it checks the length first. SQLite keeps no length.
+func migrateChannelGroupLength() error {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) || !DB.Migrator().HasTable(&Channel{}) {
+		return nil
+	}
+	schemaName, alterSQL := "DATABASE()", fmt.Sprintf("ALTER TABLE channels MODIFY COLUMN `group` varchar(%d) DEFAULT 'default'", ChannelGroupMaxLength)
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		schemaName, alterSQL = "current_schema()", fmt.Sprintf(`ALTER TABLE channels ALTER COLUMN "group" TYPE varchar(%d)`, ChannelGroupMaxLength)
+	}
+	var length sql.NullInt64
+	if err := DB.Raw("SELECT character_maximum_length FROM information_schema.columns WHERE table_schema = " + schemaName +
+		" AND table_name = 'channels' AND column_name = 'group'").Scan(&length).Error; err != nil {
+		return fmt.Errorf("failed to read the length of channels.group: %w", err)
+	}
+	if !length.Valid || length.Int64 >= ChannelGroupMaxLength {
+		return nil
+	}
+	if err := DB.Exec(alterSQL).Error; err != nil {
+		return fmt.Errorf("failed to widen channels.group: %w", err)
+	}
+	common.SysLog(common.LogText("Widened channels.group from %d to %d characters", length.Int64, ChannelGroupMaxLength))
 	return nil
 }
 

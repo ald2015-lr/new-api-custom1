@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -63,16 +64,13 @@ func GetChannelPriorityOrder() (ChannelPriorityOrder, error) {
 }
 
 // ReorderChannelPriority updates only priorities, including the routing copy in
-// abilities. A snapshot check also protects preview/commit and undo from stale
+// abilities, each table in one statement. A snapshot check also protects preview/commit and undo from stale
 // clients; row locks serialize concurrent reorders on MySQL and PostgreSQL.
 func ReorderChannelPriority(move ChannelPriorityMove) (ChannelPriorityOrder, error) {
-	result := ChannelPriorityOrder{Items: []ChannelPriority{}, Changes: []ChannelPriorityChange{}}
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		query := tx.Model(&Channel{}).Select("id", "priority").Order("id")
-		if !move.Preview {
-			query = lockForUpdate(query)
-		}
-		if err := query.Find(&result.Items).Error; err != nil {
+	var result ChannelPriorityOrder
+	plan := func(query *gorm.DB) error {
+		result = ChannelPriorityOrder{Items: []ChannelPriority{}, Changes: []ChannelPriorityChange{}}
+		if err := query.Model(&Channel{}).Select("id", "priority").Order("id").Find(&result.Items).Error; err != nil {
 			return err
 		}
 		if move.Revision == "" || move.Revision != channelPriorityRevision(result.Items) {
@@ -89,23 +87,51 @@ func ReorderChannelPriority(move ChannelPriorityMove) (ChannelPriorityOrder, err
 		}
 		for _, change := range changes {
 			byID[change.ID].Priority = change.Priority
-			if move.Preview {
-				continue
-			}
-			if err := tx.Model(&Channel{}).Where("id = ?", change.ID).Update("priority", change.Priority).Error; err != nil {
-				return err
-			}
-			if err := tx.Model(&Ability{}).Where("channel_id = ?", change.ID).Update("priority", change.Priority).Error; err != nil {
-				return err
-			}
 		}
 		result.Revision = channelPriorityRevision(result.Items)
 		return nil
-	})
-	if err == nil && !move.Preview {
-		BumpSyncTopic(SyncTopicChannels)
 	}
-	return result, err
+	if move.Preview {
+		err := plan(DB)
+		return result, err
+	}
+	task, err := newChannelsTask("")
+	if err != nil {
+		return result, err
+	}
+	priorities := map[int]*int64{}
+	var changed []int
+	err = runSave(context.Background(), func(tx *gorm.DB) error {
+		if err := plan(lockForUpdate(tx)); err != nil {
+			return err
+		}
+		clear(priorities)
+		changed = make([]int, len(result.Changes))
+		for i, change := range result.Changes {
+			changed[i], priorities[change.ID] = change.ID, change.Priority
+		}
+		for ids := range slices.Chunk(changed, 1000) {
+			priorityOf := func(id int) *int64 { return priorities[id] }
+			if err := tx.Model(&Channel{}).Where("id IN ?", ids).Update("priority", caseByID("id", "priority", ids, priorityOf)).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&Ability{}).Where("channel_id IN ?", ids).Update("priority", caseByID("channel_id", "priority", ids, priorityOf)).Error; err != nil {
+				return err
+			}
+		}
+		if len(changed) == 0 {
+			return nil
+		}
+		return addChannelsTask(tx, task, changed)
+	}, channelsTaskStored(task.TaskID))
+	if err != nil {
+		return result, err
+	}
+	changeCachedChannels(changed, func(channel *Channel) { channel.Priority = priorities[channel.Id] })
+	if len(changed) > 0 {
+		ReloadChannelCacheInBackground()
+	}
+	return result, nil
 }
 
 // Equal-priority channels remain together. Opening a slot shifts the shorter
