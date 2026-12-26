@@ -113,6 +113,7 @@ export function buildQuotaAuditOperation(
       target_not_found: t('Target user not found'),
       quota_limit_exceeded: t('Wallet quota limit exceeded'),
       database_error: t('Quota update failed'),
+      result_unknown: t('Result unknown, the database did not answer'),
     }
     const reason =
       typeof params.failure_reason === 'string'
