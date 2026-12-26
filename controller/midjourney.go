@@ -279,7 +279,7 @@ func checkMjTaskNeedUpdate(oldTask *model.Midjourney, newTask dto.MidjourneyDto)
 }
 
 func GetAllMidjourney(c *gin.Context) {
-	pageInfo := common.GetPageQuery(c)
+	pageInfo := logPageQuery(c)
 
 	// 解析其他查询参数
 	queryParams := model.TaskQueryParams{
@@ -289,8 +289,16 @@ func GetAllMidjourney(c *gin.Context) {
 		EndTimestamp:   c.Query("end_timestamp"),
 	}
 
-	items := model.GetAllTasks(pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
-	total := model.CountAllTasks(queryParams)
+	items, err := model.GetAllTasks(pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	total, err := model.CountAllTasks(queryParams)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 
 	if setting.MjForwardUrlEnabled {
 		for i, midjourney := range items {
@@ -304,7 +312,7 @@ func GetAllMidjourney(c *gin.Context) {
 }
 
 func GetUserMidjourney(c *gin.Context) {
-	pageInfo := common.GetPageQuery(c)
+	pageInfo := logPageQuery(c)
 
 	userId := c.GetInt("id")
 
@@ -314,8 +322,16 @@ func GetUserMidjourney(c *gin.Context) {
 		EndTimestamp:   c.Query("end_timestamp"),
 	}
 
-	items := model.GetAllUserTask(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
-	total := model.CountAllUserTask(userId, queryParams)
+	items, err := model.GetAllUserTask(userId, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	total, err := model.CountAllUserTask(userId, queryParams)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 
 	if setting.MjForwardUrlEnabled {
 		for i, midjourney := range items {
