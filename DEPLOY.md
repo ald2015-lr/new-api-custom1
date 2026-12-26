@@ -228,7 +228,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `setting/operation_setting/quota_setting.go`（`EnableSubscriptionBalancePay`，默认关）、`model/subscription.go`（`PurchaseSubscriptionWithBalance` 开头的检查；管理员分配不受限购限制）、`controller/subscription.go`（`GetSubscriptionPlans` 关闭时把 `allow_balance_pay` 返回成 `false`）、新文件 `web/src/features/subscriptions/components/dialogs/assign-plan-dialog.tsx`、`web/src/features/subscriptions/{types.ts,components/data-table-row-actions.tsx,components/subscriptions-dialogs.tsx,components/subscriptions-provider.tsx,components/subscriptions-mutate-drawer.tsx,components/dialogs/subscription-purchase-dialog.tsx}`、`web/src/features/system-settings/{types.ts,billing/index.tsx,billing/section-registry.tsx,general/quota-settings-section.tsx}`、`web/src/i18n/`；测试 `model/bonus_test.go`、`web/src/features/subscriptions/components/__tests__/subscription-plans.test.tsx` | 余额不能买订阅、手动分配套餐（第三十八节） |
 | `model/pricing.go`（`GetPricing` 在后台读取，卡住时先用上一份；`updatePricing` 建好整份列表再一次换上）、`pkg/perf_metrics/summary_cache.go`（同上，另加「3 秒没结果再读一次」）、`web/src/lib/http-client.ts`（`askAgainWhenSlow`：5 秒没有结果再发一次） | 见第三十九节。上游在 `updatePricing` 里新增的全局变量也要改成先放进局部变量、最后在 `pricingStateLock` 下一起换上，否则别人会读到只建了一半的列表。新增只读列表接口时可以带上 `askAgainWhenSlow`，会改数据的 GET 不能带 |
 | `service/group.go`（`SelectableGroups`）、`controller/group.go`（`GetGroups` 的 `?selectable=true`）、`web/src/features/users/api.ts`（`getSelectableGroups`）、`web/src/features/usage-logs/components/common-logs-filter-bar.tsx`；测试 `service/group_auto_groups_test.go`、`web/src/features/usage-logs/components/__tests__/group-filter.test.tsx` | 管理员看使用日志时，分组筛选只列用户能选的分组（包括只给某些用户分组开放的），下架的不列出来；要查下架分组的旧日志，直接输入分组名。渠道、用户等页面仍然列出全部分组 |
-| 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令），以及 `model/log.go`（`logUserId`、`selectLogs`、`LogFilter.userIndexHint`：让 MySQL 只用 `idx_logs_user_usage`，丢了没有测试会发现，只是按密钥等筛选的统计又变慢；`logPageColumns`、`logPageDB`、`logPageError`、`ErrLogSearchTooLong`：日志页面的查询最多 30 秒；`countLogsUpToCap` 多一个 `hint` 参数，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
+| 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令）、`model/log_hours.go`（表 `log_hours`，`model/main.go` 的两处迁移列表；任务 `log_hours` 在 `model/system_task.go`、`controller/system_task_handlers.go`、`web/src/features/system-info/constants.ts`），以及 `model/log.go`（`logUserId`、`selectLogs`、`LogFilter.userIndexHint`：让 MySQL 只用 `idx_logs_user_usage`，丢了没有测试会发现，只是按密钥等筛选的统计又变慢；`logPageColumns`、`logPageDB`、`logPageError`、`ErrLogSearchTooLong`：日志页面的查询最多 30 秒；`SumUsedQuota` 没有筛选条件时调用 `sumSiteQuota`；`countLogsUpToCap` 多一个 `hint` 参数，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`model/log_hours_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
 | `model/{redemption,topup,user}.go`（`GetAllRedemptions`、`SearchRedemptions`、`GetUserTopUps`、`GetAllTopUps`、`SearchAllTopUps`、`SearchUserTopUps`、`GetAllUsers`、`SearchUsers`）、`model/main.go`（`configureConnectionPool`） | 只读的列表不再开事务：开始、提交和重新准备语句要多跑 4 到 7 个来回，数据库离得远时每次多等 0.1 秒以上。上游改这几个函数时保留不开事务的写法。连接池见第三十九节 |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
@@ -2825,10 +2825,17 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 |---|---|---|
 | 查一个大用户（30 万条）30 天的统计 | 6.1 秒 | 0.2 秒 |
 | 同一个用户按密钥筛选的统计 | 5.7 秒以上 | 0.2 秒 |
-| 全站 30 天的统计 | 4.8 秒 | 1.1 秒 |
+| 全站 30 天的统计 | 4.8 秒 | 1.1 秒，有小时汇总后 0.01 秒 |
 | 大用户的空回检测（第一页） | 4.9 秒 | 0.1 秒 |
 
 **日志页面最多查 30 秒：** 列表、计数和统计超过 30 秒就停止，提示「查询日志超时，请选择更短的时间范围」。以前没有上限，页面关掉后数据库还会一直查到底，几分钟里拖慢所有人。这个提示用 HTTP 400 返回，网页不会自动再查一次。日志导出不受这个限制。
+
+**全站统计用小时汇总：** 不带筛选条件的全站统计要把时间范围内的日志全部加起来，日志很多时即使有索引也可能超过 30 秒。现在每个小时结束 15 分钟后，把这一小时的全站消费加好，在日志库的 `log_hours` 表里存一行；统计时已经存好的小时直接相加，只有还没存的时间（一般是最近一两个小时和首尾的零头）才去加日志，结果和逐条相加一样。
+
+- 由后台任务「使用日志汇总」每 15 分钟做一次，多台服务器同一时间只有一台在做。升级后第一次要从新到旧补齐以前的小时（最多 400 天），一次读一天（30 秒内读不完就减半），读多久就歇多久，不会让数据库一直忙；没补完时，统计里还没补到的部分照旧去加日志，可能仍然超时，过几分钟再看；
+- 清理旧日志后，最早一条日志之前的小时不再计入，和以前一样；
+- 直接在数据库里删改以前的消费日志，汇总不会跟着变。需要重算时，删掉 `log_hours` 里那几个小时的行，下一次任务会重新加；
+- 带筛选条件（用户、模型、渠道、分组、令牌）的统计还是加日志；日志存在 ClickHouse 里的不用汇总。
 
 **按用户名查日志：** 现在先找到叫这个名字的账号，再按账号编号查，所以会包括他改名之前的日志；没有账号叫这个名字时，和以前一样按日志里记的名字查。带 `%` 的模糊搜索也和以前一样。账号删除后，别人又注册了同一个名字时，搜这个名字只会查到现在这个账号的日志；要连旧账号的一起查，在名字后面加 `%`。用户自己看的统计同样改成按账号编号算。
 

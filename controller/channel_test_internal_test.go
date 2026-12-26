@@ -1091,6 +1091,11 @@ func TestTestChannelGolden(t *testing.T) {
 				"request_conversion": []any{tc.conversion}, "request_path": tc.requestPath,
 			}
 			maps.Copy(wantOther, tc.wantOther)
+			// response.completed ends the stream in one goroutine, the end of
+			// the body in another; both are normal, and the first one counts.
+			if status, ok := other["stream_status"].(map[string]any); ok && tc.endpoint == "openai-response" && status["end_reason"] == "done" {
+				status["end_reason"] = "eof"
+			}
 			assert.Equal(t, wantOther, other)
 
 			logged := serverLog.String()

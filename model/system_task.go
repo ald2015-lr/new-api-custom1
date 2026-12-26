@@ -26,6 +26,7 @@ const (
 	SystemTaskTypeAsyncTaskPoll  = "async_task_poll"
 	SystemTaskTypeChannelBalance = "channel_balance"
 	SystemTaskTypeCleanup        = "system_task_cleanup"
+	SystemTaskTypeLogHours       = "log_hours"
 	// SystemTaskTypeFingerprintRegister registers a model fingerprint
 	// baseline. It is started by an administrator, never scheduled.
 	SystemTaskTypeFingerprintRegister = "fingerprint_register"
