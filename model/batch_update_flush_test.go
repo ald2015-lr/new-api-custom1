@@ -171,66 +171,66 @@ func withFaults[T any](f *dbFaults, step string, run func() (T, error)) (T, erro
 	return value, nil
 }
 
-type faultyConnector struct {
+type unreliableConnector struct {
 	driver driver.Driver
 	dsn    string
 	faults *dbFaults
 }
 
-func (c *faultyConnector) Driver() driver.Driver { return c.driver }
+func (c *unreliableConnector) Driver() driver.Driver { return c.driver }
 
-func (c *faultyConnector) Connect(context.Context) (driver.Conn, error) {
+func (c *unreliableConnector) Connect(context.Context) (driver.Conn, error) {
 	return withFaults(c.faults, "connect", func() (driver.Conn, error) {
 		conn, err := c.driver.Open(c.dsn)
-		return &faultyConn{Conn: conn, faults: c.faults}, err
+		return &unreliableConn{Conn: conn, faults: c.faults}, err
 	})
 }
 
-type faultyConn struct {
+type unreliableConn struct {
 	driver.Conn
 	faults *dbFaults
 	lost   bool // its connection was lost: the pool drops it, as with MySQL
 }
 
-func (c *faultyConn) IsValid() bool { return !c.lost }
+func (c *unreliableConn) IsValid() bool { return !c.lost }
 
 // broken notes a lost connection.
-func (c *faultyConn) broken(err error) error {
+func (c *unreliableConn) broken(err error) error {
 	c.lost = c.lost || errors.Is(err, mysql.ErrInvalidConn) || errors.Is(err, driver.ErrBadConn)
 	return err
 }
 
-func (c *faultyConn) Ping(context.Context) error {
+func (c *unreliableConn) Ping(context.Context) error {
 	_, err := withFaults(c.faults, "ping", func() (any, error) { return nil, nil })
 	return c.broken(err)
 }
 
-func (c *faultyConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+func (c *unreliableConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	result, err := withFaults(c.faults, query, func() (driver.Result, error) { return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args) })
 	return result, c.broken(err)
 }
 
-func (c *faultyConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+func (c *unreliableConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	rows, err := withFaults(c.faults, query, func() (driver.Rows, error) {
 		return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
 	})
 	return rows, c.broken(err)
 }
 
-func (c *faultyConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+func (c *unreliableConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	tx, err := withFaults(c.faults, "begin", func() (driver.Tx, error) {
 		tx, err := c.Conn.(driver.ConnBeginTx).BeginTx(ctx, opts)
-		return &faultyTx{Tx: tx, conn: c}, err
+		return &unreliableTx{Tx: tx, conn: c}, err
 	})
 	return tx, c.broken(err)
 }
 
-type faultyTx struct {
+type unreliableTx struct {
 	driver.Tx
-	conn *faultyConn
+	conn *unreliableConn
 }
 
-func (t *faultyTx) Commit() error {
+func (t *unreliableTx) Commit() error {
 	_, err := withFaults(t.conn.faults, "commit", func() (any, error) { return nil, t.Tx.Commit() })
 	if err != nil {
 		_ = t.Tx.Rollback() // as the server does when COMMIT never arrives; no effect after it
@@ -246,7 +246,7 @@ func useFaultyDB(t *testing.T) *dbFaults {
 	plain, err := sql.Open("sqlite", ":memory:")
 	require.NoError(t, err)
 	require.NoError(t, plain.Close())
-	pool := sql.OpenDB(&faultyConnector{
+	pool := sql.OpenDB(&unreliableConnector{
 		driver: plain.Driver(), faults: faults,
 		dsn: filepath.Join(t.TempDir(), "faulty.db") + "?_pragma=busy_timeout(5000)&_txlock=immediate",
 	})

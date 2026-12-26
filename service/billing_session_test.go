@@ -13,7 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
-	"github.com/go-sql-driver/mysql"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -246,7 +246,7 @@ func TestSubscriptionDatabaseErrorDoesNotChargeTheWallet(t *testing.T) {
 		}
 		require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
 			if tx.Statement.Table == "user_subscriptions" {
-				_ = tx.AddError(&mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"})
+				_ = tx.AddError(&mysqldriver.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"})
 			}
 		}))
 	}
