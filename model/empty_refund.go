@@ -220,7 +220,7 @@ func emptyRefundQuota(log *Log, setting operation_setting.EmptyRefundSetting) (q
 			return 0, EmptyRefundSkipRefused
 		}
 	}
-	if !setting.RefundAborted {
+	if waited := setting.AbortedWaitSeconds > 0 && log.UseTime >= setting.AbortedWaitSeconds; !setting.RefundAborted && !waited {
 		switch other.StreamStatus.EndReason {
 		case "client_gone", "ping_fail":
 			return 0, EmptyRefundSkipAborted
@@ -259,7 +259,7 @@ type EmptyRefundScan struct {
 	Count         int               `json:"count"`     // its requests
 	DeferredCount int               `json:"deferred_count"`
 	TooLargeCount int               `json:"too_large_count"`
-	Skipped       map[string]int    `json:"skipped"`   // by EmptyRefundSkip*
+	Skipped       map[string]int    `json:"skipped"`   // by EmptyRefundSkip*; answers leave it empty
 	Truncated     bool              `json:"truncated"` // more requests exist than one search covers
 	Items         []EmptyRefundItem `json:"items"`     // newest first, at most emptyRefundItemLimit
 
@@ -302,7 +302,7 @@ func findEmptyRefundLogs(ctx context.Context, userId int, since int64, until int
 	for read := 0; ; {
 		var logs []Log
 		if err := logDB.
-			Select(idColumn, "created_at", "model_name", "prompt_tokens", "quota", "token_id", "request_id", "other").
+			Select(idColumn, "created_at", "model_name", "prompt_tokens", "quota", "use_time", "token_id", "request_id", "other").
 			Where("user_id = ? AND type = ? AND completion_tokens = 0 AND prompt_tokens > 0 AND quota > 0", userId, LogTypeConsume).
 			Where("created_at BETWEEN ? AND ?", scan.Since, scan.Until).Where(after, position...).
 			Order(order).Limit(emptyRefundPageSize).Find(&logs).Error; err != nil {

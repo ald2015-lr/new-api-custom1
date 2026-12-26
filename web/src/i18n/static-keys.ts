@@ -2008,17 +2008,11 @@ export const STATIC_I18N_KEYS = [
   'Searching the logs took too long. Choose a shorter period.',
   'Reading the usage data took too long. Choose a shorter period.',
   'The rankings are being prepared. Try again in a minute.',
-  // Empty response refund: request states, reasons why a request is not
-  // refunded, and what became of a refund, shown through constants.
+  // Empty response refund: request states and what became of a refund, shown
+  // through constants.
   'Refundable',
   'Another day',
   'Over the daily limit',
-  'Not charged',
-  'Paid by a subscription',
-  'Not a text request, or an excluded model',
-  'Answered (a tool call, an image or uncounted text), or no output requested',
-  'Refused or blocked by a content filter',
-  'Connection closed by the client',
   'Refunded to balance',
   'Taken back',
   'Not redeemed yet',

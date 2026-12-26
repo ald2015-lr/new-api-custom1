@@ -24,10 +24,9 @@ import { EmptyState } from '@/components/empty-state'
 import { StatusBadge } from '@/components/status-badge'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { toIntlLocale } from '@/i18n/languages'
-import { formatNumber, formatQuota } from '@/lib/format'
+import { formatQuota } from '@/lib/format'
 
-import { REFUND_STATES, SKIP_REASON_LABEL_KEYS } from '../constants'
+import { REFUND_STATES } from '../constants'
 import { useRefundLogColumns } from '../hooks/use-refund-log-columns'
 import type { RefundScan, RefundScanItem } from '../types'
 
@@ -36,10 +35,9 @@ type ScanResultProps = {
   onRefund: () => void
 }
 
-/** What a search found: the sum, what is left out and why, and the requests. */
+/** What a search found: the sum, what has to wait, and the requests. */
 export function ScanResult(props: ScanResultProps) {
-  const { t, i18n } = useTranslation()
-  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const { t } = useTranslation()
   const columns = useRefundLogColumns<RefundScanItem>({
     id: 'state',
     header: t('Status'),
@@ -53,7 +51,6 @@ export function ScanResult(props: ScanResultProps) {
   })
   const scan = props.scan
   const found = scan.count + scan.deferred_count + scan.too_large_count
-  const skipped = Object.entries(scan.skipped)
   const notices: string[] = []
   if (scan.deferred_count > 0) {
     notices.push(
@@ -106,21 +103,6 @@ export function ScanResult(props: ScanResultProps) {
             ))}
           </AlertDescription>
         </Alert>
-      )}
-
-      {skipped.length > 0 && (
-        <div className='text-sm'>
-          <p className='font-medium'>{t('Not refundable')}</p>
-          <ul className='text-muted-foreground'>
-            {skipped.map(([reason, count]) => (
-              <li key={reason}>
-                {t(SKIP_REASON_LABEL_KEYS[reason] ?? reason)}
-                {': '}
-                {formatNumber(count, locale)}
-              </li>
-            ))}
-          </ul>
-        </div>
       )}
 
       {found > 0 && (

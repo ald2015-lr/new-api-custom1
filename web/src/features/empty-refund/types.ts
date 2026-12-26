@@ -71,8 +71,6 @@ export type RefundScan = {
   count: number
   deferred_count: number
   too_large_count: number
-  /** Charged requests without output that are not refunded, by reason. */
-  skipped: Record<string, number>
   /** More requests exist than one search covers. */
   truncated: boolean
   /** Newest first, at most 500. */

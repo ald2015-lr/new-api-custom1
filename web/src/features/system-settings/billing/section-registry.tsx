@@ -295,6 +295,8 @@ const BILLING_SECTIONS = [
             start_time: settings['empty_refund_setting.start_time'],
             refund_refused: settings['empty_refund_setting.refund_refused'],
             refund_aborted: settings['empty_refund_setting.refund_aborted'],
+            aborted_wait_seconds:
+              settings['empty_refund_setting.aborted_wait_seconds'],
             excluded_models: settings['empty_refund_setting.excluded_models'],
           },
         }}

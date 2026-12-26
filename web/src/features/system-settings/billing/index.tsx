@@ -140,6 +140,7 @@ const defaultBillingSettings: BillingSettings = {
   'empty_refund_setting.start_time': 0,
   'empty_refund_setting.refund_refused': true,
   'empty_refund_setting.refund_aborted': false,
+  'empty_refund_setting.aborted_wait_seconds': 30,
   'empty_refund_setting.excluded_models': '',
 }
 
