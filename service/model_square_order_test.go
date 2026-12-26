@@ -28,7 +28,7 @@ func TestBuildModelSquareOrder(t *testing.T) {
 		model.DB = previousDB
 		*operation_setting.GetModelSquareSetting() = previousOrder
 		common.DataExportEnabled = previousDataExport
-		modelUsageCache = map[int]modelUsageCacheItem{}
+		resetModelUsageCache()
 		_ = sqlDB.Close()
 	})
 
@@ -99,7 +99,9 @@ func TestBuildModelSquareOrder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			*operation_setting.GetModelSquareSetting() = tc.setting
 			common.DataExportEnabled = tc.dataExport
-			modelUsageCache = map[int]modelUsageCacheItem{}
+			resetModelUsageCache()
+			_, err := GetModelUsageTotals(tc.setting.SortDays) // the order does not wait for them
+			require.NoError(t, err)
 
 			assert.Equal(t, tc.want, BuildModelSquareOrder(pricing))
 		})
@@ -108,6 +110,9 @@ func TestBuildModelSquareOrder(t *testing.T) {
 	// The public model square gets names only, never usage figures.
 	*operation_setting.GetModelSquareSetting() = operation_setting.ModelSquareSetting{SortMode: "usage", SortMetric: "requests", SortDays: 7}
 	common.DataExportEnabled = true
+	resetModelUsageCache()
+	_, err = GetModelUsageTotals(7)
+	require.NoError(t, err)
 	encoded, err := common.Marshal(BuildModelSquareOrder(pricing))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"recommended":["beta","Kappa","gamma","delta"],"requests":["beta","Kappa","gamma","delta"],"tokens":["Kappa","gamma","beta"]}`, string(encoded))

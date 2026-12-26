@@ -2,6 +2,7 @@ package service
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -27,90 +28,102 @@ type ModelSquareOrder struct {
 type modelUsageCacheItem struct {
 	expiresAt time.Time
 	totals    []model.ModelUsageTotal
+	err       error // why the last query failed, when the next one waits for expiresAt
 }
 
 var (
 	modelUsageCacheMu sync.Mutex
 	modelUsageCache   = map[int]modelUsageCacheItem{}
 	// modelUsageLoads runs one usage query per period at a time, as
-	// rankingBuilds does for the rankings: the public /api/pricing asks for
-	// the usage on every model square visit, so concurrent visits without
-	// usable totals wait for the same quota_data aggregation.
+	// rankingBuilds does for the rankings.
 	modelUsageLoads singleflight.Group
 	// loadModelUsageTotals queries the usage; tests replace it.
 	loadModelUsageTotals = model.GetModelUsageTotals
 )
 
 // GetModelUsageTotals returns each model's usage over the last days, cached
-// like the rankings: totals that expired less than rankingCacheTTL ago are
-// returned at once while one background query replaces them; without totals,
-// or with older ones, the caller waits for the shared query. Without
-// dashboard data there is no usage.
+// for rankingCacheTTL; without usable totals the caller waits for the query.
+// Without dashboard data there is no usage.
 func GetModelUsageTotals(days int) ([]model.ModelUsageTotal, error) {
 	if !common.DataExportEnabled {
 		return nil, nil
 	}
-	now := time.Now()
-	modelUsageCacheMu.Lock()
-	item, ok := modelUsageCache[days]
-	modelUsageCacheMu.Unlock()
-	if ok && now.Before(item.expiresAt) {
-		return item.totals, nil
-	}
-	key := strconv.Itoa(days)
-	if ok && now.Before(item.expiresAt.Add(rankingCacheTTL)) {
-		// The result channel is buffered, so nobody needs to read it.
-		modelUsageLoads.DoChan(key, func() (any, error) { return loadAndCacheModelUsage(days) })
-		return item.totals, nil
-	}
-
-	value, err, _ := modelUsageLoads.Do(key, func() (any, error) { return loadAndCacheModelUsage(days) })
+	value, err, _ := modelUsageLoads.Do(strconv.Itoa(days), func() (any, error) { return loadAndCacheModelUsage(days) })
 	if err != nil {
 		return nil, err
 	}
 	return value.([]model.ModelUsageTotal), nil
 }
 
-// loadAndCacheModelUsage queries the usage of a period and caches it. A
-// failed query caches nothing, so the next request tries again. A panic is
-// returned as an error: a background query has no request to recover it.
+// lastModelUsageTotals returns the last totals read, whatever their age, or
+// none, and has them read in the background once they expired. The model square
+// orders by them: every visit of the public /api/pricing asks, and nobody waits
+// for his prices because of their order.
+func lastModelUsageTotals(days int) []model.ModelUsageTotal {
+	if !common.DataExportEnabled {
+		return nil
+	}
+	modelUsageCacheMu.Lock()
+	item := modelUsageCache[days]
+	modelUsageCacheMu.Unlock()
+	if !time.Now().Before(item.expiresAt) {
+		// The result channel is buffered, so nobody needs to read it.
+		modelUsageLoads.DoChan(strconv.Itoa(days), func() (any, error) { return loadAndCacheModelUsage(days) })
+	}
+	return item.totals
+}
+
+// WarmModelSquareOrder reads the usage that the model square orders by, so that
+// it is there for the first visitor after a start.
+func WarmModelSquareOrder() {
+	lastModelUsageTotals(operation_setting.GetModelSquareSetting().SortDays)
+}
+
+// loadAndCacheModelUsage queries the usage of a period and caches it. After a
+// failed query the next request tries again, but after one that took too long
+// only once rankingCacheTTL passed: it would keep the database busy all the
+// time. A panic is returned as an error: a background query has no request to
+// recover it.
 func loadAndCacheModelUsage(days int) (totals []model.ModelUsageTotal, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			totals, err = nil, fmt.Errorf("loading the model usage of %d days panicked: %v", days, r)
 		}
+		if err != nil {
+			common.SysError(common.LogText("failed to load model usage for the model square: %s", err.Error()))
+		}
 	}()
 	now := time.Now()
-	// A query that finished after the caller read the cache has already
-	// replaced the totals: use them rather than query again.
 	modelUsageCacheMu.Lock()
-	item, ok := modelUsageCache[days]
+	item := modelUsageCache[days]
 	modelUsageCacheMu.Unlock()
-	if ok && now.Before(item.expiresAt) {
-		return item.totals, nil
+	if now.Before(item.expiresAt) {
+		return item.totals, item.err
 	}
 	totals, err = loadModelUsageTotals(now.AddDate(0, 0, -days).Unix(), now.Unix())
-	if err != nil {
+	if err != nil && !errors.Is(err, model.ErrQuotaDataTooLong) {
 		return nil, err
 	}
+	item.expiresAt, item.err = time.Now().Add(rankingCacheTTL), err
+	if err == nil {
+		item.totals = totals
+	}
 	modelUsageCacheMu.Lock()
-	modelUsageCache[days] = modelUsageCacheItem{expiresAt: now.Add(rankingCacheTTL), totals: totals}
-	modelUsageCacheMu.Unlock()
-	return totals, nil
+	defer modelUsageCacheMu.Unlock()
+	modelUsageCache[days] = item
+	return totals, err
 }
 
-// BuildModelSquareOrder orders the listed models for the model square sorts.
-// Names that are not listed are left out.
+// BuildModelSquareOrder orders the listed models for the model square sorts, by
+// the last usage read (lastModelUsageTotals). Names that are not listed are left
+// out.
 func BuildModelSquareOrder(pricing []model.Pricing) ModelSquareOrder {
 	listed := make(map[string]struct{}, len(pricing))
 	for _, item := range pricing {
 		listed[item.ModelName] = struct{}{}
 	}
 	setting := operation_setting.GetModelSquareSetting()
-	totals, err := GetModelUsageTotals(setting.SortDays)
-	if err != nil {
-		common.SysError(common.LogText("failed to load model usage for the model square: %s", err.Error()))
-	}
+	totals := lastModelUsageTotals(setting.SortDays)
 	order := ModelSquareOrder{
 		Requests: modelNamesByUsage(totals, operation_setting.ModelSquareMetricRequests, listed),
 		Tokens:   modelNamesByUsage(totals, operation_setting.ModelSquareMetricTokens, listed),
