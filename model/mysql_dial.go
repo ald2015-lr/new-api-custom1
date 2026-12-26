@@ -2,11 +2,15 @@ package model
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/QuantumNous/new-api/common"
 
 	"github.com/go-sql-driver/mysql"
 )
@@ -21,13 +25,38 @@ const (
 	// mysqlHostFreshFor is how long the addresses of a host are used without
 	// asking again. Older ones are used too, while a query for new ones runs.
 	mysqlHostFreshFor = time.Minute
+	// mysqlUnansweredFor is how long an open connection may stay without any
+	// sign of the server before it counts as lost. A query may take longer: the
+	// system of the server answers for it.
+	mysqlUnansweredFor = 15 * time.Second
+	// mysqlConnectTimeout covers the login too: a server that accepts the
+	// connection and then stays silent would hold the request forever.
+	mysqlConnectTimeout = 15 * time.Second
 )
+
+// mysqlConnector limits how long it takes until a new connection can be used.
+type mysqlConnector struct{ driver.Connector }
+
+func (c mysqlConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	limited, cancel := context.WithTimeout(ctx, mysqlConnectTimeout)
+	defer cancel()
+	conn, err := c.Connector.Connect(limited)
+	if err != nil && limited.Err() != nil && ctx.Err() == nil {
+		// Not the deadline of the caller.
+		return nil, fmt.Errorf("no connection to MySQL after %s", mysqlConnectTimeout)
+	}
+	return conn, err
+}
 
 func init() {
 	mysql.RegisterDialContext("tcp", (&mysqlDialer{
 		lookup: net.DefaultResolver.LookupHost,
-		dial:   (&net.Dialer{}).DialContext,
-		hosts:  map[string]*mysqlHost{},
+		dial: (&net.Dialer{
+			Control: common.LimitUnanswered(mysqlUnansweredFor),
+			// Finds the lost ones among the idle connections of the pool.
+			KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 10 * time.Second, Interval: 5 * time.Second, Count: 2},
+		}).DialContext,
+		hosts: map[string]*mysqlHost{},
 	}).DialContext)
 }
 
