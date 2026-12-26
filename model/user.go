@@ -800,6 +800,26 @@ func ensureEmailAvailableWithTx(tx *gorm.DB, email string, excludeUserID int) er
 	return nil
 }
 
+// NewAffCode returns the invite code of a new account. The column is unique and
+// MySQL ignores the case: with four characters, the length of older codes, one
+// sign-up in a hundred hit a taken one at about ten thousand accounts.
+func NewAffCode() string {
+	return common.GetRandomString(8)
+}
+
+// ExplainTakenAccountValue replaces the database's own text for a value of the
+// users table that another account has already.
+func ExplainTakenAccountValue(err error) error {
+	switch index, taken := takenUniqueIndex(err); {
+	case !taken:
+		return err
+	case strings.Contains(index, "username"):
+		return ErrUsernameTaken
+	default:
+		return ErrAccountValueTaken
+	}
+}
+
 func (user *User) Insert(inviterId int) error {
 	if err := DB.Transaction(func(tx *gorm.DB) error {
 		return withNormalizedEmailLock(tx, user.Email, func(tx *gorm.DB) error {
@@ -807,7 +827,7 @@ func (user *User) Insert(inviterId int) error {
 				return err
 			}
 			user.Quota = common.QuotaForNewUser
-			user.AffCode = common.GetRandomString(4)
+			user.AffCode = NewAffCode()
 
 			// 初始化用户设置，包括默认的边栏配置
 			if user.Setting == "" {
@@ -816,7 +836,7 @@ func (user *User) Insert(inviterId int) error {
 				user.SetSetting(defaultSetting)
 			}
 
-			return tx.Create(user).Error
+			return ExplainTakenAccountValue(tx.Create(user).Error)
 		})
 	}); err != nil {
 		return err
@@ -869,7 +889,7 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 			return err
 		}
 		user.Quota = common.QuotaForNewUser
-		user.AffCode = common.GetRandomString(4)
+		user.AffCode = NewAffCode()
 
 		// 初始化用户设置
 		if user.Setting == "" {
@@ -877,7 +897,7 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 			user.SetSetting(defaultSetting)
 		}
 
-		return tx.Create(user).Error
+		return ExplainTakenAccountValue(tx.Create(user).Error)
 	})
 }
 
