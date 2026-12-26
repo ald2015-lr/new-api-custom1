@@ -158,9 +158,16 @@ func reportFinalTask(task *model.Task) {
 	}
 }
 
-// sweepTimedOutTasks 在主轮询之前独立清理超时任务，返回被它结束、还要退款的任务。
-// 每次最多处理 100 条，剩余的下个周期继续处理。
-func sweepTimedOutTasks(ctx context.Context) (ended []*model.Task) {
+// undecidedTask is an unfinished task whose result nobody will learn, and the
+// reason with which it fails.
+type undecidedTask struct {
+	*model.Task
+	reason string
+}
+
+// timedOutTasks 在主轮询之前独立找出超时任务。
+// 每次最多 100 条，剩余的下个周期继续处理。
+func timedOutTasks() (timedOut []undecidedTask) {
 	if constant.TaskTimeoutMinutes <= 0 {
 		return nil
 	}
@@ -170,52 +177,50 @@ func sweepTimedOutTasks(ctx context.Context) (ended []*model.Task) {
 		if isLegacyTask(task) {
 			reason = "Task timed out (a task left by the old system is not refunded; contact the administrator)"
 		}
-		if endTaskWithoutResult(ctx, task, reason) {
-			ended = append(ended, task)
-		}
+		timedOut = append(timedOut, undecidedTask{task, reason})
 	}
-	if len(ended) > 0 {
-		logger.LogInfo(ctx, common.LogText("sweepTimedOutTasks: timed out %d tasks", len(ended)))
-	}
-	return ended
+	return timedOut
 }
 
 func isLegacyTask(task *model.Task) bool {
 	return task.SubmitTime > 0 && task.SubmitTime < model.TaskRefundLegacyCutoff
 }
 
-// endTaskWithoutResult fails an unfinished task the upstream has not decided; a
-// task of the old system is failed without a refund. It reports whether this
-// call ended the task, whose refund and report are then due (settleEndedTask).
+// endUndecidedTask fails the task, refunds it right away and reports it; a task
+// of the old system gets no refund. The exit of the server waits for both
+// writes: a refund that is left open is only made by versions that know
+// refund_due, not after a rollback.
 // 使用 per-task CAS (UpdateWithStatus) 防止覆盖被正常轮询已推进的任务。
-func endTaskWithoutResult(ctx context.Context, task *model.Task, reason string) bool {
+func endUndecidedTask(ctx context.Context, task undecidedTask) {
 	oldStatus := task.Status
 	task.Status = model.TaskStatusFailure
 	task.Progress = taskcommon.ProgressComplete
 	task.FinishTime = time.Now().Unix()
-	task.FailReason = reason
+	task.FailReason = task.reason
 	store := task.UpdateWithStatus
-	if isLegacyTask(task) {
+	if isLegacyTask(task.Task) {
 		// 旧系统任务明确不退款，随终态 CAS 一并清掉 quota，
 		// 避免留下可再次退款的计费状态。
 		store = task.EndWithoutRefund
 	}
+	// Nothing to log at the exit: RefundTaskQuota does that for the refund, and
+	// before it the task is as good as unfinished.
+	ended := startBillingWork(&billingWork{open: func() string { return "" }})
 	won, err := store(oldStatus)
+	if won {
+		refundFailedTask(ctx, task.Task, task.reason)
+	}
+	ended()
 	if err != nil {
-		logger.LogError(ctx, common.LogText("failed to end task %s (%s): %v", task.TaskID, reason, err))
-		return false
+		logger.LogError(ctx, common.LogText("failed to end task %s (%s): %v", task.TaskID, task.reason, err))
+		return
 	}
 	if !won {
-		logger.LogInfo(ctx, common.LogText("task %s already transitioned, not ended (%s)", task.TaskID, reason))
-		return false
+		logger.LogInfo(ctx, common.LogText("task %s already transitioned, not ended (%s)", task.TaskID, task.reason))
+		return
 	}
-	return true
-}
-
-// settleEndedTask refunds and reports a task that endTaskWithoutResult ended.
-func settleEndedTask(ctx context.Context, task *model.Task) {
-	refundFailedTask(ctx, task, task.FailReason)
-	reportFinalTask(task)
+	logger.LogInfo(ctx, common.LogText("Task %s failed: %s", task.TaskID, task.reason))
+	reportFinalTask(task.Task)
 }
 
 // refundOverdueTasks makes the refunds of failed tasks that did not go through
@@ -247,29 +252,33 @@ func refundOverdueTasks(ctx context.Context) {
 // taskRefundTime is how long the refunds beside a polling pass may take.
 var taskRefundTime = time.Minute
 
-// overdueRefundsRunning is locked while this process makes overdue refunds. One
-// that hangs outlives its pass; the next pass does not start more beside it.
-var overdueRefundsRunning sync.Mutex
+// taskRefundsRunning is locked while this process refunds tasks beside the
+// polling. A refund that hangs outlives its pass; the next pass does not start
+// more beside it.
+var taskRefundsRunning sync.Mutex
 
-// startTaskRefunds settles the ended tasks and makes the overdue refunds beside
+// startTaskRefunds ends the undecided tasks and makes the overdue refunds beside
 // the polling: a refund waits as long as somebody else holds the lock on the
-// user, and must not hold up the tasks of all others. After taskRefundTime no
-// refund is begun, and wait, which the pass calls at its end, waits no longer.
-// What is left then is overdue and made by a later pass.
-func startTaskRefunds(ctx context.Context, ended []*model.Task) (wait func()) {
+// user, and must not hold up the tasks of all others. When the server stops, and
+// after taskRefundTime, no refund is begun, and wait, which the pass calls at
+// its end, waits no longer. The undecided tasks that are left are still
+// unfinished then, so the next pass ends them, also that of an older version.
+func startTaskRefunds(ctx context.Context, undecided []undecidedTask) (wait func()) {
 	ctx, cancel := context.WithTimeout(ctx, taskRefundTime)
 	done := make(chan struct{})
 	gopool.Go(func() {
 		defer close(done)
-		for _, task := range ended {
-			if ctx.Err() != nil {
-				reportFinalTask(task)
-				continue
-			}
-			settleEndedTask(ctx, task)
+		if !taskRefundsRunning.TryLock() {
+			return
 		}
-		if ctx.Err() == nil && overdueRefundsRunning.TryLock() {
-			defer overdueRefundsRunning.Unlock()
+		defer taskRefundsRunning.Unlock()
+		for _, task := range undecided {
+			if ctx.Err() != nil {
+				return
+			}
+			endUndecidedTask(ctx, task)
+		}
+		if ctx.Err() == nil {
 			refundOverdueTasks(ctx)
 		}
 	})
@@ -333,8 +342,10 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 
 	common.SysLog(common.LogText("task progress polling started"))
 	loadTaskPollResume()
-	ended := sweepTimedOutTasks(ctx)
-	allTasks := model.GetAllUnFinishSyncTasks(constant.TaskQueryLimit)
+	undecided := timedOutTasks()
+	allTasks := slices.DeleteFunc(model.GetAllUnFinishSyncTasks(constant.TaskQueryLimit), func(task *model.Task) bool {
+		return slices.ContainsFunc(undecided, func(timedOut undecidedTask) bool { return timedOut.ID == task.ID })
+	})
 	summary.UnfinishedTasks = len(allTasks)
 	platforms := make(map[constant.TaskPlatform]struct{})
 	var channels []taskPollKey
@@ -346,9 +357,7 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 		if upstreamID == "" {
 			// Nothing can ask the upstream for it.
 			summary.NullTasksFailed++
-			if endTaskWithoutResult(ctx, task, "Upstream task not found") {
-				ended = append(ended, task)
-			}
+			undecided = append(undecided, undecidedTask{task, "Upstream task not found"})
 			continue
 		}
 		key := taskPollKey{task.Platform, task.ChannelId}
@@ -360,7 +369,7 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 		upstreamIDs[key] = append(upstreamIDs[key], upstreamID)
 	}
 	summary.PlatformsScanned = len(platforms)
-	waitForRefunds := startTaskRefunds(ctx, ended)
+	waitForRefunds := startTaskRefunds(ctx, undecided)
 
 	var progress sync.Mutex
 	processed := 0
@@ -461,8 +470,8 @@ func taskPollChannel(ctx context.Context, channelID int, upstreamIDs []string, t
 	logger.LogWarn(ctx, common.LogText("channel #%d was deleted, its %d unfinished tasks are failed and refunded", channelID, len(upstreamIDs)))
 	started := time.Now()
 	for _, upstreamID := range upstreamIDs {
-		if task := tasks[upstreamID]; task != nil && endTaskWithoutResult(ctx, task, "Failed to get the channel information. Please contact the administrator") {
-			settleEndedTask(ctx, task)
+		if task := tasks[upstreamID]; task != nil {
+			endUndecidedTask(ctx, undecidedTask{task, "Failed to get the channel information. Please contact the administrator"})
 		}
 		if ctx.Err() != nil || time.Since(started) >= taskPollChannelTime {
 			break // the others are still unfinished in the next pass

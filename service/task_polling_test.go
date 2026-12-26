@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -839,7 +840,7 @@ func TestSweepTimedOutTasksHonorsRefundRolloutBoundary(t *testing.T) {
 	constant.TaskTimeoutMinutes = 1
 	t.Cleanup(func() { constant.TaskTimeoutMinutes = previousTimeout })
 
-	startTaskRefunds(context.Background(), sweepTimedOutTasks(context.Background()))()
+	startTaskRefunds(context.Background(), timedOutTasks())()
 
 	var reloadedLegacy model.Task
 	var reloadedModern model.Task
@@ -877,7 +878,7 @@ func TestSweepTimedOutTasksAtTheDefaultDeadline(t *testing.T) {
 	constant.TaskTimeoutMinutes = 4320
 	t.Cleanup(func() { constant.TaskTimeoutMinutes = previousTimeout })
 
-	startTaskRefunds(context.Background(), sweepTimedOutTasks(context.Background()))()
+	startTaskRefunds(context.Background(), timedOutTasks())()
 
 	var reloadedRunning, reloadedStuck model.Task
 	require.NoError(t, model.DB.First(&reloadedRunning, running.ID).Error)
@@ -888,7 +889,7 @@ func TestSweepTimedOutTasksAtTheDefaultDeadline(t *testing.T) {
 	assert.Equal(t, "Task timed out", reloadedStuck.FailReason)
 	assert.Equal(t, initialQuota+taskQuota, getUserQuota(t, userID))
 	assert.Zero(t, reloadedStuck.Quota)
-	startTaskRefunds(context.Background(), sweepTimedOutTasks(context.Background()))()
+	startTaskRefunds(context.Background(), timedOutTasks())()
 	assert.Equal(t, initialQuota+taskQuota, getUserQuota(t, userID))
 	assert.EqualValues(t, 1, countLogs(t), "a timed out task is refunded only once")
 }
@@ -1224,8 +1225,8 @@ func TestTaskReportsOnceAtTheFinalState(t *testing.T) {
 	t.Cleanup(func() { constant.TaskTimeoutMinutes = previousTimeout })
 	timedOut := newTask("times_out", true)
 	require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", timedOut.ID).Update("submit_time", time.Now().Add(-time.Hour).Unix()).Error)
-	startTaskRefunds(context.Background(), sweepTimedOutTasks(context.Background()))()
-	startTaskRefunds(context.Background(), sweepTimedOutTasks(context.Background()))()
+	startTaskRefunds(context.Background(), timedOutTasks())()
+	startTaskRefunds(context.Background(), timedOutTasks())()
 	assert.Equal(t, []string{"report_once:SUCCESS", "fails:FAILURE", "times_out:FAILURE"}, reported)
 }
 
@@ -1638,6 +1639,8 @@ func TestAHangingRefundDoesNotHoldUpThePolling(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Error("the timed out task was not reported")
 		}
+		taskRefundsRunning.Lock() // the goroutine of the pass has ended
+		taskRefundsRunning.Unlock()
 		ReportTaskFunc = previousReport
 		GetTaskAdaptorFunc, constant.TaskQueryLimit, constant.TaskTimeoutMinutes, taskRefundTime = previousFactory, previousLimit, previousTimeout, previousTime
 	})
@@ -1658,6 +1661,58 @@ func TestAHangingRefundDoesNotHoldUpThePolling(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the pass waits for the refund without end")
 	}
+}
+
+// A server that stops in the middle of a pass leaves no task failed without its
+// refund: only a version that knows refund_due would make it later. The refund
+// that is under way is waited for, and the next pass, of whichever version, ends
+// the other tasks.
+func TestAStoppedPassLeavesNoFailedTaskWithoutItsRefund(t *testing.T) {
+	truncate(t)
+	const userID, quota = 875, 500
+	seedUser(t, userID, 1000)
+	for i := range 4 {
+		task := makeTask(userID, 876, quota, 0, BillingSourceWallet, 0)
+		task.PrivateData.RequestPlugins = &model.TaskRequestPlugins{Instances: []string{"audit"}}
+		if i < 3 {
+			task.TaskID, task.SubmitTime = "timed_out_"+strconv.Itoa(i), time.Now().Add(-100*time.Hour).Unix()
+		} else {
+			task.TaskID = "" // nothing to ask the upstream for
+		}
+		require.NoError(t, model.DB.Create(task).Error)
+	}
+	previousFactory, previousLimit, previousTimeout, previousReport := GetTaskAdaptorFunc, constant.TaskQueryLimit, constant.TaskTimeoutMinutes, ReportTaskFunc
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return &taskPollingFetchAdaptor{} }
+	constant.TaskQueryLimit, constant.TaskTimeoutMinutes = 1000, 4320
+	const callback = "test:task_ends"
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "tasks" {
+			openBillingWork.Lock()
+			defer openBillingWork.Unlock()
+			assert.NotEmpty(t, openBillingWork.work, "the exit does not wait for this write")
+		}
+	}))
+	t.Cleanup(func() {
+		GetTaskAdaptorFunc, constant.TaskQueryLimit, constant.TaskTimeoutMinutes, ReportTaskFunc = previousFactory, previousLimit, previousTimeout, previousReport
+		require.NoError(t, model.DB.Callback().Update().Remove(callback))
+	})
+	ctx, stop := context.WithCancel(context.Background())
+	ReportTaskFunc = func(*model.Task) { stop() }
+
+	RunTaskPollingOnce(ctx, nil)
+	taskRefundsRunning.Lock() // the refunds beside the pass have ended
+	taskRefundsRunning.Unlock()
+	var unrefunded, unfinished int64
+	require.NoError(t, model.DB.Model(&model.Task{}).Where("status = ? AND quota <> 0", model.TaskStatusFailure).Count(&unrefunded).Error)
+	require.NoError(t, model.DB.Model(&model.Task{}).Where("status = ? AND quota = ?", model.TaskStatusInProgress, quota).Count(&unfinished).Error)
+	assert.Zero(t, unrefunded)
+	assert.EqualValues(t, 3, unfinished)
+	assert.Equal(t, 1000+quota, getUserQuota(t, userID))
+
+	ReportTaskFunc = func(*model.Task) {}
+	RunTaskPollingOnce(context.Background(), nil)
+	assert.Equal(t, 1000+4*quota, getUserQuota(t, userID))
+	assert.EqualValues(t, 4, countLogs(t))
 }
 
 // When the row of a user cannot be had, each refund to this user waits for the

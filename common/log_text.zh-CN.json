@@ -943,7 +943,6 @@
   "subscription payment completion": "订阅支付完成",
   "subscription quota reset task failed: %v": "重置订阅额度失败: %v",
   "subscription quota reset task started: tick=%s": "订阅额度重置任务已启动: tick=%s",
-  "sweepTimedOutTasks: timed out %d tasks": "sweepTimedOutTasks: 已把 %d 个超时任务标记为失败",
   "sync frequency: %d seconds": "同步间隔: %d 秒",
   "sync task query failed: %v": "查询节点同步任务失败: %v",
   "sync task update failed: type=%s err=%v": "更新节点同步任务失败: type=%s err=%v",

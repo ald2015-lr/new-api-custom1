@@ -2953,7 +2953,7 @@ services:
       - SHUTDOWN_TIMEOUT_SECONDS=30     # 新增：和 environment 里其他变量对齐
 ```
 
-已经写过这两项的改成上面的值。然后 `docker compose up -d`，再用 `docker compose config | grep -E 'stop_grace_period|SHUTDOWN_TIMEOUT'` 核对：应显示 `1m0s` 和 `30`。没有 `stop_grace_period` 时 Docker 只等 10 秒就强制结束。
+已经写过这两项的改成上面的值。然后 `docker compose up -d`，再用 `docker compose config | grep -E 'stop_grace_period|SHUTDOWN_TIMEOUT'` 核对：应显示 `1m0s` 和 `30`。没有 `stop_grace_period` 时 Docker 只等 10 秒就强制结束。正在运行的旧容器还没有这个设置，加上以后的第一次更新，用第四十五节「停旧版本」的命令停它。
 
 **改了什么：**
 
@@ -2992,11 +2992,35 @@ services:
 | Redis 停住不回应时，60 个请求的首字 | 中位数 40 秒以上，27 个失败 | 中位数 0.2 秒，最长 2.8 秒，没有失败 |
 | 上游的 HTTP/2 连接断掉后，恢复要 | 约 15 分钟 | 45 秒 |
 
-**升级与回滚：** 不改表结构。回滚到旧版本不需要改数据；`stop_grace_period` 和 `SHUTDOWN_TIMEOUT_SECONDS` 对旧版本也有好处，可以留着。
+**升级与回滚：** 不改表结构。回滚前先看有没有还没退的任务退款，见第四十五节最后的「回滚到旧版本」；其他数据不用改。`stop_grace_period` 和 `SHUTDOWN_TIMEOUT_SECONDS` 对旧版本也有好处，可以留着。
 
 ## 四十五、付款、退款和任务：数据库断一下，不丢钱也不重复算
 
-**更新前要做一件事：看一遍语音模型的价格**，尤其是 `gpt-4o-mini-tts`，见下面「按次计费的语音合成和语音转写」。其他设置不用改，也不改表结构；几台服务器可以一台一台更新。
+**更新前要做一件事：看一遍语音模型的价格**，尤其是 `gpt-4o-mini-tts`，见下面「按次计费的语音合成和语音转写」。其他设置不用改，也不改表结构；几台服务器可以一台一台更新，每台都按下面的「停旧版本」做。
+
+**停旧版本：** 旧版本（开了 `BATCH_UPDATE_ENABLED` 的）停机时最后写一次余额，写的这几秒到一分多钟里还在查任务。这时失败的任务和绘图，额度清零了，退款记录也写了，钱却只在内存里，跟着进程一起没了。新版本不会这样，但换掉每一台旧服务器时都可能发生一次，所以更新时要留下它的日志，更新后查一遍。
+
+1. 每台服务器用这几条代替 `docker compose up -d`。`-t 300` 是最多等 5 分钟，旧容器一退出就继续；不写的话，没有 `stop_grace_period` 的旧容器 10 秒就被强制结束，内存里还没写的余额全丢：
+
+   ```bash
+   docker compose pull
+   docker compose stop -t 300 new-api
+   docker compose logs --no-log-prefix --since 15m new-api > old-server.log
+   docker compose up -d
+   grep -nE '退出前写入|批量更新开始|服务已退出|flushing batched|batch update started|server exited' old-server.log | tail -4
+   ```
+
+2. 看最后一行「退出前写入批量更新中尚未落库的额度变化」（英文 `flushing batched quota updates before exit`）。没有这一行的，是没开批量更新，不用查。它后面有「批量更新开始」就用那一行的时间，没有就用它自己的时间，作为下面的第一个时间；「服务已退出」的时间是第二个。两个都换成数据库的时区（`SELECT NOW()` 可以看到）：
+
+   ```sql
+   SELECT FROM_UNIXTIME(created_at), user_id, token_id, quota, JSON_UNQUOTE(JSON_EXTRACT(other, '$.task_id')) FROM logs
+   WHERE type = 6 AND created_at BETWEEN UNIX_TIMESTAMP('2026-01-01 12:00:00') AND UNIX_TIMESTAMP('2026-01-01 12:00:05');
+   ```
+
+3. 没有结果就没事。查出来的每一条，钱都没到账，把 `quota` 加回用户余额；令牌设了额度的，令牌的剩余额度也加上。这几种除外：
+   - 用订阅付的（`tasks` 表里这个任务的 `private_data` 写着 `"billing_source": "subscription"`），已经退回订阅，只补令牌；
+   - 在第一个时间那一秒或下一秒的，可能已经到账：`old-server.log` 里它失败的那一行在「批量更新开始」后面的没到账，在前面的说不准。「退出前写入」后面有两行「批量更新开始」的，第二行之前退的也说不准；
+   - 有几台服务器的，编号在 `old-server.log` 里搜不到的是别的服务器退的，已经到账。只有超时（`Task timed out`）的任务日志里不写编号：第一个时间之后有「sweepTimedOutTasks: 已把 N 个超时任务标记为失败」的，或者最后一行「任务进度轮询开始」后面没有「任务进度轮询完成」的，就是这台退的。
 
 **付款回调：** Stripe、Creem、Waffo、Waffo Pancake 的回调，处理时数据库没回应就返回 500（Waffo 返回失败），支付平台会过一会儿再发一次。以前 Stripe 总是返回成功，Creem 和 Waffo Pancake 有时也是，平台不再发，钱付了却不到账。已经处理过的订单、本站没有的订单、别的支付方式的订单都返回成功，不会让平台一直重发。同一个订单不管回调几次只入账一次。过期、付款失败的通知同样处理。易支付和以前一样，失败返回 `fail`。
 
@@ -3045,7 +3069,7 @@ GROUP BY user_id, model_name ORDER BY SUM(quota) DESC;
 
 **异步任务：**
 
-- 任务失败但退款没成功的，轮询时会自动补退，10 分钟后开始，最多试 3 天；退给用户、退给令牌和任务上的额度变化是同一个事务，不会退两次。退款日志没来得及写的也会补上，这期间任务上的额度显示为负数，是正常的；
+- 任务失败但退款没成功的，轮询时会自动补退，10 分钟后开始，最多试 3 天；退给用户、退给令牌和任务上的额度变化是同一个事务，不会退两次。退款日志没来得及写的也会补上，这期间任务上的额度显示为负数，是正常的。停机时会把正在退的那一笔退完；还没轮到的超时任务不会先标记失败，重启后马上接着处理；
 - 退款和查询任务状态同时进行，每轮最多等退款 1 分钟。给某个用户退款时数据库一直没做成（比如他的余额被别的连接锁住），这个用户的退款停 10 分钟再试，不影响别人；
 - 更新之前就失败、没退款的任务不会自动补，因为分不清哪些已经退过。所有服务器都更新完以后，可以这样找。把时间改成最后一台更新完的时间，按数据库的时区写（`SELECT NOW()` 可以看到）：
 
@@ -3056,9 +3080,9 @@ GROUP BY user_id, model_name ORDER BY SUM(quota) DESC;
     AND COALESCE(CAST(private_data AS CHAR), '') NOT LIKE '%"refund_due": true%';
   ```
 
-  **更新之后失败的任务不要手动补**，它们会自动退，手动加了就退两次，上面的条件已经排除。查出来的每一条，在使用日志里搜任务编号：除了提交时那条扣费，还有退款或差额记录的，已经退过或者按实际用量收过费，不用管；只有提交时那条扣费的，手动加回余额。有的渠道任务失败也按用量收费，用量正好等于预扣时没有差额记录，这样的渠道先核对再加；
+  **更新之后失败的任务不要手动补**，它们会自动退，手动加了就退两次，上面的条件已经排除。查出来的每一条，在使用日志里搜任务编号：除了提交时那条扣费，还有退款或差额记录的，已经退过或者按实际用量收过费，不用管（旧版本停机最后几秒的退款例外，见上面「停旧版本」）；只有提交时那条扣费的，手动加回余额。有的渠道任务失败也按用量收费，用量正好等于预扣时没有差额记录，这样的渠道先核对再加；
 
-- 用 Midjourney 渠道的，更新之前渠道被删、失败却没退款的绘图可以这样找（退过的 `quota` 是 0；`submit_time` 是毫秒）。查出来的在使用日志里搜绘图编号，有退款记录的不用管，没有的手动加回余额：
+- 用 Midjourney 渠道的，更新之前渠道被删、失败却没退款的绘图可以这样找（退过的 `quota` 是 0；`submit_time` 是毫秒）。查出来的在使用日志里搜绘图编号，有退款记录的不用管（同样，旧版本停机最后几秒的例外），没有的手动加回余额：
 
   ```sql
   SELECT mj_id, user_id, quota, fail_reason, FROM_UNIXTIME(submit_time / 1000) FROM midjourneys
@@ -3084,6 +3108,22 @@ GROUP BY user_id, model_name ORDER BY SUM(quota) DESC;
 | 兑换一个兑换码 | 0.9 到 2.9 秒 | 0.5 秒 |
 | 一家上游不回应时，其他 9 个渠道的任务状态 | 1 分钟后一个都没更新，最长要等 30 分钟 | 5 秒内全部更新 |
 | 邮件服务器不回应 | 一直等 | 25 秒后提示失败 |
+
+**回滚到旧版本：** 任务失败时退款没做成的（数据库出错），只有新版本会补退，旧版本不会再看这些任务，用户就一直拿不回这笔钱。停掉最后一台新版本之前先查：
+
+```sql
+SELECT task_id, user_id, quota, FROM_UNIXTIME(updated_at), private_data->>'$.billing_source', private_data->>'$.subscription_id', private_data->>'$.token_id' FROM tasks
+WHERE status = 'FAILURE' AND quota <> 0 AND CAST(private_data AS CHAR) LIKE '%"refund_due": true%';
+```
+
+有结果就等新版本退完，失败后约 11 分钟开始退，查到没有结果再停；停完再查一次。时间（第四列）已经过了 3 天的不会再自动退，按下面手动处理。
+
+已经回滚了才查到的：3 天以内，把一台服务器换回新版本，跑到查不出结果，最省事。不想换回去就手动处理：
+
+- `quota` 是正数的还没退。`billing_source` 是 `wallet` 或空的，加回用户余额；`subscription` 的，从那个订阅的已用（`user_subscriptions.amount_used`）里减掉；`free_group` 的不用退。有 `token_id`、令牌又设了额度的，令牌的剩余额度也加上。然后 `UPDATE tasks SET quota = 0 WHERE task_id = '任务编号';`，不然以后再更新会又退一次；
+- `quota` 是负数的钱已经退了，只差退款记录，不用管。
+
+其他数据不用改。旧版本原来的问题会跟着回来，包括停机最后几秒的退款会丢，再更新时照样按「停旧版本」做。
 
 ## 四十六、看板、排行榜、日志列表：数据多了也不让人等
 
