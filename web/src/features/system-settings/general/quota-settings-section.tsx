@@ -52,6 +52,7 @@ import {
   useUpdateInviteCommissionOptions,
   useUpdateOption,
 } from '../hooks/use-update-option'
+import type { UpdateOptionRequest } from '../types'
 import { clearableNumberChange } from '../utils/numeric-field'
 import {
   commissionCapSchema,
@@ -121,14 +122,16 @@ export function QuotaSettingsSection({
         // The commission's rate and cap are saved together, so a new rate never
         // pays without the cap entered with it.
         const commission: Record<string, string | number | boolean> = {}
+        const others: UpdateOptionRequest[] = []
         for (const [key, changed] of Object.entries(changedFields)) {
           const value = changed as string | number | boolean
           if (key.startsWith('InviteCommission')) {
             commission[key] = value
           } else {
-            await updateOption.mutateAsync({ key, value })
+            others.push({ key, value })
           }
         }
+        if (others.length > 0) await updateOption.mutateAsync(others)
         if (Object.keys(commission).length > 0) {
           await updateCommission.mutateAsync(commission)
         }

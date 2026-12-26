@@ -2117,7 +2117,8 @@ func setupChannelRoutingTestDB(t *testing.T, dialect string) *gorm.DB {
 	database := model.DB
 	// Every table belongs to this run, including when a developer points
 	// a test DSN at a database shared with another test suite.
-	database.Config.NamingStrategy = schema.NamingStrategy{TablePrefix: "endpoint_route_" + common.GetUUID() + "_"}
+	// MySQL names have at most 64 characters.
+	database.Config.NamingStrategy = schema.NamingStrategy{TablePrefix: "route_" + common.GetUUID() + "_"}
 	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Task{}, &model.SystemTask{}, &model.SystemTaskLock{}))
 	t.Cleanup(func() {
 		model.WaitForChannelReloads()

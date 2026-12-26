@@ -14,7 +14,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"gorm.io/gorm"
 )
 
 // RequestPolicySnapshot is the validated read model behind the request policy
@@ -206,42 +205,38 @@ func refreshRequestPolicySnapshot() error {
 	return err
 }
 
+// requestPolicyWith validates the request policy as it will be once values are
+// saved, and returns nil when they hold none of its options. The caller holds
+// requestPolicyOptionMutex until it has saved them and stored the snapshot.
+func requestPolicyWith(values map[string]string) (*RequestPolicySnapshot, error) {
+	options := maps.Clone(values)
+	maps.DeleteFunc(options, func(key, _ string) bool { return !IsRequestPolicyOption(key) })
+	if len(options) == 0 {
+		return nil, nil
+	}
+	next := maps.Clone(CurrentRequestPolicy().Options)
+	maps.Copy(next, options)
+	return BuildRequestPolicy(next)
+}
+
 // UpdateRequestPolicyOptions validates the entire resulting policy before any
 // write. Unknown JSON rule fields stay in the original option string.
 func UpdateRequestPolicyOptions(values map[string]string) error {
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
-	options := maps.Clone(CurrentRequestPolicy().Options)
-	for key, value := range values {
+	for key := range values {
 		if !IsRequestPolicyOption(key) {
 			return fmt.Errorf("not a request policy option: %s", key)
 		}
-		options[key] = value
 	}
-	snapshot, err := BuildRequestPolicy(options)
-	if err != nil {
+	snapshot, err := requestPolicyWith(values)
+	if err != nil || snapshot == nil {
 		return err
 	}
-	if err := DB.Transaction(func(tx *gorm.DB) error {
-		for key, value := range values {
-			option := Option{Key: key}
-			if err := tx.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
-				return err
-			}
-			if err := tx.Model(&option).Update("value", value).Error; err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
+	if err := storeOptions(values); err != nil {
 		return err
 	}
-	BumpSyncTopic(SyncTopicOptions)
-	for key, value := range values {
-		if err := updateOptionMap(key, value); err != nil {
-			return err
-		}
-	}
+	publishOptions(values)
 	requestPolicySnapshot.Store(snapshot)
 	return nil
 }

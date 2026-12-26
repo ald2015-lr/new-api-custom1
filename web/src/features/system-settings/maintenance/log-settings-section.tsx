@@ -51,6 +51,7 @@ import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
+import type { UpdateOptionRequest } from '../types'
 import { safeNumberFieldProps } from '../utils/numeric-field'
 import { HistoryLogCleanup } from './history-log-cleanup'
 import {
@@ -134,17 +135,13 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
   useResetForm(form, formDefaults)
 
   const onSubmit = async (values: LogSettingsFormValues) => {
-    // First: the first saved option reloads the form, and these texts are the
-    // most to type again if a later save fails.
+    const updates: UpdateOptionRequest[] = []
     const rejectTexts = serializeRejectTexts(values.log_setting.reject_texts)
     if (
       rejectTexts !==
       serializeRejectTexts(formDefaults.log_setting.reject_texts)
     ) {
-      await updateOption.mutateAsync({
-        key: 'log_setting.reject_texts',
-        value: rejectTexts,
-      })
+      updates.push({ key: 'log_setting.reject_texts', value: rejectTexts })
     }
     const changes = [
       ['LogConsumeEnabled', values.LogConsumeEnabled],
@@ -160,9 +157,9 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
       ],
     ] as const
     for (const [key, value] of changes) {
-      if (value === props.defaultValues[key]) continue
-      await updateOption.mutateAsync({ key, value })
+      if (value !== props.defaultValues[key]) updates.push({ key, value })
     }
+    if (updates.length > 0) await updateOption.mutateAsync(updates)
   }
 
   return (

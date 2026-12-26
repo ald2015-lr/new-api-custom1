@@ -242,14 +242,12 @@ test('saving sends only the log export settings that changed', async () => {
   fireEvent.change(days, { target: { value: '90' } })
   await user.click(screen.getByRole('button', { name: 'Save log settings' }))
 
-  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(2))
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
   expect(api.put).toHaveBeenCalledWith('/api/option/', {
-    key: 'log_setting.user_export_enabled',
-    value: false,
-  })
-  expect(api.put).toHaveBeenCalledWith('/api/option/', {
-    key: 'log_setting.max_range_days',
-    value: 90,
+    options: [
+      { key: 'log_setting.user_export_enabled', value: false },
+      { key: 'log_setting.max_range_days', value: 90 },
+    ],
   })
 })
 

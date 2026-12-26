@@ -138,14 +138,13 @@ describe('model square order dialog', () => {
     await user.click(screen.getByRole('button', { name: 'Save' }))
 
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
-    expect(put).toHaveBeenCalledTimes(2)
+    expect(put).toHaveBeenCalledTimes(1)
     expect(success).toHaveBeenCalledTimes(1)
     expect(success).toHaveBeenCalledWith('Setting updated successfully')
   })
 
   it('keeps the dialog and the draft open when saving fails', async () => {
     const put = mockApi({ 'model_square_setting.sort_mode': 'manual' })
-    put.mockResolvedValueOnce({ data: { success: true } })
     put.mockResolvedValueOnce({
       data: { success: false, message: 'Invalid model square order setting' },
     })

@@ -233,7 +233,8 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `model/usedata.go`（读 `quota_data` 的函数、`quotaDataDB`、`quotaDataColumns`、`ErrQuotaDataTooLong`）、`model/usedata_flow.go`、`model/usedata_rankings.go`（`GetRankingQuota` 代替上游的 `GetRankingQuotaTotals` / `GetRankingQuotaBuckets`）、新文件 `service/usage_pages.go`、`controller/usedata.go`、`controller/rankings.go`、`main.go`（`WarmModelSquareOrder`）、`model/log_index.go`（表 `quota_data` 的两个索引）、`model/log.go`（`findLogPage`、`pageIndex`、`streamLogs`）、`model/audit_log.go`（`GetAuditLogs` 多返回一个 `totalCapped`）、`model/{task,midjourney}.go`（列表和计数返回错误，`FillTaskUsernames`）、`controller/{task,midjourney,ratio_sync,perf_metrics}.go`、`pkg/perf_metrics/{metrics,summary_cache}.go`（`QueryDashboardSummary`）、前端 `features/dashboard/{types.ts,lib/{charts,flow}.ts}`（带 `others` 的行）和 `features/usage-logs/audit/`；测试 `model/log_page_test.go`、`model/usedata_flow_test.go`、`service/{rankings_cache,model_square_usage_cache}_test.go`、`controller/{usedata_flow,task_generic,ratio_sync}_test.go` | 见第四十六节。上游改这些查询时：`GROUP BY` 的列要保持索引里的顺序（先 `created_at` 再 `model_name`；先 `user_id` 再 `created_at`），顺序反了结果一样，但慢十倍；读 `quota_data` 一律经过 `quotaDataDB` 和 `quotaDataColumns`，超时用 400 回答；日志列表和导出只在一个索引就能答出编号时（`pageIndex`：一个用户，或只按类型和时间）先查编号再取整行，其他筛选必须直接读整行：只查编号时，MySQL 8.0 会从全站最新的日志翻起，不从时间范围的末尾翻起，导出每一页都重翻一遍；排序都是 `created_at DESC, id DESC` |
 | `model/{redemption,topup,user}.go`（`GetAllRedemptions`、`SearchRedemptions`、`GetUserTopUps`、`GetAllTopUps`、`SearchAllTopUps`、`SearchUserTopUps`、`GetAllUsers`、`SearchUsers`）、`model/main.go`（`configureConnectionPool`） | 只读的列表不再开事务：开始、提交和重新准备语句要多跑 4 到 7 个来回，数据库离得远时每次多等 0.1 秒以上。上游改这几个函数时保留不开事务的写法。连接池见第三十九节 |
 | 新文件 `model/schema_check.go`（`schema_checks` 表、`checkSchema`、`autoMigrateTables`；`migrateBesideOtherNodes`：别的服务器同时在改表时再试，主库和单独的日志库都用），以及 `model/main.go`（`migrateDB` 拆成 `migrateTables`：只在表结构可能变了时跑，和每次都跑的补数据；`mainTables` 是全部的表）、`model/migration_dialector.go`（数据库名只问一次；读列的时候别的服务器正好加了一列，也不会崩溃）、`service/authz/{seed,enforcer,adapter}.go`、`service/system_task.go`（`keepSystemTaskLease`、清理日志）、`service/node_sync.go`、`controller/channel-test.go`（`channelTestTimeout`）、`controller/misc.go`（`statusPayload`）；测试 `model/schema_check_test.go` 等 | 重启和后台任务（见第四十七节）。上游新增的表加进 `mainTables`，**改表结构的步骤放进 `migrateTables`**，每次启动都要跑的才放 `migrateDB`；放改表步骤的新文件名要加进 `schema_check.go` 开头的 `go:embed`，否则改了步骤却不会重新检查。上游改 `migrateDB` 里的 `AutoMigrate` 时，注意不要把两处合成一处 |
-| 新文件 `web/src/features/model-pricing/{batch-pricing,price-table,pricing-reload,use-pricing-currency}.ts`、`web/src/features/system-settings/models/{batch-pricing-dialog,batch-pricing-summary,price-table-dialog}.tsx`、`use-batch-pricing-context.ts`（同一目录），以及 `web/src/features/model-pricing/pricing.ts`（`applyModelPrices`：很多模型一起改时每张价格表只读写一次）、`pricing-amount-input.tsx`、`web/src/features/system-settings/models/`（`model-ratio-visual-editor.tsx` 的勾选、供应商筛选和两个按钮，`model-ratio-form.tsx` 和 `ratio-settings-card.tsx` 的「恢复上次保存前的价格」、保存失败后重新加载时保留未保存的修改、离开页面前的提醒，`price-change-diff.tsx` 的分页，`upstream-price-adjustment.ts` 的 `mapSyncPriceAmounts`）、`web/src/components/data-table/toolbar/bulk-actions.tsx`（`selectedCount`、`selectionNote`）、`web/src/features/model-pricing/currency.ts`（换算成站点货币时去掉小数尾巴）、`web/src/lib/server-error-message.ts`（`isUnansweredRequest`）。`batch-pricing.ts` 里的 `sharedPriceName` 照抄后端 `FormatMatchingModelName` 的规则，上游改了那个函数时要一起改；测试 `web/src/features/model-pricing/__tests__/{batch-pricing,price-table,pricing-reload,currency}.test.ts`、`web/src/features/system-settings/models/__tests__/batch-pricing.test.tsx`，`pkg/billingexpr/testdata/frontend_simulation.json` 里 `batch:` 开头的样例（前端和 Go 计费引擎共用） | 模型定价的批量改价、粘贴价格表和撤销（见第四十一节）。只写进页面上未保存的修改，保存仍走原来的确认列表和 `PATCH /api/option/model_pricing` |
+| 新文件 `web/src/features/model-pricing/{batch-pricing,price-table,pricing-reload,use-pricing-currency}.ts`、`web/src/features/system-settings/models/{batch-pricing-dialog,batch-pricing-summary,price-table-dialog}.tsx`、`use-batch-pricing-context.ts`（同一目录），以及 `web/src/features/model-pricing/pricing.ts`（`applyModelPrices`：很多模型一起改时每张价格表只读写一次）、`pricing-amount-input.tsx`、`web/src/features/system-settings/models/`（`model-ratio-visual-editor.tsx` 的勾选、供应商筛选和两个按钮，`model-ratio-form.tsx` 和 `ratio-settings-card.tsx` 的「恢复上次保存前的价格」、保存失败后重新加载时保留未保存的修改（`pricing-reload.ts` 的 `carryPriceDraft`）、离开页面前的提醒，`price-change-diff.tsx` 的分页，`upstream-price-adjustment.ts` 的 `mapSyncPriceAmounts`）、`web/src/components/data-table/toolbar/bulk-actions.tsx`（`selectedCount`、`selectionNote`）、`web/src/features/model-pricing/currency.ts`（换算成站点货币时去掉小数尾巴）。`batch-pricing.ts` 里的 `sharedPriceName` 照抄后端 `FormatMatchingModelName` 的规则，上游改了那个函数时要一起改；测试 `web/src/features/model-pricing/__tests__/{batch-pricing,price-table,pricing-reload,currency}.test.ts`、`web/src/features/system-settings/models/__tests__/batch-pricing.test.tsx`，`pkg/billingexpr/testdata/frontend_simulation.json` 里 `batch:` 开头的样例（前端和 Go 计费引擎共用） | 模型定价的批量改价、粘贴价格表和撤销（见第四十一节）。只写进页面上未保存的修改，保存仍走原来的确认列表和 `PATCH /api/option/model_pricing`；保存后的新价格和「恢复」要用的旧价格都来自这个请求的回答（第四十三节），按钮不等列表；别人改过的价格随后由后台重读的列表带来（`ratio-settings-card.tsx` 的 `adoptPricing`）。只打开看过的模型不会一起保存（`model-ratio-visual-editor.tsx` 的 `isOnlyViewed`） |
+| 新文件 `model/option_save.go`（设置怎么写进数据库、怎么在本机生效；用的 `model/save_retry.go` 和渠道是同一份，见第四十二节那一行），以及 `model/model_pricing_config.go`（`SaveModelPricing`、`CheckModelPricing`、`storedModelPricing`、`applyModelPricingOption`）、`model/pricing.go`（`pricingList` 是从数据库读的部分，`price()` 套上价格）、`model/option.go`（`validateOptions`、`validateOptionShape`、`publishOptions`）、`model/passkey_option.go`（网站地址和 Passkey 域名也用 `runSave` 保存）、`model/{system_sync_task,audit_log}.go`（`BumpSyncTopic` 和 `RecordAuditLog` 最多等 15 秒）、`model/model_pricing_conversion.go`（`conversionRouting`，预览带回现在的价格、保存时核对版本）、`service/node_sync.go`（`RepeatOvertakenSyncTasks`）、`controller/option.go`（`checkOptionUpdate`、`saveOptionUpdates`）、`controller/model_pricing_config.go`、`setting/operation_setting/payment_setting.go`（`ValidateEpaySignOptions`）、`web/src/features/model-pricing/{api.ts,pricing-alerts.tsx}`（`requireStored`、`lookUpSave`：没收到回答时问服务器存了没有；`mergeModelPricing`：用回答更新页面；`FailedSaveAlert`：没保存上时列出每个模型）、`web/src/features/system-settings/models/ratio-settings-card.tsx`（`takeOverSave`：保存、重置、转换之后都走这里；`reloadPricing`：没有回答的保存一直问到有结果为止，中间又保存成功了别的价格也一样）、`web/src/lib/server-error-message.ts`（`isAnswerMissing`）、`web/src/lib/http-client.ts`（合并相同的读取时，`URLSearchParams` 参数不同的不能当成相同）、`web/src/features/system-settings/hooks/use-update-option.ts` 和各设置表单；测试 `model/option_save_test.go`、`controller/{model_management,option_access}_test.go`、`service/node_sync_test.go`、`web/src/features/model-pricing/__tests__/save-errors.test.tsx` | 保存模型价格和系统设置又快又不说谎（第四十三节）。上游改 `mutateModelPricingOptions`、`UpdateOption`、`updatePricing` 时保留：只写改动的行、同步任务在同一个事务里（只改一项时也要用事务，否则放弃了的写入晚到时会盖掉新的值）、先存数据库再改内存、一张表单一个请求。上游在 `updatePricing` 里新增的、来自数据库的内容放进 `pricingList`，和价格有关的放进 `price()`。新的设置项如果检查时要看别的设置，用 `checkOptionUpdate` 里的 `current`，不要直接读内存。网页的 `SAVE_TIMEOUT_MS` 要比服务器的 `modelPricingSaveLimit` 长，否则「没有保存」可能是错的 |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
@@ -2877,14 +2878,18 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 
 **粘贴价格表（工具栏）：** 每行「模型名、输入、输出、缓存读取、缓存写入」，后两列可以不写。从表格软件直接复制（制表符分隔），也可以用逗号或分号。单位在对话框里选美元或站点货币，用大字显示。第一行是标题会自动跳过；标题写的列顺序、货币或单位（例如「每 1K」）和这里不一致时，整张表都不采用，并说明是哪一列。有问题的行按行号列出原因（没有这个模型、重复、不是数字、负数、任务模型、小数用了逗号、货币符号和单位不一致），其余的行照常采用；同一个模型出现两次时两行都不用。用逗号分隔、分不清逗号是不是小数点的行（例如 `模型,0,13` 或 `模型,0,5,1,5`）也不采用。
 
-**改错了：** 保存后右上角出现「恢复上次保存前的价格」（手机在「⋯」里），把上一次保存（包括重置价格、全部转换为计费表达式）改过的模型放回原来的价格，核对后再保存一次。原来没有价格的恢复成没有价格，原来跟随内置价格的恢复跟随。只记得最近一次，**离开这个页面就没有了**。
+**改错了：** 保存后右上角出现「恢复上次保存前的价格」（手机在「⋯」里），把上一次保存（包括重置价格、全部转换为计费表达式）改过的模型放回原来的价格，核对后再保存一次。原来没有价格的恢复成没有价格，原来跟随内置价格的恢复跟随。全部转换放回的是转换那一刻服务器上的价格，不是页面上显示的旧价格。只记得最近一次，**离开这个页面就没有了**。
 
-**没保存上，或者不知道存没存上：** 页面上方会说明情况，并有「重新加载定价」按钮：
+**没保存上，或者不知道存没存上：** 服务器没有回应时（超时、504、断网），页面会自己去问服务器存进去没有。存上了就和平常一样显示「已保存」，也可以照常用「恢复上次保存前的价格」。其他情况，页面上方会说明，并有「重新加载定价」按钮：
 
-- 服务器没有回应（超时、504）：价格可能已经存上了，先重新加载，页面会告诉你上次到底存没存上；存上了就可以照常用「恢复上次保存前的价格」；
-- 有人在这期间改过同一个模型：这次什么都没保存。重新加载后，其他模型未保存的修改还在，被别人改过的那几个会列出名字，保留别人保存的价格。
+- 还不能确定存没存上：未保存的修改都还在。可以直接再保存一次同样的价格，也可以点「重新加载定价」，页面会再问一次并告诉你结果（见第四十三节）；
+- 这时如果撤掉了一部分修改、又保存成功了别的价格，提示会一直留着，因为前一次保存可能还会改动撤掉的那几个模型。查到它其实存进去了，页面会列出这些模型，并显示服务器上的价格；不想要的话，用「恢复上次保存前的价格」放回去；
+- 有人在这个页面打开后改过同一个模型：这次什么都没保存，页面列出每一个被改过的模型。重新加载后，其他模型未保存的修改还在，被别人改过的那几个保留别人保存的价格，要改的话再改一次；
+- 有的价格服务器不接受：这次什么都没保存，页面列出每一个有问题的模型和原因，改好后再保存。
 
 有未保存的价格时离开或刷新页面，会先问一声。
+
+**别人同时在改价格：** 每次打开这个页面、换到别的设置再回来，都会重新读一遍价格；自己保存成功后，后台也会重读一遍，把别人改过的价格显示出来。自己还没保存的修改都还在；只有别人也改过的模型保留别人的价格，页面会把它们列出来。
 
 **升级与回滚：** 只改网页，不改数据库，没有新设置。
 
@@ -2936,6 +2941,51 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 - 第一次启动时自动把 `channels` 表的 `group` 列加长（MySQL 和 PostgreSQL，日志里有「channels.group 已从 64 个字符加宽到 1024 个字符」），渠道表很小，不到一秒；以后启动不再做。SQLite 不限制长度，不用改；
 - 可以直接回滚：旧版本照常启动，不会把这一列改回去，已经存好的长分组列表照样能用；
 - 多台服务器新旧版本同时运行也可以，互相能收到对方的改动。旧版本保存渠道还是老办法，全部升级后才都变快。
+
+## 四十三、保存模型价格和系统设置：慢、存不上、提示不准
+
+**以前的问题：** 保存一次价格要和数据库来回 23 次，还要把所有渠道的模型读一遍。数据库在公网上时要 1 到 5 秒，「一键转换」500 个模型要半分钟到一分多钟。反向代理等不及就报超时，其实已经存进去了；再点一次又提示「价格已被修改」。
+
+**现在：**
+
+| 操作（每个来回 40 毫秒） | 以前 | 现在 |
+|---|---|---|
+| 保存 1 个或 500 个模型的价格 | 23 个来回，约 1.4 秒 | 6 个来回，约 0.3 秒 |
+| 同样的操作，带宽 10 Mbit/s | 约 5.4 秒 | 约 0.4 秒 |
+| 保存一个普通设置（例如分组倍率） | 10 个来回，约 0.4 秒 | 6 个来回，约 0.3 秒 |
+| 一张表单改了 5 个设置 | 60 个来回，约 2.4 秒 | 10 个来回，约 0.4 秒 |
+| 一键转换 500 个模型（其中 250 个要转换） | 775 个来回，约 37 秒 | 10 个来回，约 0.5 秒 |
+
+- 保存后，处理这次保存的服务器马上按新价格计费，价格页也马上是新价格；其他服务器约 3 秒内跟上，和以前一样；
+- 按钮在保存完成时就恢复，列表在后台刷新，别人改过的价格也会显示出来；这时接着改别的价格，不会被刷新冲掉；
+- 没收到服务器的回应（超时、断网，或者数据库断开、服务器自己也说不准）时，网页会去查价格存进去没有，然后显示「已保存」，或者「现在还不能确定」：断网后服务器可能还在保存，这时再保存一次同样的价格就行，不会重复，也不会再提示冲突；在模型定价页也可以点「重新加载定价」再查一次。服务器收到请求 50 秒后还没存进去就会放弃，所以过了一分钟还没有，网页才说「没有保存，请再试一次」；
+- 一次改很多模型时，仍然是全部保存或全部不保存；没保存时，页面列出每一个有问题的模型和原因；
+- 数据库死锁、等锁超时、连接断开时，程序自己重试，最多 3 次。日志里的「数据库出错，保存重试」就是这种情况，偶尔出现不用管，经常出现说明到数据库的网络不稳；
+- 保存设置（例如分组倍率）时，如果数据库的回答丢了，程序会先查存进去没有，再告诉你结果；只有最后一步的回答丢了、又一直连不上数据库时，才提示「不知道有没有存上」，等数据库恢复后再保存一次就好；
+- 等不到回答而放弃的写入，之后就算又到了数据库（例如经过 SSH 隧道或负载均衡时），也不会生效，不会把后来保存的值改回去；
+- 删除模型时同时勾选「同时从所有渠道移除」和「同时移除定价」：渠道越多越久，所以整个操作不限时间，只要数据库还在回答就一直做下去，也不会存一半；这段时间里保存价格要排队，等太久会提示没有保存；
+- 单条语句最多等 15 秒没有回答就断开重来（和第四十二节一样），所以数据库卡住时，一般一分钟之内就会有结果，不会一直转圈。网站地址和 Passkey 域名也这样保存。存好以后还要写一条操作记录，也最多等 15 秒；没写进去时，日志里有「审计日志写入失败」，设置本身已经存好；
+- 系统设置里一张表单改了几项时一起保存，全部成功或全部不变。以前一项一项存，中间断了会只存一部分。没有变化的设置不再写数据库。
+
+**页面提示「有些已保存的价格无法使用」：** 数据库 `options` 表里有内容被改坏了，一般是手工改过数据库。其他价格照常使用，照常能保存。
+
+- 写着某几个模型「保存的内容不是价格」：在页面上重新保存这几个模型的价格就好。修好之前它们没有价格（以前会被当成 0，也就是免费）；
+- 写着某一项「已损坏」：这一项里的价格都读不出来。正在运行的服务器继续用损坏之前的价格，**重启后就没有了**，所以修好之前不要重启。最好从备份里恢复这一行；没有备份时，用下面的请求整项重写（`key` 换成提示里的名字，`value` 是完整的 JSON，原来的内容会被替换）：
+
+```bash
+curl -X PUT https://<你的域名>/api/option/ \
+  -H "Authorization: Bearer <root 的访问令牌>" -H "Content-Type: application/json" \
+  -d '{"key":"CompletionRatio","value":"{\"模型名\":4}"}'
+```
+
+**接口（自己写脚本调用时）：**
+
+- `PATCH /api/option/model_pricing`：成功时 `data.entries` 是保存后的价格；失败时 `data.errors` 列出每个模型（`conflict` 被别人改过、`invalid` 价格无效、`damaged` 所在的设置已损坏）；
+- `POST /api/option/model_pricing/check`：内容和上面相同，只查不改，`data.not_stored` 是还没有存进去的模型；
+- `POST /api/option/model_pricing/convert_all`：`{"dry_run":true}` 只预览，`data.entries` 是这些模型现在的价格和版本；`{"dry_run":false,"expected_versions":{"模型名":"版本"}}` 保存，预览之后有价格被改过就什么都不转换（409）。不写 `expected_versions` 时和以前一样，按现在的价格直接转换；
+- `PUT /api/option/`：`{"options":[{"key":…,"value":…},…]}` 一次保存多个设置。模型价格不能放在里面，要单独保存。
+
+**升级与回滚：** 不改数据库，没有新设置。多台服务器分批升级时，新网页也能配合旧程序保存价格；一张表单改了多项时，旧程序会拒绝，什么都不会存，等全部升级完再保存即可。
 
 ## 四十六、看板、排行榜、日志列表：数据多了也不让人等
 

@@ -21,7 +21,7 @@ import i18next from 'i18next'
 import { toast } from 'sonner'
 
 import { handleServerError } from '@/lib/handle-server-error'
-import { getServerMessage } from '@/lib/server-error-message'
+import { getServerMessage, isAnswerMissing } from '@/lib/server-error-message'
 
 import {
   copyChannel,
@@ -49,7 +49,7 @@ import type {
   CopyChannelParams,
   GetChannelsResponse,
 } from '../types'
-import { isAnswerLost, type SaveName } from './confirm-save'
+import type { SaveName } from './confirm-save'
 
 // ============================================================================
 // Query Keys
@@ -137,7 +137,7 @@ export function reportFailedChange(
   queryClient?: QueryClient
 ): void {
   void queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
-  if (isAnswerLost(error)) {
+  if (isAnswerMissing(error)) {
     toast.error(
       i18next.t(
         'The server did not answer in time and may still be saving. Refresh the list in a few minutes and check it before you try again.'

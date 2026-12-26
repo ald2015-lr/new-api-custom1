@@ -1,20 +1,22 @@
 package model
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"gorm.io/gorm"
@@ -57,12 +59,74 @@ type ModelPricingPluginVariant struct {
 }
 
 type ModelPricingSnapshot struct {
-	Entries      []ModelPricingEntry `json:"entries"`
-	Options      map[string]string   `json:"options"`
-	EmptyVersion string              `json:"empty_version"`
+	Entries      []ModelPricingEntry   `json:"entries"`
+	Options      map[string]string     `json:"options"`
+	EmptyVersion string                `json:"empty_version"`
+	Problems     []ModelPricingProblem `json:"problems,omitempty"`
+}
+
+// ModelPricingProblem reports stored prices that no node can use: a whole
+// pricing row that is not a JSON object, or, with Models, the prices of these
+// models in it. They stay stored as they are and do not keep other models from
+// being saved.
+type ModelPricingProblem struct {
+	Key    string   `json:"key"`
+	Models []string `json:"models,omitempty"`
+	Error  string   `json:"error,omitempty"`
 }
 
 var ErrModelPricingConflict = errors.New("model pricing changed; reload before saving")
+
+// Why a save refuses the change of one model.
+const (
+	ModelPricingRefusedConflict = "conflict" // saved by somebody else since expected_version was read
+	ModelPricingRefusedInvalid  = "invalid"
+	ModelPricingRefusedDamaged  = "damaged" // belongs in a stored row that is not a JSON object
+)
+
+type ModelPricingRefusal struct {
+	ModelName string `json:"model_name"`
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	// The console translates the message by these, when it has a key.
+	MessageKey    string         `json:"message_key,omitempty"`
+	MessageParams map[string]any `json:"message_params,omitempty"`
+	err           error
+}
+
+// ModelPricingRefusedError lists every model a save refused. The save then
+// stored nothing, the changes of the other models included.
+type ModelPricingRefusedError struct {
+	Models []ModelPricingRefusal
+}
+
+func (e *ModelPricingRefusedError) Error() string {
+	messages := make([]string, len(e.Models))
+	for i, model := range e.Models {
+		messages[i] = model.Message
+		if !strings.Contains(model.Message, model.ModelName) {
+			messages[i] = fmt.Sprintf("model %s: %s", model.ModelName, model.Message)
+		}
+	}
+	return strings.Join(messages, "; ")
+}
+
+func (e *ModelPricingRefusedError) Unwrap() []error {
+	errs := make([]error, len(e.Models))
+	for i, model := range e.Models {
+		errs[i] = model.err
+	}
+	return errs
+}
+
+func (e *ModelPricingRefusedError) refuse(name, code string, err error) {
+	refusal := ModelPricingRefusal{ModelName: name, Code: code, Message: err.Error(), err: err}
+	var message *common.Message
+	if errors.As(err, &message) {
+		refusal.MessageKey, refusal.MessageParams = message.Key, message.Params
+	}
+	e.Models = append(e.Models, refusal)
+}
 
 // Lock order is stable across instances. Creating missing option rows inside
 // the transaction also serializes the first write to an unconfigured database.
@@ -73,6 +137,14 @@ var modelPricingOptionKeys = []string{
 }
 
 var modelPricingMutationMu sync.Mutex
+
+// modelPricingSaveLimit is how long after its start a save of prices may still
+// begin its COMMIT, the wait for the saves before it included. runSave limits
+// only the wait for each answer. The console relies on this one: prices that
+// are not stored SAVE_TIMEOUT_MS (web/src/features/model-pricing/api.ts) after
+// it sent them will not be stored any more. Three attempts without an answer
+// fit in, and so do hundreds of prices over a slow line.
+const modelPricingSaveLimit = 50 * time.Second
 
 func IsModelPricingOption(key string) bool {
 	return slices.Contains(modelPricingOptionKeys, key)
@@ -96,33 +168,134 @@ func defaultPricingMaps() map[string]map[string]any {
 	return result
 }
 
-func readModelPricingMaps(db *gorm.DB) (map[string]map[string]any, map[string]bool, []string, error) {
+// storedModelPricing is what the pricing rows of the options table hold, by
+// option key and then by model, or by plugin and model for the plugin prices.
+type storedModelPricing struct {
+	values map[string]map[string]any
+	// invalid holds the values of a type the row cannot have. No node can use
+	// them; they stay in the row until their model is saved.
+	invalid map[string]map[string]any
+	// damaged names the rows that are not a JSON object and why. A save leaves
+	// such a row alone, unless it replaces the whole row.
+	damaged map[string]error
+	// missing rows have the default values.
+	missing []string
+	// duplicated rows exist only in a table that has lost its primary key.
+	duplicated []string
+	// notify makes a save add its sync task although no price changed, for a
+	// transaction that also writes other rows.
+	notify bool
+}
+
+// modelPricingRowsCondition has no arguments: in a save the database then
+// answers it in one round trip, whatever the driver does with arguments.
+func modelPricingRowsCondition() string {
+	return commonKeyCol + " IN ('" + strings.Join(modelPricingOptionKeys, "','") + "')"
+}
+
+func readModelPricing(db *gorm.DB) (*storedModelPricing, error) {
 	var rows []Option
-	if err := db.Where(commonKeyCol+" IN ?", modelPricingOptionKeys).Find(&rows).Error; err != nil {
-		return nil, nil, nil, err
+	// In key order, the order in which every save locks option rows.
+	if err := db.Where(modelPricingRowsCondition()).Order(commonKeyCol).Find(&rows).Error; err != nil {
+		return nil, err
 	}
-	values := defaultPricingMaps()
-	existing := make(map[string]bool)
+	stored := &storedModelPricing{values: defaultPricingMaps(), invalid: make(map[string]map[string]any), damaged: make(map[string]error)}
 	counts := make(map[string]int)
 	for _, row := range rows {
-		var entries map[string]any
-		if err := common.UnmarshalJsonStr(row.Value, &entries); err != nil {
-			return nil, nil, nil, fmt.Errorf("%s: %w", row.Key, err)
+		if !IsModelPricingOption(row.Key) {
+			// MySQL also finds a row stored under another spelling.
+			continue
 		}
-		if entries == nil {
-			return nil, nil, nil, fmt.Errorf("%s must be a JSON object", row.Key)
-		}
-		values[row.Key] = entries
-		existing[row.Key] = true
 		counts[row.Key]++
-	}
-	var duplicated []string
-	for _, key := range modelPricingOptionKeys {
-		if counts[key] > 1 {
-			duplicated = append(duplicated, key)
+		if strings.TrimSpace(row.Value) == "" {
+			row.Value = "{}"
+		}
+		if err := stored.set(row.Key, row.Value); err != nil {
+			stored.damaged[row.Key] = err
 		}
 	}
-	return values, existing, duplicated, nil
+	for _, key := range modelPricingOptionKeys {
+		switch counts[key] {
+		case 0:
+			stored.missing = append(stored.missing, key)
+		case 1:
+		default:
+			stored.duplicated = append(stored.duplicated, key)
+		}
+	}
+	return stored, nil
+}
+
+// set replaces the values of one row by the JSON object raw, or empties them
+// and returns why raw is none.
+func (stored *storedModelPricing) set(key, raw string) error {
+	stored.values[key], stored.invalid[key] = make(map[string]any), nil
+	var entries map[string]any
+	if err := common.UnmarshalJsonStr(raw, &entries); err != nil {
+		return fmt.Errorf("%s: %w", key, err)
+	}
+	if entries == nil {
+		return fmt.Errorf("%s must be a JSON object", key)
+	}
+	stored.values[key], stored.invalid[key] = splitModelPricingRow(key, entries)
+	return nil
+}
+
+// splitModelPricingRow separates the values of a type the row cannot have.
+func splitModelPricingRow(key string, entries map[string]any) (valid, invalid map[string]any) {
+	valid, invalid = entries, make(map[string]any)
+	for name, value := range entries {
+		usable := false
+		if strings.HasPrefix(key, "billing_setting.") {
+			_, usable = value.(string)
+		} else {
+			_, usable = value.(float64)
+		}
+		if !usable {
+			invalid[name] = value
+			delete(valid, name)
+		}
+	}
+	return valid, invalid
+}
+
+// encodeRows returns the rows as they are stored, by key, without the damaged
+// ones.
+func (stored *storedModelPricing) encodeRows() (map[string]string, error) {
+	rows := make(map[string]string, len(stored.values))
+	for key, entries := range stored.values {
+		if stored.damaged[key] != nil {
+			continue
+		}
+		if len(stored.invalid[key]) > 0 {
+			entries = maps.Clone(entries)
+			maps.Copy(entries, stored.invalid[key])
+		}
+		encoded, err := common.Marshal(entries)
+		if err != nil {
+			return nil, err
+		}
+		rows[key] = string(encoded)
+	}
+	return rows, nil
+}
+
+// replace writes one complete model draft.
+func (stored *storedModelPricing) replace(name string, draft PricingValues) {
+	replaceModelPricing(stored.invalid, name, nil)
+	replaceModelPricing(stored.values, name, draft)
+}
+
+func (stored *storedModelPricing) problems() []ModelPricingProblem {
+	var problems []ModelPricingProblem
+	for _, key := range modelPricingOptionKeys {
+		if err := stored.damaged[key]; err != nil {
+			problems = append(problems, ModelPricingProblem{Key: key, Error: err.Error()})
+		} else if len(stored.invalid[key]) > 0 {
+			problems = append(problems, ModelPricingProblem{Key: key, Models: slices.Sorted(maps.Keys(stored.invalid[key]))})
+		}
+	}
+	return problems
 }
 
 func modelPricingValues(values map[string]map[string]any, name string) PricingValues {
@@ -228,51 +401,28 @@ func PreviewModelPricing(name string, draft PricingValues) (PricingValues, error
 	if draft == nil {
 		return nil, errors.New("pricing draft is required")
 	}
-	values, _, _, err := readModelPricingMaps(DB)
+	stored, err := readModelPricing(DB)
 	if err != nil {
 		return nil, err
 	}
-	if err := validateModelPricing(name, draft, modelPricingValues(values, name)); err != nil {
-		return nil, err
-	}
-	replaceModelPricing(values, name, draft)
-	return effectiveModelPricing(values, name), nil
+	return stored.preview(name, draft)
 }
 
-func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
-	values, _, _, err := readModelPricingMaps(DB)
-	if err != nil {
+func (stored *storedModelPricing) preview(name string, draft PricingValues) (PricingValues, error) {
+	previous := modelPricingValues(stored.values, name)
+	if err := validateModelPricing(name, draft, previous); err != nil {
 		return nil, err
 	}
-	builtins := billing_setting.GetBuiltinBillingExprCopy()
-	if len(names) == 0 {
-		nameSet := make(map[string]bool)
-		for key, entries := range values {
-			for name := range entries {
-				if key == billing_setting.PluginBillingExprOption {
-					_, model, ok := billing_setting.SplitPluginBillingExprKey(name)
-					if !ok {
-						continue
-					}
-					name = model
-				}
-				nameSet[name] = true
-			}
-		}
-		// A built-in price is listed once it is saved or an enabled channel
-		// serves its model; unused built-ins stay out of the full snapshot.
-		for _, name := range GetEnabledModels() {
-			if _, builtin := builtins[name]; builtin {
-				nameSet[name] = true
-			}
-		}
-		maps.DeleteFunc(builtins, func(name, _ string) bool { return !nameSet[name] })
-		for name := range nameSet {
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
-	result := &ModelPricingSnapshot{Entries: make([]ModelPricingEntry, 0, len(names)), Options: make(map[string]string), EmptyVersion: ModelPricingVersion(PricingValues{})}
+	// The rows are shared with other previews: put the model back afterwards.
+	replaceModelPricing(stored.values, name, draft)
+	defer replaceModelPricing(stored.values, name, previous)
+	return effectiveModelPricing(stored.values, name), nil
+}
+
+// modelPricingEntries describes the prices of the named models, sorted by name.
+func modelPricingEntries(values map[string]map[string]any, names []string) []ModelPricingEntry {
+	names = slices.Sorted(slices.Values(names))
+	entries := make([]ModelPricingEntry, 0, len(names))
 	generation := jsplugin.DefaultRegistry.Generation()
 	for _, name := range names {
 		configured := modelPricingValues(values, name)
@@ -329,23 +479,67 @@ func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
 				})
 			}
 		}
-		result.Entries = append(result.Entries, entry)
+		entries = append(entries, entry)
 	}
+	return entries
+}
+
+func GetModelPricingSnapshot(names []string) (*ModelPricingSnapshot, error) {
+	stored, err := readModelPricing(DB)
+	if err != nil {
+		return nil, err
+	}
+	return stored.snapshot(names)
+}
+
+func (stored *storedModelPricing) snapshot(names []string) (*ModelPricingSnapshot, error) {
+	values := stored.values
+	builtins := billing_setting.GetBuiltinBillingExprCopy()
+	if len(names) == 0 {
+		nameSet := make(map[string]bool)
+		for key, entries := range values {
+			for name := range entries {
+				if key == billing_setting.PluginBillingExprOption {
+					_, model, ok := billing_setting.SplitPluginBillingExprKey(name)
+					if !ok {
+						continue
+					}
+					name = model
+				}
+				nameSet[name] = true
+			}
+		}
+		// A built-in price is listed once it is saved or an enabled channel
+		// serves its model; unused built-ins stay out of the full snapshot.
+		for _, name := range GetEnabledModels() {
+			if _, builtin := builtins[name]; builtin {
+				nameSet[name] = true
+			}
+		}
+		maps.DeleteFunc(builtins, func(name, _ string) bool { return !nameSet[name] })
+		for name := range nameSet {
+			names = append(names, name)
+		}
+	}
+	result := &ModelPricingSnapshot{Entries: modelPricingEntries(values, names), Options: make(map[string]string), EmptyVersion: ModelPricingVersion(PricingValues{}), Problems: stored.problems()}
 	// Preserve the existing settings editor's full-map interface. Built-in
 	// expressions are display defaults only; per-model writes do not persist them.
+	options := maps.Clone(values)
+	modes, expressions := maps.Clone(values["billing_setting.billing_mode"]), maps.Clone(values["billing_setting.billing_expr"])
+	options["billing_setting.billing_mode"], options["billing_setting.billing_expr"] = modes, expressions
 	for name, expression := range builtins {
 		effective := effectiveModelPricing(values, name)
 		if effective["billing_setting.billing_mode"] != "tiered_expr" {
 			continue
 		}
-		if _, ok := values["billing_setting.billing_mode"][name]; !ok {
-			values["billing_setting.billing_mode"][name] = "tiered_expr"
+		if _, ok := modes[name]; !ok {
+			modes[name] = "tiered_expr"
 		}
-		if _, ok := values["billing_setting.billing_expr"][name]; !ok {
-			values["billing_setting.billing_expr"][name] = expression
+		if _, ok := expressions[name]; !ok {
+			expressions[name] = expression
 		}
 	}
-	for key, entries := range values {
+	for key, entries := range options {
 		encoded, err := common.Marshal(entries)
 		if err != nil {
 			return nil, err
@@ -627,59 +821,158 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 	return nil
 }
 
+// UpdateModelPricing is SaveModelPricing for callers that do not need the
+// saved prices.
 func UpdateModelPricing(changes []ModelPricingChange) error {
+	_, err := SaveModelPricing(changes)
+	return err
+}
+
+// SaveModelPricing stores the changes together, all or none, and returns the
+// saved prices of their models. When it refuses models, a
+// *ModelPricingRefusedError names each of them. A model that has the wanted
+// prices already is no conflict, whatever its version: the same request was
+// saved before and only its answer got lost.
+func SaveModelPricing(changes []ModelPricingChange) ([]ModelPricingEntry, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), modelPricingSaveLimit)
+	defer cancel()
+	return saveModelPricing(ctx, changes)
+}
+
+func saveModelPricing(ctx context.Context, changes []ModelPricingChange) ([]ModelPricingEntry, error) {
 	if len(changes) == 0 {
-		return errors.New("select model pricing changes before saving")
+		return nil, errors.New("select model pricing changes before saving")
 	}
-	seen := make(map[string]bool)
-	for _, change := range changes {
-		if seen[change.ModelName] {
-			return errors.New("duplicate model pricing change")
-		}
-		seen[change.ModelName] = true
-		if change.ExpectedVersion == "" {
-			return ErrModelPricingConflict
-		}
+	defaults := defaultPricingMaps()
+	names := make([]string, len(changes))
+	for i, change := range changes {
+		names[i] = change.ModelName
 	}
-	return mutateModelPricingOptions(func(_ *gorm.DB, values map[string]map[string]any) error {
-		defaults := defaultPricingMaps()
+	saved, err := mutateModelPricingOptions(ctx, func(_ *gorm.DB, stored *storedModelPricing) error {
+		refused := &ModelPricingRefusedError{}
+		seen := make(map[string]bool, len(changes))
 		for _, change := range changes {
-			previous := modelPricingValues(values, change.ModelName)
-			if ModelPricingVersion(previous) != change.ExpectedVersion {
-				return fmt.Errorf("%w: %s", ErrModelPricingConflict, change.ModelName)
+			name := change.ModelName
+			if seen[name] {
+				refused.refuse(name, ModelPricingRefusedInvalid, fmt.Errorf("duplicate model pricing change: %s", name))
+				continue
 			}
-			pricing := change.Pricing
-			if change.Reset {
-				pricing = modelPricingValues(defaults, change.ModelName)
+			seen[name] = true
+			if stored.has(change, defaults) {
+				continue
 			}
-			if err := validateModelPricing(change.ModelName, pricing, previous); err != nil {
-				return err
+			previous := modelPricingValues(stored.values, name)
+			if change.ExpectedVersion != ModelPricingVersion(previous) {
+				refused.refuse(name, ModelPricingRefusedConflict, fmt.Errorf("%w: %s", ErrModelPricingConflict, name))
+				continue
 			}
-			replaceModelPricing(values, change.ModelName, pricing)
+			pricing := change.wanted(defaults)
+			if key := stored.damagedKey(pricing); key != "" {
+				refused.refuse(name, ModelPricingRefusedDamaged, damagedModelPricingError(name, key))
+				continue
+			}
+			if err := validateModelPricing(name, pricing, previous); err != nil {
+				refused.refuse(name, ModelPricingRefusedInvalid, err)
+				continue
+			}
+			stored.replace(name, pricing)
+		}
+		if len(refused.Models) > 0 {
+			return refused
 		}
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return modelPricingEntries(saved.values, names), nil
+}
+
+// ModelPricingCheck tells which changes of a save are stored.
+type ModelPricingCheck struct {
+	Entries   []ModelPricingEntry `json:"entries"`
+	NotStored []string            `json:"not_stored"`
+}
+
+// CheckModelPricing reads whether the models have the prices the changes give
+// them, for a save whose answer did not arrive. It writes nothing.
+func CheckModelPricing(changes []ModelPricingChange) (*ModelPricingCheck, error) {
+	stored, err := readModelPricing(DB)
+	if err != nil {
+		return nil, err
+	}
+	defaults := defaultPricingMaps()
+	names := make([]string, len(changes))
+	check := &ModelPricingCheck{NotStored: []string{}}
+	for i, change := range changes {
+		names[i] = change.ModelName
+		if !stored.has(change, defaults) {
+			check.NotStored = append(check.NotStored, change.ModelName)
+		}
+	}
+	check.Entries = modelPricingEntries(stored.values, names)
+	return check, nil
+}
+
+// wanted is the complete price the change gives its model.
+func (change ModelPricingChange) wanted(defaults map[string]map[string]any) PricingValues {
+	if change.Reset {
+		return modelPricingValues(defaults, change.ModelName)
+	}
+	return change.Pricing
+}
+
+// has reports that the model of the change has exactly the prices it wants.
+func (stored *storedModelPricing) has(change ModelPricingChange, defaults map[string]map[string]any) bool {
+	if len(modelPricingValues(stored.invalid, change.ModelName)) > 0 {
+		return false
+	}
+	wanted := maps.Clone(change.wanted(defaults))
+	// Without plugin prices the stored configuration has no plugin object.
+	if variants, ok := wanted[billing_setting.PluginBillingExprOption].(map[string]any); ok && len(variants) == 0 {
+		delete(wanted, billing_setting.PluginBillingExprOption)
+	}
+	if wanted == nil {
+		wanted = PricingValues{}
+	}
+	return ModelPricingVersion(wanted) == ModelPricingVersion(modelPricingValues(stored.values, change.ModelName))
+}
+
+// damagedKey returns a row that pricing needs and that is not a JSON object.
+func (stored *storedModelPricing) damagedKey(pricing PricingValues) string {
+	for _, key := range modelPricingOptionKeys {
+		if _, needed := pricing[key]; needed && stored.damaged[key] != nil {
+			return key
+		}
+	}
+	return ""
+}
+
+func damagedModelPricingError(name, key string) error {
+	return common.NewMessage("The price of {{model}} belongs in the setting {{key}}, whose stored value is damaged. Repair that setting first.", map[string]any{"model": name, "key": key})
 }
 
 // UpdateModelPricingOptions keeps legacy single-option callers on the same
-// locking, validation and transaction path as the model-level API.
+// locking, validation and transaction path as the model-level API. It replaces
+// whole rows, also damaged ones, and validates the models it changes: a stored
+// price that is no longer valid stays as it is and is no reason to refuse the
+// others.
 func UpdateModelPricingOptions(updates map[string]string) error {
-	return mutateModelPricingOptions(func(_ *gorm.DB, values map[string]map[string]any) error {
-		previous := maps.Clone(values)
+	ctx, cancel := context.WithTimeout(context.Background(), modelPricingSaveLimit)
+	defer cancel()
+	_, err := mutateModelPricingOptions(ctx, func(_ *gorm.DB, stored *storedModelPricing) error {
+		previous, previousInvalid := maps.Clone(stored.values), maps.Clone(stored.invalid)
 		names := make(map[string]bool)
 		for key, raw := range updates {
 			if !IsModelPricingOption(key) {
 				return fmt.Errorf("unsupported pricing field: %s", key)
 			}
-			var entries map[string]any
-			if err := common.UnmarshalJsonStr(raw, &entries); err != nil {
+			if err := stored.set(key, raw); err != nil {
 				return err
 			}
-			if entries == nil {
-				return fmt.Errorf("%s must be a JSON object", key)
-			}
-			for _, entriesForKey := range []map[string]any{values[key], entries} {
-				for name := range entriesForKey {
+			delete(stored.damaged, key)
+			for _, entries := range []map[string]any{previous[key], previousInvalid[key], stored.values[key], stored.invalid[key]} {
+				for name := range entries {
 					if key == billing_setting.PluginBillingExprOption {
 						_, model, ok := billing_setting.SplitPluginBillingExprKey(name)
 						if !ok {
@@ -690,69 +983,184 @@ func UpdateModelPricingOptions(updates map[string]string) error {
 					names[name] = true
 				}
 			}
-			values[key] = entries
 		}
-		for name := range names {
-			if err := validateModelPricing(name, modelPricingValues(values, name), modelPricingValues(previous, name)); err != nil {
-				return err
+		refused := &ModelPricingRefusedError{}
+		for _, name := range slices.Sorted(maps.Keys(names)) {
+			before, after := modelPricingValues(previous, name), modelPricingValues(stored.values, name)
+			invalid := modelPricingValues(stored.invalid, name)
+			invalidChanged := ModelPricingVersion(invalid) != ModelPricingVersion(modelPricingValues(previousInvalid, name))
+			if !invalidChanged && ModelPricingVersion(after) == ModelPricingVersion(before) {
+				continue
 			}
+			if invalidChanged {
+				// Let the validation name what is wrong with the new value.
+				maps.Copy(after, invalid)
+			}
+			if err := validateModelPricing(name, after, before); err != nil {
+				refused.refuse(name, ModelPricingRefusedInvalid, err)
+			}
+		}
+		if len(refused.Models) > 0 {
+			return refused
 		}
 		return nil
 	})
+	return err
 }
 
-func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) error) error {
+// mutateModelPricingOptions stores what mutate changes in the pricing rows,
+// puts it in force on this node and returns it. mutate runs again when the
+// transaction does (see runSave), so what it fills in must stay that of the last
+// run that got through. Prices alone have modelPricingSaveLimit as the deadline
+// of ctx; a mutate that also changes the channels takes the longer the more
+// there are, and has none.
+func mutateModelPricingOptions(ctx context.Context, mutate func(tx *gorm.DB, stored *storedModelPricing) error) (*storedModelPricing, error) {
+	task, err := newSyncTask(SyncTopicOptions)
+	if err != nil {
+		return nil, err
+	}
+	// The validation reads the channels when this view is too old. Do that
+	// before any row is locked.
+	loadFreshTaskAliasView(jsplugin.DefaultRegistry.Generation())
+	// Saves of this node wait here until the one before is in force, so they
+	// come into force in the order of their transactions. SQLite has no row
+	// locks and needs it for the transactions too.
 	modelPricingMutationMu.Lock()
 	defer modelPricingMutationMu.Unlock()
-	var committed map[string]map[string]any
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		values, existing, duplicated, err := readModelPricingMaps(lockForUpdate(tx))
+	var saved *storedModelPricing
+	var rows map[string]string
+	var taskID int64
+	if err := runSave(ctx, func(tx *gorm.DB) error {
+		stored, err := lockModelPricing(tx)
 		if err != nil {
 			return err
 		}
-		if len(duplicated) > 0 {
-			common.SysError(common.LogText("options table has duplicate pricing keys [%s]; the table is missing a primary key", strings.Join(duplicated, ", ")))
+		before, err := stored.encodeRows()
+		if err != nil {
+			return err
 		}
-		defaults := defaultPricingMaps()
+		if err := mutate(tx, stored); err != nil {
+			return err
+		}
+		after, err := stored.encodeRows()
+		if err != nil {
+			return err
+		}
+		saved, rows = stored, after
+		var changed []Option
 		for _, key := range modelPricingOptionKeys {
-			if existing[key] {
-				continue
+			if value, readable := after[key]; readable && value != before[key] {
+				changed = append(changed, Option{Key: key, Value: value})
 			}
+		}
+		if len(changed) == 0 && !stored.notify {
+			return nil
+		}
+		if err := writeOptionRows(tx, changed, len(stored.duplicated) > 0); err != nil {
+			return err
+		}
+		return addOptionSyncTask(tx, task, &taskID)
+	}, optionSaveStored(task)); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && !errors.As(err, new(*common.Message)) {
+			// ctx ended before the COMMIT: the save waited too long for the ones
+			// before it or for the database.
+			err = nothingSaved(err)
+		}
+		return nil, err
+	}
+	expectNewestSyncTask(SyncTopicOptions, taskID)
+	publishOptions(rows)
+	return saved, nil
+}
+
+// lockModelPricing reads the pricing rows and locks them until tx ends. It
+// creates missing ones first, so that the first saves of a new database also
+// wait for each other.
+func lockModelPricing(tx *gorm.DB) (*storedModelPricing, error) {
+	stored, err := readModelPricing(lockForUpdate(tx))
+	if err != nil {
+		return nil, err
+	}
+	if len(stored.missing) > 0 {
+		defaults := defaultPricingMaps()
+		rows := make([]Option, len(stored.missing))
+		for i, key := range stored.missing {
 			encoded, err := common.Marshal(defaults[key])
 			if err != nil {
-				return err
+				return nil, err
 			}
-			row := Option{Key: key, Value: string(encoded)}
-			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
-				return err
-			}
+			rows[i] = Option{Key: key, Value: string(encoded)}
 		}
-		if err := mutate(tx, values); err != nil {
-			return err
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&rows).Error; err != nil {
+			return nil, err
 		}
-		for _, key := range modelPricingOptionKeys {
-			encoded, err := common.Marshal(values[key])
-			if err != nil {
-				return err
-			}
-			if err := tx.Model(&Option{}).Where(commonKeyCol+" = ?", key).Update("value", string(encoded)).Error; err != nil {
-				return err
-			}
+		// Another save may have created them since they were read.
+		if stored, err = readModelPricing(lockForUpdate(tx)); err != nil {
+			return nil, err
 		}
-		committed = values
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	BumpSyncTopic(SyncTopicOptions)
-	for _, key := range modelPricingOptionKeys {
-		encoded, _ := common.Marshal(committed[key])
-		if err := updateOptionMap(key, string(encoded)); err != nil {
-			return err
+		if len(stored.missing) > 0 {
+			return nil, fmt.Errorf("the options table has no row %s, but one the database treats as the same key", strings.Join(stored.missing, ", "))
 		}
 	}
-	RefreshPricing()
-	ratio_setting.InvalidateExposedDataCache()
-	return nil
+	if len(stored.duplicated) > 0 {
+		common.SysError(common.LogText("options table has duplicate pricing keys [%s]; the table is missing a primary key", strings.Join(stored.duplicated, ", ")))
+	}
+	return stored, nil
+}
+
+// modelPricingLoaded names the pricing rows this node has read since it
+// started; the caller of applyModelPricingOption guards it.
+var modelPricingLoaded = make(map[string]bool)
+
+// applyModelPricingOption puts one stored pricing row in force on this node.
+// Values that no price can have are left out, so their models have no price
+// instead of a price of 0, and the error names them. A row that is not a JSON
+// object changes nothing: the prices known before stay in force. A node that
+// has never known them takes none, not the built-in ones. The caller calls
+// invalidatePricingPrices afterwards.
+func applyModelPricingOption(key, value string) error {
+	row := &storedModelPricing{values: make(map[string]map[string]any), invalid: make(map[string]map[string]any)}
+	if strings.TrimSpace(value) == "" {
+		value = "{}"
+	}
+	problem := row.set(key, value)
+	if problem != nil {
+		if modelPricingLoaded[key] {
+			return problem
+		}
+		value = "{}"
+	}
+	modelPricingLoaded[key] = true
+	if len(row.invalid[key]) > 0 {
+		problem = fmt.Errorf("%s has unusable prices for %s", key, strings.Join(slices.Sorted(maps.Keys(row.invalid[key])), ", "))
+		usable, err := common.Marshal(row.values[key])
+		if err != nil {
+			return err
+		}
+		value = string(usable)
+	}
+	defer ratio_setting.InvalidateExposedDataCache()
+	var err error
+	switch key {
+	case "ModelRatio":
+		err = ratio_setting.UpdateModelRatioByJSONString(value)
+	case "CompletionRatio":
+		err = ratio_setting.UpdateCompletionRatioByJSONString(value)
+	case "ModelPrice":
+		err = ratio_setting.UpdateModelPriceByJSONString(value)
+	case "CacheRatio":
+		err = ratio_setting.UpdateCacheRatioByJSONString(value)
+	case "CreateCacheRatio":
+		err = ratio_setting.UpdateCreateCacheRatioByJSONString(value)
+	case "ImageRatio":
+		err = ratio_setting.UpdateImageRatioByJSONString(value)
+	case "AudioRatio":
+		err = ratio_setting.UpdateAudioRatioByJSONString(value)
+	case "AudioCompletionRatio":
+		err = ratio_setting.UpdateAudioCompletionRatioByJSONString(value)
+	default:
+		section, field, _ := strings.Cut(key, ".")
+		err = config.UpdateConfigFromMap(config.GlobalConfig.Get(section), map[string]string{field: value})
+	}
+	return errors.Join(problem, err)
 }

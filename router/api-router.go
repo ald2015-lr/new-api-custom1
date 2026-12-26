@@ -533,6 +533,7 @@ var optionPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/model_pricing/issues", permission: authz.OptionRead, handler: controller.GetModelPricingIssues},
 	{method: http.MethodPost, path: "/model_pricing/convert", permission: authz.OptionRead, handler: controller.PreviewModelPricingConversion},
 	{method: http.MethodPost, path: "/model_pricing/preview", permission: authz.OptionRead, handler: controller.PreviewModelPricing},
+	{method: http.MethodPost, path: "/model_pricing/check", permission: authz.OptionRead, handler: controller.CheckModelPricingConfig},
 	{method: http.MethodGet, path: "/channel_affinity_cache", permission: authz.OptionRead, handler: controller.GetChannelAffinityCacheStats},
 	{method: http.MethodDelete, path: "/channel_affinity_cache", permission: authz.OptionWrite, handler: controller.ClearChannelAffinityCache},
 	{method: http.MethodGet, path: "/waffo-pancake/catalog", permission: authz.PaymentGatewayRead, handler: controller.ListWaffoPancakeCatalog},

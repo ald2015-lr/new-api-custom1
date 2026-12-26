@@ -359,6 +359,12 @@ func GetClientIP(c *gin.Context) {
 }
 
 type OptionUpdateRequest struct {
+	Key     string         `json:"key"`
+	Value   any            `json:"value"`
+	Options []OptionUpdate `json:"options,omitempty"`
+}
+
+type OptionUpdate struct {
 	Key   string `json:"key"`
 	Value any    `json:"value"`
 }
@@ -485,234 +491,276 @@ func UpdateEmptyRefundOptions(c *gin.Context) {
 	saveOptionGroup(c, values)
 }
 
+// UpdateOption saves one setting, {"key":…,"value":…}, or the settings that one
+// save of a form changed, {"options":[{"key":…,"value":…},…]}: all of them or
+// none, and each is checked against the others of the request.
 func UpdateOption(c *gin.Context) {
-	var option OptionUpdateRequest
-	err := common.DecodeJson(c.Request.Body, &option)
-	if err != nil {
+	var request OptionUpdateRequest
+	err := common.DecodeJson(c.Request.Body, &request)
+	if err != nil || len(request.Options) > 0 && request.Key != "" {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
-	if !isExactOptionKey(option.Key) {
-		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Setting keys must match the setting name exactly"))
-		return
+	updates := request.Options
+	if len(updates) == 0 {
+		updates = []OptionUpdate{{Key: request.Key, Value: request.Value}}
 	}
-	// The area check comes before any validation with side effects; a
-	// refused key stores nothing.
-	if !newOptionAccess(c).canWrite(option.Key) {
-		message := common.NewMessage("Unauthorized, insufficient privileges")
-		if optionKeyArea(option.Key) == optionAreaRootOnly {
-			message = common.NewMessage("Only root can change this setting")
+	values := make(map[string]string, len(updates))
+	access := newOptionAccess(c)
+	for _, update := range updates {
+		if !isExactOptionKey(update.Key) {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Setting keys must match the setting name exactly"))
+			return
 		}
-		common.ApiErrorStatus(c, http.StatusForbidden, message)
-		return
+		// The area check comes before any validation with side effects; a
+		// refused key stores nothing.
+		if !access.canWrite(update.Key) {
+			message := common.NewMessage("Unauthorized, insufficient privileges")
+			if optionKeyArea(update.Key) == optionAreaRootOnly {
+				message = common.NewMessage("Only root can change this setting")
+			}
+			common.ApiErrorStatus(c, http.StatusForbidden, message)
+			return
+		}
+		// Model prices have a transaction of their own.
+		_, twice := values[update.Key]
+		if twice || len(updates) > 1 && model.IsModelPricingOption(update.Key) {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		switch value := update.Value.(type) {
+		case bool, float64:
+			values[update.Key] = common.Interface2String(value)
+		default:
+			values[update.Key] = fmt.Sprintf("%v", value)
+		}
 	}
-	switch option.Value.(type) {
-	case bool:
-		option.Value = common.Interface2String(option.Value.(bool))
-	case float64:
-		option.Value = common.Interface2String(option.Value.(float64))
-	case int:
-		option.Value = common.Interface2String(option.Value.(int))
-	default:
-		option.Value = fmt.Sprintf("%v", option.Value)
+	if slices.ContainsFunc(updates, func(update OptionUpdate) bool {
+		return update.Key == announcementsOptionKey || update.Key == announcementMaxLengthOptionKey
+	}) {
+		// Held until the save, which must follow the check of the length.
+		announcementLimitMu.Lock()
+		defer announcementLimitMu.Unlock()
 	}
-	switch option.Key {
+	for _, update := range updates {
+		value, ok := checkOptionUpdate(c, update.Key, values)
+		if !ok {
+			return
+		}
+		values[update.Key] = value
+	}
+	saveOptionUpdates(c, updates, values)
+}
+
+// checkOptionUpdate checks the new value of key and returns it as it is to be
+// stored. values holds the new values of all settings of the request. When ok
+// is false the request has been answered.
+func checkOptionUpdate(c *gin.Context, key string, values map[string]string) (stored string, ok bool) {
+	value := values[key]
+	// current is another setting as it will be after the request.
+	current := func(key, saved string) string {
+		if value, ok := values[key]; ok {
+			return value
+		}
+		return saved
+	}
+	var err error
+	switch key {
 	case "QuotaForInviter", "QuotaForInvitee", operation_setting.InviteCommissionPercentKey:
-		if isPositiveOptionValue(option.Value.(string)) && !operation_setting.IsPaymentComplianceConfirmed() {
+		if isPositiveOptionValue(value) && !operation_setting.IsPaymentComplianceConfirmed() {
 			common.ApiErrorT(c, "Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them.")
-			return
+			return "", false
 		}
 	default:
-		if isPaymentComplianceOptionKey(option.Key) {
+		if isPaymentComplianceOptionKey(key) {
 			common.ApiErrorT(c, "Compliance confirmation fields cannot be changed through the general settings API")
-			return
+			return "", false
 		}
 		// The request plugin API validates each instance config.
-		if option.Key == request_plugin_setting.InstancesOption {
+		if key == request_plugin_setting.InstancesOption {
 			common.ApiErrorT(c, "Request plugin instances cannot be changed through the general settings API")
-			return
+			return "", false
 		}
 		// Only publishing the notice sets the popup revision and its time.
-		if option.Key == noticePopupRevisionOptionKey || option.Key == noticePopupPublishedAtOptionKey {
+		if key == noticePopupRevisionOptionKey || key == noticePopupPublishedAtOptionKey {
 			common.ApiErrorT(c, "The popup revision is set by publishing the notice")
-			return
+			return "", false
 		}
 		// ... and what the popup shows.
-		if option.Key == noticePopupSourceOptionKey || option.Key == noticePopupContentOptionKey || option.Key == noticePopupAnnouncementIdOptionKey {
+		if key == noticePopupSourceOptionKey || key == noticePopupContentOptionKey || key == noticePopupAnnouncementIdOptionKey {
 			common.ApiErrorT(c, "The popup source and content are set by publishing a popup")
-			return
+			return "", false
 		}
 	}
-	if option.Key == "TaskPublicAddress" && option.Value.(string) != "" {
-		if err := service.ValidateTaskArtifactBaseURL(option.Value.(string)); err != nil {
+	if key == "TaskPublicAddress" && value != "" {
+		if err := service.ValidateTaskArtifactBaseURL(value); err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	}
-	switch option.Key {
+	switch key {
 	case "GitHubOAuthEnabled":
-		if option.Value == "true" && common.GitHubClientId == "" {
+		if value == "true" && current("GitHubClientId", common.GitHubClientId) == "" {
 			common.ApiErrorT(c, "Cannot enable {{provider}}. Enter the {{provider}} Client ID and Client Secret first.", map[string]any{"provider": "GitHub OAuth"})
-			return
+			return "", false
 		}
 	case "discord.enabled":
-		if option.Value == "true" && system_setting.GetDiscordSettings().ClientId == "" {
+		if value == "true" && current("discord.client_id", system_setting.GetDiscordSettings().ClientId) == "" {
 			common.ApiErrorT(c, "Cannot enable {{provider}}. Enter the {{provider}} Client ID and Client Secret first.", map[string]any{"provider": "Discord OAuth"})
-			return
+			return "", false
 		}
 	case "oidc.enabled":
-		if option.Value == "true" && system_setting.GetOIDCSettings().ClientId == "" {
+		if value == "true" && current("oidc.client_id", system_setting.GetOIDCSettings().ClientId) == "" {
 			common.ApiErrorT(c, "Cannot enable {{provider}}. Enter the {{provider}} Client ID and Client Secret first.", map[string]any{"provider": "OIDC"})
-			return
+			return "", false
 		}
 	case "LinuxDOOAuthEnabled":
-		if option.Value == "true" && common.LinuxDOClientId == "" {
+		if value == "true" && current("LinuxDOClientId", common.LinuxDOClientId) == "" {
 			common.ApiErrorT(c, "Cannot enable {{provider}}. Enter the {{provider}} Client ID and Client Secret first.", map[string]any{"provider": "LinuxDO OAuth"})
-			return
+			return "", false
 		}
 	case "EmailDomainRestrictionEnabled":
-		if option.Value == "true" && len(common.EmailDomainWhitelist) == 0 {
+		if value == "true" && len(common.EmailDomainWhitelist) == 0 && values["EmailDomainWhitelist"] == "" {
 			common.ApiErrorT(c, "Cannot enable the email domain restriction. Enter the allowed email domains first.")
-			return
+			return "", false
 		}
 	case "WeChatAuthEnabled":
-		if option.Value == "true" && common.WeChatServerAddress == "" {
+		if value == "true" && current("WeChatServerAddress", common.WeChatServerAddress) == "" {
 			common.ApiErrorT(c, "Cannot enable WeChat login. Enter the WeChat login settings first.")
-			return
+			return "", false
 		}
 	case "TurnstileCheckEnabled":
-		if option.Value == "true" && common.TurnstileSiteKey == "" {
+		if value == "true" && current("TurnstileSiteKey", common.TurnstileSiteKey) == "" {
 			common.ApiErrorT(c, "Cannot enable Turnstile verification. Enter the Turnstile settings first.")
-			return
+			return "", false
 		}
 	case "TelegramOAuthEnabled":
-		if option.Value == "true" && !system_setting.GetTelegramSettings().IsConfigured() {
+		telegram := *system_setting.GetTelegramSettings()
+		telegram.ClientID = current("telegram.client_id", telegram.ClientID)
+		telegram.ClientSecret = current("telegram.client_secret", telegram.ClientSecret)
+		if value == "true" && !telegram.IsConfigured() {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
 				"code":    "TELEGRAM_OAUTH_NOT_CONFIGURED",
 				"message": "Telegram OAuth is not configured or enabled. Please contact your administrator.",
 			})
-			return
+			return "", false
 		}
 	case "theme.frontend":
-		if option.Value != "default" {
+		if value != "default" {
 			common.ApiErrorT(c, "The Classic frontend has been removed. The theme can only be set to default")
-			return
+			return "", false
 		}
 	case "GroupRatio":
-		err = ratio_setting.CheckGroupRatio(option.Value.(string))
+		err = ratio_setting.CheckGroupRatio(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case "gemini.safety_settings":
-		err = model_setting.ValidateGeminiSafetySettings(option.Value.(string))
+		err = model_setting.ValidateGeminiSafetySettings(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case "claude.default_max_tokens":
-		err = model_setting.ValidateClaudeDefaultMaxTokens(option.Value.(string))
+		err = model_setting.ValidateClaudeDefaultMaxTokens(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case "perf_metrics_setting.status_window_hours":
-		hours, parseErr := perf_metrics_setting.ParseStatusWindowHours(option.Value.(string))
+		hours, parseErr := perf_metrics_setting.ParseStatusWindowHours(value)
 		if parseErr != nil {
 			common.ApiError(c, parseErr)
-			return
+			return "", false
 		}
-		option.Value = strconv.Itoa(hours)
+		value = strconv.Itoa(hours)
 	case operation_setting.ToolPriceOptionKey:
-		err = operation_setting.ValidateToolPricesJSON(option.Value.(string))
+		err = operation_setting.ValidateToolPricesJSON(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case billing_setting.NovelAIPricingOptionKey:
 		// Members left out keep their value in effect; every member is stored.
-		option.Value, err = billing_setting.NormalizeNovelAIPricingJSON(option.Value.(string))
+		value, err = billing_setting.NormalizeNovelAIPricingJSON(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case operation_setting.TopUpPromotionsOptionKey:
 		// Assigns the ids of new activities and offers; the client refetches.
-		option.Value, err = operation_setting.NormalizeTopUpPromotionsInput(option.Value.(string))
+		value, err = operation_setting.NormalizeTopUpPromotionsInput(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case operation_setting.LogRejectTextsOptionKey:
-		option.Value, err = operation_setting.NormalizeLogRejectTexts(option.Value.(string))
+		value, err = operation_setting.NormalizeLogRejectTexts(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case operation_setting.GroupAccessRulesOptionKey:
 		// Resolve whitelist usernames to ids before storing; enforcement uses ids only.
-		option.Value, err = model.NormalizeGroupAccessRulesInput(option.Value.(string))
+		value, err = model.NormalizeGroupAccessRulesInput(value)
 		if err != nil {
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
 				"message": err.Error(),
 			})
-			return
+			return "", false
 		}
 	case "ImageRatio":
-		err = ratio_setting.UpdateImageRatioByJSONString(option.Value.(string))
-		if err != nil {
+		if err = common.UnmarshalJsonStr(value, new(map[string]float64)); err != nil {
 			common.ApiErrorT(c, "Failed to set the image ratio: {{error}}", map[string]any{"error": err.Error()})
-			return
+			return "", false
 		}
 	case "AudioRatio":
-		err = ratio_setting.UpdateAudioRatioByJSONString(option.Value.(string))
-		if err != nil {
+		if err = common.UnmarshalJsonStr(value, new(map[string]float64)); err != nil {
 			common.ApiErrorT(c, "Failed to set the audio ratio: {{error}}", map[string]any{"error": err.Error()})
-			return
+			return "", false
 		}
 	case "AudioCompletionRatio":
-		err = ratio_setting.UpdateAudioCompletionRatioByJSONString(option.Value.(string))
-		if err != nil {
+		if err = common.UnmarshalJsonStr(value, new(map[string]float64)); err != nil {
 			common.ApiErrorT(c, "Failed to set the audio completion ratio: {{error}}", map[string]any{"error": err.Error()})
-			return
+			return "", false
 		}
 	case "CreateCacheRatio":
-		err = ratio_setting.UpdateCreateCacheRatioByJSONString(option.Value.(string))
-		if err != nil {
+		if err = common.UnmarshalJsonStr(value, new(map[string]float64)); err != nil {
 			common.ApiErrorT(c, "Failed to set the cache creation ratio: {{error}}", map[string]any{"error": err.Error()})
-			return
+			return "", false
 		}
 	case "ModelRequestRateLimitGroup":
-		err = setting.CheckModelRequestRateLimitGroup(option.Value.(string))
+		err = setting.CheckModelRequestRateLimitGroup(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case "ModelRequestRateLimitModel":
-		err = setting.CheckModelRequestRateLimitModel(option.Value.(string))
+		err = setting.CheckModelRequestRateLimitModel(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case "AutomaticDisableStatusCodes":
-		_, err = operation_setting.ParseHTTPStatusCodeRanges(option.Value.(string))
+		_, err = operation_setting.ParseHTTPStatusCodeRanges(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case "AutomaticRetryStatusCodes":
-		_, err = operation_setting.ParseHTTPStatusCodeRanges(option.Value.(string))
+		_, err = operation_setting.ParseHTTPStatusCodeRanges(value)
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case "billing_setting.billing_expr":
 		expressions := make(map[string]string)
-		if err = common.UnmarshalJsonStr(option.Value.(string), &expressions); err != nil {
+		if err = common.UnmarshalJsonStr(value, &expressions); err != nil {
 			common.ApiErrorT(c, "Billing expressions must be a JSON object mapping models to expressions: {{error}}", map[string]any{"error": err.Error()})
-			return
+			return "", false
 		}
 		models := make([]string, 0, len(expressions))
 		for modelName := range expressions {
@@ -721,6 +769,11 @@ func UpdateOption(c *gin.Context) {
 		sort.Strings(models)
 		storedVariants := billing_setting.GetPluginBillingExprCopy()
 		for _, modelName := range models {
+			// A stored expression that no longer passes must not block the
+			// others; the save checks the changed ones again.
+			if saved, ok := billing_setting.GetBillingExpr(modelName); ok && saved == expressions[modelName] {
+				continue
+			}
 			variants := make(map[string]any)
 			for key, expression := range storedVariants {
 				if plugin, name, ok := billing_setting.SplitPluginBillingExprKey(key); ok && name == modelName {
@@ -733,114 +786,127 @@ func UpdateOption(c *gin.Context) {
 			})
 			if err != nil {
 				common.ApiErrorT(c, "Invalid billing expression for model {{model}}: {{error}}", map[string]any{"model": modelName, "error": err.Error()})
-				return
+				return "", false
 			}
 		}
 	case billing_setting.PluginBillingExprOption:
 		var expressions map[string]string
-		if err = common.UnmarshalJsonStr(option.Value.(string), &expressions); err != nil || expressions == nil {
+		if err = common.UnmarshalJsonStr(value, &expressions); err != nil || expressions == nil {
 			common.ApiErrorMsg(c, "plugin billing expressions must be a JSON object")
-			return
+			return "", false
 		}
 		for key, expression := range expressions {
 			plugin, name, valid := billing_setting.SplitPluginBillingExprKey(key)
 			if !valid {
 				common.ApiErrorMsg(c, "invalid plugin billing expression key: "+key)
-				return
+				return "", false
+			}
+			if saved, ok := billing_setting.GetPluginBillingExpr(plugin, name); ok && saved == expression {
+				continue
 			}
 			if err = model.ValidateModelPricing(name, model.PricingValues{
 				billing_setting.PluginBillingExprOption: map[string]any{plugin: expression},
 			}); err != nil {
 				common.ApiError(c, err)
-				return
+				return "", false
 			}
 		}
 	case "console_setting.api_info":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "ApiInfo")
+		err = console_setting.ValidateConsoleSettings(value, "ApiInfo")
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case announcementsOptionKey:
 		// Checked against the saved limit, not this node's copy: another
 		// node may have lowered it a moment ago.
-		announcementLimitMu.Lock()
-		defer announcementLimitMu.Unlock()
 		savedLimit, readErr := model.GetStoredOptionValue(announcementMaxLengthOptionKey)
 		if readErr != nil {
 			common.ApiError(c, readErr)
-			return
+			return "", false
 		}
-		err = console_setting.ValidateAnnouncements(option.Value.(string), console_setting.EffectiveAnnouncementMaxLength(savedLimit))
+		savedLimit = current(announcementMaxLengthOptionKey, savedLimit)
+		err = console_setting.ValidateAnnouncements(value, console_setting.EffectiveAnnouncementMaxLength(savedLimit))
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case announcementMaxLengthOptionKey:
-		maxLength, parseErr := console_setting.ParseAnnouncementMaxLength(option.Value.(string))
+		maxLength, parseErr := console_setting.ParseAnnouncementMaxLength(value)
 		if parseErr != nil {
 			common.ApiError(c, parseErr)
-			return
+			return "", false
 		}
 		// Not below the longest saved announcement, read from the database
 		// as another node may have saved the list a moment ago, so the list
 		// stays saveable.
-		announcementLimitMu.Lock()
-		defer announcementLimitMu.Unlock()
 		announcements, readErr := model.GetStoredOptionValue(announcementsOptionKey)
 		if readErr != nil {
 			common.ApiError(c, readErr)
-			return
+			return "", false
 		}
+		announcements = current(announcementsOptionKey, announcements)
 		if longest := console_setting.LongestAnnouncementLength(announcements); maxLength < longest {
 			common.ApiErrorT(c, "The longest saved announcement has {{length}} characters. The limit cannot be lower than that.", map[string]any{"length": longest})
-			return
+			return "", false
 		}
-		option.Value = strconv.Itoa(maxLength)
+		value = strconv.Itoa(maxLength)
 	case "console_setting.faq":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "FAQ")
+		err = console_setting.ValidateConsoleSettings(value, "FAQ")
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	case "console_setting.uptime_kuma_groups":
-		err = console_setting.ValidateConsoleSettings(option.Value.(string), "UptimeKumaGroups")
+		err = console_setting.ValidateConsoleSettings(value, "UptimeKumaGroups")
 		if err != nil {
 			common.ApiError(c, err)
-			return
+			return "", false
 		}
 	}
+	return value, true
+}
+
+// saveOptionUpdates stores the checked settings of one request together and
+// answers it.
+func saveOptionUpdates(c *gin.Context, updates []OptionUpdate, values map[string]string) {
 	// A change below root to what privileged sign-ins trust is saved
 	// together with the review hold, in one transaction, so it never takes
 	// effect without the hold.
-	value := option.Value.(string)
-	values := map[string]string{option.Key: value}
 	common.OptionMapRWMutex.RLock()
-	trustChanged := slices.Contains(privilegedSignInTrustOptionKeys, option.Key) && common.OptionMap[option.Key] != value
+	trustChanged := slices.ContainsFunc(updates, func(update OptionUpdate) bool {
+		return slices.Contains(privilegedSignInTrustOptionKeys, update.Key) && common.OptionMap[update.Key] != values[update.Key]
+	})
 	alreadyHeld := common.OptionMap[model.PrivilegedSignInReviewOptionKey] == "true"
 	common.OptionMapRWMutex.RUnlock()
 	holdSignIns := trustChanged && c.GetInt("role") < common.RoleRootUser
 	if holdSignIns {
 		values[model.PrivilegedSignInReviewOptionKey] = "true"
 	}
-	if model.IsPasskeyDomainOption(option.Key) {
-		change, updateErr := model.UpdatePasskeyDomainOptions(values, false, "")
-		if updateErr != nil {
-			writePasskeyDomainSettingsError(c, updateErr)
-			recordPasskeyDomainAudit(c, change, false, updateErr)
+	if slices.ContainsFunc(updates, func(update OptionUpdate) bool { return model.IsPasskeyDomainOption(update.Key) }) {
+		change, err := model.UpdatePasskeyDomainOptions(values, false, "")
+		if err != nil {
+			writePasskeyDomainSettingsError(c, err)
+			recordPasskeyDomainAudit(c, change, false, err)
 			return
 		}
 		recordPasskeyDomainAudit(c, change, false, nil)
+		for _, update := range updates {
+			if !model.IsPasskeyDomainOption(update.Key) {
+				recordManageAuditRow(c, 0, "option.update", map[string]any{"key": update.Key})
+			}
+		}
 		if holdSignIns && !alreadyHeld {
 			recordManageAuditRow(c, 0, "option.update", map[string]any{"key": model.PrivilegedSignInReviewOptionKey})
 		}
 		common.ApiSuccess(c, change)
 		return
 	}
-	if holdSignIns {
-		err = model.UpdateOptionsBulk(values)
+	var err error
+	if len(values) == 1 {
+		err = model.UpdateOption(updates[0].Key, values[updates[0].Key])
 	} else {
-		err = model.UpdateOption(option.Key, value)
+		err = model.UpdateOptionsBulk(values)
 	}
 	if err != nil {
 		if errors.Is(err, system_setting.ErrPasskeyRPIDInvalid) {
@@ -851,9 +917,9 @@ func UpdateOption(c *gin.Context) {
 		return
 	}
 	// 出于安全考虑只记录被修改的配置项名称，不记录配置值（可能含密钥等敏感信息）。
-	recordManageAudit(c, "option.update", map[string]any{
-		"key": option.Key,
-	})
+	for _, update := range updates {
+		recordManageAudit(c, "option.update", map[string]any{"key": update.Key})
+	}
 	if holdSignIns && !alreadyHeld {
 		recordManageAudit(c, "option.update", map[string]any{"key": model.PrivilegedSignInReviewOptionKey})
 	}

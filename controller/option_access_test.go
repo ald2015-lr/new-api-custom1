@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -547,4 +549,104 @@ func TestCustomOAuthDiscoveryRefusesPrivateAddressesForAdmins(t *testing.T) {
 	assert.Contains(t, recorder.Body.String(), `"success":true`)
 	assert.Contains(t, recorder.Body.String(), "https://idp.internal/auth")
 	assert.EqualValues(t, 1, hits.Load())
+}
+
+// One request saves several settings of a form: all of them or none, each
+// checked by the caller's permissions and against the others of the request.
+func TestUpdateOptionSavesSeveralSettingsTogether(t *testing.T) {
+	db := setupOptionAccessTest(t)
+	previousClientID, previousOAuth, previousFooter, previousName := common.GitHubClientId, common.GitHubOAuthEnabled, common.Footer, common.SystemName
+	t.Cleanup(func() {
+		common.GitHubClientId, common.GitHubOAuthEnabled, common.Footer, common.SystemName = previousClientID, previousOAuth, previousFooter, previousName
+	})
+	common.GitHubClientId = ""
+	stored := func() map[string]string {
+		var options []model.Option
+		require.NoError(t, db.Where(map[string]any{"key": []string{"GitHubClientId", "GitHubOAuthEnabled", "Footer", "SystemName", "PayAddress", "ModelPrice"}}).Find(&options).Error)
+		values := map[string]string{}
+		for _, option := range options {
+			values[option.Key] = option.Value
+		}
+		return values
+	}
+	put := func(role int, options ...OptionUpdate) *httptest.ResponseRecorder {
+		body, err := common.Marshal(OptionUpdateRequest{Options: options})
+		require.NoError(t, err)
+		userID := optionTestAdmin
+		if role == common.RoleRootUser {
+			userID = optionTestRoot
+		}
+		return optionRequest(UpdateOption, http.MethodPut, "/api/option/", string(body), userID, role)
+	}
+	audits := func() int64 {
+		var count int64
+		require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).Where("action = ?", "option.update").Count(&count).Error)
+		return count
+	}
+
+	recorder := put(common.RoleRootUser, OptionUpdate{"GitHubOAuthEnabled", true}, OptionUpdate{"Footer", "x"})
+	assert.Contains(t, recorder.Body.String(), `"success":false`, "GitHub has no client ID")
+	recorder = put(common.RoleAdminUser, OptionUpdate{"Footer", "x"}, OptionUpdate{"PayAddress", "https://pay.example"})
+	assert.Equal(t, http.StatusForbidden, recorder.Code, "one setting the caller may not write refuses all")
+	for _, options := range [][]OptionUpdate{
+		{{"Footer", "x"}, {"Footer", "y"}},
+		{{"Footer", "x"}, {"ModelPrice", `{"m":1}`}},
+		{{"Footer", "x"}, {"footer", "y"}},
+	} {
+		assert.Equal(t, http.StatusBadRequest, put(common.RoleRootUser, options...).Code)
+	}
+	assert.Empty(t, stored())
+	assert.Zero(t, audits())
+
+	recorder = put(common.RoleRootUser, OptionUpdate{"GitHubOAuthEnabled", true}, OptionUpdate{"GitHubClientId", "client"}, OptionUpdate{"Footer", "x"})
+	require.Contains(t, recorder.Body.String(), `"success":true`, "the client ID comes with the switch")
+	assert.Equal(t, map[string]string{"GitHubOAuthEnabled": "true", "GitHubClientId": "client", "Footer": "x"}, stored())
+	assert.True(t, common.GitHubOAuthEnabled)
+	assert.Equal(t, "x", common.Footer)
+	assert.EqualValues(t, 3, audits(), "each setting is audited by name")
+
+	// A write that fails leaves the database and the running node as they were.
+	fail := true
+	require.NoError(t, db.Callback().Create().Before("gorm:create").Register("fail_option_group", func(tx *gorm.DB) {
+		if fail && tx.Statement.Table == "system_tasks" {
+			_ = tx.AddError(errors.New("disk full"))
+		}
+	}))
+	recorder = put(common.RoleRootUser, OptionUpdate{"Footer", "y"}, OptionUpdate{"SystemName", "y"})
+	fail = false
+	assert.Contains(t, recorder.Body.String(), `"success":false`)
+	assert.Equal(t, "x", stored()["Footer"])
+	assert.Equal(t, "x", common.Footer)
+	assert.Equal(t, previousName, common.SystemName)
+}
+
+// A ratio map is in force only once it is stored.
+func TestUpdateOptionKeepsPricesInForceWhenTheSaveFails(t *testing.T) {
+	db := setupOptionAccessTest(t)
+	for _, key := range []string{"ImageRatio", "AudioRatio", "AudioCompletionRatio", "CreateCacheRatio"} {
+		common.OptionMapRWMutex.RLock()
+		before := common.OptionMap[key]
+		common.OptionMapRWMutex.RUnlock()
+		inForce := map[string]func() string{
+			"ImageRatio": ratio_setting.ImageRatio2JSONString, "AudioRatio": ratio_setting.AudioRatio2JSONString,
+			"AudioCompletionRatio": ratio_setting.AudioCompletionRatio2JSONString, "CreateCacheRatio": ratio_setting.CreateCacheRatio2JSONString,
+		}[key]
+		fail := true
+		require.NoError(t, db.Callback().Create().Before("gorm:create").Register("fail_ratio", func(tx *gorm.DB) {
+			if fail {
+				_ = tx.AddError(errors.New("disk full"))
+			}
+		}))
+		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("fail_ratio", func(tx *gorm.DB) {
+			if fail {
+				_ = tx.AddError(errors.New("disk full"))
+			}
+		}))
+		recorder := optionRequest(UpdateOption, http.MethodPut, "/api/option/", `{"key":"`+key+`","value":"{\"unsaved\":2}"}`, optionTestRoot, common.RoleRootUser)
+		fail = false
+		require.NoError(t, db.Callback().Create().Remove("fail_ratio"))
+		require.NoError(t, db.Callback().Update().Remove("fail_ratio"))
+		assert.Contains(t, recorder.Body.String(), `"success":false`, key)
+		assert.JSONEq(t, before, inForce(), key)
+	}
 }

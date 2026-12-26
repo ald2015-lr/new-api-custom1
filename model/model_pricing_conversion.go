@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"math"
@@ -196,6 +197,73 @@ func declaredEndpointNames(raw string) ([]string, error) {
 }
 
 func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPricingConversion, error) {
+	stored, err := readModelPricing(DB)
+	if err != nil {
+		return nil, err
+	}
+	return previewModelPricingConversion(name, draft, stored, databaseConversionRouting{})
+}
+
+// conversionRouting reads the non-secret routing data of channels and models
+// that decides how a model is settled.
+type conversionRouting interface {
+	// channels returns at least the channels that serve the model.
+	channels(name string) ([]Channel, error)
+	// metadata returns at least the records with endpoints that match a name.
+	metadata(names []string) ([]Model, error)
+}
+
+var (
+	conversionChannelColumns  = []string{"type", "status", "models", "model_mapping", "setting"}
+	conversionMetadataColumns = []string{"model_name", "name_rule", "endpoints"}
+)
+
+type databaseConversionRouting struct{}
+
+func (databaseConversionRouting) channels(name string) (channels []Channel, err error) {
+	candidates := DB.Model(&Ability{}).Select("channel_id").Where("model = ?", name)
+	err = DB.Select(conversionChannelColumns).Where("id IN (?)", candidates).Find(&channels).Error
+	return channels, err
+}
+
+func (databaseConversionRouting) metadata(names []string) (metadata []Model, err error) {
+	err = DB.Select(conversionMetadataColumns).
+		Where("model_name IN ? OR name_rule <> ?", names, NameRuleExact).
+		Where("endpoints <> ?", "").Find(&metadata).Error
+	return metadata, err
+}
+
+// allConversionRouting holds everything, for the conversion of all models: two
+// reads instead of two for every model.
+type allConversionRouting struct {
+	byModel map[string][]Channel
+	records []Model
+}
+
+func readAllConversionRouting() (*allConversionRouting, error) {
+	var channels []Channel
+	if err := DB.Select(conversionChannelColumns).Find(&channels).Error; err != nil {
+		return nil, err
+	}
+	routing := &allConversionRouting{byModel: make(map[string][]Channel)}
+	for _, channel := range channels {
+		for _, name := range slices.Compact(slices.Sorted(slices.Values(channel.GetModels()))) {
+			routing.byModel[name] = append(routing.byModel[name], channel)
+		}
+	}
+	err := DB.Select(conversionMetadataColumns).Where("endpoints <> ?", "").Find(&routing.records).Error
+	return routing, err
+}
+
+func (routing *allConversionRouting) channels(name string) ([]Channel, error) {
+	return routing.byModel[name], nil
+}
+
+func (routing *allConversionRouting) metadata([]string) ([]Model, error) {
+	return routing.records, nil
+}
+
+func previewModelPricingConversion(name string, draft PricingValues, stored *storedModelPricing, routing conversionRouting) (*ModelPricingConversion, error) {
 	if draft == nil {
 		return nil, errors.New("pricing draft is required")
 	}
@@ -210,7 +278,7 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 	legacyDraft := make(PricingValues, len(draft)+1)
 	maps.Copy(legacyDraft, draft)
 	legacyDraft["billing_setting.billing_mode"] = billing_setting.BillingModeRatio
-	effective, err := PreviewModelPricing(name, legacyDraft)
+	effective, err := stored.preview(name, legacyDraft)
 	if err != nil {
 		return nil, err
 	}
@@ -236,9 +304,8 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 
 	// Inspect non-secret routing metadata so aliases cannot disguise a special
 	// settlement path as an ordinary text model.
-	var channels []Channel
-	candidates := DB.Model(&Ability{}).Select("channel_id").Where("model = ?", name)
-	if err := DB.Select("type", "status", "models", "model_mapping", "setting").Where("id IN (?)", candidates).Find(&channels).Error; err != nil {
+	channels, err := routing.channels(name)
+	if err != nil {
 		return nil, err
 	}
 	names := []string{name}
@@ -300,10 +367,8 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 			preview.BillingDetails.ImageCount = true
 		}
 	}
-	var metadata []Model
-	if err := DB.Select("model_name", "name_rule", "endpoints").
-		Where("model_name IN ? OR name_rule <> ?", names, NameRuleExact).
-		Where("endpoints <> ?", "").Find(&metadata).Error; err != nil {
+	metadata, err := routing.metadata(names)
+	if err != nil {
 		return nil, err
 	}
 	for _, entry := range metadata {
@@ -446,6 +511,9 @@ type ModelPricingBulkConversion struct {
 	Converted  []ModelPricingBulkConversionItem   `json:"converted"`
 	Skipped    []ModelPricingBulkConversionItem   `json:"skipped"`
 	Suspicious []ModelPricingSuspiciousExpression `json:"suspicious"`
+	// Entries are the saved prices of the models to convert: before the
+	// conversion in a dry run, else after it.
+	Entries []ModelPricingEntry `json:"entries,omitempty"`
 }
 
 // ConvertAllModelPricing converts every stored legacy price with the
@@ -453,9 +521,21 @@ type ModelPricingBulkConversion struct {
 // only, as the editor's per-request mode does. Expressions that are free for
 // every input while legacy prices remain stored are reconverted from those
 // prices. Unless dryRun is set, all conversions are saved in one versioned
-// pricing transaction, so a concurrent edit rejects the whole batch.
-func ConvertAllModelPricing(dryRun bool) (*ModelPricingBulkConversion, error) {
-	snapshot, err := GetModelPricingSnapshot(nil)
+// pricing transaction, so a concurrent edit rejects the whole batch. With the
+// versions of an earlier dry run in expected, by model, so does an edit since
+// then: the prices that are converted are the ones the dry run returned.
+func ConvertAllModelPricing(dryRun bool, expected map[string]string) (*ModelPricingBulkConversion, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), modelPricingSaveLimit)
+	defer cancel()
+	stored, err := readModelPricing(DB)
+	if err != nil {
+		return nil, err
+	}
+	snapshot, err := stored.snapshot(nil)
+	if err != nil {
+		return nil, err
+	}
+	routing, err := readAllConversionRouting()
 	if err != nil {
 		return nil, err
 	}
@@ -494,7 +574,7 @@ func ConvertAllModelPricing(dryRun bool) (*ModelPricingBulkConversion, error) {
 			maps.Copy(draft, legacy)
 		}
 		var reason string
-		conversion, err := PreviewModelPricingConversion(entry.ModelName, draft)
+		conversion, err := previewModelPricingConversion(entry.ModelName, draft, stored, routing)
 		switch {
 		case err != nil:
 			reason = err.Error()
@@ -513,7 +593,14 @@ func ConvertAllModelPricing(dryRun bool) (*ModelPricingBulkConversion, error) {
 		pricing := maps.Clone(entry.Configured)
 		pricing["billing_setting.billing_mode"] = billing_setting.BillingModeTieredExpr
 		pricing["billing_setting.billing_expr"] = conversion.Expression
-		changes = append(changes, ModelPricingChange{ModelName: entry.ModelName, ExpectedVersion: entry.Version, Pricing: pricing})
+		version := entry.Version
+		if expected != nil {
+			version = expected[entry.ModelName]
+		}
+		changes = append(changes, ModelPricingChange{ModelName: entry.ModelName, ExpectedVersion: version, Pricing: pricing})
+		if dryRun {
+			result.Entries = append(result.Entries, entry)
+		}
 		if suspicious != nil {
 			suspicious.Replacement = conversion.Expression
 			result.Suspicious = append(result.Suspicious, *suspicious)
@@ -524,7 +611,7 @@ func ConvertAllModelPricing(dryRun bool) (*ModelPricingBulkConversion, error) {
 	if dryRun || len(changes) == 0 {
 		return result, nil
 	}
-	if err := UpdateModelPricing(changes); err != nil {
+	if result.Entries, err = saveModelPricing(ctx, changes); err != nil {
 		return nil, err
 	}
 	for i := range result.Suspicious {

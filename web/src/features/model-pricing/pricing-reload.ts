@@ -20,7 +20,6 @@ import { pluginExpressionsEqual } from '@/features/pricing/lib/plugin-pricing'
 
 import {
   buildPricingChanges,
-  type ModelPricingChange,
   type ModelPricingConfig,
   type ModelPricingEntry,
 } from './api'
@@ -32,18 +31,11 @@ import {
   type PricingValues,
 } from './pricing'
 
-/**
- * A save the server gave no answer to, for example after a proxy timeout: it
- * may have been stored. 'all' is one where the server works out the prices
- * itself, a reset or a conversion of all models.
- */
-export type UnansweredSave = ModelPricingChange[] | 'all'
-
-function entriesByName(
-  config: ModelPricingConfig
-): Map<string, ModelPricingEntry> {
-  return new Map(config.entries.map((entry) => [entry.model_name, entry]))
-}
+/** What a model had before a save. */
+export type PreviousPrice = Pick<
+  ModelPricingEntry,
+  'configured' | 'effective' | 'version'
+>
 
 function samePrice(a: PricingValues = {}, b: PricingValues = {}): boolean {
   return PRICING_KEYS.every((key) =>
@@ -53,37 +45,64 @@ function samePrice(a: PricingValues = {}, b: PricingValues = {}): boolean {
   )
 }
 
+/** The versions of all models; one without a price has the empty version. */
+export function pricingVersions(
+  config: ModelPricingConfig
+): (name: string) => string {
+  const versions = new Map(
+    config.entries.map((entry) => [entry.model_name, entry.version])
+  )
+  return (name) => versions.get(name) ?? config.empty_version
+}
+
+/** Whether both lists hold the same models with the same prices. */
+export function sameModelPricing(
+  first: ModelPricingConfig,
+  second: ModelPricingConfig
+): boolean {
+  const versions = new Map(
+    first.entries.map((entry) => [entry.model_name, entry.version])
+  )
+  return (
+    first.entries.length === second.entries.length &&
+    second.entries.every(
+      (entry) => versions.get(entry.model_name) === entry.version
+    ) &&
+    JSON.stringify(first.problems) === JSON.stringify(second.problems)
+  )
+}
+
 /**
- * The models that have the price an unanswered save gave them, as the prices
- * loaded afterwards show. Empty when it was not stored: a save is all or
- * nothing.
+ * What a save of these models replaced: the former price of each one that has
+ * another price now. Without `now`, that is any of them.
  */
-export function modelsStoredBy(
-  save: UnansweredSave,
+export function replacedPrices(
+  names: string[],
   before: ModelPricingConfig,
-  now: ModelPricingConfig
-): string[] {
-  const entries = entriesByName(now)
-  const versionNow = (name: string) =>
-    entries.get(name)?.version ?? now.empty_version
-  if (save === 'all') {
-    return before.entries
-      .filter((entry) => versionNow(entry.model_name) !== entry.version)
-      .map((entry) => entry.model_name)
+  now: ModelPricingConfig | null
+): Map<string, PreviousPrice> {
+  const entries = new Map(
+    before.entries.map((entry) => [entry.model_name, entry])
+  )
+  const unpriced = {
+    configured: {},
+    effective: {},
+    version: before.empty_version,
   }
-  return save
-    .filter(
-      (change) =>
-        versionNow(change.model_name) !== change.expected_version &&
-        samePrice(entries.get(change.model_name)?.configured, change.pricing)
-    )
-    .map((change) => change.model_name)
+  const versionNow = now && pricingVersions(now)
+  return new Map(
+    names
+      .map((name) => [name, entries.get(name) ?? unpriced] as const)
+      .filter(([name, price]) => versionNow?.(name) !== price.version)
+  )
 }
 
 /**
  * Puts unsaved price changes onto prices that were loaded again. A model whose
  * saved price changed meanwhile keeps that price, and is named in `dropped`
- * when the draft wanted another one; `own` are models this page changed itself.
+ * when the draft wanted another one. `own` are models this page changed itself:
+ * they keep the draft, and those without one that get another price are named
+ * in `late`.
  */
 export function carryPriceDraft(props: {
   before: ModelPricingConfig
@@ -92,8 +111,8 @@ export function carryPriceDraft(props: {
   draft: PricingOptions
   now: ModelPricingConfig
   own: ReadonlySet<string>
-}): { draft: PricingOptions; dropped: string[] } {
-  const entries = entriesByName(props.now)
+}): { draft: PricingOptions; dropped: string[]; late: string[] } {
+  const versionNow = pricingVersions(props.now)
   const wanted = pricingValuesByModel(props.draft)
   const current = pricingValuesByModel(props.now.options)
   const kept = new Map<string, PricingValues>()
@@ -104,8 +123,7 @@ export function carryPriceDraft(props: {
     props.draft
   )) {
     const name = change.model_name
-    const version = entries.get(name)?.version ?? props.now.empty_version
-    if (version === change.expected_version || props.own.has(name)) {
+    if (versionNow(name) === change.expected_version || props.own.has(name)) {
       kept.set(name, {
         'billing_setting.plugin_billing_expr': {},
         ...wanted.get(name),
@@ -114,5 +132,8 @@ export function carryPriceDraft(props: {
       dropped.push(name)
     }
   }
-  return { draft: applyModelPrices(props.now.options, kept), dropped }
+  const late = [...props.own].filter(
+    (name) => !kept.has(name) && !samePrice(wanted.get(name), current.get(name))
+  )
+  return { draft: applyModelPrices(props.now.options, kept), dropped, late }
 }

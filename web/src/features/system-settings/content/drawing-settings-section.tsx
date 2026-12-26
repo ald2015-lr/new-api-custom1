@@ -75,9 +75,10 @@ export function DrawingSettingsSection({
       ([key, value]) => value !== defaultValues[key as keyof DrawingFormValues]
     )
 
-    for (const [key, value] of updates) {
-      await updateOption.mutateAsync({ key, value })
-    }
+    if (updates.length === 0) return
+    await updateOption.mutateAsync(
+      updates.map(([key, value]) => ({ key, value }))
+    )
   }
 
   const switches: Array<{

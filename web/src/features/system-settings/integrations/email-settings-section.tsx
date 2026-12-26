@@ -214,18 +214,15 @@ export function EmailSettingsSection({
       })
     }
 
-    // Save credentials first. A failed configuration write must not activate
-    // the new provider; only the final selector write changes delivery.
     if (values.EmailProvider !== defaultValues.EmailProvider) {
       updates.push({ key: 'EmailProvider', value: values.EmailProvider })
     }
 
     try {
-      for (const update of updates) {
-        await updateOption.mutateAsync(update)
-        if (update.key === 'ResendApiKey') {
-          form.setValue('ResendKeyConfigured', true)
-        }
+      // All or none: a provider is never active without its credentials.
+      if (updates.length > 0) await updateOption.mutateAsync(updates)
+      if (updates.some((update) => update.key === 'ResendApiKey')) {
+        form.setValue('ResendKeyConfigured', true)
       }
       form.setValue('ResendApiKey', '')
     } catch (error) {

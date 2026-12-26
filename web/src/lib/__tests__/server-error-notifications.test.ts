@@ -337,23 +337,23 @@ it.each([200, 401])(
       access_expires_at: 2_000_000_000,
     }
     const open = vi.spyOn(XMLHttpRequest.prototype, 'open')
-    vi.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(
-      function (this: XMLHttpRequest) {
-        Object.defineProperties(this, {
-          status: { value: refreshStatus, configurable: true },
-          statusText: { value: 'Refresh response', configurable: true },
-          responseText: {
-            value: JSON.stringify({
-              success: refreshStatus === 200,
-              data: fresh,
-            }),
-            configurable: true,
-          },
-          readyState: { value: 4, configurable: true },
-        })
-        this.onloadend?.(new ProgressEvent('loadend'))
-      }
-    )
+    vi.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(function (
+      this: XMLHttpRequest
+    ) {
+      Object.defineProperties(this, {
+        status: { value: refreshStatus, configurable: true },
+        statusText: { value: 'Refresh response', configurable: true },
+        responseText: {
+          value: JSON.stringify({
+            success: refreshStatus === 200,
+            data: fresh,
+          }),
+          configurable: true,
+        },
+        readyState: { value: 4, configurable: true },
+      })
+      this.onloadend?.(new ProgressEvent('loadend'))
+    })
     let requests = 0
     api.defaults.adapter = async (config) => {
       requests++
@@ -472,6 +472,31 @@ it('rejects an unsuccessful setting update so callers cannot proceed as if it sa
     'Setting value is invalid',
   ])
   expect(success).not.toHaveBeenCalled()
+  unmount()
+  client.clear()
+})
+
+it('says that a settings save may have gone through when no answer came', async () => {
+  const notify = vi.spyOn(toast, 'error').mockReturnValue('option-error')
+  const client = createAppQueryClient()
+  api.defaults.adapter = async (config) => {
+    throw new AxiosError('Network Error', 'ERR_NETWORK', config)
+  }
+  const { result, unmount } = renderHook(() => useUpdateOption(), {
+    wrapper: (props: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client }, props.children),
+  })
+  await act(async () => {
+    await expect(
+      result.current.mutateAsync([
+        { key: 'QuotaPerUnit', value: '1' },
+        { key: 'TopUpLink', value: '' },
+      ])
+    ).rejects.toThrow()
+  })
+  expect(notify.mock.calls.map(([message]) => message)).toEqual([
+    'The server did not answer. It is not known whether the settings were saved; you can safely save them again.',
+  ])
   unmount()
   client.clear()
 })

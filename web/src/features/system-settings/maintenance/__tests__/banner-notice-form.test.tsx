@@ -58,11 +58,17 @@ const text = () => screen.getByRole('textbox', { name: 'Banner text' })
 const toggle = () => screen.getByRole('switch', { name: 'Show the banner' })
 const save = () => screen.getByRole('button', { name: 'Save banner' })
 
-/** The options saved so far, in order. */
+/** The options of each save so far. */
 function saved() {
   return vi.mocked(api.put).mock.calls.map(([, body]) => {
-    const { key, value } = body as { key: string; value: unknown }
-    return [key, value]
+    const { options, key, value } = body as {
+      options?: Array<{ key: string; value: unknown }>
+      key: string
+      value: unknown
+    }
+    return Object.fromEntries(
+      (options ?? [{ key, value }]).map((option) => [option.key, option.value])
+    )
   })
 }
 
@@ -70,7 +76,7 @@ beforeEach(() => {
   vi.spyOn(api, 'put').mockResolvedValue({ data: { success: true } })
 })
 
-test('one save turns the banner on with its trimmed text, the text first', async () => {
+test('one request turns the banner on with its trimmed text', async () => {
   const user = userEvent.setup()
   renderForm({ enabled: false, content: '' })
 
@@ -81,14 +87,13 @@ test('one save turns the banner on with its trimmed text, the text first', async
 
   await waitFor(() =>
     expect(saved()).toEqual([
-      [CONTENT, 'Maintenance tonight'],
-      [ENABLED, true],
+      { [CONTENT]: 'Maintenance tonight', [ENABLED]: true },
     ])
   )
   await waitFor(() => expect(text()).toHaveValue('Maintenance tonight'))
 })
 
-test('turning the banner off while changing the text takes it down before the text changes', async () => {
+test('one request turns the banner off and changes the text', async () => {
   const user = userEvent.setup()
   renderForm({ enabled: true, content: 'Old' })
 
@@ -97,10 +102,7 @@ test('turning the banner off while changing the text takes it down before the te
   await user.click(save())
 
   await waitFor(() =>
-    expect(saved()).toEqual([
-      [ENABLED, false],
-      [CONTENT, ''],
-    ])
+    expect(saved()).toEqual([{ [ENABLED]: false, [CONTENT]: '' }])
   )
 })
 
@@ -140,26 +142,24 @@ test('the counter counts like the server, and one character too many is refused'
   expect(saved()).toEqual([])
 })
 
-test('a refetch between the two requests of a save does not undo the switch', async () => {
+test('a refetch during a save does not undo what is being saved', async () => {
   const user = userEvent.setup()
-  let finishSecond = () => {}
-  vi.mocked(api.put)
-    .mockResolvedValueOnce({ data: { success: true } })
-    .mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finishSecond = () => resolve({ data: { success: true } })
-        })
-    )
+  let finish = () => {}
+  vi.mocked(api.put).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve({ data: { success: true } })
+      })
+  )
   const view = renderForm({ enabled: false, content: '' })
   await user.type(text(), 'New')
   await user.click(toggle())
   await user.click(save())
-  await waitFor(() => expect(saved()).toHaveLength(2))
+  await waitFor(() => expect(saved()).toHaveLength(1))
 
-  view.rerender(form({ enabled: false, content: 'New' }))
+  view.rerender(form({ enabled: false, content: 'Old' }))
   expect(toggle()).toBeChecked()
-  finishSecond()
+  finish()
   await waitFor(() => expect(save()).toBeEnabled())
 
   expect(toggle()).toBeChecked()

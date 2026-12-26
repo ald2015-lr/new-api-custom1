@@ -122,6 +122,8 @@ const BILLING_SECTIONS = [
     titleKey: 'Model Pricing',
     build: (settings: BillingSettings) => (
       <RatioSettingsCard
+        // Not the card of the group section, which would keep its old prices.
+        key='model-pricing'
         titleKey='Model Pricing'
         modelDefaults={getModelDefaults(settings)}
         groupDefaults={getGroupDefaults(settings)}
@@ -147,6 +149,7 @@ const BILLING_SECTIONS = [
     titleKey: 'Group Pricing',
     build: (settings: BillingSettings) => (
       <RatioSettingsCard
+        key='group-pricing'
         titleKey='Group Pricing'
         modelDefaults={getModelDefaults(settings)}
         groupDefaults={getGroupDefaults(settings)}

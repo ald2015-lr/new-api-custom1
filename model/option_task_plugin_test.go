@@ -189,13 +189,13 @@ func TestNovelAIPricingOptionStorage(t *testing.T) {
 			}
 			previousDB, previousOptions := DB, common.OptionMap
 			t.Cleanup(func() {
-				require.NoError(t, db.Migrator().DropTable(&Option{}))
+				require.NoError(t, db.Migrator().DropTable(&Option{}, &SystemTask{}))
 				DB, common.OptionMap = previousDB, previousOptions
 				billing_setting.ResetNovelAIPricingForTest()
 				require.NoError(t, sqlDB.Close())
 			})
 			DB, common.OptionMap = db, map[string]string{}
-			require.NoError(t, db.AutoMigrate(&Option{}))
+			require.NoError(t, db.AutoMigrate(&Option{}, &SystemTask{}))
 			billing_setting.ResetNovelAIPricingForTest()
 			key := billing_setting.NovelAIPricingOptionKey
 			stored := func() string {
@@ -262,13 +262,13 @@ func TestOptionWritesReachOnlyTheirOwnSpelling(t *testing.T) {
 			previousDB, previousOptions := DB, common.OptionMap
 			previousPayAddress, previousEpayKey := operation_setting.PayAddress, operation_setting.EpayKey
 			t.Cleanup(func() {
-				require.NoError(t, db.Migrator().DropTable(&Option{}))
+				require.NoError(t, db.Migrator().DropTable(&Option{}, &SystemTask{}))
 				DB, common.OptionMap = previousDB, previousOptions
 				operation_setting.PayAddress, operation_setting.EpayKey = previousPayAddress, previousEpayKey
 				require.NoError(t, sqlDB.Close())
 			})
 			DB, common.OptionMap = db, map[string]string{}
-			require.NoError(t, db.AutoMigrate(&Option{}))
+			require.NoError(t, db.AutoMigrate(&Option{}, &SystemTask{}))
 			var version string
 			query := "SELECT version()"
 			if dialect == "sqlite" {

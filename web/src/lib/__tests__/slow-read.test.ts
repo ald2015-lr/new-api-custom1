@@ -154,6 +154,29 @@ it('sends a public read again when the session was restored meanwhile', async ()
   await expect(read).resolves.toMatchObject({ data: 'second' })
 })
 
+it('shares the answer of a read only with one that asks for the same', async () => {
+  const read = (...names: string[]) =>
+    api.get('/api/option/model_pricing', {
+      params: new URLSearchParams(names.map((name) => ['model', name])),
+    })
+  const reads = [read('a', 'b'), read('c'), read(), read('c')]
+  await vi.advanceTimersByTimeAsync(0)
+  expect(sent.map(({ config }) => String(config.params))).toEqual([
+    'model=a&model=b',
+    'model=c',
+    '',
+  ])
+
+  for (const { config, answer } of sent) answer(String(config.params))
+  const answers = await Promise.all(reads)
+  expect(answers.map((answer) => answer.data)).toEqual([
+    'model=a&model=b',
+    'model=c',
+    '',
+    'model=c',
+  ])
+})
+
 it.each([
   ['stored', () => sent[1].answer({ success: true })],
   ['failed', () => sent[1].fail()],

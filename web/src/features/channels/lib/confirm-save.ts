@@ -16,12 +16,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { isAxiosError, isCancel } from 'axios'
 import { t } from 'i18next'
 
 import { api, type ApiRequestConfig } from '@/lib/api'
 import {
   createServerError,
+  isAnswerMissing,
   requireServerSuccess,
 } from '@/lib/server-error-message'
 
@@ -46,20 +46,6 @@ export function newSaveId(): string {
     return globalThis.crypto.randomUUID()
   }
   return `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
-}
-
-/**
- * Whether a change got no answer from the server: none at all, or that of a
- * proxy that gave up waiting. The change may be stored or not.
- */
-export function isAnswerLost(error: unknown): boolean {
-  if (!isAxiosError(error) || isCancel(error)) return false
-  if (!error.response) return true
-  const { status, data } = error.response
-  if (typeof (data as { success?: unknown } | null)?.success === 'boolean') {
-    return false
-  }
-  return [408, 502, 503, 504].includes(status) || (status > 519 && status < 528)
 }
 
 interface SaveState {
@@ -139,7 +125,7 @@ export async function sendConfirmedSave<T extends object>(
     rename()
     return await sendNamed()
   } catch (error) {
-    if (!isAnswerLost(error)) throw error
+    if (!isAnswerMissing(error)) throw error
   }
   const state = await settleSave(saveId).catch(() => null)
   if (state?.saved) return onStored(state.channel_ids ?? [])
