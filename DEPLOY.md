@@ -148,6 +148,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `common/constants.go`、`model/log_other.go`、`web/src/features/system-settings/maintenance/log-settings-section.tsx` | 「在使用日志中显示响应模型」开关（默认关；关闭时日志接口不返回 `response_model`，黄色「响应模型」标记对所有人隐藏） |
 | `model/log.go`（`LogCountCap`、`countLogsUpToCap`、`boundLogPage`，`GetAllLogs` / `GetUserLogs` 多返回 `totalCapped`）、`controller/log.go`（`logPage`、`logPageQuery`）；前端 `web/src/components/data-table/hooks/use-data-table.ts`（`totalCountCapped`、`isPlaceholderData`，跳转完成前不重复调 `ensurePageInRange`）、`web/src/hooks/use-table-url-state.ts`（`ensurePageInRange` 用 `useCallback` 保持同一个函数，并返回是否跳转）、`core/pagination.tsx`、`web/src/tanstack-table.d.ts`（`TableMeta`，`ColumnMeta` 改用库自己的类型参数）、`features/usage-logs/components/usage-logs-table.tsx`（把 `total_capped` 和 `isPlaceholderData` 交给表格；同一文件还有第二十节第 9 条的加载失败重试和 `other` 只解析一次）、`web/src/routes/_authenticated/usage-logs/$section.tsx`（`pageSize` 最多 100） | 使用日志列表最多数 1 万条，超过时返回 `total_capped`、显示「10,000+」并可继续往后翻页（见第二十一节）；页码或每页条数小于 1 时按默认值，不会一次返回全部日志；上游改这两个列表函数时保留有上限的计数和每页条数；上游改这两个分页 hook 时保留「只跳一次」的写法，否则打开最后一页之后的页会卡住标签页 |
 | `model/subscription.go`、`service/{billing_session,funding_source,quota,task_billing}.go`、`relay/common/relay_info.go`、`service/log_info_generate.go` | 结算超出订阅剩余额度时，订阅扣满、超出部分按套餐设置转扣钱包（见第九节）；订阅优先回退钱包：`user_subscriptions` 只按列更新（不再整行 `Save`），「是否允许回退钱包」看套餐当前设置而不是购买时的快照（见第九节） |
+| 新文件 `model/batch_flush.go`（`batchUpdate`、`flushUserBatchedDeltas` 从 `model/utils.go` 搬来重写）、`model/write_failure.go`（哪些数据库错误肯定没有写入）、`model/shutdown_save.go`、`model/subscription_active.go`（`HasActiveUserSubscription` 从 `model/subscription.go` 搬来加了缓存）、`common/redis_pause.go`；`model/user.go`（`updateUserQuotaUsedQuotaAndRequestCount`、`flushUserRefundsLocked` 返回错误）、`model/usedata.go`（`SaveQuotaDataCache`）、`model/subscription.go`（预扣、结算、重置套餐）、`model/channel_quota_limit.go`、`model/audit_log.go`（`RecordAuditLogForUsers`）、`main.go`（停机）、`common/redis.go`（`ParseRedisOption`）、`common/init.go`（`RELAY_HTTP2_PING_IDLE_TIMEOUT` 默认 30）、`relay/helper/stream_scanner.go`（`RenewStreamWriteDeadline`，由 `controller.Relay` 最后调用）、`pkg/cachex/hybrid_cache.go`、`middleware/rate-limit.go`（`common.RedisWithFallback`）；测试 `model/batch_update_flush_test.go`、`model/subscription_reset_test.go`、`model/channel_quota_limit_snapshot_test.go`、`common/redis_test.go` | 用量不丢、不重复，请求不排队等数据库（见第四十四节）。上游改了这几个函数时，保留「一行一条语句、不包默认事务」「结果不明的语句不重复执行」「数据库出错不当成没有订阅」三点 |
 | 新文件 `setting/operation_setting/group_access_setting.go`、`model/group_access.go`、`service/group_access.go`、`middleware/group_access.go`，以及 `middleware/auth.go`、`middleware/distributor.go`、`service/group.go`、`controller/{group,pricing,token,option}.go`、`model/{option,user_cache}.go`、`constant/context_key.go`、`i18n/` 里的小钩子 | 分组充值门槛 + 白名单（见第八节） |
 | `web/src/features/system-settings/billing/group-access-*`、`features/keys/*`、`features/pricing/*` | 分组充值门槛的后台设置页、令牌分组锁定显示、模型广场门槛标记 |
 | `web/src/components/layout/components/public-header.tsx` | 手机端首页顶栏直接显示「模型广场」和公告铃铛；平板横屏后不再锁死页面滚动 |
@@ -534,7 +535,7 @@ WHERE us.user_id = <用户ID> AND us.status = 'active' AND us.end_time > UNIX_TI
 - 额度按每次请求**结算后的实际扣费**累计（退款会减回去）；次数按**完成的请求**累计，每个请求算 1 次（价格为 0 的请求也算），异步任务失败退款时次数减回去，结算时补扣差额不算新请求。并发很高时可能略超限额（最后几个同时进行的请求会全部完成）；
 - 不扣费分组（第十一节）的请求同样计入渠道的额度和次数；
 - 只统计**设置限额之后**的用量；「已使用」列里的历史总用量不受影响；
-- 多节点部署时，其它节点最多 10 秒后看到最新用量。
+- 多节点部署时，其它节点最多约 12 秒后看到最新用量（每个节点先在内存里加起来，每 1.5 秒写一次数据库，见第四十四节第 4 条）。
 
 ---
 
@@ -1238,7 +1239,7 @@ location /static/ {
 services:
   new-api:
     # ……原有配置不变，新增下面几项……
-    stop_grace_period: 35s            # 必须比 SHUTDOWN_TIMEOUT_SECONDS 大
+    stop_grace_period: 60s            # 要比 SHUTDOWN_TIMEOUT_SECONDS 大 25 秒以上，见第四十四节
     logging:
       driver: json-file
       options:
@@ -1246,7 +1247,7 @@ services:
         max-file: "3"
     environment:
       # ……原有变量不变，新增或修改：
-      - SHUTDOWN_TIMEOUT_SECONDS=25   # 发布时最多等正在输出的回复 25 秒，见第 5 条
+      - SHUTDOWN_TIMEOUT_SECONDS=30   # 发布时最多等正在输出的回复 30 秒，见第 5 条
       - STREAMING_TIMEOUT=1800        # 单位是秒；原来的 1800000 约等于 20 天
       - REDIS_POOL_SIZE=50
 
@@ -1266,7 +1267,7 @@ services:
 - **`STREAMING_TIMEOUT`。** 它是上游两次输出之间最长允许沉默的秒数。1800000 秒等于不限制：上游卡住时请求会一直挂着，开了心跳后客户端也不会自己超时。1800（30 分钟）足够长推理用，嫌长可以改成 600。仓库里的 `deploy/docker-compose.yml` 从本版本起就是 1800；服务器上用的是部署时复制过去的那份，要自己改，改完 `docker compose up -d`，再用 `docker compose config | grep STREAMING_TIMEOUT` 核对。
 - **`SQL_MAX_OPEN_CONNS`（本版本起）。** 第 1 条查到 `Connection_errors_max_connections` 大于 0，或 `Max_used_connections` 接近 `max_connections` 时，改成 `(max_connections − 20) ÷ new-api 实例数`，例如 `max_connections=151`、一个实例 → `SQL_MAX_OPEN_CONNS=130`。本版本起渠道限额改为后台刷新，连接被占满时选渠道不再排队等这个查询，可以放心调低；旧版本不要调，否则所有渠道选择都会排队等同一个查询。查不出问题就保持不变。`SQL_MAX_LIFETIME` 保持默认，不要设置（见第三十九节）。
 - **Redis 超时（本版本起）。** Redis 卡住（连接还在，但不回应）时，本版本的页面和接口照样能返回，但每次调用 Redis 都要先等到超时，才改用内存计数；一个带登录态的请求要调用好几次 Redis（限流、读用户缓存等），等待会叠加。实测 Redis 完全不回应、连接串里没写超时（用默认值）时：带登录态的 `/api` 请求（控制台、使用日志等）全部返回 200，但中位数要等 11.4 秒、最长 21.3 秒；不带登录态的 `/api/status`、公告、模型广场数据中位数 4.0 秒；`/v1` 中转请求新旧版本一样，中位数约 11.5 秒。旧版本在同样情况下大多 4 秒后返回 500。能做的：
-  - 升级到本版本后，把连接串改为 `REDIS_CONN_STRING=redis://redis:6379/0?dial_timeout=1s&read_timeout=1s&write_timeout=1s&pool_timeout=2s&max_retries=1`。每次调用 Redis 最多多等一两秒（按这几个超时估算，没有实测），一个请求总共多等几秒，而不是十几秒。
+  - 连接串里没写超时时，现在默认就是短超时（连接、读、写各 1 秒，等连接 2 秒，重试 1 次），不用再写在连接串里；一次超时之后 5 秒内，能用数据库或内存代替的调用不再去问 Redis（第四十四节第 6 条）。上面的实测是改之前的默认值。
   - Redis 卡住时尽快重启 Redis（`docker compose restart redis`）。Redis 恢复后 new-api 会自动重新连上，不用重启 new-api。
   - 设了 `RATE_LIMIT_REDIS_FAILURE=reject`（恢复旧行为）或还在用旧版本时不要单独改超时：Redis 一出错就返回 500，超时调短只会让 500 来得更快。连接池大小以 `REDIS_POOL_SIZE` 为准（连接串里的 `pool_size` 不生效）。
 - **`TRUSTED_PROXIES` 和页面限流。** 见第六节「发布后建议做的两件事」第 1 条；前面有 CDN 或两层反代时一定要填。前面已经有限流（CDN、WAF）时可以设 `GLOBAL_WEB_RATE_LIMIT_ENABLE=false`，否则按 compose 里的注释设 `GLOBAL_WEB_RATE_LIMIT=3000`。本版本起打开页面被页面限流拦下时，浏览器看到的是「访问过于频繁，N 秒后自动重试」的提示页，到时间自动刷新，不再是空白错误页。
@@ -1286,7 +1287,7 @@ services:
 
 - 先 `docker compose pull`，再 `docker compose up -d`，不要让 `up` 现场下载镜像。
 - 选用户少的时段发布。发布后执行 `docker compose logs --no-log-prefix new-api | grep 'ready in'`，看到的时间就是这次的启动停机时间。
-- `SHUTDOWN_TIMEOUT_SECONDS` 是一个取舍：调大，发布时少打断正在生成的长回复，但这段时间里新请求全部失败；调小，发布快，但超过这个时间还没结束的回复会被打断（「生成一半报错」）。上面的 25 秒适合以普通聊天为主的站；以长推理、长代码输出为主的站可以设 60–110，同时把 `stop_grace_period` 设为 70s–120s。**`stop_grace_period` 一定要比它大**，否则 Docker 会在 new-api 保存数据之前强杀：本版本起退出前会先把批量更新里还没写进数据库的额度变化（`BATCH_UPDATE_INTERVAL`，compose 里是 30 秒）写进去，日志里有一行「退出前写入批量更新中尚未落库的额度变化」（英文日志 `flushing batched quota updates before exit`）；被强杀就写不进去，这段时间的用量会丢失。
+- `SHUTDOWN_TIMEOUT_SECONDS` 是一个取舍：调大，发布时少打断正在生成的长回复，但这段时间里新请求全部失败；调小，发布快，但超过这个时间还没结束的回复会被打断（「生成一半报错」）。上面的 30 秒适合以普通聊天为主的站；以长推理、长代码输出为主的站可以设 60–110，同时把 `stop_grace_period` 设为 90s–140s。**`stop_grace_period` 要比它大 25 秒以上**，否则 Docker 可能在 new-api 保存数据之前强杀：收到停止信号后马上写一次批量更新里还没写进数据库的额度变化，等待期间每 2 秒再写，最后再写一次（第四十四节），日志里有一行「退出前写入批量更新中尚未落库的额度变化」（英文日志 `flushing batched quota updates before exit`）；被强杀时，最后一次没写完的用量会丢失。
 - 数据库往返超过 5 ms 时，最有效的办法是把数据库和应用放到同一机房。想做到发布完全不停机，需要跑两个 new-api 实例、由 nginx 在两者之间切换，这要单独规划。
 
 ### 6. 中转（API 调用）少报错
@@ -2847,3 +2848,53 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 **按用户名查日志：** 现在先找到叫这个名字的账号，再按账号编号查，所以会包括他改名之前的日志；没有账号叫这个名字时，和以前一样按日志里记的名字查。带 `%` 的模糊搜索也和以前一样。账号删除后，别人又注册了同一个名字时，搜这个名字只会查到现在这个账号的日志；要连旧账号的一起查，在名字后面加 `%`。用户自己看的统计同样改成按账号编号算。
 
 **撤销：** 不想要这些索引时，在数据库里删掉 `idx_logs_user_usage`、`idx_logs_time_usage`、`idx_logs_user_empty`，程序不受影响，只是变慢。回滚到旧版本不用删。
+
+## 四十四、用量不丢、订阅和限额渠道不排队
+
+**要手动做的事（每台服务器一次）：** 服务器上的 `docker-compose.yml` 是部署时复制过去的，更新镜像不会改它。在 `new-api` 下面加两行：
+
+```yaml
+services:
+  new-api:
+    restart: always
+    stop_grace_period: 60s              # 新增：和 image、restart 对齐
+    environment:
+      - BATCH_UPDATE_INTERVAL=30
+      - SHUTDOWN_TIMEOUT_SECONDS=30     # 新增：和 environment 里其他变量对齐
+```
+
+已经写过这两项的改成上面的值。然后 `docker compose up -d`，再用 `docker compose config | grep -E 'stop_grace_period|SHUTDOWN_TIMEOUT'` 核对：应显示 `1m0s` 和 `30`。没有 `stop_grace_period` 时 Docker 只等 10 秒就强制结束。
+
+**改了什么：**
+
+1. **批量更新**（用户余额、令牌额度、渠道已用，先在内存里攒 `BATCH_UPDATE_INTERVAL` 秒）：以前一行接一行写，每行 4 次往返，出错就丢，这部分用量没人付费。现在一行一条语句，8 行同时写，先写用户。肯定没写进去的留到下次；连接在等结果时断掉的，不知道有没有写进去，再写可能扣两次，所以不再写，日志里记下用户和数额。
+2. **停机**：收到停止信号马上写一次，等请求结束时每 2 秒写一次，最后再写一次，看板数据也一样。超过 `SHUTDOWN_TIMEOUT_SECONDS` 还没结束的回复会断开，按已经输出的部分计费。最后仍写不进去的，逐条记在日志里。
+3. **订阅**：预扣时最后一步才锁订阅那一行，只锁一次往返，一个用户的很多并发请求不再一个等一个；结算通常只有一条语句。数据库出错就报错（500），不再当成「没有订阅」去扣钱包或返回 403。重置整个套餐的用量是一条语句，订阅用户的请求不用等它。
+4. **设了限额的渠道**：用量先在内存里加起来，每 1.5 秒写一次，请求不再排队等那一行。本节点马上计入，其他节点最多约 12 秒后看到。
+5. **有没有订阅**：这个判断在内存里保留 30 秒，用户和令牌信息都在缓存里时，钱包用户的请求发往上游之前不用查数据库。在一台服务器上购买、分配或取消订阅后，其他服务器最多晚 30 秒知道，这段时间里可能先扣钱包。
+6. **Redis**：连接串里没写超时时，连接、读、写各等 1 秒，等连接 2 秒，重试 1 次（以前每次调用最多等 16 秒）。一次超时后的 5 秒内，能用数据库或内存代替的调用直接用它们，之后先放一个调用去试。让缓存失效、登录锁定这类没有替代办法的，照旧每次都问 Redis。要更长的超时就写在连接串里。
+7. **上游的 HTTP/2 连接**：30 秒没有收到数据就探测一次，15 秒没有应答就换新连接。以前一条断掉的连接会让这个上游的所有请求一直等约 15 分钟。慢但还活着的上游会应答，不受影响。`RELAY_HTTP2_PING_IDLE_TIMEOUT=0` 关闭。
+8. **流式回复**：回复发完后，记账超过 30 秒时，不再把已经完整的回复断成「连接异常结束」。
+
+**日志里出现这些行时要处理**（`DEFAULT_LANGUAGE=zh-CN` 时是中文）：
+
+| 日志 | 意思 | 怎么做 |
+|---|---|---|
+| 批量更新：写入时连接断开，不知道有没有写进去，不会再写，请核对：用户 N（余额 …） | 这一笔可能扣了，也可能没扣 | 拿使用日志里这个用户这段时间的合计和余额变化对一下，没扣的手动补 |
+| 退出时仍未写入数据库，请手动补上：用户 N（余额 …） | 停机时数据库一直连不上 | 按行里的数额手动调整 |
+| 查不到请求 … 有没有从订阅预扣 | 请求失败了，但不知道订阅扣没扣 | 按请求编号查 `subscription_pre_consume_records`，状态是 `consumed` 就把这个数额退回订阅 |
+| 批量更新：没有写入，留到下次写入 | 会自动补上 | 不用管；同一行一直出现时看后面的数据库错误 |
+
+| 应用到数据库往返 40 毫秒，MySQL 8.0 | 以前 | 现在 |
+|---|---|---|
+| 写一次批量更新（100 用户、100 令牌、40 渠道） | 29.9 秒 | 1.5 秒 |
+| 写一次批量更新（300 用户、300 令牌、40 渠道） | 79.3 秒 | 3.6 秒 |
+| 写看板数据（300 行） | 12.7–25 秒 | 1.8–3.3 秒 |
+| 写批量更新时断网 3 秒，100 个用户各 777：之后扣到的 | 0 个用户 | 99 个；结果不明的 8 个（其中 7 个已经扣到）都在日志里请人核对 |
+| 一个订阅用户 1 个 / 40 个并发请求，发往上游前最多等 | 0.29 / 5.2 秒 | 0.21 / 1.9 秒 |
+| 重置 300 个订阅用户；这时来的请求要等 | 12.5 秒；12.5 秒 | 0.2 秒；0.2 秒 |
+| 限额渠道同时完成 100 个请求，记账各要等 | 中位数 4.3 秒，最长 8.4 秒 | 不等 |
+| Redis 停住不回应时，60 个请求的首字 | 中位数 40 秒以上，27 个失败 | 中位数 0.2 秒，最长 2.8 秒，没有失败 |
+| 上游的 HTTP/2 连接断掉后，恢复要 | 约 15 分钟 | 45 秒 |
+
+**升级与回滚：** 不改表结构。回滚到旧版本不需要改数据；`stop_grace_period` 和 `SHUTDOWN_TIMEOUT_SECONDS` 对旧版本也有好处，可以留着。
