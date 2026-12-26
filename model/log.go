@@ -922,7 +922,14 @@ func SumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp in
 	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
 
 	// 执行查询
-	if err := tx.Scan(&stat).Error; err != nil {
+	if userId == 0 && username == "" && tokenName == "" && modelName == "" && channel == 0 && group == "" && !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		var quota int64
+		quota, err = sumSiteQuota(db, startTimestamp, endTimestamp)
+		stat.Quota = int(quota)
+	} else {
+		err = tx.Scan(&stat).Error
+	}
+	if err != nil {
 		common.SysError(common.LogText("failed to query log stat: %s", err.Error()))
 		return stat, logPageError(err, common.NewMessage("Failed to query statistics"))
 	}

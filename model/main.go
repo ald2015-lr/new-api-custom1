@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 
 	"github.com/glebarez/sqlite"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"gorm.io/driver/clickhouse"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
@@ -167,16 +168,17 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 		}
 		// Use MySQL
 		common.SysLog(common.LogText("using MySQL as database"))
-		// check parseTime
-		if !strings.Contains(dsn, "parseTime") {
-			if strings.Contains(dsn, "?") {
-				dsn += "&parseTime=true"
-			} else {
-				dsn += "?parseTime=true"
-			}
+		dsn, prepare := completeMySQLDSN(dsn)
+		parsed, err := mysqldriver.ParseDSN(dsn)
+		if err != nil {
+			return nil, common.DatabaseTypeMySQL, err
 		}
-		dsn = interpolateMySQLParams(dsn)
-		db, err := gorm.Open(mysqlMigrationDialector{mysql.Dialector{Config: &mysql.Config{DSN: dsn}}}, newGormConfig(true))
+		connector, err := mysqldriver.NewConnector(parsed)
+		if err != nil {
+			return nil, common.DatabaseTypeMySQL, err
+		}
+		pool := sql.OpenDB(mysqlConnector{connector})
+		db, err := gorm.Open(mysqlMigrationDialector{mysql.Dialector{Config: &mysql.Config{DSN: dsn, Conn: pool}}}, newGormConfig(prepare))
 		return db, common.DatabaseTypeMySQL, err
 	}
 	// Use SQLite
@@ -185,10 +187,45 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 	return db, common.DatabaseTypeSQLite, err
 }
 
+// completeMySQLDSN adds what the program needs to a MySQL DSN that does not say
+// otherwise. prepare reports that the statements have to be prepared on the
+// server. Usually the driver puts the parameters into them itself, which saves
+// a round trip each time, two in a transaction. And with prepared statements
+// all requests with the same SQL wait for the one that prepares it first, also
+// when its connection is lost.
+func completeMySQLDSN(dsn string) (completed string, prepare bool) {
+	// The password may contain the same characters.
+	_, parameters, found := strings.Cut(dsn[strings.LastIndex(dsn, "/")+1:], "?")
+	separator := "?"
+	if found {
+		separator = "&"
+	}
+	if !strings.Contains(parameters, "parseTime") {
+		dsn += separator + "parseTime=true"
+		separator = "&"
+	}
+	config, err := mysqldriver.ParseDSN(dsn)
+	if err != nil {
+		return dsn, true
+	}
+	if strings.Contains(parameters, "interpolateParams") {
+		return dsn, !config.InterpolateParams
+	}
+	// Quoting is not safe in some Asian character sets. The driver refuses such
+	// a collation, but does not look at the charset.
+	if charset := config.Params["charset"]; charset != "" && !strings.HasPrefix(strings.ToLower(charset), "utf8") {
+		return dsn, true
+	}
+	interpolating := dsn + separator + "interpolateParams=true"
+	if _, err := mysqldriver.ParseDSN(interpolating); err != nil {
+		return dsn, true
+	}
+	return interpolating, false
+}
+
 // configureConnectionPool bounds the pool. A NAT or load balancer in front of
 // the database drops connections that were idle for a while, so the pool closes
-// them first. One in use may stay longer: a new one costs several round trips,
-// and each statement one more to prepare it.
+// them first. One in use may stay longer: a new one costs several round trips.
 func configureConnectionPool(sqlDB *sql.DB) {
 	sqlDB.SetMaxIdleConns(common.GetEnvOrDefault("SQL_MAX_IDLE_CONNS", 100))
 	sqlDB.SetMaxOpenConns(common.GetEnvOrDefault("SQL_MAX_OPEN_CONNS", 1000))
@@ -370,6 +407,7 @@ func migrateDB() error {
 		&Redemption{},
 		&Ability{},
 		&Log{},
+		&LogHour{},
 		&Midjourney{},
 		&TopUp{},
 		&QuotaData{},
@@ -538,7 +576,7 @@ func migrateLOGDB() error {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return migrateClickHouseLogDB()
 	}
-	return LOG_DB.AutoMigrate(&Log{})
+	return LOG_DB.AutoMigrate(&Log{}, &LogHour{})
 }
 
 func migrateClickHouseLogDB() error {

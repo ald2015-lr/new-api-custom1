@@ -76,23 +76,30 @@ func ValidateSSRFProtectedFetchURL(urlStr string) error {
 // time.Duration without overflowing (~292 years).
 const maxTimeoutSeconds = int(math.MaxInt64 / int64(time.Second))
 
+// newUpstreamDialer opens the connections to upstreams and proxies. One that is
+// lost without notice ends after 30 seconds; the pool would hand it to one
+// request after the other, and each would wait for about 15 minutes.
+func newUpstreamDialer() *net.Dialer {
+	return &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   common.LimitUnanswered(30 * time.Second),
+	}
+}
+
 func newRelayHTTPTransport() *http.Transport {
 	var transport *http.Transport
 	if defaultTransport, ok := http.DefaultTransport.(*http.Transport); ok && defaultTransport != nil {
 		transport = defaultTransport.Clone()
 	} else {
-		dialer := &net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}
 		transport = &http.Transport{
 			Proxy:                 http.ProxyFromEnvironment,
-			DialContext:           dialer.DialContext,
 			ForceAttemptHTTP2:     true,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ExpectContinueTimeout: time.Second,
 		}
 	}
+	transport.DialContext = newUpstreamDialer().DialContext
 	transport.MaxIdleConns = common.RelayMaxIdleConns
 	transport.MaxIdleConnsPerHost = common.RelayMaxIdleConnsPerHost
 	transport.IdleConnTimeout = time.Duration(common.RelayIdleConnTimeout) * time.Second
@@ -299,11 +306,7 @@ func configureProxyTransport(transport *http.Transport, proxyURL *url.URL) error
 		return nil
 	case "socks5", "socks5h":
 		transport.Proxy = nil
-		forwardDialer := &net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}
-		dialer, err := proxy.FromURL(proxyURL, forwardDialer)
+		dialer, err := proxy.FromURL(proxyURL, newUpstreamDialer())
 		if err != nil {
 			return err
 		}
