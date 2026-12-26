@@ -1,25 +1,65 @@
 package model
 
 import (
+	"database/sql"
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/shopspring/decimal"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/migrator"
 	"gorm.io/gorm/schema"
 )
 
 // Embed the concrete dialectors to customize schema reconciliation while
 // retaining transaction/savepoint and other optional GORM interfaces.
-type mysqlMigrationDialector struct{ mysql.Dialector }
-
-func (d mysqlMigrationDialector) Migrator(db *gorm.DB) gorm.Migrator {
-	return mysqlSchemaMigrator{d.Dialector.Migrator(db).(mysql.Migrator)}
+type mysqlMigrationDialector struct {
+	mysql.Dialector
+	// database is the name of the database once a migrator asked for it. GORM
+	// asks again for every table, column and index, two round trips each time.
+	database *atomic.Pointer[string]
 }
 
-type mysqlSchemaMigrator struct{ mysql.Migrator }
+func newMySQLMigrationDialector(config *mysql.Config) mysqlMigrationDialector {
+	return mysqlMigrationDialector{mysql.Dialector{Config: config}, &atomic.Pointer[string]{}}
+}
+
+func (d mysqlMigrationDialector) Migrator(db *gorm.DB) gorm.Migrator {
+	return mysqlSchemaMigrator{d.Dialector.Migrator(db).(mysql.Migrator), d.database}
+}
+
+type mysqlSchemaMigrator struct {
+	mysql.Migrator
+	database *atomic.Pointer[string]
+}
+
+func (m mysqlSchemaMigrator) CurrentDatabase() string {
+	if known := m.database.Load(); known != nil {
+		return *known
+	}
+	name := m.Migrator.CurrentDatabase()
+	if name != "" { // empty after an error
+		m.database.Store(&name)
+	}
+	return name
+}
+
+// ColumnTypes reads the columns with two statements. A column that another node
+// adds in between is only in the answer to the second. That says all a migration
+// needs, but GORM asks the first one for the rest and would panic.
+func (m mysqlSchemaMigrator) ColumnTypes(value any) ([]gorm.ColumnType, error) {
+	columns, err := m.Migrator.ColumnTypes(value)
+	for i := range columns {
+		if column, ok := columns[i].(migrator.ColumnType); ok && column.SQLColumnType == nil {
+			column.SQLColumnType = &sql.ColumnType{} // answers "unknown"
+			columns[i] = column
+		}
+	}
+	return columns, err
+}
 
 func (m mysqlSchemaMigrator) MigrateColumn(value any, field *schema.Field, column gorm.ColumnType) error {
 	if !field.HasDefaultValue || !strings.EqualFold(column.DatabaseTypeName(), "decimal") {

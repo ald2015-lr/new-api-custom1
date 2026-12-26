@@ -976,6 +976,9 @@ func CountOldLog(ctx context.Context, targetTimestamp int64) (int64, error) {
 	return total, nil
 }
 
+// DeleteOldLogBatch deletes up to limit logs from before targetTimestamp in one
+// statement of its own. Repeating it after an unclear error does no harm, but
+// then nobody has counted what the first one deleted.
 func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = 100
@@ -1005,7 +1008,13 @@ func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (i
 		return total, nil
 	}
 
-	result := LOG_DB.WithContext(ctx).Where("created_at < ?", targetTimestamp).Limit(limit).Delete(&Log{})
+	db := LOG_DB.WithContext(ctx).Session(&gorm.Session{SkipDefaultTransaction: true})
+	old := db.Where("created_at < ?", targetTimestamp).Limit(limit)
+	if !common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+		// Only MySQL has DELETE with LIMIT; the others would delete all at once.
+		old = db.Where("id IN (?)", old.Model(&Log{}).Select("id"))
+	}
+	result := old.Delete(&Log{})
 	if nil != result.Error {
 		return 0, result.Error
 	}
