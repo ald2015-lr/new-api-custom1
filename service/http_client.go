@@ -80,11 +80,7 @@ const maxTimeoutSeconds = int(math.MaxInt64 / int64(time.Second))
 // lost without notice ends after 30 seconds; the pool would hand it to one
 // request after the other, and each would wait for about 15 minutes.
 func newUpstreamDialer() *net.Dialer {
-	return &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Control:   common.LimitUnanswered(30 * time.Second),
-	}
+	return common.NewSilenceLimitedDialer(30 * time.Second)
 }
 
 func newRelayHTTPTransport() *http.Transport {

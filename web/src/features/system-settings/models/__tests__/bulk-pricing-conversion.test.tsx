@@ -18,6 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
+import {
   cleanup,
   render,
   screen,
@@ -109,36 +115,44 @@ function renderCard(result: ModelPricingBulkConversion) {
     },
   }))
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const router = createRouter({
+    routeTree: createRootRoute({
+      component: () => (
+        <RatioSettingsCard
+          modelDefaults={{
+            ModelPrice: '{}',
+            ModelRatio: '{}',
+            CacheRatio: '{}',
+            CreateCacheRatio: '{}',
+            CompletionRatio: '{}',
+            ImageRatio: '{}',
+            AudioRatio: '{}',
+            AudioCompletionRatio: '{}',
+            ExposeRatioEnabled: false,
+            BillingMode: '{}',
+            BillingExpr: '{}',
+            PluginBillingExpr: '{}',
+          }}
+          groupDefaults={{
+            GroupRatio: '{}',
+            TopupGroupRatio: '{}',
+            UserUsableGroups: '{}',
+            GroupGroupRatio: '{}',
+            AutoGroups: '[]',
+            MaxTokenAutoGroups: 0,
+            DefaultUseAutoGroup: false,
+            GroupSpecialUsableGroup: '{}',
+          }}
+          toolPricesDefault='{}'
+          visibleTabs={['models']}
+        />
+      ),
+    }),
+    history: createMemoryHistory(),
+  })
   render(
     <QueryClientProvider client={client}>
-      <RatioSettingsCard
-        modelDefaults={{
-          ModelPrice: '{}',
-          ModelRatio: '{}',
-          CacheRatio: '{}',
-          CreateCacheRatio: '{}',
-          CompletionRatio: '{}',
-          ImageRatio: '{}',
-          AudioRatio: '{}',
-          AudioCompletionRatio: '{}',
-          ExposeRatioEnabled: false,
-          BillingMode: '{}',
-          BillingExpr: '{}',
-          PluginBillingExpr: '{}',
-        }}
-        groupDefaults={{
-          GroupRatio: '{}',
-          TopupGroupRatio: '{}',
-          UserUsableGroups: '{}',
-          GroupGroupRatio: '{}',
-          AutoGroups: '[]',
-          MaxTokenAutoGroups: 0,
-          DefaultUseAutoGroup: false,
-          GroupSpecialUsableGroup: '{}',
-        }}
-        toolPricesDefault='{}'
-        visibleTabs={['models']}
-      />
+      <RouterProvider router={router} />
     </QueryClientProvider>
   )
   return { get, post }
@@ -195,6 +209,61 @@ it('previews a dry run, then converts every listed model after confirmation and 
   await waitFor(() =>
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
   )
+})
+
+it('asks for a reload when the conversion got no answer, and can then restore what it changed', async () => {
+  const user = userEvent.setup()
+  const { get, post } = renderCard(preview)
+  const pricing = (ModelPrice: number, version: string) => ({
+    data: {
+      success: true,
+      data: {
+        entries: [
+          {
+            model_name: 'per-call-model',
+            version,
+            configured: { ModelPrice },
+            effective: { ModelPrice },
+          },
+        ],
+        options: {
+          ...emptyOptions,
+          ModelPrice: JSON.stringify({ 'per-call-model': ModelPrice }),
+        },
+        empty_version: 'empty',
+      },
+    },
+  })
+  const answer = get.getMockImplementation()
+  const serve = (response: ReturnType<typeof pricing>) =>
+    get.mockImplementation(async (url, config) =>
+      url === '/api/option/model_pricing' ? response : answer?.(url, config)
+    )
+  serve(pricing(0.35, 'before'))
+  await user.click(
+    await screen.findByRole('button', { name: 'Convert all to expressions' })
+  )
+  const convert = await screen.findByRole('button', {
+    name: 'Convert 2 models',
+  })
+  serve(pricing(0.5, 'after'))
+  post.mockRejectedValueOnce(new Error('timeout of 60000ms exceeded'))
+  await user.click(convert)
+
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
+  await user.click(
+    await screen.findByRole('button', { name: 'Reload pricing' })
+  )
+  await user.click(
+    await screen.findByRole('button', {
+      name: 'Restore prices from before the last save',
+    })
+  )
+  expect(
+    await screen.findByRole('button', { name: /Save model prices ?1/ })
+  ).toBeEnabled()
 })
 
 it('opens the dry-run preview from the phone More actions menu when the toolbar collapses on a phone', async () => {

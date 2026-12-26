@@ -229,8 +229,9 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `setting/operation_setting/quota_setting.go`（`EnableSubscriptionBalancePay`，默认关）、`model/subscription.go`（`PurchaseSubscriptionWithBalance` 开头的检查；管理员分配不受限购限制）、`controller/subscription.go`（`GetSubscriptionPlans` 关闭时把 `allow_balance_pay` 返回成 `false`）、新文件 `web/src/features/subscriptions/components/dialogs/assign-plan-dialog.tsx`、`web/src/features/subscriptions/{types.ts,components/data-table-row-actions.tsx,components/subscriptions-dialogs.tsx,components/subscriptions-provider.tsx,components/subscriptions-mutate-drawer.tsx,components/dialogs/subscription-purchase-dialog.tsx}`、`web/src/features/system-settings/{types.ts,billing/index.tsx,billing/section-registry.tsx,general/quota-settings-section.tsx}`、`web/src/i18n/`；测试 `model/bonus_test.go`、`web/src/features/subscriptions/components/__tests__/subscription-plans.test.tsx` | 余额不能买订阅、手动分配套餐（第三十八节） |
 | `model/pricing.go`（`GetPricing` 在后台读取，卡住时先用上一份；`updatePricing` 建好整份列表再一次换上）、`pkg/perf_metrics/summary_cache.go`（同上，另加「3 秒没结果再读一次」）、`web/src/lib/http-client.ts`（`askAgainWhenSlow`：5 秒没有结果再发一次） | 见第三十九节。上游在 `updatePricing` 里新增的全局变量也要改成先放进局部变量、最后在 `pricingStateLock` 下一起换上，否则别人会读到只建了一半的列表。新增只读列表接口时可以带上 `askAgainWhenSlow`，会改数据的 GET 不能带 |
 | `service/group.go`（`SelectableGroups`）、`controller/group.go`（`GetGroups` 的 `?selectable=true`）、`web/src/features/users/api.ts`（`getSelectableGroups`）、`web/src/features/usage-logs/components/common-logs-filter-bar.tsx`；测试 `service/group_auto_groups_test.go`、`web/src/features/usage-logs/components/__tests__/group-filter.test.tsx` | 管理员看使用日志时，分组筛选只列用户能选的分组（包括只给某些用户分组开放的），下架的不列出来；要查下架分组的旧日志，直接输入分组名。渠道、用户等页面仍然列出全部分组 |
-| 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`common/tcp_linux.go`、`common/tcp_other.go`（`LimitUnanswered`，数据库和 `service/http_client.go` 的 `newUpstreamDialer` 都用）、`model/main.go`（`mysqlConnector`：登录的时限；`completeMySQLDSN`：给 MySQL 加 `interpolateParams=true` 并关掉 `PrepareStmt`，改回去会让一条断掉的连接卡住所有相同的查询）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令）、`model/log_hours.go`（表 `log_hours`，`model/main.go` 的两处迁移列表；任务 `log_hours` 在 `model/system_task.go`、`controller/system_task_handlers.go`、`web/src/features/system-info/constants.ts`），以及 `model/log.go`（`logUserId`、`selectLogs`、`LogFilter.userIndexHint`：让 MySQL 只用 `idx_logs_user_usage`，丢了没有测试会发现，只是按密钥等筛选的统计又变慢；`logPageColumns`、`logPageDB`、`logPageError`、`ErrLogSearchTooLong`：日志页面的查询最多 30 秒；`SumUsedQuota` 没有筛选条件时调用 `sumSiteQuota`；`countLogsUpToCap` 多一个 `hint` 参数，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`model/log_hours_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
+| 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`common/tcp.go`、`common/tcp_linux.go`、`common/tcp_other.go`（`NewSilenceLimitedDialer`，数据库和 `service/http_client.go` 的 `newUpstreamDialer` 都用；时限内必须探测好几次，否则丢一个包就会切断正常的连接）、`model/main.go`（`mysqlConnector`：登录的时限；`completeMySQLDSN`：给 MySQL 加 `interpolateParams=true` 并关掉 `PrepareStmt`，改回去会让一条断掉的连接卡住所有相同的查询）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令）、`model/log_hours.go`（表 `log_hours`，`model/main.go` 的两处迁移列表；任务 `log_hours` 在 `model/system_task.go`、`controller/system_task_handlers.go`、`web/src/features/system-info/constants.ts`），以及 `model/log.go`（`logUserId`、`selectLogs`、`LogFilter.userIndexHint`：让 MySQL 只用 `idx_logs_user_usage`，丢了没有测试会发现，只是按密钥等筛选的统计又变慢；`logPageColumns`、`logPageDB`、`logPageError`、`ErrLogSearchTooLong`：日志页面的查询最多 30 秒；`SumUsedQuota` 没有筛选条件时调用 `sumSiteQuota`；`countLogsUpToCap` 多一个 `hint` 参数，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`model/log_hours_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
 | `model/{redemption,topup,user}.go`（`GetAllRedemptions`、`SearchRedemptions`、`GetUserTopUps`、`GetAllTopUps`、`SearchAllTopUps`、`SearchUserTopUps`、`GetAllUsers`、`SearchUsers`）、`model/main.go`（`configureConnectionPool`） | 只读的列表不再开事务：开始、提交和重新准备语句要多跑 4 到 7 个来回，数据库离得远时每次多等 0.1 秒以上。上游改这几个函数时保留不开事务的写法。连接池见第三十九节 |
+| 新文件 `web/src/features/model-pricing/{batch-pricing,price-table,pricing-reload,use-pricing-currency}.ts`、`web/src/features/system-settings/models/{batch-pricing-dialog,batch-pricing-summary,price-table-dialog}.tsx`、`use-batch-pricing-context.ts`（同一目录），以及 `web/src/features/model-pricing/pricing.ts`（`applyModelPrices`：很多模型一起改时每张价格表只读写一次）、`pricing-amount-input.tsx`、`web/src/features/system-settings/models/`（`model-ratio-visual-editor.tsx` 的勾选、供应商筛选和两个按钮，`model-ratio-form.tsx` 和 `ratio-settings-card.tsx` 的「恢复上次保存前的价格」、保存失败后重新加载时保留未保存的修改、离开页面前的提醒，`price-change-diff.tsx` 的分页，`upstream-price-adjustment.ts` 的 `mapSyncPriceAmounts`）、`web/src/components/data-table/toolbar/bulk-actions.tsx`（`selectedCount`、`selectionNote`）、`web/src/features/model-pricing/currency.ts`（换算成站点货币时去掉小数尾巴）、`web/src/lib/server-error-message.ts`（`isUnansweredRequest`）。`batch-pricing.ts` 里的 `sharedPriceName` 照抄后端 `FormatMatchingModelName` 的规则，上游改了那个函数时要一起改；测试 `web/src/features/model-pricing/__tests__/{batch-pricing,price-table,pricing-reload,currency}.test.ts`、`web/src/features/system-settings/models/__tests__/batch-pricing.test.tsx`，`pkg/billingexpr/testdata/frontend_simulation.json` 里 `batch:` 开头的样例（前端和 Go 计费引擎共用） | 模型定价的批量改价、粘贴价格表和撤销（见第四十一节）。只写进页面上未保存的修改，保存仍走原来的确认列表和 `PATCH /api/option/model_pricing` |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
@@ -2797,7 +2798,7 @@ GROUP BY r.user_id, u.username ORDER BY total DESC LIMIT 20;
 - 状态条见第三十节「数据库连接偶尔卡住时」。
 - 连接 MySQL（`model/mysql_dial.go`）：以前每条连接最多用 60 秒就换新的，每条新连接都要重新查一次域名。查域名的包丢一个要等 5 秒，建立连接的第一个包丢一个要等 1、3、7 秒，看起来就是「无论查什么都偶尔卡住」。现在记住数据库的地址，超过 1 分钟时先用旧地址、同时在后台重新查；1 秒没连上就另起一次（会重新查地址，数据库换了地址也能连上），最多 4 次，先连上的算数，最多等 30 秒。已经连上之后才卡住的，仍然靠上面几条。
 - 连接池：闲置 60 秒的连接照旧关闭（外部数据库前面的 NAT 或负载均衡会断开空闲连接），一直在用的最多用 10 分钟（`SQL_MAX_LIFETIME`，以前默认 60 秒，单独设置过的以设置为准），少重新连接；
-- 已经连上的连接突然断掉、又没有任何通知（NAT 重启、线路中断）：以前 Linux 要等 15 分钟左右才放弃；而且相同的 SQL 共用一份「预处理语句」，第一个请求卡在断掉的连接上时，**这台服务器上所有用同一句 SQL 的请求都跟着一起等**，看起来就是所有页面都打不开。现在 15 秒没有任何回应就断开（`mysqlUnansweredFor`，只在 Linux 上有效），闲置的连接 20 秒左右就能发现已经断了；语句的参数由程序自己填好再发，不再共用预处理语句，每条语句也少一次往返，事务里的语句少一半。跑得久但线路正常的查询不受影响，数据库所在的系统会一直回应。
+- 已经连上的连接突然断掉、又没有任何通知（NAT 重启、线路中断）：以前 Linux 要等 15 分钟左右才放弃；而且相同的 SQL 共用一份「预处理语句」，第一个请求卡在断掉的连接上时，**这台服务器上所有用同一句 SQL 的请求都跟着一起等**，看起来就是所有页面都打不开。现在 15 秒没有任何回应就断开（`mysqlUnansweredFor`，只在 Linux 上有效），时限内会探测 4 次，线路偶尔丢包不会误断；闲置的连接 20 秒左右就能发现已经断了；语句的参数由程序自己填好再发，不再共用预处理语句，每条语句也少一次往返，事务里的语句少一半。跑得久但线路正常的查询不受影响，数据库所在的系统会一直回应。
 - 新连接：连上了但数据库一直不说话（切换主备、负载均衡后面没有机器）时，以前没有时限，现在连接加登录一共最多 15 秒；
 - 到上游的连接（`service/http_client.go`）：同样会悄悄断掉，连接池又会把它依次交给下一个请求。现在 30 秒没有任何回应就断开，回答慢但线路正常的上游不受影响；
 - `SQL_DSN` 里写了 `interpolateParams=false`，或字符集不是 utf8 系列（例如 `gbk`）时，仍用以前的预处理语句。
@@ -2850,6 +2851,40 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 **按用户名查日志：** 现在先找到叫这个名字的账号，再按账号编号查，所以会包括他改名之前的日志；没有账号叫这个名字时，和以前一样按日志里记的名字查。带 `%` 的模糊搜索也和以前一样。账号删除后，别人又注册了同一个名字时，搜这个名字只会查到现在这个账号的日志；要连旧账号的一起查，在名字后面加 `%`。用户自己看的统计同样改成按账号编号算。
 
 **撤销：** 不想要这些索引时，在数据库里删掉 `idx_logs_user_usage`、`idx_logs_time_usage`、`idx_logs_user_empty`，程序不受影响，只是变慢。回滚到旧版本不用删。
+
+## 四十一、模型定价：批量改价、粘贴价格表、恢复上次的价格
+
+**在哪：** 系统设置 → 计费与支付 → 模型定价 →「模型价格」。所有批量操作都只放进「未保存的修改」，要按「保存模型价格」、看过新旧价格的对照表再确认，才会生效。一次保存全部成功或全部不变。
+
+**选模型：** 勾选后换搜索词、换筛选都不会丢，列表下方的操作栏写着一共勾了几个、其中几个没显示在当前结果里。结果有好几页时，表格上方可以「选择全部 N 个结果」。工具栏多了「供应商」筛选（查不到供应商的归到「未知供应商」）；「价格状态」里选「未设置价格」，可以勾选已启用但还没有价格的模型。
+
+**批量改价（操作栏上的按钮）：**
+
+| 方式 | 做什么 |
+|---|---|
+| 统一价格 | 按 token（输入、输出、缓存读取、缓存写入）或按次，填一次用到所有勾选的模型。缓存价留空 = 缓存的 token 按输入价收费，填 0 才是免费 |
+| 按比例涨跌 | 填百分比（+10、-20）或倍率（1.1、0.8）。总是从**已保存的**价格算起，没保存之前按两次不会叠加；阶梯价、时段价和请求规则保留 |
+| 复制某个模型 | 把一个模型已保存的价格用到勾选的模型。来源还是旧倍率的，由服务器先换算成表达式再复制；服务器说不能换算时显示原因，不做任何修改 |
+
+- 统一价格、复制和粘贴用新价格整个替换旧价格：按 token 的写成计费表达式，按次的写成按次价格，旧倍率不再保留；
+- 对话框里先列出：会失去阶梯价、规则、缓存价或图片音频价格的模型，计费方式会变的，跟随内置价格的（改后固定），NovelAI 价格表开着时不起作用的，已经有未保存修改的，以及每个跳过的模型和原因；
+- **跳过的：** 任务模型（视频、音乐等插件按用量计费的，要单独设置），按比例时价格公式特殊、没有保存过价格或插件有各自价格的模型；还有改了也不会生效的：
+  - 名字以 `-*` 结尾的行（例如 `gpt-4-gizmo-*`）代表一批模型，服务器在这种行上只认按次价格和旧倍率，所以不能给它设按 token 的价格，可以按次或按比例；
+  - 反过来，按次价格和旧倍率由 `-*` 行决定的模型（例如 `gpt-4-gizmo-abc`），自己只能设按 token 的价格；
+  - Midjourney（`mj_` 开头和 `swap_face`）只能按次。
+
+**粘贴价格表（工具栏）：** 每行「模型名、输入、输出、缓存读取、缓存写入」，后两列可以不写。从表格软件直接复制（制表符分隔），也可以用逗号或分号。单位在对话框里选美元或站点货币，用大字显示。第一行是标题会自动跳过；标题写的列顺序、货币或单位（例如「每 1K」）和这里不一致时，整张表都不采用，并说明是哪一列。有问题的行按行号列出原因（没有这个模型、重复、不是数字、负数、任务模型、小数用了逗号、货币符号和单位不一致），其余的行照常采用；同一个模型出现两次时两行都不用。用逗号分隔、分不清逗号是不是小数点的行（例如 `模型,0,13` 或 `模型,0,5,1,5`）也不采用。
+
+**改错了：** 保存后右上角出现「恢复上次保存前的价格」（手机在「⋯」里），把上一次保存（包括重置价格、全部转换为计费表达式）改过的模型放回原来的价格，核对后再保存一次。原来没有价格的恢复成没有价格，原来跟随内置价格的恢复跟随。只记得最近一次，**离开这个页面就没有了**。
+
+**没保存上，或者不知道存没存上：** 页面上方会说明情况，并有「重新加载定价」按钮：
+
+- 服务器没有回应（超时、504）：价格可能已经存上了，先重新加载，页面会告诉你上次到底存没存上；存上了就可以照常用「恢复上次保存前的价格」；
+- 有人在这期间改过同一个模型：这次什么都没保存。重新加载后，其他模型未保存的修改还在，被别人改过的那几个会列出名字，保留别人保存的价格。
+
+有未保存的价格时离开或刷新页面，会先问一声。
+
+**升级与回滚：** 只改网页，不改数据库，没有新设置。
 
 ## 四十二、保存渠道很慢，或者存不上
 

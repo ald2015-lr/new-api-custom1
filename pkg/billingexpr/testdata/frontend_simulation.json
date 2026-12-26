@@ -419,5 +419,68 @@
         "conditionText": "Text-only requests"
       }
     ]
+  },
+  {
+    "name": "batch: one token price for many models",
+    "expression": "tier(\"base\", p * 3 + c * 15 + cr * 0.3 + cc * 3.75)",
+    "tokens": {
+      "p": 1000,
+      "c": 200,
+      "cr": 500,
+      "cc": 100
+    },
+    "cost": 6525,
+    "tier": "base"
+  },
+  {
+    "name": "batch: free cache reads and an empty cache write price",
+    "expression": "tier(\"base\", p * 3 + c * 15 + cr * 0)",
+    "tokens": {
+      "p": 1000,
+      "c": 200,
+      "cr": 500
+    },
+    "cost": 6000,
+    "tier": "base"
+  },
+  {
+    "name": "batch: tiny prices stay above zero",
+    "expression": "tier(\"base\", p * 1.5e-7 + c * 6e-7)",
+    "tokens": {
+      "p": 1000000,
+      "c": 1000000
+    },
+    "cost": 0.75,
+    "tier": "base"
+  },
+  {
+    "name": "batch: a factor keeps tiers and request rules",
+    "expression": "(len <= 200000 ? tier(\"short\", p * 3.3 + c * 16.5 + cr * 0) : tier(\"long\", p * 6.6 + c * 24.75 + cr * 0)) * (param(\"service_tier\") == \"fast\" ? 2 : 1)",
+    "tokens": {
+      "p": 1000,
+      "c": 200,
+      "cr": 500,
+      "len": 300000
+    },
+    "body": {
+      "service_tier": "fast"
+    },
+    "cost": 23100,
+    "tier": "long",
+    "multipliers": [
+      2
+    ],
+    "matched": [
+      true
+    ]
+  },
+  {
+    "name": "batch: a factor on a per-call price for each image",
+    "expression": "tier(\"image\", fixed(0.044)) * image_count",
+    "imageCount": 3,
+    "cost": 132000,
+    "tier": "image",
+    "billingUnit": "request",
+    "fixedPrice": 0.044
   }
 ]
