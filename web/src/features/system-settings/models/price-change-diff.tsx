@@ -16,14 +16,20 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { ColumnDef } from '@tanstack/react-table'
 import { Undo2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { StaticDataTable } from '@/components/data-table'
+import {
+  DataTablePagination,
+  StaticDataTable,
+  useDataTable,
+} from '@/components/data-table'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { combineBillingExpr } from '@/features/pricing/lib/billing-expr'
+import { useMediaQuery } from '@/hooks'
 
 import type { PricingSyncValues } from '../types'
 import {
@@ -294,6 +300,105 @@ export function PriceChangeCard(props: { row: ModelRow; onUndo: () => void }) {
   )
 }
 
+const CHANGES_PER_PAGE = 25
+const NO_COLUMNS: ColumnDef<ModelRow>[] = []
+
+/**
+ * Old and new price of every changed model, a page at a time: each price is
+ * parsed when it is shown, so hundreds of changes open at once.
+ */
+export function PriceChangeList(props: { rows: ModelRow[] }) {
+  const { t } = useTranslation()
+  const isMobile = useMediaQuery('(max-width: 639px)')
+  const { table } = useDataTable({
+    data: props.rows,
+    columns: NO_COLUMNS,
+    getRowId: (row) => row.name,
+    initialPagination: { pageIndex: 0, pageSize: CHANGES_PER_PAGE },
+  })
+  const page = table.getState().pagination.pageIndex
+  const rows = table.getRowModel().rows.map((row) => row.original)
+
+  return (
+    <div className='flex min-w-0 flex-col gap-3'>
+      {isMobile ? (
+        <ul
+          key={page}
+          className='max-h-[60dvh] divide-y overflow-y-auto rounded-lg border'
+        >
+          {rows.map((row) => {
+            const kind = getPriceChangeKind(row)
+            return (
+              <li key={row.name} className='space-y-3 p-3'>
+                <div className='flex min-w-0 items-center gap-2'>
+                  <span className='min-w-0 truncate font-medium'>
+                    {row.name}
+                  </span>
+                  {kind && <PriceChangeBadge kind={kind} />}
+                </div>
+                <div className='space-y-1'>
+                  <div className='text-muted-foreground text-xs'>
+                    {t('Current Price')}
+                  </div>
+                  <PriceValues snapshot={row.saved} />
+                </div>
+                <div className='space-y-1'>
+                  <div className='text-muted-foreground text-xs'>
+                    {t('Price after saving')}
+                  </div>
+                  <PriceAfterSaving row={row} />
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      ) : (
+        <StaticDataTable
+          key={page}
+          className='max-h-[60dvh] overflow-y-auto'
+          tableClassName='min-w-[640px]'
+          data={rows}
+          getRowKey={(row) => row.name}
+          columns={[
+            {
+              id: 'model',
+              header: t('Model'),
+              className: 'w-56',
+              cellClassName: 'align-top',
+              cell: (row) => {
+                const kind = getPriceChangeKind(row)
+                return (
+                  <div className='flex min-w-0 flex-col items-start gap-1.5'>
+                    <span className='max-w-full truncate font-medium'>
+                      {row.name}
+                    </span>
+                    {kind && <PriceChangeBadge kind={kind} />}
+                  </div>
+                )
+              },
+            },
+            {
+              id: 'saved',
+              header: t('Current Price'),
+              cellClassName: 'align-top',
+              cell: (row) => <PriceValues snapshot={row.saved} />,
+            },
+            {
+              id: 'draft',
+              header: t('Price after saving'),
+              cellClassName: 'align-top',
+              cell: (row) => <PriceAfterSaving row={row} />,
+            },
+          ]}
+        />
+      )}
+      {props.rows.length > CHANGES_PER_PAGE && (
+        <DataTablePagination table={table} compact />
+      )}
+    </div>
+  )
+}
+
 export function PriceChangesDialog(props: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -316,68 +421,7 @@ export function PriceChangesDialog(props: {
       isLoading={props.isLoading}
       handleConfirm={props.onConfirm}
     >
-      <ul className='max-h-[60dvh] divide-y overflow-y-auto rounded-lg border sm:hidden'>
-        {props.rows.map((row) => {
-          const kind = getPriceChangeKind(row)
-          return (
-            <li key={row.name} className='space-y-3 p-3'>
-              <div className='flex min-w-0 items-center gap-2'>
-                <span className='min-w-0 truncate font-medium'>{row.name}</span>
-                {kind && <PriceChangeBadge kind={kind} />}
-              </div>
-              <div className='space-y-1'>
-                <div className='text-muted-foreground text-xs'>
-                  {t('Current Price')}
-                </div>
-                <PriceValues snapshot={row.saved} />
-              </div>
-              <div className='space-y-1'>
-                <div className='text-muted-foreground text-xs'>
-                  {t('Price after saving')}
-                </div>
-                <PriceAfterSaving row={row} />
-              </div>
-            </li>
-          )
-        })}
-      </ul>
-      <StaticDataTable
-        className='hidden max-h-[60dvh] overflow-y-auto sm:block'
-        tableClassName='min-w-[640px]'
-        data={props.rows}
-        getRowKey={(row) => row.name}
-        columns={[
-          {
-            id: 'model',
-            header: t('Model'),
-            className: 'w-56',
-            cellClassName: 'align-top',
-            cell: (row) => {
-              const kind = getPriceChangeKind(row)
-              return (
-                <div className='flex min-w-0 flex-col items-start gap-1.5'>
-                  <span className='max-w-full truncate font-medium'>
-                    {row.name}
-                  </span>
-                  {kind && <PriceChangeBadge kind={kind} />}
-                </div>
-              )
-            },
-          },
-          {
-            id: 'saved',
-            header: t('Current Price'),
-            cellClassName: 'align-top',
-            cell: (row) => <PriceValues snapshot={row.saved} />,
-          },
-          {
-            id: 'draft',
-            header: t('Price after saving'),
-            cellClassName: 'align-top',
-            cell: (row) => <PriceAfterSaving row={row} />,
-          },
-        ]}
-      />
+      <PriceChangeList rows={props.rows} />
     </ConfirmDialog>
   )
 }

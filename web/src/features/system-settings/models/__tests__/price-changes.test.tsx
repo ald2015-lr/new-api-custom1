@@ -245,6 +245,66 @@ it('lists every change in the confirmation and saves only after confirming', asy
   })
 })
 
+it('pages a long confirmation, renders one layout and saves every change', async () => {
+  const user = userEvent.setup()
+  const names = Array.from(
+    { length: 60 },
+    (_, index) => `model-${String(index).padStart(2, '0')}`
+  )
+  const { onSave } = await renderForm({
+    draft: {
+      ModelPrice: JSON.stringify({
+        'gpt-image-2': 0.04,
+        ...Object.fromEntries(names.map((name) => [name, 1])),
+      }),
+    },
+  })
+
+  await user.click(saveButton())
+  const dialog = await screen.findByRole('alertdialog', {
+    name: 'Confirm price changes',
+  })
+
+  expect(dialog).toHaveTextContent('60 models change')
+  expect(within(dialog).getAllByText(/^model-\d\d$/)).toHaveLength(25)
+  const pages = within(dialog).getByRole('navigation', { name: 'Page' })
+  expect(pages).toHaveTextContent('1 / 3')
+  await user.click(
+    within(pages).getByRole('button', { name: 'Go to next page' })
+  )
+  await user.click(
+    within(pages).getByRole('button', { name: 'Go to next page' })
+  )
+  expect(within(dialog).getAllByText(/^model-\d\d$/)).toHaveLength(10)
+  expect(within(dialog).getByText('model-59')).toBeVisible()
+
+  await user.click(
+    within(dialog).getByRole('button', { name: 'Confirm and save' })
+  )
+  await waitFor(() => expect(onSave).toHaveBeenCalledOnce())
+  expect(
+    Object.keys(JSON.parse(onSave.mock.calls[0][0].ModelPrice))
+  ).toHaveLength(61)
+})
+
+it('lists each change once on a phone, without the desktop table', async () => {
+  const user = userEvent.setup()
+  const originalMatchMedia = window.matchMedia
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+    ...originalMatchMedia(query),
+    matches: query.includes('max-width') || originalMatchMedia(query).matches,
+  }))
+  await renderForm({ draft: raisedDeepseek })
+
+  await user.click(saveButton())
+
+  const dialog = await screen.findByRole('alertdialog', {
+    name: 'Confirm price changes',
+  })
+  expect(within(dialog).getAllByText('deepseek-v4')).toHaveLength(1)
+  expect(within(dialog).queryByRole('table')).not.toBeInTheDocument()
+})
+
 it('enables save for an edit still open in the editor and confirms it', async () => {
   const user = userEvent.setup()
   const { onSave } = await renderForm()
