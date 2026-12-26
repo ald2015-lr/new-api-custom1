@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	taskdto "github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/internal/dbfault"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -837,7 +839,7 @@ func TestSweepTimedOutTasksHonorsRefundRolloutBoundary(t *testing.T) {
 	constant.TaskTimeoutMinutes = 1
 	t.Cleanup(func() { constant.TaskTimeoutMinutes = previousTimeout })
 
-	sweepTimedOutTasks(context.Background())
+	startTaskRefunds(context.Background(), sweepTimedOutTasks(context.Background()))()
 
 	var reloadedLegacy model.Task
 	var reloadedModern model.Task
@@ -875,7 +877,7 @@ func TestSweepTimedOutTasksAtTheDefaultDeadline(t *testing.T) {
 	constant.TaskTimeoutMinutes = 4320
 	t.Cleanup(func() { constant.TaskTimeoutMinutes = previousTimeout })
 
-	sweepTimedOutTasks(context.Background())
+	startTaskRefunds(context.Background(), sweepTimedOutTasks(context.Background()))()
 
 	var reloadedRunning, reloadedStuck model.Task
 	require.NoError(t, model.DB.First(&reloadedRunning, running.ID).Error)
@@ -886,7 +888,7 @@ func TestSweepTimedOutTasksAtTheDefaultDeadline(t *testing.T) {
 	assert.Equal(t, "Task timed out", reloadedStuck.FailReason)
 	assert.Equal(t, initialQuota+taskQuota, getUserQuota(t, userID))
 	assert.Zero(t, reloadedStuck.Quota)
-	sweepTimedOutTasks(context.Background())
+	startTaskRefunds(context.Background(), sweepTimedOutTasks(context.Background()))()
 	assert.Equal(t, initialQuota+taskQuota, getUserQuota(t, userID))
 	assert.EqualValues(t, 1, countLogs(t), "a timed out task is refunded only once")
 }
@@ -1222,8 +1224,8 @@ func TestTaskReportsOnceAtTheFinalState(t *testing.T) {
 	t.Cleanup(func() { constant.TaskTimeoutMinutes = previousTimeout })
 	timedOut := newTask("times_out", true)
 	require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", timedOut.ID).Update("submit_time", time.Now().Add(-time.Hour).Unix()).Error)
-	sweepTimedOutTasks(context.Background())
-	sweepTimedOutTasks(context.Background())
+	startTaskRefunds(context.Background(), sweepTimedOutTasks(context.Background()))()
+	startTaskRefunds(context.Background(), sweepTimedOutTasks(context.Background()))()
 	assert.Equal(t, []string{"report_once:SUCCESS", "fails:FAILURE", "times_out:FAILURE"}, reported)
 }
 
@@ -1471,6 +1473,7 @@ func TestRunTaskPollingOnceMakesUpForARefund(t *testing.T) {
 	t.Cleanup(func() { GetTaskAdaptorFunc, constant.TaskQueryLimit = previousFactory, previousLimit })
 	const callback = "test:users_down"
 	databaseDown := true
+	t.Cleanup(taskRefundsPaused.Clear)
 	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
 		if databaseDown && tx.Statement.Table == "users" {
 			_ = tx.AddError(mysqldriver.ErrInvalidConn)
@@ -1484,6 +1487,7 @@ func TestRunTaskPollingOnceMakesUpForARefund(t *testing.T) {
 		return task
 	}
 	hoursLater := func() {
+		taskRefundsPaused.Clear()
 		require.NoError(t, model.DB.Model(&model.Task{}).Where("1 = 1").UpdateColumn("updated_at", time.Now().Add(-time.Hour).Unix()).Error)
 	}
 
@@ -1514,6 +1518,176 @@ func TestRunTaskPollingOnceMakesUpForARefund(t *testing.T) {
 	RunTaskPollingOnce(context.Background(), nil)
 	assert.Equal(t, 500, getTaskQuota(t, charged.ID))
 	assert.Equal(t, 1000+quota+200, getUserQuota(t, userID))
+
+	// A refund that can never be made is tried once more and not again: such
+	// tasks, the oldest, must not keep the others from being refunded.
+	addFailed := func(owner int) *model.Task {
+		task := addTask("upstream_failed")
+		task.UserId, task.Status = owner, model.TaskStatusFailure
+		won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
+		require.NoError(t, err)
+		require.True(t, won)
+		return task
+	}
+	orphan, last := addFailed(userID+1), addFailed(userID)
+	hoursLater()
+	due, err := model.GetTasksWithRefundDue(100, nil)
+	require.NoError(t, err)
+	require.Len(t, due, 2)
+	RunTaskPollingOnce(context.Background(), nil)
+	assert.Equal(t, 1000+2*quota+200, getUserQuota(t, userID))
+	assert.Zero(t, getTaskQuota(t, last.ID))
+	assert.Equal(t, quota, getTaskQuota(t, orphan.ID))
+	hoursLater()
+	due, err = model.GetTasksWithRefundDue(100, nil)
+	require.NoError(t, err)
+	assert.Empty(t, due)
+}
+
+// A refund is paid with its COMMIT. When the answer to that gets lost, or the
+// server stops right after it, a later pass does what is left, once: the usage
+// counters and the log. The token gets its quota back together with the user.
+func TestALaterPassFinishesAPaidRefund(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pay  func(t *testing.T, pool *dbfault.Pool, task *model.Task)
+	}{
+		{"no answer to the COMMIT, database away", func(t *testing.T, pool *dbfault.Pool, task *model.Task) {
+			pool.LoseCommit, pool.Applied, pool.GoAway = true, true, true
+			assert.False(t, RefundTaskQuota(context.Background(), task, "refused"))
+			pool.Down.Store(false)
+		}},
+		{"server stopped after the COMMIT", func(t *testing.T, _ *dbfault.Pool, task *model.Task) {
+			paid, err := task.RefundAll()
+			require.NoError(t, err)
+			require.True(t, paid)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			t.Cleanup(taskRefundsPaused.Clear)
+			const userID, channelID, tokenID, quota = 861, 862, 863, 400
+			seedUser(t, userID, 600)
+			seedToken(t, tokenID, userID, "sk-paid-refund", 600)
+			seedTaskPollingChannel(t, channelID, true)
+			seedChargedAccounting(t, userID, channelID, tokenID, quota, 1)
+			previousFactory := GetTaskAdaptorFunc
+			GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return &taskPollingFetchAdaptor{} }
+			t.Cleanup(func() { GetTaskAdaptorFunc = previousFactory })
+			task := makeTask(userID, channelID, quota, tokenID, BillingSourceWallet, 0)
+			require.NoError(t, model.DB.Create(task).Error)
+			task.Status, task.FailReason = model.TaskStatusFailure, "refused"
+			won, err := task.UpdateWithStatus(model.TaskStatusInProgress)
+			require.NoError(t, err)
+			require.True(t, won)
+
+			tc.pay(t, dbfault.Use(t, model.DB), task)
+			for range 2 {
+				taskRefundsPaused.Clear()
+				require.NoError(t, model.DB.Model(&model.Task{}).Where("id = ?", task.ID).UpdateColumn("updated_at", time.Now().Add(-time.Hour).Unix()).Error)
+				RunTaskPollingOnce(context.Background(), nil)
+				assert.Zero(t, getTaskQuota(t, task.ID))
+				assert.Equal(t, 1000, getUserQuota(t, userID))
+				assert.Equal(t, 1000, getTokenRemainQuota(t, tokenID))
+				usedQuota, _ := getUserUsageAccounting(t, userID)
+				assert.Zero(t, usedQuota)
+				assert.EqualValues(t, 1, countLogs(t))
+				log := getLastLog(t)
+				require.NotNil(t, log)
+				assert.Equal(t, model.LogTypeRefund, log.Type)
+				assert.Equal(t, quota, log.Quota)
+			}
+		})
+	}
+}
+
+// The refunds run beside the polling: one that hangs neither holds up the
+// status of the other tasks nor the end of the pass for long.
+func TestAHangingRefundDoesNotHoldUpThePolling(t *testing.T) {
+	truncate(t)
+	const userID, channelID = 871, 872
+	seedUser(t, userID, 1000)
+	seedTaskPollingChannel(t, channelID, true)
+	overdue := makeTask(userID, channelID, 500, 0, BillingSourceWallet, 0)
+	overdue.SubmitTime = time.Now().Add(-100 * time.Hour).Unix()
+	overdue.PrivateData.RequestPlugins = &model.TaskRequestPlugins{Instances: []string{"audit"}}
+	require.NoError(t, model.DB.Create(overdue).Error)
+	running := seedPollingTask(t, channelID, "running", "upstream_running")
+	require.NoError(t, model.DB.Model(running).Update("submit_time", time.Now().Unix()).Error)
+	adaptor := &taskPollingFetchAdaptor{fetched: make(chan string, 1)}
+	previousFactory, previousLimit, previousTimeout, previousTime := GetTaskAdaptorFunc, constant.TaskQueryLimit, constant.TaskTimeoutMinutes, taskRefundTime
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return adaptor }
+	constant.TaskQueryLimit, constant.TaskTimeoutMinutes, taskRefundTime = 1000, 4320, 100*time.Millisecond
+	// The report belongs to the refund and hangs as the refund would, which
+	// cannot hang here: SQLite has one connection.
+	previousReport := ReportTaskFunc
+	release, released := make(chan struct{}), make(chan struct{})
+	ReportTaskFunc = func(*model.Task) { <-release; close(released) }
+	t.Cleanup(func() {
+		close(release)
+		select {
+		case <-released:
+		case <-time.After(10 * time.Second):
+			t.Error("the timed out task was not reported")
+		}
+		ReportTaskFunc = previousReport
+		GetTaskAdaptorFunc, constant.TaskQueryLimit, constant.TaskTimeoutMinutes, taskRefundTime = previousFactory, previousLimit, previousTimeout, previousTime
+	})
+
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		RunTaskPollingOnce(context.Background(), nil)
+	}()
+	select {
+	case taskID := <-adaptor.fetched:
+		assert.Equal(t, "upstream_running", taskID)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the polling waits for the refund")
+	}
+	select {
+	case <-finished:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the pass waits for the refund without end")
+	}
+}
+
+// When the row of a user cannot be had, each refund to this user waits for the
+// lock in vain. One try is enough for all of them, and the refunds of the other
+// users are made.
+func TestRefundsOfAUserTheDatabaseDoesNotServeWait(t *testing.T) {
+	truncate(t)
+	t.Cleanup(taskRefundsPaused.Clear)
+	const lockedUser, otherUser, quota = 881, 882, 500
+	seedUser(t, lockedUser, 1000)
+	require.NoError(t, model.DB.Create(&model.User{Id: otherUser, Username: "other_user", AffCode: "other", Quota: 1000, Status: common.UserStatusEnabled}).Error)
+	const callback = "test:locked_user"
+	locked, attempts := true, 0
+	require.NoError(t, model.DB.Callback().Update().After("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if locked && tx.Statement.Table == "users" && slices.Contains(tx.Statement.Vars, any(lockedUser)) {
+			attempts++
+			_ = tx.AddError(&mysqldriver.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"})
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, model.DB.Callback().Update().Remove(callback)) })
+	for _, userID := range []int{lockedUser, lockedUser, lockedUser, otherUser} {
+		task := makeTask(userID, 0, quota, 0, BillingSourceWallet, 0)
+		task.Status, task.PrivateData.RefundDue = model.TaskStatusFailure, true
+		task.UpdatedAt = time.Now().Add(-time.Hour).Unix()
+		require.NoError(t, model.DB.Create(task).Error)
+	}
+
+	for range 2 {
+		refundOverdueTasks(context.Background())
+		assert.Equal(t, 3, attempts, "the three attempts of the first refund")
+		assert.Equal(t, 1000, getUserQuota(t, lockedUser))
+		assert.Equal(t, 1000+quota, getUserQuota(t, otherUser))
+	}
+	locked = false
+	taskRefundsPaused.Clear()
+	refundOverdueTasks(context.Background())
+	assert.Equal(t, 1000+3*quota, getUserQuota(t, lockedUser))
+	assert.EqualValues(t, 4, countLogs(t))
 }
 
 // usageChargingAdaptor charges 500 for a task that failed after some work.

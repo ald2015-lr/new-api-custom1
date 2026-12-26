@@ -129,7 +129,7 @@ func TestFreeGroupTaskAdjustmentsSkipUser(t *testing.T) {
 	returned, err := task.ReturnQuota(0)
 	require.NoError(t, err)
 	assert.True(t, returned)
-	taskAdjustTokenQuota(context.Background(), task, 2000)
+	chargeTaskToken(context.Background(), task, 2000)
 
 	assert.Equal(t, 100_000, getUserQuota(t, 896))
 	assert.Equal(t, 50_000, getTokenRemainQuota(t, 897))

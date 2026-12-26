@@ -269,7 +269,7 @@ func (asyncTaskPollHandler) Enabled() bool {
 	if model.HasUnfinishedSyncTasks() {
 		return true
 	}
-	refundDue, err := model.GetTasksWithRefundDue(1)
+	refundDue, err := model.GetTasksWithRefundDue(1, nil)
 	return err == nil && len(refundDue) > 0
 }
 

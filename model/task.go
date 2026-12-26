@@ -53,24 +53,26 @@ const (
 const TaskRefundLegacyCutoff int64 = 1771718400 // 2026-02-22 00:00:00 UTC
 
 type Task struct {
-	ID         int64                 `json:"id" gorm:"primary_key;AUTO_INCREMENT"`
-	CreatedAt  int64                 `json:"created_at" gorm:"index"`
-	UpdatedAt  int64                 `json:"updated_at"`
-	TaskID     string                `json:"task_id" gorm:"type:varchar(191);index"` // 第三方id，不一定有/ song id\ Task id
-	Platform   constant.TaskPlatform `json:"platform" gorm:"type:varchar(30);index"` // 平台
-	UserId     int                   `json:"user_id" gorm:"index"`
-	Group      string                `json:"group" gorm:"type:varchar(50)"` // 修正计费用
-	ChannelId  int                   `json:"channel_id" gorm:"index"`
-	Quota      int                   `json:"quota"`
-	Action     string                `json:"action" gorm:"type:varchar(40);index"` // 任务类型, song, lyrics, description-mode
-	Status     TaskStatus            `json:"status" gorm:"type:varchar(20);index"` // 任务状态
-	FailReason string                `json:"fail_reason"`
-	SubmitTime int64                 `json:"submit_time" gorm:"index"`
-	StartTime  int64                 `json:"start_time" gorm:"index"`
-	FinishTime int64                 `json:"finish_time" gorm:"index"`
-	Progress   string                `json:"progress" gorm:"type:varchar(20);index"`
-	Properties Properties            `json:"properties" gorm:"type:json"`
-	Username   string                `json:"username,omitempty" gorm:"-"`
+	ID        int64                 `json:"id" gorm:"primary_key;AUTO_INCREMENT"`
+	CreatedAt int64                 `json:"created_at" gorm:"index"`
+	UpdatedAt int64                 `json:"updated_at"`
+	TaskID    string                `json:"task_id" gorm:"type:varchar(191);index"` // 第三方id，不一定有/ song id\ Task id
+	Platform  constant.TaskPlatform `json:"platform" gorm:"type:varchar(30);index"` // 平台
+	UserId    int                   `json:"user_id" gorm:"index"`
+	Group     string                `json:"group" gorm:"type:varchar(50)"` // 修正计费用
+	ChannelId int                   `json:"channel_id" gorm:"index"`
+	// Quota is what the task was charged. While the refund of a failed task has
+	// been paid but not logged yet, it is that refund as a negative number.
+	Quota      int        `json:"quota"`
+	Action     string     `json:"action" gorm:"type:varchar(40);index"` // 任务类型, song, lyrics, description-mode
+	Status     TaskStatus `json:"status" gorm:"type:varchar(20);index"` // 任务状态
+	FailReason string     `json:"fail_reason"`
+	SubmitTime int64      `json:"submit_time" gorm:"index"`
+	StartTime  int64      `json:"start_time" gorm:"index"`
+	FinishTime int64      `json:"finish_time" gorm:"index"`
+	Progress   string     `json:"progress" gorm:"type:varchar(20);index"`
+	Properties Properties `json:"properties" gorm:"type:json"`
+	Username   string     `json:"username,omitempty" gorm:"-"`
 	// 禁止返回给用户，内部可能包含key等隐私信息
 	PrivateData TaskPrivateData `json:"-" gorm:"column:private_data;type:json"`
 	Data        json.RawMessage `json:"data" gorm:"type:json"`
@@ -674,59 +676,100 @@ func (t *Task) ClearRefundDue() error {
 }
 
 // ReturnQuota lowers the quota of the task to remaining and gives the rest back
-// to the wallet or subscription that paid it, in one transaction. Only the call
-// that still finds the stored quota as it knows it pays, so the refund counts
-// once however often it is called: paid is false when another call was first.
+// to the wallet or subscription that paid it, and to the token, in one
+// transaction. Only the call that still finds the stored quota as it knows it
+// pays, so the refund counts once however often it is called: paid is false when
+// another call was first.
 func (t *Task) ReturnQuota(remaining int) (paid bool, err error) {
-	amount := t.Quota - remaining
+	return t.returnQuota(t.Quota-remaining, remaining)
+}
+
+// RefundAll is ReturnQuota for a failed task, which gets back all it was
+// charged. When a later pass would find the task again (RefundDue), its quota is
+// the negative amount until FinishRefund, for the case that this call does not
+// get to what follows the refund.
+func (t *Task) RefundAll() (paid bool, err error) {
+	if t.PrivateData.RefundDue {
+		return t.returnQuota(t.Quota, -t.Quota)
+	}
+	return t.returnQuota(t.Quota, 0)
+}
+
+func (t *Task) returnQuota(amount int, stored int) (paid bool, err error) {
 	if amount <= 0 {
 		return false, errors.New("the returned quota must be positive")
 	}
-	fromWallet := false
-	err = RepeatFailedWrite(func() error {
-		return transact(func(tx *gorm.DB) error {
-			paid, fromWallet = false, false
-			result := tx.Model(&Task{}).Where("id = ? AND quota = ?", t.ID, t.Quota).UpdateColumn("quota", remaining)
-			if result.Error != nil {
-				return result.Error
+	fromWallet := t.PrivateData.BillingSource != "free_group" && (t.PrivateData.BillingSource != "subscription" || t.PrivateData.SubscriptionId <= 0)
+	toToken := t.PrivateData.BillingSource != "free_group" && t.PrivateData.TokenId > 0
+	err = repeatTransaction(func(tx *gorm.DB) error {
+		result := tx.Model(&Task{}).Where("id = ? AND quota = ?", t.ID, t.Quota).UpdateColumn("quota", stored)
+		if paid = result.RowsAffected > 0; result.Error != nil || !paid {
+			return result.Error
+		}
+		if fromWallet {
+			done, err := refundUnsettledChargeTx(tx, t.UserId, amount, t.PrivateData.WalletChargedAt)
+			if err == nil && !done {
+				err = refundSettledChargeTx(tx, t.UserId, amount, t.PrivateData.WalletChargedAt)
 			}
-			if result.RowsAffected == 0 {
-				return nil
-			}
-			paid = true
-			switch {
-			case t.PrivateData.BillingSource == "free_group":
-				return nil
-			case t.PrivateData.BillingSource == "subscription" && t.PrivateData.SubscriptionId > 0:
-				return postConsumeUserSubscriptionDeltaTx(tx, t.PrivateData.SubscriptionId, -int64(amount))
-			default:
-				fromWallet = true
-				done, err := refundUnsettledChargeTx(tx, t.UserId, amount, t.PrivateData.WalletChargedAt)
-				if err == nil && !done {
-					err = refundSettledChargeTx(tx, t.UserId, amount, t.PrivateData.WalletChargedAt)
-				}
+			if err != nil {
 				return err
 			}
-		})
+		} else if t.PrivateData.BillingSource == "subscription" {
+			if err := postConsumeUserSubscriptionDeltaTx(tx, t.PrivateData.SubscriptionId, -int64(amount)); err != nil {
+				return err
+			}
+		}
+		if toToken {
+			return changeTokenQuotaTx(tx, t.PrivateData.TokenId, amount)
+		}
+		return nil
 	})
 	if IsWriteResultUnknown(err) {
 		// The COMMIT got no answer. The quota changes only together with the
 		// refund, so the stored one tells whether it went through.
-		var stored Task
-		if readErr := DB.Select("quota").Where("id = ?", t.ID).Take(&stored).Error; readErr == nil && stored.Quota == remaining {
+		var row Task
+		if readErr := DB.Select("quota").Where("id = ?", t.ID).Take(&row).Error; readErr == nil && row.Quota == stored {
 			err = nil
 		}
 	}
 	if err != nil {
 		return false, err
 	}
-	t.Quota = remaining
-	if paid && fromWallet {
+	t.Quota = stored
+	if !paid || !common.RedisEnabled {
+		return paid, nil
+	}
+	if fromWallet {
 		if cacheErr := cacheIncrUserQuota(t.UserId, int64(amount)); cacheErr != nil {
 			common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
 		}
 	}
+	if toToken {
+		token, cacheErr := GetTokenById(t.PrivateData.TokenId)
+		if cacheErr == nil {
+			_, cacheErr = cacheApplyTokenQuotaDelta(token.Id, token.Key, int64(amount))
+		}
+		if cacheErr != nil && !errors.Is(cacheErr, gorm.ErrRecordNotFound) {
+			common.SysLog(common.LogText("failed to increase token quota: %s", cacheErr.Error()))
+		}
+	}
 	return paid, nil
+}
+
+// FinishRefund takes the refund that RefundAll paid off the quota of the task.
+// What is left to do, the usage counters and the log, is for the one call that
+// returns true.
+func (t *Task) FinishRefund() (first bool, err error) {
+	err = repeatTransaction(func(tx *gorm.DB) error {
+		result := tx.Model(&Task{}).Where("id = ? AND quota = ?", t.ID, t.Quota).UpdateColumn("quota", 0)
+		first = result.RowsAffected > 0
+		return result.Error
+	})
+	if err != nil {
+		return false, err
+	}
+	t.Quota = 0
+	return first, nil
 }
 
 const (
@@ -737,9 +780,9 @@ const (
 	taskRefundDueAfter = 10 * time.Minute
 )
 
-// GetTasksWithRefundDue returns failed tasks whose refund did not go through,
-// the oldest first.
-func GetTasksWithRefundDue(limit int) ([]*Task, error) {
+// GetTasksWithRefundDue returns failed tasks whose refund did not go through, or
+// was not logged, the oldest first, without those of the users in except.
+func GetTasksWithRefundDue(limit int, except []int) ([]*Task, error) {
 	now := time.Now()
 	// Only the creation time is both indexed and always this server's own. A
 	// task fails at the latest when it times out.
@@ -748,13 +791,15 @@ func GetTasksWithRefundDue(limit int) ([]*Task, error) {
 	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
 		marker = `CAST(private_data AS CHAR) LIKE '%"refund_due": true%'`
 	}
-	var tasks []*Task
-	err := DB.Omit("data").
+	query := DB.Omit("data").
 		Where("created_at >= ? AND status = ? AND quota <> 0", createdAfter.Unix(), TaskStatusFailure).
 		Where("updated_at >= ? AND updated_at <= ?", now.Add(-taskRefundDueFor).Unix(), now.Add(-taskRefundDueAfter).Unix()).
-		Where(marker).
-		Order("id").Limit(limit).Find(&tasks).Error
-	if err != nil {
+		Where(marker)
+	if len(except) > 0 {
+		query = query.Where("user_id NOT IN ?", except)
+	}
+	var tasks []*Task
+	if err := query.Order("id").Limit(limit).Find(&tasks).Error; err != nil {
 		return nil, err
 	}
 	// The text may also come from the request a plugin kept.

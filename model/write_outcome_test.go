@@ -150,31 +150,49 @@ func TestLostCommitAnswerMovesMoneyOnce(t *testing.T) {
 			for _, source := range []string{"wallet", "subscription"} {
 				t.Run(fmt.Sprintf("refund of a failed task to the %s, applied %t", source, applied), func(t *testing.T) {
 					user := createMoneyUser(t, 100)
+					token := &Token{UserId: user.Id, Key: common.GetRandomString(48), RemainQuota: 300, UsedQuota: 1000}
+					require.NoError(t, DB.Create(token).Error)
 					subscription := &UserSubscription{UserId: user.Id, AmountTotal: 9000, AmountUsed: 6000, Status: "active"}
 					require.NoError(t, DB.Create(subscription).Error)
 					task := &Task{TaskID: GenerateTaskID(), UserId: user.Id, Quota: 1000, Status: TaskStatusFailure}
-					task.PrivateData.BillingSource, task.PrivateData.SubscriptionId = source, subscription.Id
+					task.PrivateData.BillingSource, task.PrivateData.SubscriptionId, task.PrivateData.TokenId = source, subscription.Id, token.Id
 					// A bonus settlement after the charge takes the refund the long
 					// way, with a transaction inside the transaction.
 					task.PrivateData.WalletChargedAt = time.Now().Unix()
 					require.NoError(t, DB.Model(user).Update("bonus_settled_at", time.Now().Unix()).Error)
+					task.PrivateData.RefundDue = true
 					require.NoError(t, DB.Create(task).Error)
 					again := *task
 
 					pool.LoseCommit, pool.Applied = true, applied
-					paid, err := task.ReturnQuota(0)
+					paid, err := task.RefundAll()
 					if applied {
 						require.NoError(t, err)
 						assert.True(t, paid)
-						assert.Zero(t, task.Quota)
+						assert.Equal(t, -1000, task.Quota, "paid, not logged yet")
 					} else {
 						require.True(t, IsWriteResultUnknown(err), "%v", err)
 						assert.Equal(t, 1000, task.Quota)
 					}
-					paid, err = again.ReturnQuota(0)
+					paid, err = again.RefundAll()
 					require.NoError(t, err)
 					assert.Equal(t, !applied, paid)
 
+					paidTask := *task
+					paidTask.Quota = -1000
+					for _, want := range []bool{true, false} {
+						finishing := paidTask
+						first, err := finishing.FinishRefund()
+						require.NoError(t, err)
+						assert.Equal(t, want, first, "one call writes the log")
+					}
+					var stored Task
+					require.NoError(t, DB.Take(&stored, task.ID).Error)
+					assert.Zero(t, stored.Quota)
+
+					require.NoError(t, DB.Take(token, token.Id).Error)
+					assert.Equal(t, 1300, token.RemainQuota)
+					assert.Zero(t, token.UsedQuota)
 					require.NoError(t, DB.Take(subscription, subscription.Id).Error)
 					if source == "wallet" {
 						assert.Equal(t, 1100, storedUserQuota(t, user.Id))
@@ -431,6 +449,9 @@ func TestGetTasksWithRefundDue(t *testing.T) {
 		require.NoError(t, charged.ClearRefundDue())
 		require.NoError(t, DB.Model(charged).UpdateColumn("updated_at", now-1200).Error)
 
+		add("due to another user", now-1200, func(task *Task) { task.UserId = 7 })
+		// Paid, but the process ended before it was logged.
+		add("paid", now-1200, setQuota(-500))
 		// The vendor delivered the task and reports a failure later on.
 		delivered := &Task{TaskID: "delivered", Quota: 500, Status: TaskStatusSuccess, CreatedAt: now - 3600}
 		require.NoError(t, DB.Create(delivered).Error)
@@ -439,10 +460,18 @@ func TestGetTasksWithRefundDue(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, DB.Model(delivered).UpdateColumn("updated_at", now-1200).Error)
 
-		due, err := GetTasksWithRefundDue(10)
-		require.NoError(t, err)
-		require.Len(t, due, 1)
-		assert.Equal(t, "due", due[0].TaskID)
+		for _, tc := range []struct {
+			except []int
+			want   []string
+		}{{nil, []string{"due", "due to another user", "paid"}}, {[]int{7, 8}, []string{"due", "paid"}}} {
+			due, err := GetTasksWithRefundDue(10, tc.except)
+			require.NoError(t, err)
+			var ids []string
+			for _, task := range due {
+				ids = append(ids, task.TaskID)
+			}
+			assert.Equal(t, tc.want, ids)
+		}
 	})
 }
 
