@@ -1,0 +1,105 @@
+package model
+
+import (
+	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestSiteStatisticsUseTheLogHours(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useInviteTestDatabase(t, dialect, "", &Log{}, &User{}, &LogHour{})
+			previousLogDB, previousLogType := LOG_DB, common.LogDatabaseType()
+			LOG_DB = db
+			common.SetLogDatabaseType(common.MainDatabaseType())
+			t.Cleanup(func() {
+				LOG_DB = previousLogDB
+				common.SetLogDatabaseType(previousLogType)
+			})
+			sum := func(start, end int64) int {
+				stat, err := SumUsedQuota(0, 0, start, end, "", "", "", 0, "")
+				require.NoError(t, err)
+				return stat.Quota
+			}
+			added, err := FillLogHours(t.Context())
+			require.NoError(t, err)
+			assert.Zero(t, added, "no logs, no hours")
+			assert.Zero(t, sum(0, 0))
+
+			// Every 20 minutes one log for 60 hours, each of another quota, none
+			// for some hours, and one of another type at the same times.
+			now := common.GetTimestamp()
+			thisHour := now - now%3600
+			first := thisHour - 60*3600 + 600
+			var logs []Log
+			for at := first; at <= now; at += 1200 {
+				if hour := (at - first) / 3600; hour >= 20 && hour < 23 {
+					continue
+				}
+				logs = append(logs,
+					Log{UserId: 1, Type: LogTypeConsume, CreatedAt: at, Quota: int(at-first)/1200 + 1000, ModelName: "m"},
+					Log{UserId: 1, Type: LogTypeError, CreatedAt: at, Quota: 1_000_000})
+			}
+			require.NoError(t, db.CreateInBatches(logs, 100).Error)
+			periods := [][2]int64{
+				{0, 0}, {first, 0}, {0, now}, {first + 1, now},
+				{thisHour - 48*3600, thisHour - 24*3600 - 1},         // whole hours
+				{thisHour - 48*3600 + 7, thisHour - 24*3600},         // parts of hours
+				{thisHour - 30*3600 + 60, thisHour - 30*3600 + 1800}, // inside one hour
+				{thisHour - 2*3600, thisHour + 24*3600 - 1},          // until tonight
+				{thisHour + 7200, thisHour + 9000}, {first - 7200, first - 1},
+			}
+			want := make([]int, len(periods))
+			for i, period := range periods {
+				for _, log := range logs {
+					if log.Type == LogTypeConsume && log.CreatedAt >= period[0] && (period[1] == 0 || log.CreatedAt <= period[1]) {
+						want[i] += log.Quota
+					}
+				}
+				assert.Equal(t, want[i], sum(period[0], period[1]), "before the hours are there: %v", period)
+			}
+
+			added, err = FillLogHours(t.Context())
+			require.NoError(t, err)
+			var hours []LogHour
+			require.NoError(t, db.Order("started_at").Find(&hours).Error)
+			assert.Len(t, hours, added)
+			assert.Equal(t, thisHour-59*3600, hours[0].StartedAt, "the hour of the oldest log is left out")
+			assert.LessOrEqual(t, hours[len(hours)-1].StartedAt+3600+logHourSettled, common.GetTimestamp())
+			assert.GreaterOrEqual(t, len(hours), 57)
+			// Hours that are missing in the middle are read from the logs.
+			require.NoError(t, db.Where("started_at IN ?", []int64{hours[5].StartedAt, hours[30].StartedAt}).Delete(&LogHour{}).Error)
+			for i, period := range periods {
+				assert.Equal(t, want[i], sum(period[0], period[1]), "with the hours: %v", period)
+			}
+			added, err = FillLogHours(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, 2, added, "only the missing hours are added")
+
+			// The logs of a stored hour are not read again.
+			require.NoError(t, db.Model(&LogHour{}).Where("started_at = ?", hours[40].StartedAt).Update("quota", hours[40].Quota+5).Error)
+			assert.Equal(t, want[0]+5, sum(0, 0))
+			// A cleanup of old logs takes their hours out of the statistics.
+			cut := thisHour - 10*3600 + 1300
+			require.NoError(t, db.Where("created_at < ?", cut).Delete(&Log{}).Error)
+			left := 0
+			for _, log := range logs {
+				if log.Type == LogTypeConsume && log.CreatedAt >= cut {
+					left += log.Quota
+				}
+			}
+			assert.Equal(t, left, sum(0, 0))
+			// A slave node may run before the master has created the table.
+			require.NoError(t, db.Migrator().DropTable(&LogHour{}))
+			assert.Equal(t, left, sum(0, 0))
+			// Other filters read the logs.
+			stat, err := SumUsedQuota(0, 0, 0, 0, "m", "", "", 0, "")
+			require.NoError(t, err)
+			assert.Equal(t, left, stat.Quota)
+		})
+	}
+}

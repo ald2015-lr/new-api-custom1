@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"net"
 	"sync/atomic"
@@ -136,17 +137,46 @@ func TestMySQLDialerRemembersAddresses(t *testing.T) {
 	})
 }
 
-// The driver escapes parameters for UTF-8, so only a DSN that keeps the
-// default character set, or names a UTF-8 one, gets them put into the text.
-func TestInterpolateMySQLParamsOnlyWithUTF8(t *testing.T) {
-	for dsn, want := range map[string]string{
-		"u:p@tcp(h:3306)/db": "u:p@tcp(h:3306)/db?interpolateParams=true",
-		"u:p@tcp(h:3306)/db?parseTime=true&charset=utf8mb4":         "u:p@tcp(h:3306)/db?parseTime=true&charset=utf8mb4&interpolateParams=true",
-		"u:a?b/c=1@tcp(h)/db?collation=utf8mb4_bin":                 "u:a?b/c=1@tcp(h)/db?collation=utf8mb4_bin&interpolateParams=true",
-		"u:p@tcp(h:3306)/db?charset=gbk&parseTime=true":             "u:p@tcp(h:3306)/db?charset=gbk&parseTime=true",
-		"u:p@tcp(h:3306)/db?parseTime=true&collation=sjis_bin":      "u:p@tcp(h:3306)/db?parseTime=true&collation=sjis_bin",
-		"u:p@tcp(h:3306)/db?interpolateParams=false&parseTime=true": "u:p@tcp(h:3306)/db?interpolateParams=false&parseTime=true",
+func TestCompleteMySQLDSN(t *testing.T) {
+	const server = "user:p@ss?w@tcp(db.example.com:3306)/app"
+	for _, test := range []struct {
+		dsn, want string
+		prepare   bool
+	}{
+		{server, server + "?parseTime=true&interpolateParams=true", false},
+		{server + "?charset=utf8mb4&parseTime=True&loc=Local", server + "?charset=utf8mb4&parseTime=True&loc=Local&interpolateParams=true", false},
+		{server + "?charset=utf8mb4,utf8", server + "?charset=utf8mb4,utf8&parseTime=true&interpolateParams=true", false},
+		{server + "?parseTime=true&interpolateParams=true", server + "?parseTime=true&interpolateParams=true", false},
+		{server + "?parseTime=true&interpolateParams=false", server + "?parseTime=true&interpolateParams=false", true},
+		{server + "?parseTime=true&charset=gbk", server + "?parseTime=true&charset=gbk", true},
+		{server + "?parseTime=true&collation=gbk_chinese_ci", server + "?parseTime=true&collation=gbk_chinese_ci", true},
+		{"no DSN", "no DSN?parseTime=true", true},
 	} {
-		assert.Equal(t, want, interpolateMySQLParams(dsn))
+		dsn, prepare := completeMySQLDSN(test.dsn)
+		assert.Equal(t, test.want, dsn)
+		assert.Equal(t, test.prepare, prepare, test.dsn)
 	}
+}
+
+type silentConnector struct{ driver.Connector }
+
+func (silentConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestMySQLLoginDoesNotWaitForASilentServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		connector := mysqlConnector{silentConnector{}}
+		begin := time.Now()
+		_, err := connector.Connect(t.Context())
+		assert.Equal(t, mysqlConnectTimeout, time.Since(begin))
+		assert.EqualError(t, err, "no connection to MySQL after 15s")
+		assert.NotErrorIs(t, err, context.DeadlineExceeded, "the request had no deadline")
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err = connector.Connect(ctx)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	})
 }
