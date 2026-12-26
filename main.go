@@ -288,23 +288,23 @@ func main() {
 	sig := <-quit
 	common.SysLog(common.LogText("received signal: %v, shutting down...", sig))
 
+	// 内存里攒着的用量（用户、令牌、渠道的额度，看板数据）马上写一次，等请求结束时
+	// 每 2 秒再写，最后再写一次：容器被强制结束时，最多丢最后几秒的，而不是全部
+	finishSaving := model.SaveUsageDuringShutdown()
+
 	// SSE streams may run for minutes; give them time to finish before forced exit
 	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
+		// The answers still running end like those of a client that left, which
+		// charges what they have delivered; without this nobody pays for them.
+		_ = srv.Close()
+		time.Sleep(3 * time.Second)
 	}
-	// 批量更新在内存里攒着的额度变化（最多 BATCH_UPDATE_INTERVAL 秒）先写入数据库，
-	// 否则每次重启都会丢掉这段时间里用户、令牌和渠道的用量
-	if common.BatchUpdateEnabled {
-		common.SysLog(common.LogText("flushing batched quota updates before exit"))
-		model.FlushBatchUpdates()
-	}
-	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
-	if common.DataExportEnabled {
-		model.SaveQuotaDataCache()
-	}
+	common.SysLog(common.LogText("flushing batched quota updates before exit"))
+	finishSaving(20 * time.Second)
 	common.SysLog(common.LogText("server exited"))
 }
 

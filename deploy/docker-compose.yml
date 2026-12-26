@@ -12,6 +12,9 @@ services:
     image: ghcr.io/ald2015-lr/new-api-custom1:${NEW_API_TAG:-latest}
     container_name: new-api-alpha-us
     restart: always
+    # 停止容器（更新、重启）时最多等 60 秒再强制结束：先等进行中的请求
+    # （SHUTDOWN_TIMEOUT_SECONDS，30 秒），再把内存里最后的用量写进数据库
+    stop_grace_period: 60s
     command: --log-dir /app/logs
     ports:
       - "3009:3000"
@@ -25,6 +28,8 @@ services:
       - TZ=Asia/Shanghai
       - BATCH_UPDATE_ENABLED=true
       - BATCH_UPDATE_INTERVAL=30
+      # 收到停止信号后最多等进行中的请求多少秒，要比上面的 stop_grace_period 短 25 秒以上
+      - SHUTDOWN_TIMEOUT_SECONDS=30
       # 上游两次输出之间最长允许沉默的秒数，超过就断开这次请求。单位是秒：1800 = 30 分钟，
       # 够长推理用；以前写的 1800000 约 20.8 天，等于不限制（见 DEPLOY.md 第二十节第 4 条）。
       - STREAMING_TIMEOUT=1800
