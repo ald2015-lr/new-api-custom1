@@ -558,6 +558,36 @@ func TestChannelSaveAnswersMatchTheDatabase(t *testing.T) {
 			channelRequest(t, rootID, FixChannelsAbilities, nil, nil)
 			assert.Equal(t, before, read(t, channel.Id))
 		},
+		"a channel somebody else deleted is said to be gone": func(t *testing.T, channel *model.Channel, _ state) {
+			require.NoError(t, channel.Delete())
+			id := gin.Param{Key: "id", Value: fmt.Sprint(channel.Id)}
+			for name, answer := range map[string]map[string]any{
+				"read":   channelRequest(t, rootID, GetChannel, nil, nil, id),
+				"edit":   channelRequest(t, rootID, UpdateChannel, edit(channel, nil), nil),
+				"status": channelRequest(t, rootID, UpdateChannelStatus, gin.H{"status": common.ChannelStatusManuallyDisabled}, nil, id),
+				"copy":   channelRequest(t, rootID, CopyChannel, nil, nil, id),
+			} {
+				assert.Equal(t, false, answer["success"], name)
+				assert.Equal(t, "Channel does not exist", answer["message"], name)
+			}
+		},
+		"an empty new tag takes the tag off": func(t *testing.T, channel *model.Channel, before state) {
+			answer := channelRequest(t, rootID, EditTagChannels, gin.H{"tag": "tag-a", "new_tag": ""}, nil)
+			assert.Equal(t, true, answer["success"], answer)
+			tagged, err := model.GetChannelsByTag("tag-a", false, false)
+			require.NoError(t, err)
+			assert.Empty(t, tagged)
+			tags, err := model.CountAllTags()
+			require.NoError(t, err)
+			assert.Zero(t, tags, "the list by tag has no row for an empty tag")
+			after := read(t, channel.Id)
+			for i := range after.Abilities {
+				require.NotNil(t, after.Abilities[i].Tag)
+				assert.Empty(t, *after.Abilities[i].Tag)
+				after.Abilities[i].Tag = before.Abilities[i].Tag
+			}
+			assert.Equal(t, before, after, "nothing else changes")
+		},
 		"names too long for the database are refused": func(t *testing.T, channel *model.Channel, before state) {
 			for want, fields := range map[string]map[string]any{
 				"Model name is too long":     {"models": "m-1," + strings.Repeat("m", model.AbilityModelMaxLength+1)},

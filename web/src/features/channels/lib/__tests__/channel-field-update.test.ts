@@ -24,9 +24,11 @@ import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { useChannelMutateForm } from '../../hooks/use-channel-mutate-form'
+import type { Channel } from '../../types'
 import {
   channelsQueryKeys,
   handleBatchDisable,
@@ -127,6 +129,35 @@ describe('channel field update scheduler', () => {
     scheduler.schedule(0)
     scheduler.flush()
     expect(updates).toEqual([0])
+  })
+})
+
+describe('two values entered into one cell while the first is being saved', () => {
+  test('are saved one after the other, the last one entered last', async () => {
+    const fake = createFakeTimers()
+    const saves: { value: number; finish: () => void }[] = []
+    const settled = vi.fn()
+    const scheduler = createChannelFieldUpdateScheduler(
+      (value) =>
+        new Promise<void>((resolve) => saves.push({ value, finish: resolve })),
+      fake.timers,
+      settled
+    )
+
+    for (const value of [1, 2, 3]) {
+      scheduler.schedule(value)
+      scheduler.flush()
+    }
+    expect(saves.map((save) => save.value)).toEqual([1])
+
+    saves[0].finish()
+    await vi.waitFor(() => expect(saves).toHaveLength(2))
+    expect(saves[1].value).toBe(3)
+    expect(settled).not.toHaveBeenCalled()
+
+    saves[1].finish()
+    await vi.waitFor(() => expect(settled).toHaveBeenCalledOnce())
+    expect(saves).toHaveLength(2)
   })
 })
 
@@ -392,6 +423,64 @@ describe('a channel save whose answer gets lost', () => {
     const names = namesOf(post)
     expect(names).toEqual([names[0], names[0], names[2]])
     expect(names[2]).not.toBe(names[0])
+  })
+})
+
+describe('a channel edit', () => {
+  test('sends of the fields that the list changes too only those the form changed', async () => {
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const loaded = {
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      name: 'prod',
+      type: 1,
+      models: 'gpt-4o',
+      group: ['default'],
+      priority: 3,
+      weight: 2,
+      tag: 'a',
+      base_url: 'https://example.com',
+    }
+    const { result } = renderHook(
+      () =>
+        useChannelMutateForm({
+          open: true,
+          currentRow: { id: 7 } as Channel,
+          isEditing: true,
+          isMultiKeyChannel: false,
+          loadedValues: () => loaded,
+          onSuccess: vi.fn(),
+        }),
+      {
+        wrapper: (props: { children: ReactNode }) =>
+          createElement(
+            QueryClientProvider,
+            { client: new QueryClient() },
+            props.children
+          ),
+      }
+    )
+
+    await act(() =>
+      result.current.mutateAsync({ ...loaded, name: 'renamed', tag: '' })
+    )
+
+    const sent = put.mock.calls[0][1] as Record<string, unknown>
+    expect(sent).toMatchObject({
+      id: 7,
+      type: 1,
+      base_url: 'https://example.com',
+      name: 'renamed',
+      tag: '',
+    })
+    for (const field of ['priority', 'weight', 'models', 'group', 'remark']) {
+      expect(sent).not.toHaveProperty(field)
+    }
+    vi.restoreAllMocks()
   })
 })
 

@@ -484,6 +484,15 @@ func SearchChannels(c *gin.Context) {
 	return
 }
 
+// channelError says in words that a channel is gone, which another
+// administrator may have deleted; other errors stay as they are.
+func channelError(err error) error {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return common.NewMessage("Channel does not exist")
+	}
+	return err
+}
+
 func GetChannel(c *gin.Context) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -492,7 +501,7 @@ func GetChannel(c *gin.Context) {
 	}
 	channel, err := model.GetChannelById(id, false)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiError(c, channelError(err))
 		return
 	}
 	if channel != nil {
@@ -1184,7 +1193,7 @@ func UpdateChannel(c *gin.Context) {
 	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
 	originChannel, err := model.GetChannelById(channel.Id, true)
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiError(c, channelError(err))
 		return
 	}
 	originProxy := originChannel.GetSetting().Proxy
@@ -1384,7 +1393,7 @@ func UpdateChannel(c *gin.Context) {
 		return nil
 	})
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiError(c, channelError(err))
 		return
 	}
 	channel.Channel = submitted
@@ -1476,12 +1485,8 @@ func UpdateChannelStatus(c *gin.Context) {
 		return
 	}
 	changed, err := model.SetChannelStatus(id, "", req.Status, "manual operation", requestSaveID(c))
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		common.ApiErrorT(c, "Channel does not exist")
-		return
-	}
 	if err != nil {
-		common.ApiError(c, err)
+		common.ApiError(c, channelError(err))
 		return
 	}
 	if changed && req.Status != common.ChannelStatusEnabled {
@@ -1838,6 +1843,10 @@ func CopyChannel(c *gin.Context) {
 	origin, err := model.GetChannelById(id, true)
 	if err != nil {
 		common.SysError(common.LogText("failed to get channel by id: %s", err.Error()))
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorT(c, "Channel does not exist")
+			return
+		}
 		common.ApiErrorT(c, "Failed to fetch channel. Please try again later")
 		return
 	}

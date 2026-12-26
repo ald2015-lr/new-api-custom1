@@ -861,12 +861,13 @@ test.each(['create', 'edit'])(
             type: 1,
             base_url: 'https://saved.example',
             models: 'custom-model,sora-2',
-            model_mapping: '{"custom-model":"upstream-model"}',
           }),
           expect.anything()
         )
       )
       const payload = put.mock.calls[0]?.[1] as { setting: string }
+      // Not touched here, so the stored mapping stays.
+      expect(payload).not.toHaveProperty('model_mapping')
       expect(JSON.parse(payload.setting)).not.toHaveProperty('task_plugin_key')
     }
   }
@@ -1289,11 +1290,11 @@ test('quick options and detailed settings share changes across tabs and save the
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
   const payload = put.mock.calls[0]?.[1] as {
-    auto_ban: number
     setting: string
     settings: string
   }
-  expect(payload.auto_ban).toBe(0)
+  // Switched on and off again: nothing to change.
+  expect(payload).not.toHaveProperty('auto_ban')
   expect(JSON.parse(payload.setting)).toMatchObject({
     pass_through_body_enabled: true,
     responses_websocket_enabled: false,

@@ -45,8 +45,31 @@ type UseChannelMutateFormParams = {
   currentRow?: Channel | null
   isEditing: boolean
   isMultiKeyChannel: boolean
+  /** The form as it was loaded from the channel being edited. */
+  loadedValues?: () => ChannelFormValues | undefined
   onSuccess: () => void
 }
+
+/**
+ * Fields that the list, tag edits, reordering and upstream model updates change
+ * as well, on this page or another. An edit sends them only when the form
+ * changed them: it must not put back what they were when the form was opened.
+ */
+const SHARED_UPDATE_FIELDS = [
+  'name',
+  'priority',
+  'weight',
+  'tag',
+  'models',
+  'group',
+  'model_mapping',
+  'param_override',
+  'header_override',
+  'status_code_mapping',
+  'test_model',
+  'auto_ban',
+  'remark',
+] satisfies (keyof Channel)[]
 
 const SENSITIVE_UPDATE_FIELDS = [
   'type',
@@ -87,6 +110,16 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
         )
         if (!data.key?.trim()) {
           delete payload.key
+        }
+        const loadedValues = props.loadedValues?.()
+        if (loadedValues) {
+          const loaded = transformFormDataToUpdatePayload(
+            loadedValues,
+            props.currentRow.id
+          )
+          for (const field of SHARED_UPDATE_FIELDS) {
+            if (payload[field] === loaded[field]) delete payload[field]
+          }
         }
         if (!canEditSensitive) {
           for (const field of SENSITIVE_UPDATE_FIELDS) {

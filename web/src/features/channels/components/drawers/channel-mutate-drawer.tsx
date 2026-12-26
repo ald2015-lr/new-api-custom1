@@ -1787,6 +1787,10 @@ export function ChannelMutateDrawer({
     currentRow,
     isEditing,
     isMultiKeyChannel,
+    loadedValues: () =>
+      loadedForm.current
+        ? (JSON.parse(loadedForm.current.snapshot) as ChannelFormValues)
+        : undefined,
     onSuccess: handleSuccess,
   })
 
