@@ -1079,6 +1079,7 @@ func TestFixAbilityWritesOnlyDifferences(t *testing.T) {
 		}).Error)
 		require.NoError(t, DB.Model(&Ability{}).Where("channel_id = ?", 81002).Update("priority", wrong).Error)
 		var deleted, written atomic.Int64
+		WaitForChannelReloads()
 		require.NoError(t, DB.Callback().Delete().After("gorm:delete").Register("test:count_deleted", func(tx *gorm.DB) { deleted.Add(tx.RowsAffected) }))
 		count := func(tx *gorm.DB) {
 			if tx.Statement.Table == "abilities" {

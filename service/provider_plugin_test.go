@@ -1391,6 +1391,7 @@ func TestScheduledOwnDisableSyncDuringCommitDoesNotRecurse(t *testing.T) {
 	var held atomic.Bool
 	// Hold the hook after its write and the topic's task commit, before run's
 	// bookkeeping: at the administrators' notice, which reads the users.
+	model.WaitForChannelReloads()
 	require.NoError(t, database.Callback().Query().Before("gorm:query").Register("scheduled_hold_commit", func(tx *gorm.DB) {
 		if _, ok := tx.Statement.Dest.(*[]model.User); ok && held.CompareAndSwap(false, true) {
 			close(committed)

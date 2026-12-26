@@ -569,6 +569,7 @@ func TestGetUserModelsReadsTheMemoryCacheWhenOn(t *testing.T) {
 		{Name: "vip", Models: "vip-model", Group: "vip", Status: common.ChannelStatusEnabled},
 	}))
 	var abilityQueries atomic.Int32
+	model.WaitForChannelReloads()
 	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:count_ability_queries", func(tx *gorm.DB) {
 		if tx.Statement.Table == "abilities" {
 			abilityQueries.Add(1)

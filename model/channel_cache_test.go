@@ -387,6 +387,7 @@ func TestADeploymentWithoutGeminiFreeKeyChannelsKeepsTheLimiterInactive(t *testi
 
 	channelQueries := 0
 	const counter = "test:count_channel_queries"
+	WaitForChannelReloads()
 	require.NoError(t, DB.Callback().Query().After("gorm:query").Register(counter, func(tx *gorm.DB) {
 		if tx.Statement.Table == "channels" {
 			channelQueries++
@@ -414,6 +415,7 @@ func TestADeploymentWithoutGeminiFreeKeyChannelsKeepsTheLimiterInactive(t *testi
 // countAbilityQueries counts the queries of the abilities table from now on.
 func countAbilityQueries(t *testing.T) *atomic.Int32 {
 	t.Helper()
+	WaitForChannelReloads()
 	var queries atomic.Int32
 	require.NoError(t, DB.Callback().Query().Before("gorm:query").Register("test:count_ability_queries", func(tx *gorm.DB) {
 		if tx.Statement.Table == "abilities" {

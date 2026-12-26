@@ -174,6 +174,7 @@ func TestUpdateChannelStatusPersistsMultiKeyState(t *testing.T) {
 // columns write returns for the channel it reads.
 func writeAfterNextChannelRead(t *testing.T, channelID int, write func(stored *Channel) map[string]any) {
 	t.Helper()
+	WaitForChannelReloads() // one would be the next read
 	var done atomic.Bool
 	require.NoError(t, DB.Callback().Query().After("gorm:query").Register("test:other_node_write", func(tx *gorm.DB) {
 		if !strings.HasSuffix(tx.Statement.Table, "channels") || !done.CompareAndSwap(false, true) {
@@ -210,6 +211,7 @@ func TestChannelOtherInfoWritesKeepConcurrentChanges(t *testing.T) {
 		amount := 7.0
 		balance := make(chan error, 1)
 		var started atomic.Bool
+		WaitForChannelReloads()
 		require.NoError(t, DB.Callback().Query().After("gorm:query").Register("test:balance_query", func(tx *gorm.DB) {
 			if strings.HasSuffix(tx.Statement.Table, "channels") && started.CompareAndSwap(false, true) {
 				go func() {
