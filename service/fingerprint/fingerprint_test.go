@@ -8344,9 +8344,7 @@ func TestPhase2ModelQueries(t *testing.T) {
 		dupUser, dupToken, dupAccount := newAccount("fpaudit1")
 		dupToken.Key = strings.Repeat("d", 48)
 		_, _, err := model.RotateFpAuditAccount(account.Id, dupUser, dupToken, dupAccount, now)
-		require.Error(t, err)
-		var message *common.Message
-		assert.False(t, errors.As(err, &message), "the duplicate username is reported as it is: %v", err)
+		require.ErrorIs(t, err, model.ErrUsernameTaken)
 		stillActive, err := model.GetActiveFpAuditAccount("audit")
 		require.NoError(t, err)
 		require.NotNil(t, stillActive)
