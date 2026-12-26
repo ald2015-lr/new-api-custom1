@@ -39,7 +39,7 @@ func restoreModelSquareDisplayOptions(t *testing.T) {
 func modelSquareOptionsFixture(t *testing.T) (put func(body string) *httptest.ResponseRecorder, stored func() map[string]string) {
 	t.Helper()
 	db := setupManageUserTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.SystemTask{}))
 	restoreModelSquareDisplayOptions(t)
 	previousOptions := common.OptionMap
 	t.Cleanup(func() { common.OptionMap = previousOptions })
