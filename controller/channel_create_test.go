@@ -426,3 +426,187 @@ func TestUpdateChannelAuditsContentModerationChanges(t *testing.T) {
 	assert.Equal(t, "sk-new", stored.Key)
 	assert.JSONEq(t, `{"moderation_enabled":true}`, stored.OtherSettings)
 }
+
+// channelRequest sends one console request to handler and returns its answer.
+func channelRequest(t *testing.T, rootID int, handler gin.HandlerFunc, body any, header http.Header, params ...gin.Param) map[string]any {
+	t.Helper()
+	encoded, err := common.Marshal(body)
+	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set("id", rootID)
+	ctx.Set("role", common.RoleRootUser)
+	ctx.Params = params
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/", bytes.NewReader(encoded))
+	maps.Copy(ctx.Request.Header, header)
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	handler(ctx)
+	var answer map[string]any
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &answer), recorder.Body.String())
+	return answer
+}
+
+// The answer to a save says what the database holds: a statement that fails
+// leaves nothing half saved, nothing changed in memory, and an error behind.
+func TestChannelSaveAnswersMatchTheDatabase(t *testing.T) {
+	if os.Getenv("TEST_CHANNEL_SQL_DSN") != "" {
+		t.Skip("the failing statements are SQLite triggers")
+	}
+	rootID := setupChannelCreateTest(t)
+	common.MemoryCacheEnabled = true
+	// The last save's reload has finished before the database closes.
+	t.Cleanup(model.InitChannelCache)
+
+	type state struct {
+		Name, Models string
+		Priority     int64
+		Status       int
+		Abilities    []model.Ability
+	}
+	read := func(t *testing.T, id int) state {
+		t.Helper()
+		var channel model.Channel
+		require.NoError(t, model.DB.First(&channel, id).Error)
+		stored := state{Name: channel.Name, Models: channel.Models, Priority: channel.GetPriority(), Status: channel.Status}
+		require.NoError(t, model.DB.Order("model").Find(&stored.Abilities, "channel_id = ?", id).Error)
+		return stored
+	}
+	failOn := func(t *testing.T, event string) (repair func()) {
+		t.Helper()
+		require.NoError(t, model.DB.Exec("CREATE TRIGGER test_fault BEFORE "+event+" BEGIN SELECT RAISE(ABORT, 'disk full'); END").Error)
+		repaired := false
+		repair = func() {
+			if !repaired {
+				require.NoError(t, model.DB.Exec("DROP TRIGGER test_fault").Error)
+			}
+			repaired = true
+		}
+		t.Cleanup(repair)
+		return repair
+	}
+	edit := func(channel *model.Channel, fields map[string]any) map[string]any {
+		body := map[string]any{"id": channel.Id, "type": channel.Type, "name": channel.Name, "models": channel.Models, "group": channel.Group}
+		maps.Copy(body, fields)
+		return body
+	}
+	for name, run := range map[string]func(t *testing.T, channel *model.Channel, before state){
+		"a status switch that fails can be clicked again": func(t *testing.T, channel *model.Channel, before state) {
+			id := gin.Param{Key: "id", Value: fmt.Sprint(channel.Id)}
+			off := gin.H{"status": common.ChannelStatusManuallyDisabled}
+			repair := failOn(t, "UPDATE OF status ON channels")
+			answer := channelRequest(t, rootID, UpdateChannelStatus, off, nil, id)
+			assert.Equal(t, false, answer["success"], answer)
+			assert.NotEmpty(t, answer["message"])
+			assert.Equal(t, before, read(t, channel.Id))
+			cached, err := model.CacheGetChannel(channel.Id)
+			require.NoError(t, err)
+			assert.Equal(t, common.ChannelStatusEnabled, cached.Status, "memory must not run ahead of the database")
+
+			repair()
+			answer = channelRequest(t, rootID, UpdateChannelStatus, off, nil, id)
+			assert.Equal(t, true, answer["success"], answer)
+			after := read(t, channel.Id)
+			assert.Equal(t, common.ChannelStatusManuallyDisabled, after.Status)
+			for _, ability := range after.Abilities {
+				assert.False(t, ability.Enabled)
+			}
+		},
+		"an edit whose abilities cannot be written changes nothing": func(t *testing.T, channel *model.Channel, before state) {
+			failOn(t, "INSERT ON abilities")
+			answer := channelRequest(t, rootID, UpdateChannel, edit(channel, map[string]any{"name": "renamed", "models": "m-1,m-2,m-3"}), nil)
+			assert.Equal(t, false, answer["success"], answer)
+			assert.Equal(t, before, read(t, channel.Id))
+		},
+		"a failed read after the edit does not delete the abilities": func(t *testing.T, channel *model.Channel, before state) {
+			// The connection breaks right after the row is written.
+			written, failed := false, false
+			const callback = "test:broken_reread"
+			require.NoError(t, model.DB.Callback().Update().After("gorm:update").Register(callback, func(tx *gorm.DB) {
+				written = written || tx.Statement.Table == "channels" && tx.RowsAffected > 0
+			}))
+			require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+				if written && !failed && tx.Statement.Table == "channels" {
+					failed = true
+					_ = tx.AddError(fmt.Errorf("test: connection broken"))
+				}
+			}))
+			t.Cleanup(func() {
+				require.NoError(t, model.DB.Callback().Update().Remove(callback))
+				require.NoError(t, model.DB.Callback().Query().Remove(callback))
+			})
+			channelRequest(t, rootID, UpdateChannel, gin.H{"id": channel.Id, "priority": 7}, nil)
+			after := read(t, channel.Id)
+			assert.Len(t, after.Abilities, len(before.Abilities))
+			for _, ability := range after.Abilities {
+				require.NotNil(t, ability.Priority)
+				assert.Equal(t, after.Priority, *ability.Priority)
+			}
+		},
+		"a tag edit that fails says so": func(t *testing.T, channel *model.Channel, before state) {
+			failOn(t, "INSERT ON abilities")
+			answer := channelRequest(t, rootID, EditTagChannels, gin.H{"tag": "tag-a", "models": "m-9"}, nil)
+			assert.Equal(t, false, answer["success"], answer)
+			assert.Equal(t, before, read(t, channel.Id))
+		},
+		"a repair that fails keeps the abilities": func(t *testing.T, channel *model.Channel, before state) {
+			failOn(t, "INSERT ON abilities")
+			channelRequest(t, rootID, FixChannelsAbilities, nil, nil)
+			assert.Equal(t, before, read(t, channel.Id))
+		},
+		"names too long for the database are refused": func(t *testing.T, channel *model.Channel, before state) {
+			for want, fields := range map[string]map[string]any{
+				"Model name is too long":     {"models": "m-1," + strings.Repeat("m", model.AbilityModelMaxLength+1)},
+				"Group name is too long":     {"group": strings.Repeat("g", 65)},
+				"The group list is too long": {"group": strings.Repeat(strings.Repeat("g", 60)+",", 20) + "default"},
+			} {
+				answer := channelRequest(t, rootID, UpdateChannel, edit(channel, fields), nil)
+				assert.Equal(t, false, answer["success"], want)
+				assert.Contains(t, answer["message"], want)
+				assert.Equal(t, before, read(t, channel.Id))
+			}
+		},
+		"adding or copying again under the same name adds nothing": func(t *testing.T, channel *model.Channel, _ state) {
+			for name, send := range map[string]func(header http.Header) map[string]any{
+				"add": func(header http.Header) map[string]any {
+					return channelRequest(t, rootID, AddChannel, AddChannelRequest{Mode: "single", Channel: &model.Channel{
+						Name: "added-once", Type: 1, Key: "sk-added-once", Models: "m-1", Group: "default",
+					}}, header)
+				},
+				"copy": func(header http.Header) map[string]any {
+					return channelRequest(t, rootID, CopyChannel, nil, header, gin.Param{Key: "id", Value: fmt.Sprint(channel.Id)})
+				},
+			} {
+				header := http.Header{"X-Save-Id": {"8e2f7a52-" + name}}
+				count := func() (channels int64) {
+					require.NoError(t, model.DB.Model(&model.Channel{}).Count(&channels).Error)
+					return channels
+				}
+				before := count()
+				first := channelRequest(t, rootID, GetChannelSave, nil, nil, gin.Param{Key: "save_id", Value: header.Get("X-Save-Id")})
+				assert.Equal(t, false, first["data"].(map[string]any)["saved"])
+				assert.Equal(t, true, send(header)["success"])
+				again := send(header)
+				assert.Equal(t, true, again["success"], again)
+				assert.Equal(t, true, again["data"].(map[string]any)["already_added"])
+				assert.Equal(t, before+1, count(), name)
+				found := channelRequest(t, rootID, GetChannelSave, nil, nil, gin.Param{Key: "save_id", Value: header.Get("X-Save-Id")})
+				assert.Equal(t, true, found["data"].(map[string]any)["saved"])
+				assert.Equal(t, true, send(http.Header{})["success"], "a request without a name always adds")
+				assert.Equal(t, before+2, count(), name)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tag := "tag-a"
+			channel := &model.Channel{Name: "save-answers", Type: constant.ChannelTypeOpenAI, Key: "sk-save", Status: common.ChannelStatusEnabled,
+				Models: "m-1,m-2", Group: "default,vip", Tag: &tag}
+			require.NoError(t, channel.Insert())
+			model.InitChannelCache()
+			run(t, channel, read(t, channel.Id))
+			t.Cleanup(func() {
+				_, err := model.BatchDeleteChannels([]int{channel.Id})
+				require.NoError(t, err)
+			})
+		})
+	}
+}
