@@ -202,6 +202,13 @@ func TestDamagedPricesDoNotBlockTheOthers(t *testing.T) {
 		price, _ := ratio_setting.GetModelPrice("priced", false)
 		assert.Equal(t, 1.0, price)
 
+		// A node that starts now has never known the prices of the damaged row.
+		loaded := maps.Clone(modelPricingLoaded)
+		delete(modelPricingLoaded, "CompletionRatio")
+		require.Error(t, updateOptionMap("CompletionRatio", damaged))
+		assert.Equal(t, "{}", ratio_setting.CompletionRatio2JSONString(), "it does not take the built-in ones instead")
+		modelPricingLoaded = loaded
+
 		snapshot, err := GetModelPricingSnapshot(nil)
 		require.NoError(t, err)
 		require.Len(t, snapshot.Problems, 2)

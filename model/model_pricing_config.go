@@ -1077,20 +1077,29 @@ func lockModelPricing(tx *gorm.DB) (*storedModelPricing, error) {
 	return stored, nil
 }
 
+// modelPricingLoaded names the pricing rows this node has read since it
+// started; the caller of applyModelPricingOption guards it.
+var modelPricingLoaded = make(map[string]bool)
+
 // applyModelPricingOption puts one stored pricing row in force on this node.
 // Values that no price can have are left out, so their models have no price
 // instead of a price of 0, and the error names them. A row that is not a JSON
-// object changes nothing: the prices known before stay in force. The caller
-// calls invalidatePricingPrices afterwards.
+// object changes nothing: the prices known before stay in force. A node that
+// has never known them takes none, not the built-in ones. The caller calls
+// invalidatePricingPrices afterwards.
 func applyModelPricingOption(key, value string) error {
 	row := &storedModelPricing{values: make(map[string]map[string]any), invalid: make(map[string]map[string]any)}
 	if strings.TrimSpace(value) == "" {
 		value = "{}"
 	}
-	if err := row.set(key, value); err != nil {
-		return err
+	problem := row.set(key, value)
+	if problem != nil {
+		if modelPricingLoaded[key] {
+			return problem
+		}
+		value = "{}"
 	}
-	var problem error
+	modelPricingLoaded[key] = true
 	if len(row.invalid[key]) > 0 {
 		problem = fmt.Errorf("%s has unusable prices for %s", key, strings.Join(slices.Sorted(maps.Keys(row.invalid[key])), ", "))
 		usable, err := common.Marshal(row.values[key])
