@@ -220,7 +220,7 @@ func TestRedemptionQuotaRejectsWalletOverflow(t *testing.T) {
 		Quota:       common.MaxWalletQuota + 1,
 		CreatedTime: common.GetTimestamp(),
 	}
-	require.Error(t, redemption.Insert())
+	require.Error(t, CreateRedemptions([]*Redemption{redemption}))
 }
 
 // Exactly one of several concurrent redeems of the same code may win, and
