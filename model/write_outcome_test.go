@@ -1,0 +1,444 @@
+package model
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/glebarez/sqlite"
+	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+)
+
+// faultyCommits is a connection pool that loses its connection at the next
+// COMMIT: after the server got it (applied) or before.
+type faultyCommits struct {
+	*sql.DB
+	fault   bool
+	applied bool
+	commits int
+}
+
+type faultyCommitTx struct {
+	*sql.Tx
+	pool *faultyCommits
+}
+
+func (pool *faultyCommits) GetDBConn() (*sql.DB, error) { return pool.DB, nil }
+
+func (pool *faultyCommits) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	tx, err := pool.DB.BeginTx(ctx, opts)
+	return &faultyCommitTx{tx, pool}, err
+}
+
+func (tx *faultyCommitTx) Commit() error {
+	tx.pool.commits++
+	if !tx.pool.fault {
+		return tx.Tx.Commit()
+	}
+	tx.pool.fault = false
+	if tx.pool.applied {
+		if err := tx.Tx.Commit(); err != nil {
+			return err
+		}
+	} else if err := tx.Tx.Rollback(); err != nil {
+		return err
+	}
+	return mysqldriver.ErrInvalidConn
+}
+
+// onWriteOutcomeDialects runs test on SQLite and, when TEST_MYSQL_DSN and
+// TEST_POSTGRES_DSN are set, on MySQL and PostgreSQL. DB is the dialect's
+// database meanwhile, its COMMITs fail as the pool says.
+func onWriteOutcomeDialects(t *testing.T, test func(t *testing.T, pool *faultyCommits)) {
+	models := []any{&User{}, &Log{}, &Token{}, &TopUp{}, &Redemption{}, &Task{}, &SubscriptionPlan{}, &SubscriptionOrder{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}}
+	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
+		t.Run(string(dialect), func(t *testing.T) {
+			dialector := sqlite.Open(":memory:")
+			switch dialect {
+			case common.DatabaseTypeMySQL:
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN is not configured")
+				}
+				dialector = mysql.Open(dsn)
+			case common.DatabaseTypePostgreSQL:
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN is not configured")
+				}
+				dialector = postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true})
+			}
+			db, err := gorm.Open(dialector, &gorm.Config{})
+			require.NoError(t, err)
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			require.NoError(t, db.Migrator().DropTable(models...))
+			require.NoError(t, db.AutoMigrate(models...))
+
+			pool := &faultyCommits{DB: sqlDB}
+			previousDB, previousLogDB, previousPause := DB, LOG_DB, writeRepeatPause
+			previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+			db.ConnPool, db.Statement.ConnPool = pool, pool
+			DB, LOG_DB, writeRepeatPause = db, db, 0
+			common.SetDatabaseTypes(dialect, dialect)
+			initCol()
+			t.Cleanup(func() {
+				assert.NoError(t, db.Migrator().DropTable(models...))
+				DB, LOG_DB, writeRepeatPause = previousDB, previousLogDB, previousPause
+				common.SetDatabaseTypes(previousMain, previousLog)
+				initCol()
+				assert.NoError(t, sqlDB.Close())
+			})
+			test(t, pool)
+		})
+	}
+}
+
+func createMoneyUser(t *testing.T, quota int) *User {
+	t.Helper()
+	user := &User{Username: "money" + common.GetRandomString(8), Status: common.UserStatusEnabled, Quota: quota, AffCode: NewAffCode()}
+	require.NoError(t, DB.Create(user).Error)
+	return user
+}
+
+func storedUserQuota(t *testing.T, userId int) int {
+	t.Helper()
+	quota, err := GetUserQuota(userId, true)
+	require.NoError(t, err)
+	return quota
+}
+
+// The connection is lost at the COMMIT of a money transaction, once after the
+// server got it and once before. The amount counts exactly once either way,
+// also when the caller does it again.
+func TestLostCommitAnswerMovesMoneyOnce(t *testing.T) {
+	previousQuotaPerUnit := common.QuotaPerUnit
+	common.QuotaPerUnit = 1000
+	t.Cleanup(func() { common.QuotaPerUnit = previousQuotaPerUnit })
+
+	onWriteOutcomeDialects(t, func(t *testing.T, pool *faultyCommits) {
+		for _, applied := range []bool{true, false} {
+			for _, tc := range []struct {
+				name   string
+				order  TopUp
+				settle func(tradeNo string) error
+				credit int
+			}{
+				{"epay", TopUp{Amount: 2, PaymentProvider: PaymentProviderEpay}, settleByEpay, 2000},
+				{"stripe", TopUp{Money: 3, PaymentProvider: PaymentProviderStripe}, settleByStripe, 3000},
+				{"creem", TopUp{Amount: 700, PaymentProvider: PaymentProviderCreem}, func(tradeNo string) error { return RechargeCreem(tradeNo, "", "", "127.0.0.1") }, 700},
+				{"waffo", TopUp{Amount: 4, PaymentProvider: PaymentProviderWaffo}, settleByWaffo, 4000},
+				{"waffo pancake", TopUp{Amount: 5, PaymentProvider: PaymentProviderWaffoPancake}, settleByWaffoPancake, 5000},
+				{"administrator", TopUp{Amount: 6, PaymentProvider: PaymentProviderEpay}, settleByAdmin, 6000},
+			} {
+				t.Run(fmt.Sprintf("top-up by %s, applied %t", tc.name, applied), func(t *testing.T) {
+					user := createMoneyUser(t, 100)
+					order := tc.order
+					order.UserId, order.TradeNo, order.Status = user.Id, "lost-"+common.GetRandomString(12), common.TopUpStatusPending
+					require.NoError(t, DB.Create(&order).Error)
+
+					pool.fault, pool.applied = true, applied
+					err := tc.settle(order.TradeNo)
+					if applied {
+						require.NoError(t, err, "the stored order shows that it went through")
+					} else {
+						require.True(t, IsWriteResultUnknown(err), "%v", err)
+						assert.False(t, PaymentOrderRefused(err), "the gateway must call again")
+						assert.Equal(t, 100, storedUserQuota(t, user.Id))
+						require.NoError(t, tc.settle(order.TradeNo))
+					}
+					require.NoError(t, tc.settle(order.TradeNo), "a finished order is no error")
+					assert.Equal(t, 100+tc.credit, storedUserQuota(t, user.Id))
+					var logs int64
+					require.NoError(t, DB.Model(&Log{}).Where("user_id = ? AND type = ?", user.Id, LogTypeTopup).Count(&logs).Error)
+					assert.EqualValues(t, 1, logs)
+				})
+			}
+
+			t.Run(fmt.Sprintf("subscription pre-charge refund, applied %t", applied), func(t *testing.T) {
+				subscription := &UserSubscription{UserId: 1, AmountTotal: 9000, AmountUsed: 6000, Status: "active"}
+				require.NoError(t, DB.Create(subscription).Error)
+				requestId := "lost-" + common.GetRandomString(12)
+				require.NoError(t, DB.Create(&SubscriptionPreConsumeRecord{RequestId: requestId, UserId: 1, UserSubscriptionId: subscription.Id, PreConsumed: 1000, Status: "consumed"}).Error)
+
+				// The refund and the mark on the record are one transaction: with
+				// two, losing the second one gave the amount back twice.
+				pool.fault, pool.applied, pool.commits = true, applied, 0
+				require.Error(t, RefundSubscriptionPreConsume(requestId))
+				assert.Equal(t, 1, pool.commits)
+				require.NoError(t, RefundSubscriptionPreConsume(requestId))
+				require.NoError(t, DB.Take(subscription, subscription.Id).Error)
+				assert.EqualValues(t, 5000, subscription.AmountUsed)
+			})
+
+			for _, source := range []string{"wallet", "subscription"} {
+				t.Run(fmt.Sprintf("refund of a failed task to the %s, applied %t", source, applied), func(t *testing.T) {
+					user := createMoneyUser(t, 100)
+					subscription := &UserSubscription{UserId: user.Id, AmountTotal: 9000, AmountUsed: 6000, Status: "active"}
+					require.NoError(t, DB.Create(subscription).Error)
+					task := &Task{TaskID: GenerateTaskID(), UserId: user.Id, Quota: 1000, Status: TaskStatusFailure}
+					task.PrivateData.BillingSource, task.PrivateData.SubscriptionId = source, subscription.Id
+					// A bonus settlement after the charge takes the refund the long
+					// way, with a transaction inside the transaction.
+					task.PrivateData.WalletChargedAt = time.Now().Unix()
+					require.NoError(t, DB.Model(user).Update("bonus_settled_at", time.Now().Unix()).Error)
+					require.NoError(t, DB.Create(task).Error)
+					again := *task
+
+					pool.fault, pool.applied = true, applied
+					paid, err := task.ReturnQuota(0)
+					if applied {
+						require.NoError(t, err)
+						assert.True(t, paid)
+						assert.Zero(t, task.Quota)
+					} else {
+						require.True(t, IsWriteResultUnknown(err), "%v", err)
+						assert.Equal(t, 1000, task.Quota)
+					}
+					paid, err = again.ReturnQuota(0)
+					require.NoError(t, err)
+					assert.Equal(t, !applied, paid)
+
+					require.NoError(t, DB.Take(subscription, subscription.Id).Error)
+					if source == "wallet" {
+						assert.Equal(t, 1100, storedUserQuota(t, user.Id))
+						assert.EqualValues(t, 6000, subscription.AmountUsed)
+					} else {
+						assert.Equal(t, 100, storedUserQuota(t, user.Id))
+						assert.EqualValues(t, 5000, subscription.AmountUsed)
+					}
+				})
+			}
+
+			t.Run(fmt.Sprintf("redemption codes, applied %t", applied), func(t *testing.T) {
+				name := common.GetRandomString(12)
+				codes := make([]*Redemption, 100)
+				for i := range codes {
+					codes[i] = &Redemption{Key: common.GetUUID(), Name: name, Quota: 5, Status: common.RedemptionCodeStatusEnabled}
+				}
+				pool.fault, pool.applied, pool.commits = true, applied, 0
+				err := CreateRedemptions(codes)
+				assert.Equal(t, 1, pool.commits, "one statement for all codes")
+				var stored int64
+				require.NoError(t, DB.Model(&Redemption{}).Where("name = ?", name).Count(&stored).Error)
+				if applied {
+					require.NoError(t, err)
+					assert.EqualValues(t, 100, stored)
+				} else {
+					require.Error(t, err)
+					assert.False(t, IsWriteResultUnknown(err), "looking for a code settled it")
+					assert.Zero(t, stored)
+				}
+			})
+
+			t.Run(fmt.Sprintf("quota adjustment, applied %t", applied), func(t *testing.T) {
+				user := createMoneyUser(t, 100)
+				pool.fault, pool.applied, pool.commits = true, applied, 0
+				_, err := AdjustUserQuota(user.Id, common.RoleRootUser, "add", 50)
+				require.True(t, IsWriteResultUnknown(err), "%v", err)
+				assert.Equal(t, 1, pool.commits, "never repeated on its own")
+			})
+		}
+	})
+}
+
+// A write runs again only after errors that show that it changed nothing.
+func TestRepeatFailedWriteDatabaseErrors(t *testing.T) {
+	previousPause := writeRepeatPause
+	writeRepeatPause = 0
+	t.Cleanup(func() { writeRepeatPause = previousPause })
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}
+
+	for _, tc := range []struct {
+		name          string
+		err           error
+		repeated      bool
+		resultUnknown bool
+	}{
+		{"deadlock", &mysqldriver.MySQLError{Number: 1213}, true, false},
+		{"lock wait timeout", &mysqldriver.MySQLError{Number: 1205}, true, false},
+		{"too many connections", &mysqldriver.MySQLError{Number: 1040}, true, false},
+		{"postgres deadlock", &pgconn.PgError{Code: "40P01"}, true, false},
+		{"no connection", fmt.Errorf("wrapped: %w", refused), true, false},
+		{"statement not sent", driver.ErrBadConn, true, false},
+		{"lost before COMMIT", undoneTransactionError{mysqldriver.ErrInvalidConn}, true, false},
+		{"lost after sending", mysqldriver.ErrInvalidConn, false, true},
+		{"no answer in time", fmt.Errorf("wrapped: %w", context.DeadlineExceeded), false, true},
+		{"server shutting down", &mysqldriver.MySQLError{Number: 1053}, false, true},
+		{"value taken", &mysqldriver.MySQLError{Number: 1062}, false, false},
+		{"refused by the data", ErrWalletQuotaLimitExceeded, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			err := RepeatFailedWrite(func() error { attempts++; return tc.err })
+			assert.Equal(t, tc.err, err)
+			if tc.repeated {
+				assert.Equal(t, 3, attempts)
+			} else {
+				assert.Equal(t, 1, attempts)
+			}
+			assert.Equal(t, tc.resultUnknown, IsWriteResultUnknown(err))
+		})
+	}
+
+	// An address that cannot be resolved or reached counts as not sent.
+	dialer := &mysqlDialer{
+		lookup: func(context.Context, string) ([]string, error) { return nil, &net.DNSError{Err: "no such host"} },
+		hosts:  map[string]*mysqlHost{},
+	}
+	_, err := dialer.DialContext(t.Context(), "database.invalid:3306")
+	require.Error(t, err)
+	assert.False(t, IsWriteResultUnknown(err))
+	assert.True(t, writeMayBeRepeated(err))
+}
+
+// The settlement after an answer: a deadlock is tried again and charges once,
+// a lost connection is left alone.
+func TestWalletChargeRepeatsOnlyCertainFailures(t *testing.T) {
+	onWriteOutcomeDialects(t, func(t *testing.T, _ *faultyCommits) {
+		user := createMoneyUser(t, 1000)
+		var failure error
+		failures, attempts := 0, 0
+		require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:fail_updates", func(tx *gorm.DB) {
+			attempts++
+			if failures > 0 {
+				failures--
+				_ = tx.AddError(failure)
+			}
+		}))
+
+		failure, failures, attempts = &mysqldriver.MySQLError{Number: 1213}, 2, 0
+		require.NoError(t, DecreaseUserQuota(user.Id, 100, false))
+		assert.Equal(t, 3, attempts)
+		assert.Equal(t, 900, storedUserQuota(t, user.Id))
+
+		failure, failures, attempts = &mysqldriver.MySQLError{Number: 1213}, 1, 0
+		require.NoError(t, RefundUserQuota(user.Id, 100, 0))
+		assert.Equal(t, 1000, storedUserQuota(t, user.Id))
+
+		failure, failures, attempts = mysqldriver.ErrInvalidConn, 1, 0
+		err := DecreaseUserQuota(user.Id, 100, false)
+		assert.True(t, IsWriteResultUnknown(err), "%v", err)
+		assert.Equal(t, 1, attempts)
+	})
+}
+
+// A database that does not answer must not make a paid order look unknown.
+func TestPaymentOrderReadFailureIsNotAMissingOrder(t *testing.T) {
+	onWriteOutcomeDialects(t, func(t *testing.T, _ *faultyCommits) {
+		user := createMoneyUser(t, 0)
+		require.NoError(t, (&SubscriptionOrder{UserId: user.Id, PlanId: 1, TradeNo: "paid", PaymentProvider: PaymentProviderStripe, Status: common.TopUpStatusPending}).Insert())
+		down := false
+		require.NoError(t, DB.Callback().Query().Before("gorm:query").Register("test:down", func(tx *gorm.DB) {
+			if down {
+				_ = tx.AddError(mysqldriver.ErrInvalidConn)
+			}
+		}))
+		complete := func(tradeNo string) error {
+			return ConfirmSubscriptionOrderMissing(tradeNo, CompleteSubscriptionOrder(tradeNo, "", PaymentProviderStripe, ""))
+		}
+		for _, settle := range []func(string) error{
+			complete, settleByEpay, settleByStripe, settleByWaffo, settleByWaffoPancake,
+			func(tradeNo string) error { return RechargeCreem(tradeNo, "", "", "") },
+			func(tradeNo string) error {
+				return UpdatePendingTopUpStatus(tradeNo, PaymentProviderStripe, common.TopUpStatusExpired)
+			},
+			func(tradeNo string) error {
+				return ConfirmSubscriptionOrderMissing(tradeNo, ExpireSubscriptionOrder(tradeNo, PaymentProviderStripe))
+			},
+		} {
+			down = true
+			err := settle("paid")
+			require.Error(t, err)
+			assert.False(t, PaymentOrderRefused(err), "%v", err)
+			down = false
+			err = settle("not here")
+			require.Error(t, err)
+			assert.True(t, PaymentOrderRefused(err), "%v", err)
+		}
+		assert.True(t, PaymentOrderRefused(gorm.ErrRecordNotFound), "the user or plan of the order is gone")
+	})
+}
+
+func TestTakenAccountValuesAreExplained(t *testing.T) {
+	onWriteOutcomeDialects(t, func(t *testing.T, _ *faultyCommits) {
+		user := createMoneyUser(t, 0)
+		insert := func(username string, affCode string) error {
+			return ExplainTakenAccountValue(DB.Create(&User{Username: username, AffCode: affCode, Password: "x"}).Error)
+		}
+		assert.Equal(t, ErrUsernameTaken, insert(user.Username, NewAffCode()))
+		assert.Equal(t, ErrAccountValueTaken, insert("someone-else", user.AffCode))
+
+		signUp := &User{Username: "signup" + common.GetRandomString(6), Password: "password-1", Role: common.RoleCommonUser}
+		require.NoError(t, signUp.Insert(0))
+		assert.Len(t, signUp.AffCode, 8)
+		taken := &User{Username: signUp.Username, Password: "password-1", Role: common.RoleCommonUser}
+		assert.ErrorIs(t, taken.Insert(0), ErrUsernameTaken)
+	})
+}
+
+func TestGetTasksWithRefundDue(t *testing.T) {
+	onWriteOutcomeDialects(t, func(t *testing.T, _ *faultyCommits) {
+		now := time.Now().Unix()
+		add := func(taskID string, updatedAt int64, change func(task *Task)) {
+			task := &Task{TaskID: taskID, Quota: 500, Status: TaskStatusInProgress, CreatedAt: now - 3600, UpdatedAt: updatedAt}
+			require.NoError(t, DB.Create(task).Error)
+			task.Status = TaskStatusFailure
+			change(task)
+			won, err := task.UpdateWithStatus(TaskStatusInProgress)
+			require.NoError(t, err)
+			require.True(t, won)
+			require.NoError(t, DB.Model(task).UpdateColumn("updated_at", updatedAt).Error)
+		}
+		unchanged := func(*Task) {}
+		add("due", now-1200, unchanged)
+		add("just failed, being settled", now-60, unchanged)
+		add("too old", now-4*24*3600, unchanged)
+		add("cost nothing", now-1200, func(task *Task) { task.Quota = 0 })
+		add("finished", now-1200, func(task *Task) { task.Status = TaskStatusSuccess })
+		// A failed task of an older version may have been refunded already.
+		require.NoError(t, DB.Create(&Task{TaskID: "older version", Quota: 500, Status: TaskStatusFailure, CreatedAt: now - 3600, UpdatedAt: now - 1200}).Error)
+		charged := &Task{TaskID: "charged for its usage", Quota: 500, Status: TaskStatusFailure, CreatedAt: now - 3600, UpdatedAt: now - 1200}
+		charged.PrivateData.RefundDue = true
+		require.NoError(t, DB.Create(charged).Error)
+		require.NoError(t, charged.ClearRefundDue())
+		require.NoError(t, DB.Model(charged).UpdateColumn("updated_at", now-1200).Error)
+
+		due, err := GetTasksWithRefundDue(10)
+		require.NoError(t, err)
+		require.Len(t, due, 1)
+		assert.Equal(t, "due", due[0].TaskID)
+	})
+}
+
+// A submission whose INSERT got no answer is refunded by its caller, so a row
+// that was stored after all must be noticed: it would be refunded again.
+func TestTaskInsertFindsItsRowAfterALostAnswer(t *testing.T) {
+	onWriteOutcomeDialects(t, func(t *testing.T, pool *faultyCommits) {
+		for _, applied := range []bool{true, false} {
+			task := &Task{TaskID: GenerateTaskID(), UserId: 1, Quota: 500}
+			pool.fault, pool.applied = true, applied
+			err := task.Insert()
+			if applied {
+				require.NoError(t, err)
+				assert.NotZero(t, task.ID)
+			} else {
+				require.True(t, IsWriteResultUnknown(err), "%v", err)
+			}
+		}
+	})
+}
