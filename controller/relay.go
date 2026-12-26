@@ -512,7 +512,7 @@ func RelayMidjourney(c *gin.Context) {
 	}()
 	var relayInfo *relaycommon.RelayInfo
 	var reportErr *types.NewAPIError
-	// Registered early so that it runs late: the request plugins' report
+	// Registered first so that it runs last: the request plugins' report
 	// hooks receive a submission once the client has the response.
 	defer func() {
 		requestplugin.Report(c, types.RelayFormatMjProxy, relayInfo, nil, reportErr)
@@ -679,7 +679,7 @@ type taskSubmissionOutcome struct {
 func RelayTask(c *gin.Context) {
 	var relayInfo *relaycommon.RelayInfo
 	var taskErr *taskdto.TaskError
-	// Registered early so that it runs late: the request plugins' report
+	// Registered first so that it runs last: the request plugins' report
 	// hooks receive the submission once the client has the response.
 	defer func() {
 		requestplugin.Report(c, types.RelayFormatTask, relayInfo, nil, taskReportError(taskErr))
