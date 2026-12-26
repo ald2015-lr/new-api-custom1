@@ -20,12 +20,12 @@ import (
 // storeOptions writes the options that differ from the stored ones, all of them
 // or none, in key order, together with the sync task that makes the other nodes
 // load them. Nothing is written when nothing differs.
+//
+// One option goes this way too. Written in a statement of its own, the write of
+// an attempt that got no answer could still arrive after the next save and
+// bring the older value back; in a transaction it has no effect without the
+// COMMIT, which that attempt never sends.
 func storeOptions(values map[string]string) error {
-	if len(values) == 1 {
-		for key, value := range values {
-			return storeOption(key, value)
-		}
-	}
 	task, err := newSyncTask(SyncTopicOptions)
 	if err != nil {
 		return err
@@ -62,63 +62,6 @@ func storeOptions(values map[string]string) error {
 		return err
 	}
 	expectNewestSyncTask(SyncTopicOptions, taskID)
-	return nil
-}
-
-// storeOption writes one option in single statements, which need no
-// transaction: the write can be repeated, and the periodic reload of the other
-// nodes makes up for a sync task that could not be added. When the answer to a
-// write got lost, it looks what is stored before it tells that anything failed.
-// An attempt waits as long for its answers as runSave for one: a statement that
-// hangs or waits for somebody's row lock must not hold up the page for minutes.
-func storeOption(key, value string) error {
-	stored := func(db *gorm.DB) (bool, error) {
-		var rows []Option
-		if err := db.Where(&Option{Key: key}).Limit(1).Find(&rows).Error; err != nil || len(rows) == 0 {
-			return false, err
-		}
-		if rows[0].Key != key {
-			return false, optionKeyTakenError([]string{key}, rows[0].Key)
-		}
-		return rows[0].Value == value, nil
-	}
-	written, unanswered := false, false
-	for attempt := 1; ; attempt++ {
-		ctx, cancel := context.WithTimeout(context.Background(), saveAnswerLimit)
-		found, err := stored(DB.WithContext(ctx))
-		if err == nil && !found {
-			written = true
-			err = writeOptionRows(autocommit(DB.WithContext(ctx)), []Option{{Key: key, Value: value}}, false)
-			unanswered = unanswered || connectionDropped(err)
-		}
-		cancel()
-		if err == nil {
-			break
-		}
-		again := connectionDropped(err) || repeatAfterServerError(err)
-		if again && attempt < saveAttempts {
-			saveRetryPause(attempt)
-			continue
-		}
-		if unanswered {
-			if found, _ := lookForSave(stored); found {
-				break
-			}
-			return saveUncertain(err)
-		}
-		if again {
-			return nothingSaved(err)
-		}
-		return err
-	}
-	common.OptionMapRWMutex.RLock()
-	known := common.OptionMap[key] == value
-	common.OptionMapRWMutex.RUnlock()
-	// A value that is stored but not known here may come from a save that was
-	// cut off before its sync task, so the other nodes may not know it either.
-	if written || !known {
-		BumpSyncTopic(SyncTopicOptions)
-	}
 	return nil
 }
 
@@ -164,9 +107,9 @@ func writeOptionRows(db *gorm.DB, rows []Option, duplicated bool) error {
 
 // addOptionSyncTask adds the sync task of a save as its last statement. It
 // takes no lock for the order of the tasks (see addSyncTaskInOrder), which
-// saves without a transaction do not wait for: expectNewestSyncTask makes up
-// for a task that was overtaken. id keeps that of an earlier attempt until
-// another one is added: the earlier one can be the attempt that is stored.
+// BumpSyncTopic does not wait for: expectNewestSyncTask makes up for a task
+// that was overtaken. id keeps that of an earlier attempt until another one is
+// added: the earlier one can be the attempt that is stored.
 func addOptionSyncTask(tx *gorm.DB, task *SystemTask, id *int64) error {
 	// A copy: a repeated transaction must not reuse the id of the first one.
 	row := *task

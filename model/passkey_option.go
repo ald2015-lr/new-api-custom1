@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"crypto/hmac"
 	"errors"
 	"maps"
@@ -112,11 +113,24 @@ func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirma
 	if err != nil {
 		return nil, err
 	}
+	task, err := newSyncTask(SyncTopicOptions)
+	if err != nil {
+		return nil, err
+	}
 	var change *PasskeyDomainChange
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	var saved map[string]string // as of the last run that got to its COMMIT
+	var taskID int64
+	err = runSave(context.Background(), func(tx *gorm.DB) error {
 		settings, serverAddress, err := lockPasskeyDomainSettings(tx)
 		if err != nil {
 			return err
+		}
+		if saved != nil {
+			// The COMMIT of an earlier run got no answer. When it arrived after
+			// all, this run would compare the new settings with themselves.
+			if stored, err := optionSaveStored(task)(tx); err != nil || stored {
+				return err
+			}
 		}
 		previous := settings.WithDefaults(serverAddress)
 		before := [4]string{serverAddress, settings.RPID, settings.LegacyRPIDs, settings.Origins}
@@ -234,26 +248,30 @@ func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirma
 		if (change.ConfirmationRequired || confirmation != "") && !hmac.Equal([]byte(confirmation), []byte(change.RemovalConfirmation)) {
 			return &PasskeyDomainRemovalError{Change: change}
 		}
-		values["passkey.rp_id"], values["passkey.legacy_rp_ids"], values["passkey.origins"] = settings.RPID, settings.LegacyRPIDs, settings.Origins
-		values["ServerAddress"] = serverAddress
-		keys := slices.Sorted(maps.Keys(values))
-		for _, key := range keys {
-			if err := tx.Save(&Option{Key: key, Value: values[key]}).Error; err != nil {
+		rows := maps.Clone(values)
+		rows["passkey.rp_id"], rows["passkey.legacy_rp_ids"], rows["passkey.origins"] = settings.RPID, settings.LegacyRPIDs, settings.Origins
+		rows["ServerAddress"] = serverAddress
+		for _, key := range slices.Sorted(maps.Keys(rows)) {
+			if err := tx.Save(&Option{Key: key, Value: rows[key]}).Error; err != nil {
 				return err
 			}
 		}
+		if err := addOptionSyncTask(tx, task, &taskID); err != nil {
+			return err
+		}
+		saved = rows
 		return nil
-	})
+	}, optionSaveStored(task))
 	if errors.Is(err, errPasskeyDomainPreview) {
 		return change, nil
 	}
 	if err != nil {
 		return change, err
 	}
-	BumpSyncTopic(SyncTopicOptions)
-	applyPasskeyDomainOptions(values)
-	maps.DeleteFunc(values, func(key, _ string) bool { return IsPasskeyDomainOption(key) })
-	publishOptions(values)
+	expectNewestSyncTask(SyncTopicOptions, taskID)
+	applyPasskeyDomainOptions(saved)
+	maps.DeleteFunc(saved, func(key, _ string) bool { return IsPasskeyDomainOption(key) })
+	publishOptions(saved)
 	if policySnapshot != nil {
 		requestPolicySnapshot.Store(policySnapshot)
 	}

@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"testing"
 	"time"
 
@@ -49,7 +51,7 @@ func forEachOptionSaveDatabase(t *testing.T, test func(t *testing.T, db *gorm.DB
 				}
 				InvalidatePricingCache()
 			})
-			db := useInviteTestDatabase(t, dialect, "", &Option{}, &SystemTask{}, &SystemTaskLock{}, &Channel{}, &Ability{}, &Model{}, &Vendor{})
+			db := useInviteTestDatabase(t, dialect, "", &Option{}, &SystemTask{}, &SystemTaskLock{}, &Channel{}, &Ability{}, &Model{}, &Vendor{}, &PasskeyCredential{})
 			t.Cleanup(WaitForChannelReloads)
 			common.OptionMap, common.MemoryCacheEnabled = map[string]string{}, false
 			saveRetryPause = func(int) {}
@@ -328,66 +330,242 @@ func TestModelDeletionFromChannelsIsNotCutOff(t *testing.T) {
 	})
 }
 
-// One setting is saved without a transaction, so it may be stored although its
-// answer got lost. The save looks before it tells that it failed.
+// silentPool gives no answer to the first statement that writes to table. The
+// statement reaches the database when arrive is called, on the connection that
+// is closed by then: a transaction that began on it is rolled back.
+type silentPool struct {
+	*sql.DB
+	table  string
+	held   chan func() error // the statement, once its answer is given up
+	forced chan struct{}     // ends the wait of a statement without a limit
+}
+
+type silentTx struct {
+	*sql.Tx
+	pool *silentPool
+	lost bool
+}
+
+func newSilentPool(t *testing.T, db *gorm.DB, table string) *silentPool {
+	t.Helper()
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		sqlDB.SetMaxOpenConns(4)
+	}
+	limit := saveAnswerLimit
+	saveAnswerLimit = 500 * time.Millisecond
+	pool := &silentPool{DB: sqlDB, table: table, held: make(chan func() error, 1), forced: make(chan struct{})}
+	t.Cleanup(func() { saveAnswerLimit = limit })
+	return pool
+}
+
+func (pool *silentPool) silent(ctx context.Context, query string, arrive func() error) bool {
+	if pool.table == "" || !strings.HasPrefix(query, "INSERT INTO") || !strings.Contains(query, pool.table) {
+		return false
+	}
+	pool.table = ""
+	select {
+	case <-ctx.Done():
+	case <-pool.forced:
+	}
+	pool.held <- arrive
+	return true
+}
+
+func (pool *silentPool) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if pool.silent(ctx, query, func() error { _, err := pool.DB.Exec(query, args...); return err }) {
+		return nil, driver.ErrBadConn
+	}
+	return pool.DB.ExecContext(ctx, query, args...)
+}
+
+func (pool *silentPool) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if pool.silent(ctx, query, func() error { _, err := pool.DB.Exec(query, args...); return err }) {
+		return nil, driver.ErrBadConn
+	}
+	return pool.DB.QueryContext(ctx, query, args...)
+}
+
+func (pool *silentPool) BeginTx(_ context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
+	// Not the context, whose end would roll back what is still to arrive.
+	tx, err := pool.DB.BeginTx(context.Background(), opts)
+	return &silentTx{Tx: tx, pool: pool}, err
+}
+
+func (tx *silentTx) arrive(query string, args []any) func() error {
+	return func() error {
+		_, err := tx.Tx.Exec(query, args...)
+		return errors.Join(err, tx.Tx.Rollback())
+	}
+}
+
+func (tx *silentTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	if tx.pool.silent(ctx, query, tx.arrive(query, args)) {
+		tx.lost = true
+		return nil, driver.ErrBadConn
+	}
+	return tx.Tx.ExecContext(ctx, query, args...)
+}
+
+func (tx *silentTx) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	if tx.pool.silent(ctx, query, tx.arrive(query, args)) {
+		tx.lost = true
+		return nil, driver.ErrBadConn
+	}
+	return tx.Tx.QueryContext(ctx, query, args...)
+}
+
+func (tx *silentTx) Rollback() error {
+	if tx.lost {
+		return nil
+	}
+	return tx.Tx.Rollback()
+}
+
+// A statement that was given up can reach the database long after, when
+// something on the way still delivers it. By then a newer value may be stored,
+// which stays.
+func TestLateStatementDoesNotUndoANewerOptionSave(t *testing.T) {
+	forEachOptionSaveDatabase(t, func(t *testing.T, db *gorm.DB) {
+		if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			t.Skip("SQLite runs in this process")
+		}
+		previousLink := common.TopUpLink
+		t.Cleanup(func() { common.TopUpLink = previousLink })
+		require.NoError(t, UpdateOption("TopUpLink", "old"))
+		tasks := storedSyncTaskCount(t, db)
+
+		pool, late := newSilentPool(t, db, "options"), make(chan error, 1)
+		go func() {
+			arrive := <-pool.held
+			time.Sleep(saveAnswerLimit / 2)
+			late <- arrive()
+		}()
+		useSavePool(pool, func() {
+			require.NoError(t, UpdateOption("TopUpLink", "second"), "the attempt after the one without an answer")
+			require.NoError(t, UpdateOption("TopUpLink", "newer"))
+		})
+		require.NoError(t, <-late)
+		assert.Equal(t, "newer", storedOption(t, "TopUpLink"))
+		assert.Equal(t, "newer", common.TopUpLink)
+		assert.Equal(t, tasks+2, storedSyncTaskCount(t, db))
+	})
+}
+
+// What a save writes beside the settings does not hold up the request without
+// end either: the task for the other nodes, and the row of the audit log.
+func TestNothingBesideASaveWaitsWithoutEnd(t *testing.T) {
+	forEachOptionSaveDatabase(t, func(t *testing.T, db *gorm.DB) {
+		previousRetries, previousAddress, previousPolicy := common.RetryTimes, system_setting.ServerAddress, requestPolicySnapshot.Load()
+		previousPasskey, previousLogDB := *system_setting.GetPasskeySettings(), LOG_DB
+		t.Cleanup(func() {
+			common.RetryTimes, system_setting.ServerAddress, LOG_DB = previousRetries, previousAddress, previousLogDB
+			*system_setting.GetPasskeySettings() = previousPasskey
+			requestPolicySnapshot.Store(previousPolicy)
+		})
+		for _, test := range []struct {
+			name, table string
+			transaction bool
+			run         func() error
+			check       func(t *testing.T)
+		}{
+			{"a request policy setting", "system_tasks", true, func() error { return UpdateOption("RetryTimes", "4") }, func(t *testing.T) {
+				assert.Equal(t, "4", storedOption(t, "RetryTimes"))
+				assert.Equal(t, 4, CurrentRequestPolicy().RetryTimes)
+			}},
+			{"the website address", "system_tasks", true, func() error { return UpdateOption("ServerAddress", "https://a.example.com") }, func(t *testing.T) {
+				assert.Equal(t, "https://a.example.com", storedOption(t, "ServerAddress"))
+				assert.Equal(t, "https://a.example.com", system_setting.ServerAddress)
+			}},
+			{"the task of a stored change", "system_tasks", false, func() error { BumpSyncTopic(SyncTopicOptions); return nil }, nil},
+			{"the audit log", "audit_logs", false, func() error {
+				LOG_DB = DB
+				RecordAuditLog(nil, AuditLog{Username: "root", ActorRole: common.RoleRootUser})
+				return nil
+			}, nil},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				if test.transaction && common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+					t.Skip("SQLite runs in this process")
+				}
+				pool := newSilentPool(t, db, test.table)
+				endless := time.AfterFunc(10*time.Second, func() {
+					t.Error("it still waits after 10 seconds")
+					close(pool.forced)
+				})
+				go func() {
+					// The connection closes, and nothing is left of the statement.
+					if arrive := <-pool.held; test.transaction {
+						_ = arrive()
+					}
+				}()
+				useSavePool(pool, func() { require.NoError(t, test.run()) })
+				endless.Stop()
+				if test.check != nil {
+					test.check(t)
+				}
+			})
+		}
+	})
+}
+
+// A save whose answer got lost is looked up before anybody is told that it
+// failed.
 func TestOptionSaveWithoutAnAnswerIsLookedUp(t *testing.T) {
 	forEachOptionSaveDatabase(t, func(t *testing.T, db *gorm.DB) {
 		previousLink := common.TopUpLink
 		t.Cleanup(func() { common.TopUpLink = previousLink })
-		require.NoError(t, UpdateOption("TopUpLink", "old"))
-		// How many reads get no answer now, and once a write got none.
-		unansweredReads, afterWrite := 0, 0
-		const name = "option_save_test:answers"
-		require.NoError(t, db.Callback().Query().Before("gorm:query").Register(name, func(tx *gorm.DB) {
-			if unansweredReads > 0 {
-				unansweredReads--
-				_ = tx.AddError(driver.ErrBadConn)
-			}
-		}))
-		require.NoError(t, db.Callback().Create().After("gorm:create").Register(name, func(tx *gorm.DB) {
-			if afterWrite > 0 && tx.Statement.Table == "options" {
-				unansweredReads, afterWrite = afterWrite, 0
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		onSQLite := common.UsingMainDatabase(common.DatabaseTypeSQLite)
+		if !onSQLite {
+			sqlDB.SetMaxOpenConns(3)
+		}
+		silent := "" // the table whose reads get no answer
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register("option_save_test:answers", func(tx *gorm.DB) {
+			if silent != "" && tx.Statement.Table == silent {
 				_ = tx.AddError(driver.ErrBadConn)
 			}
 		}))
 		for _, test := range []struct {
-			name                        string
-			unansweredReads, afterWrite int
-			failure, stored             string
+			name, silent    string
+			pool            gorm.ConnPool
+			failure, stored string
 		}{
-			{name: "the database is back for the look", afterWrite: 2, stored: "new"},
-			{name: "the database stays away", afterWrite: 100, failure: "it is not known whether the change was stored", stored: "new"},
-			{name: "nothing was sent", unansweredReads: 100, failure: "Nothing was saved", stored: "old"},
+			{name: "the database is back for the look", pool: lostCommitPool{sqlDB}, stored: "new"},
+			{name: "the save arrives after the look", pool: &lateCommitPool{DB: sqlDB}, stored: "new"},
+			{name: "the database stays away", silent: "system_tasks", pool: lostCommitPool{sqlDB}, failure: "it is not known whether the change was stored", stored: "new"},
+			{name: "nothing was sent", silent: "options", pool: sqlDB, failure: "Nothing was saved", stored: "old"},
 		} {
 			t.Run(test.name, func(t *testing.T) {
+				if _, late := test.pool.(*lateCommitPool); late && onSQLite {
+					t.Skip("SQLite runs in this process")
+				}
 				require.NoError(t, UpdateOption("TopUpLink", "old"))
 				tasks := storedSyncTaskCount(t, db)
-				unansweredReads, afterWrite = test.unansweredReads, test.afterWrite
-				err := UpdateOption("TopUpLink", "new")
-				unansweredReads = 0
+				silent = test.silent
+				useSavePool(test.pool, func() { err = UpdateOption("TopUpLink", "new") })
+				silent = ""
 				assert.Equal(t, test.stored, storedOption(t, "TopUpLink"))
 				if test.failure != "" {
 					var message *common.Message
 					require.ErrorAs(t, err, &message)
 					assert.Contains(t, message.Error(), test.failure)
 					assert.Equal(t, "old", common.TopUpLink)
-					assert.Equal(t, tasks, storedSyncTaskCount(t, db))
 					err = UpdateOption("TopUpLink", "new")
 				}
 				require.NoError(t, err)
 				assert.Equal(t, "new", common.TopUpLink)
-				assert.Equal(t, tasks+1, storedSyncTaskCount(t, db), "the other nodes are told")
+				assert.Equal(t, tasks+1, storedSyncTaskCount(t, db), "the other nodes are told once")
 			})
 		}
-		if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		if onSQLite {
 			return
 		}
 
 		// Somebody holds the row and does not let go of it.
 		require.NoError(t, UpdateOption("TopUpLink", "old"))
-		sqlDB, err := db.DB()
-		require.NoError(t, err)
-		sqlDB.SetMaxOpenConns(3)
 		limit := saveAnswerLimit
 		t.Cleanup(func() { saveAnswerLimit = limit })
 		saveAnswerLimit = 300 * time.Millisecond
@@ -396,7 +574,43 @@ func TestOptionSaveWithoutAnAnswerIsLookedUp(t *testing.T) {
 		require.NoError(t, lockForUpdate(holder).First(&Option{}, &Option{Key: "TopUpLink"}).Error)
 		err = UpdateOption("TopUpLink", "new")
 		require.NoError(t, holder.Rollback().Error)
-		require.ErrorContains(t, err, "it is not known whether the change was stored", "the write may still get the row")
+		require.ErrorContains(t, err, "Nothing was saved")
+		assert.Equal(t, "old", storedOption(t, "TopUpLink"))
+	})
+}
+
+// The website address decides on the Passkey domain, and the one before stays
+// usable. A save that is stored although its answer got lost must not be run
+// against its own result, which would drop the domain that it keeps.
+func TestPasskeyDomainSaveWithoutAnAnswerKeepsItsResult(t *testing.T) {
+	forEachOptionSaveDatabase(t, func(t *testing.T, db *gorm.DB) {
+		settings, previousAddress := system_setting.GetPasskeySettings(), system_setting.ServerAddress
+		previous := *settings
+		t.Cleanup(func() { *settings, system_setting.ServerAddress = previous, previousAddress })
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		pools := []gorm.ConnPool{lostCommitPool{sqlDB}}
+		if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			sqlDB.SetMaxOpenConns(3)
+			pools = append(pools, &lateCommitPool{DB: sqlDB})
+		}
+		for _, pool := range pools {
+			require.NoError(t, db.Where(map[string]any{"key": []string{"ServerAddress", "passkey.rp_id", "passkey.legacy_rp_ids", "passkey.origins"}}).Delete(&Option{}).Error)
+			settings.RPID, settings.LegacyRPIDs, settings.Origins = "", "", ""
+			system_setting.ServerAddress = "https://www.example.com"
+			tasks := storedSyncTaskCount(t, db)
+			var change *PasskeyDomainChange
+			useSavePool(pool, func() {
+				change, err = UpdatePasskeyDomainOptions(map[string]string{"ServerAddress": "https://example.com"}, false, "")
+			})
+			require.NoError(t, err)
+			assert.Equal(t, "www.example.com", change.PreviousRPID)
+			assert.Equal(t, "www.example.com", change.LegacyRPIDs)
+			assert.Equal(t, "https://example.com", storedOption(t, "ServerAddress"))
+			assert.Equal(t, "www.example.com", storedOption(t, "passkey.legacy_rp_ids"))
+			assert.Equal(t, []string{"example.com", "www.example.com"}, system_setting.PasskeySettingsSnapshot().RelyingPartyIDs())
+			assert.Equal(t, tasks+1, storedSyncTaskCount(t, db), "the save is stored once")
+		}
 	})
 }
 
