@@ -355,16 +355,21 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 		// writes share one transaction; runtime prices publish only after commit.
 		metadataMutationMu.Lock()
 		defer metadataMutationMu.Unlock()
-		err = mutateModelPricingOptions(func(tx *gorm.DB, values map[string]map[string]any) error {
+		_, err = mutateModelPricingOptions(func(tx *gorm.DB, stored *storedModelPricing) error {
+			// The transaction may run again after a database error.
+			result = ModelDeleteResult{}
+			clear(names)
+			stored.notify = true
 			if err := lockMetadataMutation(tx); err != nil {
 				return err
 			}
 			if err := deleteRecords(tx); err != nil {
 				return err
 			}
-			for _, entries := range values {
+			for _, key := range modelPricingOptionKeys {
 				for name := range names {
-					delete(entries, name)
+					delete(stored.values[key], name)
+					delete(stored.invalid[key], name)
 				}
 			}
 			return nil

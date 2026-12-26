@@ -71,7 +71,7 @@ func useInviteTestDatabase(t *testing.T, dialect string, prefix string, models .
 	return db
 }
 
-var inviteAbuseTestModels = []any{&User{}, &UserSession{}, &TopUp{}, &Redemption{}, &SubscriptionOrder{}, &InviteReward{}, &InviteAbuseBan{}, &Option{}}
+var inviteAbuseTestModels = []any{&User{}, &UserSession{}, &TopUp{}, &Redemption{}, &SubscriptionOrder{}, &InviteReward{}, &InviteAbuseBan{}, &Option{}, &SystemTask{}}
 
 func resetInviteAbuseTables(t *testing.T) {
 	t.Helper()
@@ -937,22 +937,19 @@ func testInviteAbuseSettingsSavedTogether(t *testing.T) {
 	runInviteAbuseSweepIfDue(time.Now())
 	require.Empty(t, disabledInviteAbuseTestUsers(t), "nobody is abusive with the old settings")
 
-	// The second option written fails, whichever of the two it is.
-	writes, failing := 0, true
-	const name = "test:fail-second-option-write"
-	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
-		if failing && tx.Statement.Schema != nil && tx.Statement.Schema.Name == "Option" {
-			if writes++; writes == 2 {
-				tx.AddError(errors.New("connection lost"))
-			}
+	// The sync task, the last write of the save, fails.
+	failing := true
+	const name = "test:fail-option-sync-task"
+	require.NoError(t, DB.Callback().Create().Before("gorm:create").Register(name, func(tx *gorm.DB) {
+		if failing && tx.Statement.Schema != nil && tx.Statement.Schema.Name == "SystemTask" {
+			tx.AddError(errors.New("connection lost"))
 		}
 	}))
-	t.Cleanup(func() { assert.NoError(t, DB.Callback().Update().Remove(name)) })
+	t.Cleanup(func() { assert.NoError(t, DB.Callback().Create().Remove(name)) })
 	change := map[string]string{"InviteAbuseBanThreshold": "3", "InviteAbuseBanMinRedeemQuota": "100000"}
 	require.Error(t, UpdateOptionsBulk(change))
-	require.Equal(t, 2, writes)
 	failing = false
-	assert.Equal(t, saved, storedOptions(), "the option written first is rolled back")
+	assert.Equal(t, saved, storedOptions(), "the options written before it are rolled back")
 	assert.Equal(t, InviteAbuseSettings{Threshold: 5, MinRedeemQuota: 500_000, ExemptPaidInviter: true}, CurrentInviteAbuseSettings())
 	for key, value := range storedOptions() { // the option sync
 		require.NoError(t, updateOptionMap(key, value))

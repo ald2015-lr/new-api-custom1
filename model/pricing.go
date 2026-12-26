@@ -89,6 +89,9 @@ var (
 	pricingGeneration    int           // counts InvalidatePricingCache
 	pricingBuiltIn       int           // the generation the list was built in
 	currentPricingBuild  *pricingBuild // the one requests wait for, if any
+	pricingBasis         *pricingList  // what the list was built from, except the prices
+	pricingPriceChanges  int           // counts invalidatePricingPrices
+	pricingPricedAt      int           // the count whose prices the list shows
 
 	// 缓存映射：模型名 -> 启用分组 / 计费类型
 	modelEnableGroups     = make(map[string][]string)
@@ -117,7 +120,7 @@ func GetPricing() []Pricing {
 	previous, age := pricingMap, time.Since(lastGetPricingTime)
 	if pricingIsFresh() {
 		pricingStateLock.Unlock()
-		return previous
+		return currentPricing()
 	}
 	build := currentPricingBuild
 	if build == nil {
@@ -135,9 +138,37 @@ func GetPricing() []Pricing {
 		case <-time.After(pricingStaleWait - time.Since(build.began)):
 		}
 	}
-	pricingStateLock.RLock()
-	defer pricingStateLock.RUnlock()
-	return pricingMap
+	return currentPricing()
+}
+
+// currentPricing returns the list as it is, but never with prices from before
+// the last change: it puts the prices in memory into the list first. That
+// takes no database, unlike a build, which reads every channel's models.
+func currentPricing() []Pricing {
+	for {
+		pricingStateLock.RLock()
+		list, basis, changes := pricingMap, pricingBasis, pricingPriceChanges
+		current := basis == nil || pricingPricedAt == changes
+		pricingStateLock.RUnlock()
+		if current {
+			return list
+		}
+		priced := basis.price()
+		pricingStateLock.Lock()
+		// A build that ended meanwhile has installed another list.
+		if pricingBasis == basis && pricingPricedAt < changes {
+			installPricedList(basis, priced, changes)
+		}
+		pricingStateLock.Unlock()
+	}
+}
+
+// invalidatePricingPrices makes the next request put the prices in memory into
+// the price list. Call it after the prices have changed.
+func invalidatePricingPrices() {
+	pricingStateLock.Lock()
+	defer pricingStateLock.Unlock()
+	pricingPriceChanges++
 }
 
 func (build *pricingBuild) run() {
@@ -422,16 +453,67 @@ func updatePricing() {
 		}
 	}
 
+	basis := &pricingList{
+		groups:                 modelGroupsMap,
+		metadata:               metaMap,
+		vendorAliases:          vendorAliases,
+		supportedEndpointTypes: supportedEndpointTypes,
+		ordinaryChannelModels:  ordinaryChannelModels,
+	}
+	pricingStateLock.RLock()
+	priceChanges := pricingPriceChanges
+	pricingStateLock.RUnlock()
+	priced := basis.price()
+
+	pricingStateLock.Lock()
+	defer pricingStateLock.Unlock()
+	modelSupportEndpointsLock.Lock()
+	modelSupportEndpointTypes = supportedEndpointTypes
+	modelSupportEndpointsLock.Unlock()
+	vendorsList, supportedEndpointMap = vendorList, endpointInfos
+	pricingBuiltIn, lastGetPricingTime = generation, time.Now()
+	installPricedList(basis, priced, priceChanges)
+}
+
+// pricingList is what a build of the price list reads from the database, ready
+// for the prices. Nothing in it changes after the build.
+type pricingList struct {
+	groups                 map[string]*types.Set[string]
+	metadata               map[string]*Model
+	vendorAliases          map[int]int
+	supportedEndpointTypes map[string][]constant.EndpointType
+	ordinaryChannelModels  map[string]bool
+}
+
+// installPricedList replaces the price list; the caller holds pricingStateLock.
+// changes is what pricingPriceChanges was before the prices were read.
+func installPricedList(basis *pricingList, priced []Pricing, changes int) {
+	// 刷新缓存映射，供高并发快速查询
+	enableGroups := make(map[string][]string, len(priced))
+	quotaTypes := make(map[string]int, len(priced))
+	for _, p := range priced {
+		enableGroups[p.ModelName] = p.EnableGroup
+		quotaTypes[p.ModelName] = p.QuotaType
+	}
+	modelEnableGroupsLock.Lock()
+	modelEnableGroups, modelQuotaTypeMap = enableGroups, quotaTypes
+	modelEnableGroupsLock.Unlock()
+	pricingMap, pricingBasis, pricingPricedAt = priced, basis, changes
+}
+
+// price returns the price list with the prices in memory.
+func (basis *pricingList) price() []Pricing {
+	pluginGeneration := jsplugin.DefaultRegistry.Generation()
 	pricingList := make([]Pricing, 0)
-	for model, groups := range modelGroupsMap {
+	for model, groups := range basis.groups {
 		pricing := Pricing{
 			ModelName:              model,
 			EnableGroup:            groups.Items(),
-			SupportedEndpointTypes: supportedEndpointTypes[model],
+			SupportedEndpointTypes: basis.supportedEndpointTypes[model],
 		}
 
 		// 补充模型元数据（描述、标签、供应商、状态）
-		if meta, ok := metaMap[model]; ok {
+		if meta, ok := basis.metadata[model]; ok {
 			// 若模型被禁用(status!=1)，则直接跳过，不返回给前端
 			if meta.Status != 1 {
 				continue
@@ -440,7 +522,7 @@ func updatePricing() {
 			pricing.Icon = meta.Icon
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
-			if canonical, ok := vendorAliases[meta.VendorID]; ok {
+			if canonical, ok := basis.vendorAliases[meta.VendorID]; ok {
 				pricing.VendorID = canonical
 			}
 		}
@@ -548,7 +630,7 @@ func updatePricing() {
 			}
 			// An expression reading u() prices tasks only; ordinary requests
 			// reject it.
-			pricing.OrdinaryPricing = (relayed || ordinaryChannelModels[model]) && !(tieredModel && billingexpr.UsedVars(pricing.BillingExpr)["u"])
+			pricing.OrdinaryPricing = (relayed || basis.ordinaryChannelModels[model]) && !(tieredModel && billingexpr.UsedVars(pricing.BillingExpr)["u"])
 		}
 		pricingList = append(pricingList, pricing)
 	}
@@ -558,24 +640,7 @@ func updatePricing() {
 		pricingList[0].PricingVersion = "5a90f2b86c08bd983a9a2e6d66c255f4eaef9c4bc934386d2b6ae84ef0ff1f1f"
 	}
 
-	// 刷新缓存映射，供高并发快速查询
-	enableGroups := make(map[string][]string, len(pricingList))
-	quotaTypes := make(map[string]int, len(pricingList))
-	for _, p := range pricingList {
-		enableGroups[p.ModelName] = p.EnableGroup
-		quotaTypes[p.ModelName] = p.QuotaType
-	}
-	modelEnableGroupsLock.Lock()
-	modelEnableGroups, modelQuotaTypeMap = enableGroups, quotaTypes
-	modelEnableGroupsLock.Unlock()
-	modelSupportEndpointsLock.Lock()
-	modelSupportEndpointTypes = supportedEndpointTypes
-	modelSupportEndpointsLock.Unlock()
-
-	pricingStateLock.Lock()
-	defer pricingStateLock.Unlock()
-	pricingMap, vendorsList, supportedEndpointMap = pricingList, vendorList, endpointInfos
-	pricingBuiltIn, lastGetPricingTime = generation, time.Now()
+	return pricingList
 }
 
 // GetSupportedEndpointMap 返回全局端点到路径的映射

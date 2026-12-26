@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -280,6 +281,7 @@ func LoadOptionsFromDatabase() error {
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
+	since := countOptionsInForce()
 	options, err := AllOption()
 	if err != nil {
 		return err
@@ -295,8 +297,7 @@ func LoadOptionsFromDatabase() error {
 			passkeyOptions[option.Key] = option.Value
 			continue
 		}
-		err := updateOptionMap(option.Key, option.Value)
-		if err != nil {
+		if err := loadOption(option, since); err != nil {
 			common.SysLog(common.LogText("failed to update option map: %s", err.Error()))
 		}
 	}
@@ -314,6 +315,34 @@ func SyncOptions(frequency int) {
 	}
 }
 
+// validateOptions checks settings that are saved together.
+func validateOptions(values map[string]string) error {
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		if err := validateOptionValue(key, values[key]); err != nil {
+			return err
+		}
+	}
+	if err := operation_setting.ValidateEpaySignOptions(values); err != nil {
+		return err
+	}
+	// While Resend is the active method, a change must keep settings it can
+	// send with. Inactive drafts are checked when Resend is turned on.
+	settings := make(map[string]string, 3)
+	changed := false
+	common.OptionMapRWMutex.RLock()
+	for _, key := range []string{"EmailProvider", "ResendApiKey", "ResendFrom"} {
+		settings[key] = common.OptionMap[key]
+		if value, ok := values[key]; ok {
+			settings[key], changed = value, true
+		}
+	}
+	common.OptionMapRWMutex.RUnlock()
+	if changed && settings["EmailProvider"] == "resend" {
+		return common.ValidateResendConfiguration(settings["ResendApiKey"], settings["ResendFrom"])
+	}
+	return nil
+}
+
 func validateOptionValue(key string, value string) error {
 	if key == legacyAccessTokenRetireAtKey {
 		return errLegacyRetireAtReadOnly
@@ -327,29 +356,11 @@ func validateOptionValue(key string, value string) error {
 	if err := operation_setting.ValidateRegisterProtectionOption(key, value); err != nil {
 		return err
 	}
-	if err := operation_setting.ValidateEpaySignOption(key, value); err != nil {
-		return err
-	}
 	if err := operation_setting.ValidateModelSquareOption(key, value); err != nil {
 		return err
 	}
-	if key == "EmailProvider" || key == "ResendApiKey" || key == "ResendFrom" {
-		if key == "EmailProvider" && value != "smtp" && value != "resend" {
-			return common.NewMessage("Email sending method must be SMTP or Resend")
-		}
-		common.OptionMapRWMutex.RLock()
-		settings := map[string]string{
-			"EmailProvider": common.OptionMap["EmailProvider"],
-			"ResendApiKey":  common.OptionMap["ResendApiKey"],
-			"ResendFrom":    common.OptionMap["ResendFrom"],
-		}
-		common.OptionMapRWMutex.RUnlock()
-		settings[key] = value
-		// While Resend is the active method, a change must keep settings it can
-		// send with. Inactive drafts are checked when Resend is turned on.
-		if settings["EmailProvider"] == "resend" {
-			return common.ValidateResendConfiguration(settings["ResendApiKey"], settings["ResendFrom"])
-		}
+	if key == "EmailProvider" && value != "smtp" && value != "resend" {
+		return common.NewMessage("Email sending method must be SMTP or Resend")
 	}
 	if key == "ResendKeyConfigured" {
 		return common.NewMessage("Resend key configuration status is read-only")
@@ -406,6 +417,38 @@ func validateOptionValue(key string, value string) error {
 	if key == "MaxTokenAutoGroups" {
 		return setting.ValidateMaxTokenAutoGroups(value)
 	}
+	return validateOptionShape(key, value)
+}
+
+// validateOptionShape refuses a value that no node could load. Loading it
+// empties the setting, or turns a wrong number into 0, and by then it is stored.
+func validateOptionShape(key string, value string) error {
+	var target any
+	switch key {
+	case "GroupRatio":
+		return ratio_setting.CheckGroupRatio(value)
+	case "ModelRequestRateLimitGroup":
+		return setting.CheckModelRequestRateLimitGroup(value)
+	case "ModelRequestRateLimitModel":
+		return setting.CheckModelRequestRateLimitModel(value)
+	case "TopupGroupRatio":
+		target = new(map[string]float64)
+	case "GroupGroupRatio":
+		target = new(map[string]map[string]float64)
+	case "UserUsableGroups":
+		target = new(map[string]string)
+	case "group_ratio_setting.group_special_usable_group":
+		target = new(map[string]map[string]string)
+	case "AutoGroups":
+		target = new([]string)
+	case "Chats", "PayMethods":
+		target = new([]map[string]string)
+	default:
+		return nil
+	}
+	if err := common.UnmarshalJsonStr(value, target); err != nil {
+		return fmt.Errorf("%s: %w", key, err)
+	}
 	return nil
 }
 
@@ -420,35 +463,26 @@ func UpdateOption(key string, value string) error {
 	if IsModelPricingOption(key) {
 		return UpdateModelPricingOptions(map[string]string{key: value})
 	}
-	if err := validateOptionValue(key, value); err != nil {
+	if err := validateOptions(map[string]string{key: value}); err != nil {
 		return err
 	}
 	// Save to database first
-	if err := saveOptionRow(DB, key, value); err != nil {
+	if err := storeOptions(map[string]string{key: value}); err != nil {
 		return err
 	}
-	BumpSyncTopic(SyncTopicOptions)
-	// Update OptionMap
-	return updateOptionMap(key, value)
+	publishOptions(map[string]string{key: value})
+	return nil
 }
 
-// saveOptionRow stores value in the row of exactly key. MySQL compares the
-// options key column case- and accent-insensitively, so FirstOrCreate can
-// return a row stored under another spelling ('payaddress' finds PayAddress).
-// Writing there would change a different setting past the key checks of the
-// settings API, or file a secret under a name with other access rules, so
-// such a row is refused instead.
-func saveOptionRow(tx *gorm.DB, key string, value string) error {
-	option := Option{Key: key}
-	// https://gorm.io/docs/update.html#Save-All-Fields
-	if err := tx.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
-		return err
+// publishOptions puts saved options in force on this node. They are stored by
+// now, so what cannot be put in force is logged and does not make the save
+// fail: the checks before the save refuse values that a node cannot load.
+func publishOptions(values map[string]string) {
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		if err := publishOption(key, values[key]); err != nil {
+			common.SysError(common.LogText("failed to update option map: %s", err.Error()))
+		}
 	}
-	if option.Key != key {
-		return common.NewMessage("Setting {{key}} cannot be saved: the options table already has the row {{stored}}, which the database treats as the same key", map[string]any{"key": key, "stored": option.Key})
-	}
-	option.Value = value
-	return tx.Save(&option).Error
 }
 
 // UpdateOptionsBulk persists multiple key/value pairs in a single database
@@ -466,10 +500,14 @@ func UpdateOptionsBulk(values map[string]string) error {
 			return err
 		}
 	}
-	for key, value := range values {
-		if err := validateOptionValue(key, value); err != nil {
-			return err
+	for key := range values {
+		if IsModelPricingOption(key) {
+			// They have a transaction of their own (mutateModelPricingOptions).
+			return fmt.Errorf("model prices cannot be saved together with other settings: %s", key)
 		}
+	}
+	if err := validateOptions(values); err != nil {
+		return err
 	}
 	var policySnapshot *RequestPolicySnapshot
 	for key := range values {
@@ -491,23 +529,10 @@ func UpdateOptionsBulk(values map[string]string) error {
 		}
 	}
 
-	err := DB.Transaction(func(tx *gorm.DB) error {
-		for k, v := range values {
-			if err := saveOptionRow(tx, k, v); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
+	if err := storeOptions(values); err != nil {
 		return err
 	}
-	BumpSyncTopic(SyncTopicOptions)
-	for k, v := range values {
-		if err := updateOptionMap(k, v); err != nil {
-			return err
-		}
-	}
+	publishOptions(values)
 	if policySnapshot != nil {
 		requestPolicySnapshot.Store(policySnapshot)
 	}
@@ -523,7 +548,16 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	previous := common.OptionMap[key]
 	common.OptionMap[key] = value
+	if IsModelPricingOption(key) {
+		err := applyModelPricingOption(key, value)
+		// The periodic reload mostly brings the prices the list has already.
+		if value != previous {
+			invalidatePricingPrices()
+		}
+		return err
+	}
 
 	// 检查是否是模型配置 - 使用更规范的方式处理
 	if handleConfigUpdate(key, value) {
@@ -848,28 +882,12 @@ func updateOptionMap(key string, value string) (err error) {
 		common.DataExportInterval, _ = strconv.Atoi(value)
 	case "DataExportDefaultTime":
 		common.DataExportDefaultTime = value
-	case "ModelRatio":
-		err = ratio_setting.UpdateModelRatioByJSONString(value)
 	case "GroupRatio":
 		err = ratio_setting.UpdateGroupRatioByJSONString(value)
 	case "GroupGroupRatio":
 		err = ratio_setting.UpdateGroupGroupRatioByJSONString(value)
 	case "UserUsableGroups":
 		err = setting.UpdateUserUsableGroupsByJSONString(value)
-	case "CompletionRatio":
-		err = ratio_setting.UpdateCompletionRatioByJSONString(value)
-	case "ModelPrice":
-		err = ratio_setting.UpdateModelPriceByJSONString(value)
-	case "CacheRatio":
-		err = ratio_setting.UpdateCacheRatioByJSONString(value)
-	case "CreateCacheRatio":
-		err = ratio_setting.UpdateCreateCacheRatioByJSONString(value)
-	case "ImageRatio":
-		err = ratio_setting.UpdateImageRatioByJSONString(value)
-	case "AudioRatio":
-		err = ratio_setting.UpdateAudioRatioByJSONString(value)
-	case "AudioCompletionRatio":
-		err = ratio_setting.UpdateAudioCompletionRatioByJSONString(value)
 	case "TopUpLink":
 		common.TopUpLink = value
 	//case "ChatLink":
@@ -950,9 +968,6 @@ func handleConfigUpdate(key, value string) bool {
 	// 特定配置的后处理
 	if configName == "performance_setting" {
 		performance_setting.UpdateAndSync()
-	} else if configName == "billing_setting" {
-		InvalidatePricingCache()
-		ratio_setting.InvalidateExposedDataCache()
 	}
 
 	return true // 已处理

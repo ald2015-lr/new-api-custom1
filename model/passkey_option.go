@@ -97,10 +97,8 @@ func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirma
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
 	values = maps.Clone(values)
-	for key, value := range values {
-		if err := validateOptionValue(key, value); err != nil {
-			return nil, err
-		}
+	if err := validateOptions(values); err != nil {
+		return nil, err
 	}
 	var change *PasskeyDomainChange
 	err := DB.Transaction(func(tx *gorm.DB) error {

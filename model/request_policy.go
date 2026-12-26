@@ -14,7 +14,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"gorm.io/gorm"
 )
 
 // RequestPolicySnapshot is the validated read model behind the request policy
@@ -222,26 +221,10 @@ func UpdateRequestPolicyOptions(values map[string]string) error {
 	if err != nil {
 		return err
 	}
-	if err := DB.Transaction(func(tx *gorm.DB) error {
-		for key, value := range values {
-			option := Option{Key: key}
-			if err := tx.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
-				return err
-			}
-			if err := tx.Model(&option).Update("value", value).Error; err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
+	if err := storeOptions(values); err != nil {
 		return err
 	}
-	BumpSyncTopic(SyncTopicOptions)
-	for key, value := range values {
-		if err := updateOptionMap(key, value); err != nil {
-			return err
-		}
-	}
+	publishOptions(values)
 	requestPolicySnapshot.Store(snapshot)
 	return nil
 }

@@ -175,6 +175,7 @@ func syncNodeTopics(ctx context.Context) bool {
 		}
 		return false
 	}
+	model.RepeatOvertakenSyncTasks(revisions)
 	ran := false
 	for _, topic := range topics {
 		revision := revisions[model.SyncTaskType(topic)]

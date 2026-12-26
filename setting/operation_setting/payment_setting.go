@@ -57,37 +57,38 @@ func IsPaymentComplianceConfirmed() bool {
 		paymentSetting.ComplianceTermsVersion == CurrentComplianceTermsVersion
 }
 
-// ValidateEpaySignOption checks a change to the Epay signing settings against
-// the saved ones. While RSA is active, both keys must parse; under MD5 only a
-// newly entered key is checked.
-func ValidateEpaySignOption(key, value string) error {
-	if key != EpaySignTypeOptionKey && key != EpayMerchantPrivateKeyOptionKey && key != EpayPlatformPublicKeyOptionKey {
+// ValidateEpaySignOptions checks the changes of one save to the Epay signing
+// settings, together with the saved ones. While RSA is active, both keys must
+// parse; under MD5 only a newly entered key is checked.
+func ValidateEpaySignOptions(values map[string]string) error {
+	signType, signTypeChanged := values[EpaySignTypeOptionKey]
+	privateKey, privateKeyChanged := values[EpayMerchantPrivateKeyOptionKey]
+	publicKey, publicKeyChanged := values[EpayPlatformPublicKeyOptionKey]
+	if !signTypeChanged && !privateKeyChanged && !publicKeyChanged {
 		return nil
+	}
+	if signTypeChanged && signType != EpaySignTypeMD5 && signType != EpaySignTypeRSA {
+		return common.NewMessage("Epay signature type must be MD5 or RSA")
 	}
 	// Saved values are written under OptionMapRWMutex by the option update path.
 	common.OptionMapRWMutex.RLock()
-	signType := paymentSetting.EpaySignType
-	privateKey := paymentSetting.EpayMerchantPrivateKey
-	publicKey := paymentSetting.EpayPlatformPublicKey
-	common.OptionMapRWMutex.RUnlock()
-	switch key {
-	case EpaySignTypeOptionKey:
-		if value != EpaySignTypeMD5 && value != EpaySignTypeRSA {
-			return common.NewMessage("Epay signature type must be MD5 or RSA")
-		}
-		signType = value
-	case EpayMerchantPrivateKeyOptionKey:
-		privateKey = value
-	case EpayPlatformPublicKeyOptionKey:
-		publicKey = value
+	if !signTypeChanged {
+		signType = paymentSetting.EpaySignType
 	}
+	if !privateKeyChanged {
+		privateKey = paymentSetting.EpayMerchantPrivateKey
+	}
+	if !publicKeyChanged {
+		publicKey = paymentSetting.EpayPlatformPublicKey
+	}
+	common.OptionMapRWMutex.RUnlock()
 	rsaActive := signType == EpaySignTypeRSA
-	if rsaActive || (key == EpayMerchantPrivateKeyOptionKey && strings.TrimSpace(value) != "") {
+	if rsaActive || privateKeyChanged && strings.TrimSpace(privateKey) != "" {
 		if _, err := epay.ParseRSAPrivateKey(privateKey); err != nil {
 			return common.NewMessage("The Epay merchant private key is missing or invalid")
 		}
 	}
-	if rsaActive || (key == EpayPlatformPublicKeyOptionKey && strings.TrimSpace(value) != "") {
+	if rsaActive || publicKeyChanged && strings.TrimSpace(publicKey) != "" {
 		if _, err := epay.ParseRSAPublicKey(publicKey); err != nil {
 			return common.NewMessage("The Epay platform public key is missing or invalid")
 		}
