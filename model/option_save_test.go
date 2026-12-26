@@ -347,6 +347,8 @@ func TestDamagedPricesDoNotBlockTheOthers(t *testing.T) {
 		require.ErrorAs(t, err, &refused)
 		require.Len(t, refused.Models, 1)
 		assert.Equal(t, ModelPricingRefusedDamaged, refused.Models[0].Code)
+		assert.Contains(t, refused.Models[0].MessageKey, "whose stored value is damaged", "the console translates it")
+		assert.Equal(t, map[string]any{"model": "other", "key": "CompletionRatio"}, refused.Models[0].MessageParams)
 		assert.Contains(t, err.Error(), "CompletionRatio")
 
 		require.NoError(t, UpdateModelPricing([]ModelPricingChange{priceChange(t, "broken", PricingValues{"ModelPrice": 3.0})}))

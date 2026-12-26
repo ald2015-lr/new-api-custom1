@@ -88,7 +88,10 @@ type ModelPricingRefusal struct {
 	ModelName string `json:"model_name"`
 	Code      string `json:"code"`
 	Message   string `json:"message"`
-	err       error
+	// The console translates the message by these, when it has a key.
+	MessageKey    string         `json:"message_key,omitempty"`
+	MessageParams map[string]any `json:"message_params,omitempty"`
+	err           error
 }
 
 // ModelPricingRefusedError lists every model a save refused. The save then
@@ -117,7 +120,12 @@ func (e *ModelPricingRefusedError) Unwrap() []error {
 }
 
 func (e *ModelPricingRefusedError) refuse(name, code string, err error) {
-	e.Models = append(e.Models, ModelPricingRefusal{ModelName: name, Code: code, Message: err.Error(), err: err})
+	refusal := ModelPricingRefusal{ModelName: name, Code: code, Message: err.Error(), err: err}
+	var message *common.Message
+	if errors.As(err, &message) {
+		refusal.MessageKey, refusal.MessageParams = message.Key, message.Params
+	}
+	e.Models = append(e.Models, refusal)
 }
 
 // Lock order is stable across instances. Creating missing option rows inside
