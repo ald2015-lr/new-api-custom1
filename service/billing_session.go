@@ -66,18 +66,14 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		}
 		s.fundingSettled = true
 	}
-	// 2) 调整令牌额度
+	// 2) 调整令牌额度。资金来源已提交，令牌调整失败只由调用方记录日志；
+	// 仍标记 settled 防止 Refund 误退资金
 	var tokenErr error
 	if !s.relayInfo.IsPlayground {
 		if delta > 0 {
 			tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
 		} else {
 			tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
-		}
-		if tokenErr != nil {
-			// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
-			common.SysLog(common.LogText("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
-				s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
 		}
 	}
 	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志）
@@ -90,7 +86,10 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		}
 	}
 	s.settled = true
-	return tokenErr
+	if tokenErr != nil {
+		return tokenQuotaError{tokenErr}
+	}
+	return nil
 }
 
 // Refund 退还所有预扣费，幂等安全，异步执行。
@@ -114,29 +113,39 @@ func (s *BillingSession) Refund(c *gin.Context) {
 	))
 
 	// 复制需要的值到闭包中
+	userId := s.relayInfo.UserId
 	tokenId := s.relayInfo.TokenId
 	tokenKey := s.relayInfo.TokenKey
 	isPlayground := s.relayInfo.IsPlayground
 	tokenConsumed := s.tokenConsumed
 	extraReserved := s.extraReserved
 	subscriptionId := s.relayInfo.SubscriptionId
+	requestId := s.relayInfo.RequestId
+	reserved := s.preConsumedQuota - s.extraReserved
 	funding := s.funding
+	if funding.Source() == BillingSourceWallet {
+		reserved = s.preConsumedQuota // the wallet gives back both parts at once
+	}
+	logFailure := func(part string, amount int, err error) {
+		common.SysError(common.LogText("refund of failed request %s not made: user %d, %s, %d quota, subscription %d, token %d, result unknown: %t: %s",
+			requestId, userId, part, amount, subscriptionId, tokenId, model.IsWriteResultUnknown(err), err.Error()))
+	}
 
 	gopool.Go(func() {
 		defer refundEnded()
 		// 1) 退还资金来源
 		if err := funding.Refund(); err != nil {
-			common.SysLog(common.LogText("error refunding billing source: %s", err.Error()))
+			logFailure(funding.Source(), reserved, err)
 		}
 		if extraReserved > 0 && funding.Source() == BillingSourceSubscription && subscriptionId > 0 {
-			if err := model.PostConsumeUserSubscriptionDelta(subscriptionId, -int64(extraReserved)); err != nil {
-				common.SysLog(common.LogText("error refunding subscription extra reserved quota: %s", err.Error()))
+			if err := returnSubscriptionQuota(subscriptionId, int64(extraReserved)); err != nil {
+				logFailure(funding.Source(), extraReserved, err)
 			}
 		}
 		// 2) 退还令牌额度
 		if tokenConsumed > 0 && !isPlayground {
 			if err := model.IncreaseTokenQuota(tokenId, tokenKey, tokenConsumed); err != nil {
-				common.SysLog(common.LogText("error refunding token quota: %s", err.Error()))
+				logFailure("token", tokenConsumed, err)
 			}
 		}
 	})

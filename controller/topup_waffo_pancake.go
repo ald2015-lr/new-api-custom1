@@ -499,6 +499,12 @@ func WaffoPancakeWebhook(c *gin.Context) {
 		return
 	}
 
+	completeWaffoPancakeOrder(c, event, bodyBytes)
+}
+
+// completeWaffoPancakeOrder settles the order of a verified order.completed
+// event and answers it.
+func completeWaffoPancakeOrder(c *gin.Context, event *service.WaffoPancakeWebhookEvent, bodyBytes []byte) {
 	// Dispatch by trade_no prefix. OrderMerchantExternalID = our trade_no;
 	// OrderID is Pancake's internal ORD_* (logs only).
 	rawTradeNo := strings.TrimSpace(event.Data.OrderMerchantExternalID)
@@ -511,14 +517,14 @@ func WaffoPancakeWebhook(c *gin.Context) {
 				"Waffo Pancake webhook failed to resolve subscription order event_id=%s order_id=%s buyer_identity=%q client_ip=%s error=%q",
 				event.ID, event.Data.OrderID, event.Data.MerchantProvidedBuyerIdentity, c.ClientIP(), err.Error(),
 			))
-			c.String(http.StatusOK, "OK")
+			answerWaffoPancakeFailure(c, err)
 			return
 		}
 		LockOrder(tradeNo)
 		defer UnlockOrder(tradeNo)
 		if err := model.CompleteSubscriptionOrder(tradeNo, string(bodyBytes), model.PaymentProviderWaffoPancake, ""); err != nil {
 			logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake subscription completion failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
-			c.String(http.StatusInternalServerError, "retry")
+			answerWaffoPancakeFailure(c, err)
 			return
 		}
 		logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake subscription completed trade_no=%s event_id=%s order_id=%s client_ip=%s", tradeNo, event.ID, event.Data.OrderID, c.ClientIP()))
@@ -529,13 +535,12 @@ func WaffoPancakeWebhook(c *gin.Context) {
 	tradeNo, err := service.ResolveWaffoPancakeTradeNo(event)
 	if err != nil {
 		// LogError (not LogWarn): covers order-not-found and buyer-identity
-		// mismatch — both warrant human attention. 200 OK so Waffo doesn't
-		// retry a permanently-unresolvable webhook.
+		// mismatch — both warrant human attention.
 		logger.LogError(c.Request.Context(), common.LogText(
 			"Waffo Pancake webhook failed to resolve order event_id=%s order_id=%s buyer_identity=%q client_ip=%s error=%q",
 			event.ID, event.Data.OrderID, event.Data.MerchantProvidedBuyerIdentity, c.ClientIP(), err.Error(),
 		))
-		c.String(http.StatusOK, "OK")
+		answerWaffoPancakeFailure(c, err)
 		return
 	}
 
@@ -544,10 +549,20 @@ func WaffoPancakeWebhook(c *gin.Context) {
 
 	if err := model.RechargeWaffoPancake(tradeNo); err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake top-up processing failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
-		c.String(http.StatusInternalServerError, "retry")
+		answerWaffoPancakeFailure(c, err)
 		return
 	}
 
 	logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake top-up succeeded trade_no=%s event_id=%s order_id=%s client_ip=%s", tradeNo, event.ID, event.Data.OrderID, c.ClientIP()))
+	c.String(http.StatusOK, "OK")
+}
+
+// answerWaffoPancakeFailure asks for the webhook again only when the order may
+// go through then (paymentCallbackStatus).
+func answerWaffoPancakeFailure(c *gin.Context, err error) {
+	if status := paymentCallbackStatus(err); status != http.StatusOK {
+		c.String(status, "retry")
+		return
+	}
 	c.String(http.StatusOK, "OK")
 }

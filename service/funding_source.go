@@ -2,7 +2,6 @@ package service
 
 import (
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -74,8 +73,9 @@ func (w *WalletFunding) Refund() error {
 	if w.consumed <= 0 {
 		return nil
 	}
-	// RefundUserQuota 是 quota += N 的非幂等操作，不能重试，否则会多退额度。
-	// 订阅的 RefundSubscriptionPreConsume 有 requestId 幂等保护所以可以重试。
+	// RefundUserQuota 是 quota += N 的非幂等操作，这里不能重试，否则会多退额度；
+	// 确定没有写入的错误它自己会重试。订阅的 RefundSubscriptionPreConsume
+	// 有 requestId 幂等保护所以可以重试。
 	return model.RefundUserQuota(w.userId, w.consumed, w.chargedAt)
 }
 
@@ -129,9 +129,9 @@ func (s *SubscriptionFunding) Settle(delta int) error {
 		return nil
 	}
 	if delta < 0 {
-		return model.PostConsumeUserSubscriptionDelta(s.subscriptionId, int64(delta))
+		return returnSubscriptionQuota(s.subscriptionId, int64(-delta))
 	}
-	subscriptionCharged, walletCharged, err := chargeSubscriptionOverage(s.userId, s.subscriptionId, int64(delta))
+	subscriptionCharged, walletCharged, err := chargeSubscriptionOverage(s.requestId, s.userId, s.subscriptionId, int64(delta))
 	if err != nil {
 		return err
 	}
@@ -140,14 +140,24 @@ func (s *SubscriptionFunding) Settle(delta int) error {
 	return nil
 }
 
+func returnSubscriptionQuota(subscriptionId int, amount int64) error {
+	return model.RepeatFailedWrite(func() error {
+		return model.PostConsumeUserSubscriptionDelta(subscriptionId, -amount)
+	})
+}
+
 // chargeSubscriptionOverage charges a positive settlement delta to a subscription
 // up to its remaining quota. The excess goes to the wallet when the user's
 // subscriptions allow wallet overflow (the wallet may go negative, the same as
 // wallet settlement); otherwise it is logged and left uncharged. An error is
-// returned only when nothing was charged, so callers never refund a partially
-// applied settlement.
-func chargeSubscriptionOverage(userId int, subscriptionId int, delta int64) (subscriptionCharged int64, walletCharged int64, err error) {
-	subscriptionCharged, err = model.ConsumeUserSubscriptionUpTo(subscriptionId, delta)
+// returned only when nothing was charged, or when the connection was lost and
+// nobody knows (model.IsWriteResultUnknown), so callers never refund a partially
+// applied settlement. reference is the request or task the logs name.
+func chargeSubscriptionOverage(reference string, userId int, subscriptionId int, delta int64) (subscriptionCharged int64, walletCharged int64, err error) {
+	err = model.RepeatFailedWrite(func() error {
+		subscriptionCharged, err = model.ConsumeUserSubscriptionUpTo(subscriptionId, delta)
+		return err
+	})
 	if err != nil {
 		return 0, 0, err
 	}
@@ -157,15 +167,15 @@ func chargeSubscriptionOverage(userId int, subscriptionId int, delta int64) (sub
 	}
 	allow, err := model.UserActiveSubscriptionsAllowWalletOverflow(userId)
 	if err != nil {
-		common.SysLog(fmt.Sprintf("subscription %d of user %d exhausted at settlement; %d quota not charged: %s", subscriptionId, userId, overflow, err.Error()))
+		common.SysError(common.LogText("subscription %d of user %d ran out at the settlement of %s, %d quota not charged: %s", subscriptionId, userId, reference, overflow, err.Error()))
 		return subscriptionCharged, 0, nil
 	}
 	if !allow {
-		common.SysLog(fmt.Sprintf("subscription %d of user %d exhausted at settlement; %d quota not charged because its plan does not allow wallet overflow", subscriptionId, userId, overflow))
+		common.SysLog(common.LogText("subscription %d of user %d ran out at the settlement of %s, %d quota not charged because its plan does not allow wallet overflow", subscriptionId, userId, reference, overflow))
 		return subscriptionCharged, 0, nil
 	}
 	if err := model.DecreaseUserQuota(userId, int(overflow), false); err != nil {
-		common.SysLog(fmt.Sprintf("subscription %d of user %d exhausted at settlement; failed to charge %d quota to wallet: %s", subscriptionId, userId, overflow, err.Error()))
+		common.SysError(common.LogText("subscription %d of user %d ran out at the settlement of %s, charging %d quota to the wallet failed (result unknown: %t): %s", subscriptionId, userId, reference, overflow, model.IsWriteResultUnknown(err), err.Error()))
 		return subscriptionCharged, 0, nil
 	}
 	return subscriptionCharged, overflow, nil

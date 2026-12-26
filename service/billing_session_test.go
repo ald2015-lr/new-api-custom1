@@ -2,6 +2,8 @@ package service
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -10,10 +12,12 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/internal/dbfault"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	hosttypes "github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/gorilla/websocket"
@@ -429,4 +433,106 @@ func TestServerStopWaitsForCharges(t *testing.T) {
 	DrainServer(srv, time.Millisecond)
 	WaitForBilling(time.Minute)
 	assert.EqualValues(t, 500, getSubscriptionUsed(t, subId))
+}
+
+// The settlement after an answer. An error that shows that the database changed
+// nothing, a connection lost before COMMIT among them, is tried again and the
+// request is charged once. When it stays, the usage log claims what was really
+// charged, the reservation, and tells the administrator what the request cost. A
+// COMMIT without an answer leaves the result open: it is not repeated.
+func TestFailedSettlementIsNotClaimedByTheUsageLog(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const walletQuota, reserved, cost = 1_000_000, 500, 800
+	deadlock, lost, lostCommit := error(&mysqldriver.MySQLError{Number: 1213, Message: "Deadlock found"}), mysqldriver.ErrInvalidConn, errors.New("no answer to the COMMIT")
+	pool := dbfault.Use(t, model.DB)
+	var failure error
+	failures, attempts := 0, 0
+	const callback = "test:settlement_failures"
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table != "users" && tx.Statement.Table != "user_subscriptions" {
+			return
+		}
+		attempts++
+		if failures == 0 {
+			return
+		}
+		failures--
+		if failure == lostCommit {
+			pool.LoseCommit = true
+			return
+		}
+		_ = tx.AddError(failure)
+	}))
+	t.Cleanup(func() { require.NoError(t, model.DB.Callback().Update().Remove(callback)) })
+
+	for i, tc := range []struct {
+		name         string
+		failure      error
+		failures     int
+		wantAttempts int
+		wantCharged  int
+		wantLogged   int
+		wantOther    string
+	}{
+		{"deadlock, then settled", deadlock, 2, 3, cost, cost, ""},
+		{"deadlock every time", deadlock, 3, 3, reserved, reserved, `{"quota":800,"charged":500}`},
+		{"connection lost, then settled", lost, 1, 2, cost, cost, ""},
+		{"no answer to the COMMIT", lostCommit, 1, 1, reserved, cost, `{"quota":800,"charged":500,"result_unknown":true}`},
+	} {
+		for j, source := range []string{BillingSourceWallet, BillingSourceSubscription} {
+			t.Run(tc.name+", "+source, func(t *testing.T) {
+				truncate(t)
+				userId := 880 + 10*i + j
+				seedUser(t, userId, walletQuota)
+				preference := "wallet_only"
+				if source == BillingSourceSubscription {
+					preference = "subscription_only"
+					require.NoError(t, model.DB.Create(&model.SubscriptionPlan{Id: userId, Title: "Plan", DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1}).Error)
+					model.InvalidateSubscriptionPlanCache(userId)
+					require.NoError(t, model.DB.Create(&model.UserSubscription{
+						Id: userId, UserId: userId, PlanId: userId, AmountTotal: walletQuota, Status: "active",
+						StartTime: time.Now().Unix(), EndTime: time.Now().Add(24 * time.Hour).Unix(),
+					}).Error)
+				}
+				relayInfo := &relaycommon.RelayInfo{
+					UserId: userId, RequestId: fmt.Sprintf("req-failed-settlement-%d", userId), IsPlayground: true, ForcePreConsume: true,
+					OriginModelName: "gpt-test", StartTime: time.Now(), ChannelMeta: &relaycommon.ChannelMeta{},
+					UserSetting: dto.UserSetting{BillingPreference: preference},
+					PriceData:   hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+				}
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				require.Nil(t, PreConsumeBilling(ctx, reserved, relayInfo))
+
+				attempts = 0
+				// The first users UPDATE after the answer is the settlement's.
+				failure, failures = tc.failure, tc.failures
+				PostTextConsumeQuota(ctx, relayInfo, &dto.Usage{PromptTokens: cost, TotalTokens: cost}, nil)
+				failures = 0
+
+				if source == BillingSourceWallet {
+					assert.Equal(t, walletQuota-tc.wantCharged, getUserQuota(t, userId))
+				} else {
+					assert.EqualValues(t, tc.wantCharged, getSubscriptionUsed(t, userId))
+				}
+				assert.GreaterOrEqual(t, attempts, tc.wantAttempts)
+				log := getLastLog(t)
+				require.NotNil(t, log)
+				assert.Equal(t, tc.wantLogged, log.Quota)
+				usedQuota, _ := getUserUsageAccounting(t, userId)
+				assert.Equal(t, tc.wantLogged, usedQuota)
+				var other struct {
+					AdminInfo struct {
+						SettlementFailure json.RawMessage `json:"settlement_failure"`
+					} `json:"admin_info"`
+				}
+				require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+				if tc.wantOther == "" {
+					assert.Empty(t, other.AdminInfo.SettlementFailure)
+				} else {
+					assert.JSONEq(t, tc.wantOther, string(other.AdminInfo.SettlementFailure))
+				}
+			})
+		}
+	}
 }

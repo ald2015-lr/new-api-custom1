@@ -81,6 +81,16 @@ type TokenCountMeta struct {
 	estimatePromptTokens int
 }
 
+// SettlementFailure is what an administrator needs to correct a request whose
+// charge could not be settled: it cost Quota, and Charged had been taken for it.
+// With ResultUnknown the connection was lost while the database worked on it,
+// and the settlement may have gone through after all.
+type SettlementFailure struct {
+	Quota         int  `json:"quota"`
+	Charged       int  `json:"charged"`
+	ResultUnknown bool `json:"result_unknown,omitempty"`
+}
+
 type RelayInfo struct {
 	TokenId    int
 	TokenKey   string
@@ -196,6 +206,10 @@ type RelayInfo struct {
 	// supported single-request bound (or NaN fallback) while computing this request's charge.
 	// It is surfaced onto the consume/task log's admin_info for auditing.
 	QuotaClamp *common.QuotaClamp
+
+	// SettlementFailure is set when the charge of this request could not be
+	// settled. It is surfaced onto the consume log's admin_info, like QuotaClamp.
+	SettlementFailure *SettlementFailure
 
 	// TieredBillingSnapshot captures tiered billing rules at pre-consume time.
 	// Auto-group retries refresh its group-dependent fields before each attempt

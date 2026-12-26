@@ -123,9 +123,13 @@ func TestFreeGroupTaskAdjustmentsSkipUser(t *testing.T) {
 	task.PrivateData.BillingSource = BillingSourceFreeGroup
 	task.PrivateData.TokenId = 897
 
-	require.NoError(t, taskAdjustFunding(task, 2000))
-	require.NoError(t, taskAdjustFunding(task, -4000))
-	taskAdjustTokenQuota(context.Background(), task, 2000)
+	require.NoError(t, model.DB.Create(task).Error)
+
+	require.NoError(t, chargeTaskDifference(task, 2000))
+	returned, err := task.ReturnQuota(0)
+	require.NoError(t, err)
+	assert.True(t, returned)
+	chargeTaskToken(context.Background(), task, 2000)
 
 	assert.Equal(t, 100_000, getUserQuota(t, 896))
 	assert.Equal(t, 50_000, getTokenRemainQuota(t, 897))

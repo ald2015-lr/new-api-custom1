@@ -1,7 +1,6 @@
 package model
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -579,7 +579,7 @@ func TestSaveQuotaDataCacheDatabaseMatrix(t *testing.T) {
 				LogQuotaData(QuotaDataLogParams{UserID: 1, Username: "alice", ModelName: "model-a", CreatedAt: quotaDataTestHour, UseGroup: "vip", TokenID: 11, ChannelID: 1, NodeName: "node-a", Quota: 10, TokenUsed: 1})
 				const failUpdate = "test:fail_quota_data_update"
 				require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(failUpdate, func(tx *gorm.DB) {
-					_ = tx.AddError(errors.New("connection lost"))
+					_ = tx.AddError(mysql.ErrInvalidConn)
 				}))
 				SaveQuotaDataCache()
 				require.NoError(t, DB.Callback().Update().Remove(failUpdate))

@@ -263,7 +263,7 @@ func FlushChannelQuotaLimitUsage() {
 	untried, err := writeEach(rows, func(db *gorm.DB, row *channelQuotaRow) error {
 		return row.write(db)
 	}, func(row *channelQuotaRow, err error) {
-		if err != nil && !certainlyNotApplied(err) {
+		if err != nil && IsWriteResultUnknown(err) {
 			common.SysError(common.LogText("the connection was lost while the usage of limited channel %d was written, it is not known whether it counted: quota %+d, requests %+d: %v",
 				row.channelId, row.days[0].usage.quota, row.days[0].usage.count, err))
 			row.days = row.days[1:]

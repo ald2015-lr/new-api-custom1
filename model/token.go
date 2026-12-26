@@ -439,18 +439,19 @@ func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
 		addNewRecord(BatchUpdateTypeTokenQuota, tokenId, quota)
 		return nil
 	}
-	return increaseTokenQuota(tokenId, quota)
+	return repeatTransaction(func(tx *gorm.DB) error { return changeTokenQuotaTx(tx, tokenId, quota) })
 }
 
-func increaseTokenQuota(id int, quota int) (err error) {
-	err = DB.Model(&Token{}).Where("id = ?", id).Updates(
+// changeTokenQuotaTx adds delta, negative for a charge, to the remaining quota
+// of a token.
+func changeTokenQuotaTx(tx *gorm.DB, id int, delta int) error {
+	return tx.Model(&Token{}).Where("id = ?", id).Updates(
 		map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota + ?", quota),
-			"used_quota":    gorm.Expr("used_quota - ?", quota),
+			"remain_quota":  gorm.Expr("remain_quota + ?", delta),
+			"used_quota":    gorm.Expr("used_quota - ?", delta),
 			"accessed_time": common.GetTimestamp(),
 		},
 	).Error
-	return err
 }
 
 func DecreaseTokenQuota(id int, key string, quota int) (err error) {
@@ -468,18 +469,7 @@ func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
 		return nil
 	}
-	return decreaseTokenQuota(id, quota)
-}
-
-func decreaseTokenQuota(id int, quota int) (err error) {
-	err = DB.Model(&Token{}).Where("id = ?", id).Updates(
-		map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota - ?", quota),
-			"used_quota":    gorm.Expr("used_quota + ?", quota),
-			"accessed_time": common.GetTimestamp(),
-		},
-	).Error
-	return err
+	return repeatTransaction(func(tx *gorm.DB) error { return changeTokenQuotaTx(tx, id, -quota) })
 }
 
 // CountUserTokens returns total number of tokens for the given user, used for pagination

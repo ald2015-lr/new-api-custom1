@@ -1,7 +1,6 @@
 package controller
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -398,28 +397,30 @@ func WaffoWebhook(c *gin.Context) {
 
 // handleWaffoPayment 处理支付完成通知
 func handleWaffoPayment(c *gin.Context, wh *core.WebhookHandler, result *core.PaymentNotificationResult) {
-	if result.OrderStatus != "PAY_SUCCESS" {
-		logger.LogInfo(c.Request.Context(), common.LogText("Waffo order not successful, top-up skipped trade_no=%s order_status=%s client_ip=%s", result.MerchantOrderID, result.OrderStatus, c.ClientIP()))
-		// 终态失败订单标记为 failed，避免永远停在 pending
-		if result.MerchantOrderID != "" {
-			if err := model.UpdatePendingTopUpStatus(result.MerchantOrderID, model.PaymentProviderWaffo, common.TopUpStatusFailed); err != nil &&
-				!errors.Is(err, model.ErrTopUpNotFound) &&
-				!errors.Is(err, model.ErrTopUpStatusInvalid) {
-				logger.LogError(c.Request.Context(), common.LogText("Waffo failed to mark order as failed trade_no=%s error=%q", result.MerchantOrderID, err.Error()))
+	merchantOrderId := result.MerchantOrderID
+	if result.OrderStatus != core.OrderStatusPaySuccess {
+		logger.LogInfo(c.Request.Context(), common.LogText("Waffo order not successful, top-up skipped trade_no=%s order_status=%s client_ip=%s", merchantOrderId, result.OrderStatus, c.ClientIP()))
+		// Only a closed order is over: a payment that is in progress or waits
+		// for the user or the capture can still succeed, and the credit needs
+		// the order to be pending then.
+		if merchantOrderId != "" && result.OrderStatus == core.OrderStatusOrderClose {
+			err := model.UpdatePendingTopUpStatus(merchantOrderId, model.PaymentProviderWaffo, common.TopUpStatusFailed)
+			if err != nil && !model.PaymentOrderRefused(err) {
+				logger.LogError(c.Request.Context(), common.LogText("Waffo failed to mark order as failed trade_no=%s error=%q", merchantOrderId, err.Error()))
+				sendWaffoWebhookResponse(c, wh, false, "retry")
+				return
 			}
 		}
 		sendWaffoWebhookResponse(c, wh, true, "")
 		return
 	}
 
-	merchantOrderId := result.MerchantOrderID
-
 	LockOrder(merchantOrderId)
 	defer UnlockOrder(merchantOrderId)
 
 	if err := model.RechargeWaffo(merchantOrderId, c.ClientIP()); err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Waffo top-up processing failed trade_no=%s client_ip=%s error=%q", merchantOrderId, c.ClientIP(), err.Error()))
-		sendWaffoWebhookResponse(c, wh, false, err.Error())
+		sendWaffoWebhookResponse(c, wh, model.PaymentOrderRefused(err), "retry")
 		return
 	}
 

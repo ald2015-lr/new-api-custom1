@@ -560,15 +560,17 @@ func TestLostAnswersDatabaseMatrix(t *testing.T) {
 				return logs
 			}
 
-			// Settlement of a request, up and down.
+			// Settlement of a request, up and down: the server undoes it when the
+			// answer to the UPDATE is lost, so it runs again; it stays when only
+			// the answer to the COMMIT is lost, so it must not.
+			charge := func() error { _, err := ConsumeUserSubscriptionUpTo(11, 100); return err }
+			giveBack := func() error { return PostConsumeUserSubscriptionDelta(11, -30) }
 			var err error
-			losing("update user_subscriptions", func() { _, err = ConsumeUserSubscriptionUpTo(11, 100) })
-			require.Error(t, err)
-			assert.False(t, certainlyNotApplied(err), "%v", err)
+			losing("update user_subscriptions", func() { err = RepeatFailedWrite(charge) })
+			require.NoError(t, err)
 			assert.EqualValues(t, 100, usedOf(t, 11))
-			losing("update user_subscriptions", func() { err = PostConsumeUserSubscriptionDelta(11, -30) })
-			require.Error(t, err)
-			assert.False(t, certainlyNotApplied(err), "%v", err)
+			losing("commit", func() { err = RepeatFailedWrite(giveBack) })
+			assert.True(t, IsWriteResultUnknown(err), "%v", err)
 			assert.EqualValues(t, 70, usedOf(t, 11))
 
 			// The charge before a request finds what the lost COMMIT left.
@@ -709,8 +711,8 @@ func TestPostgresSendsAWriteWithoutAnswerOnce(t *testing.T) {
 			continue
 		}
 		require.Error(t, err)
-		assert.False(t, certainlyNotApplied(err), "%s: %v", tc.statement, err)
-		assert.True(t, databaseConnectionLost(err), "%s: %v", tc.statement, err)
+		assert.True(t, IsWriteResultUnknown(err), "%s: %v", tc.statement, err)
+		assert.True(t, databaseUnreachable(err), "%s: %v", tc.statement, err)
 	}
 }
 

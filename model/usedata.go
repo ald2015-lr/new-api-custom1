@@ -149,7 +149,7 @@ func SaveQuotaDataCache() {
 		if err == nil {
 			return
 		}
-		if certainlyNotApplied(err) && quotaData.CreatedAt > common.GetTimestamp()-quotaDataKeepSeconds {
+		if !IsWriteResultUnknown(err) && quotaData.CreatedAt > common.GetTimestamp()-quotaDataKeepSeconds {
 			keep(quotaData)
 			return
 		}

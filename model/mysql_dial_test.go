@@ -190,12 +190,14 @@ func TestMySQLLoginDoesNotWaitForASilentServer(t *testing.T) {
 		begin := time.Now()
 		_, err := connector.Connect(t.Context())
 		assert.Equal(t, mysqlConnectTimeout, time.Since(begin))
-		assert.EqualError(t, err, "no connection to MySQL after 15s")
+		assert.ErrorContains(t, err, "no connection to MySQL after 15s")
 		assert.NotErrorIs(t, err, context.DeadlineExceeded, "the request had no deadline")
+		assert.True(t, writeMayBeRepeated(err), "no statement was sent")
 
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		_, err = connector.Connect(ctx)
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.False(t, IsWriteResultUnknown(err), "no statement was sent")
 	})
 }

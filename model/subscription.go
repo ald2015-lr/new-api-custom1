@@ -265,17 +265,6 @@ func (o *SubscriptionOrder) Update() error {
 	return DB.Save(o).Error
 }
 
-func GetSubscriptionOrderByTradeNo(tradeNo string) *SubscriptionOrder {
-	if tradeNo == "" {
-		return nil
-	}
-	var order SubscriptionOrder
-	if err := DB.Where("trade_no = ?", tradeNo).First(&order).Error; err != nil {
-		return nil
-	}
-	return &order
-}
-
 // User subscription instance
 type UserSubscription struct {
 	Id     int `json:"id"`
@@ -1249,16 +1238,10 @@ func AdminResetPlanSubscriptions(planId int, advanceResetTime bool) (*Subscripti
 	}
 	var result *SubscriptionResetResult
 	now := GetDBTimestamp()
-	for attempt := 1; ; attempt++ {
-		err = DB.Transaction(func(tx *gorm.DB) (err error) {
-			result, err = adminResetPlanSubscriptionsTx(tx, plan, now, advanceResetTime)
-			return err
-		})
-		// The database undid a transaction it ended for a deadlock.
-		if err == nil || attempt == subscriptionAttempts || !lockConflict(err) {
-			break
-		}
-	}
+	err = repeatTransaction(func(tx *gorm.DB) (err error) {
+		result, err = adminResetPlanSubscriptionsTx(tx, plan, now, advanceResetTime)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1446,21 +1429,18 @@ func advanceSubscriptionPeriod(sub *UserSubscription, plan *SubscriptionPlan, no
 	return []string{"amount_used", "last_reset_time", "next_reset_time"}
 }
 
-const (
-	subscriptionAttempts = 3
-	// preConsumeLimit bounds a pre-charge with all its attempts: a request
-	// waits for it before it is sent upstream.
-	preConsumeLimit = 30 * time.Second
-)
+// preConsumeLimit bounds a pre-charge with all its attempts: a request waits for
+// it before it is sent upstream.
+const preConsumeLimit = 30 * time.Second
 
 // PreConsumeUserSubscription charges amount to the active subscription of the
 // user that ends first and has room for it, once per requestId.
 //
-// It runs again, up to subscriptionAttempts times, after a deadlock and a lost
-// connection. That cannot charge twice, also when the COMMIT of an attempt
-// arrived without an answer: record and charge are one transaction, and
-// request_id is unique, so a later attempt finds the record of the earlier one
-// or cannot insert its own.
+// It runs up to writeAttempts times, not only after the errors RepeatFailedWrite
+// repeats but also when the result is unknown. That cannot charge twice, even
+// when the COMMIT of an attempt arrived without an answer: record and charge are
+// one transaction, and request_id is unique, so a later attempt finds the record
+// of the earlier one or cannot insert its own.
 func PreConsumeUserSubscription(requestId string, userId int, modelName string, quotaType int, amount int64) (*SubscriptionPreConsumeResult, error) {
 	if userId <= 0 {
 		return nil, errors.New("invalid userId")
@@ -1481,7 +1461,7 @@ func PreConsumeUserSubscription(requestId string, userId int, modelName string, 
 			return result, nil
 		}
 		unknown = unknown || errors.Is(err, errSubscriptionChargeUnknown)
-		if attempt < subscriptionAttempts && ctx.Err() == nil && (lockConflict(err) || databaseConnectionLost(err)) {
+		if attempt < writeAttempts && ctx.Err() == nil && (writeMayBeRepeated(err) || IsWriteResultUnknown(err)) {
 			continue
 		}
 		if unknown {
@@ -1546,7 +1526,7 @@ func preConsumeUserSubscription(db *gorm.DB, requestId string, userId int, amoun
 		if sub.AmountTotal > 0 && sub.AmountTotal-sub.AmountUsed < amount {
 			continue
 		}
-		err = inTransaction(db, func(tx *gorm.DB) error {
+		err = transactOn(db, func(tx *gorm.DB) error {
 			if err := tx.Create(&SubscriptionPreConsumeRecord{
 				RequestId:          requestId,
 				UserId:             userId,
@@ -1566,10 +1546,10 @@ func preConsumeUserSubscription(db *gorm.DB, requestId string, userId int, amoun
 			continue
 		}
 		if err != nil {
-			if !certainlyNotApplied(err) {
+			if IsWriteResultUnknown(err) {
 				return nil, fmt.Errorf("%w: %w", errSubscriptionChargeUnknown, err)
 			}
-			if !lockConflict(err) && !databaseConnectionLost(err) {
+			if !writeMayBeRepeated(err) {
 				// The request may have been charged before.
 				if existing, lookErr := preConsumedBefore(db, requestId); existing != nil || lookErr != nil {
 					return existing, lookErr
@@ -1715,11 +1695,13 @@ func settleUnknownPreConsumes() {
 }
 
 // RefundSubscriptionPreConsume is idempotent and refunds pre-consumed subscription quota by requestId.
+// The refund and the mark on the record that it was made commit together, so it may run again after any
+// error, also after a COMMIT without an answer.
 func RefundSubscriptionPreConsume(requestId string) error {
 	if strings.TrimSpace(requestId) == "" {
 		return errors.New("requestId is empty")
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
+	return transact(func(tx *gorm.DB) error {
 		var record SubscriptionPreConsumeRecord
 		if err := lockForUpdate(tx).
 			Where("request_id = ?", requestId).First(&record).Error; err != nil {
@@ -1842,8 +1824,8 @@ func addUserSubscriptionUsage(db *gorm.DB, userSubscriptionId int, delta int64) 
 // Settlement uses it so a request that costs more than the subscription has left
 // still charges the remainder instead of failing and charging nothing.
 //
-// The usual case, all of delta fits, is one statement. When its connection is
-// lost the error leaves open whether it counted (certainlyNotApplied tells).
+// In the usual case, all of delta fits, it locks the row with the UPDATE directly
+// before COMMIT.
 func ConsumeUserSubscriptionUpTo(userSubscriptionId int, delta int64) (int64, error) {
 	if userSubscriptionId <= 0 {
 		return 0, errors.New("invalid userSubscriptionId")
@@ -1851,13 +1833,11 @@ func ConsumeUserSubscriptionUpTo(userSubscriptionId int, delta int64) (int64, er
 	if delta <= 0 {
 		return 0, errors.New("delta must be > 0")
 	}
-	if charged, err := addUserSubscriptionUsage(DB.Session(&gorm.Session{SkipDefaultTransaction: true}), userSubscriptionId, delta); err != nil {
-		return 0, err
-	} else if charged {
-		return delta, nil
-	}
 	applied := delta
-	err := inTransaction(DB, func(tx *gorm.DB) error {
+	err := transact(func(tx *gorm.DB) error {
+		if charged, err := addUserSubscriptionUsage(tx, userSubscriptionId, delta); err != nil || charged {
+			return err
+		}
 		var sub UserSubscription
 		if err := lockForUpdate(tx).
 			Where("id = ?", userSubscriptionId).
@@ -1880,7 +1860,6 @@ func ConsumeUserSubscriptionUpTo(userSubscriptionId int, delta int64) (int64, er
 }
 
 // Update subscription used amount by delta (positive consume more, negative refund).
-// Like ConsumeUserSubscriptionUpTo it is one statement in the usual case.
 func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error {
 	if userSubscriptionId <= 0 {
 		return errors.New("invalid userSubscriptionId")
@@ -1888,10 +1867,10 @@ func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error
 	if delta == 0 {
 		return nil
 	}
-	if changed, err := addUserSubscriptionUsage(DB.Session(&gorm.Session{SkipDefaultTransaction: true}), userSubscriptionId, delta); err != nil || changed {
-		return err
-	}
-	return inTransaction(DB, func(tx *gorm.DB) error {
+	return transact(func(tx *gorm.DB) error {
+		if changed, err := addUserSubscriptionUsage(tx, userSubscriptionId, delta); err != nil || changed {
+			return err
+		}
 		return postConsumeUserSubscriptionDeltaTx(tx, userSubscriptionId, delta)
 	})
 }

@@ -226,11 +226,11 @@ func RecordAuditLogForUsers(c *gin.Context, userIds []int, entry AuditLog) {
 		}
 		if err != nil {
 			unwritten := batch
-			if databaseConnectionLost(err) {
+			if databaseUnreachable(err) {
 				unwritten = userIds // each further batch could wait as long
 			}
 			logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s) for users %v: %v", entry.RequestId, unwritten, err))
-			if databaseConnectionLost(err) {
+			if databaseUnreachable(err) {
 				return
 			}
 		}

@@ -800,6 +800,26 @@ func ensureEmailAvailableWithTx(tx *gorm.DB, email string, excludeUserID int) er
 	return nil
 }
 
+// NewAffCode returns the invite code of a new account. The column is unique and
+// MySQL ignores the case: with four characters, the length of older codes, one
+// sign-up in a hundred hit a taken one at about ten thousand accounts.
+func NewAffCode() string {
+	return common.GetRandomString(8)
+}
+
+// ExplainTakenAccountValue replaces the database's own text for a value of the
+// users table that another account has already.
+func ExplainTakenAccountValue(err error) error {
+	switch index, taken := takenUniqueIndex(err); {
+	case !taken:
+		return err
+	case strings.Contains(index, "username"):
+		return ErrUsernameTaken
+	default:
+		return ErrAccountValueTaken
+	}
+}
+
 func (user *User) Insert(inviterId int) error {
 	if err := DB.Transaction(func(tx *gorm.DB) error {
 		return withNormalizedEmailLock(tx, user.Email, func(tx *gorm.DB) error {
@@ -807,7 +827,7 @@ func (user *User) Insert(inviterId int) error {
 				return err
 			}
 			user.Quota = common.QuotaForNewUser
-			user.AffCode = common.GetRandomString(4)
+			user.AffCode = NewAffCode()
 
 			// 初始化用户设置，包括默认的边栏配置
 			if user.Setting == "" {
@@ -816,7 +836,7 @@ func (user *User) Insert(inviterId int) error {
 				user.SetSetting(defaultSetting)
 			}
 
-			return tx.Create(user).Error
+			return ExplainTakenAccountValue(tx.Create(user).Error)
 		})
 	}); err != nil {
 		return err
@@ -869,7 +889,7 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 			return err
 		}
 		user.Quota = common.QuotaForNewUser
-		user.AffCode = common.GetRandomString(4)
+		user.AffCode = NewAffCode()
 
 		// 初始化用户设置
 		if user.Setting == "" {
@@ -877,7 +897,7 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 			user.SetSetting(defaultSetting)
 		}
 
-		return tx.Create(user).Error
+		return ExplainTakenAccountValue(tx.Create(user).Error)
 	})
 }
 
@@ -1641,7 +1661,7 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 		}
 		return nil
 	}
-	if err := increaseUserQuota(id, quota); err != nil {
+	if err := repeatTransaction(func(tx *gorm.DB) error { return increaseUserQuotaTx(tx, id, quota) }); err != nil {
 		return err
 	}
 	if common.RedisEnabled {
@@ -1654,8 +1674,8 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	return nil
 }
 
-func increaseUserQuota(id int, quota int) (err error) {
-	result := DB.Model(&User{}).
+func increaseUserQuotaTx(tx *gorm.DB, id int, quota int) error {
+	result := tx.Model(&User{}).
 		Where("id = ? AND quota <= ?", id, common.MaxWalletQuota-quota).
 		Update("quota", gorm.Expr("quota + ?", quota))
 	if result.Error != nil {
@@ -1665,7 +1685,7 @@ func increaseUserQuota(id int, quota int) (err error) {
 		return nil
 	}
 	var count int64
-	if err := DB.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
+	if err := tx.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
 		return err
 	}
 	if count == 0 {
@@ -1698,8 +1718,18 @@ func RefundUserQuota(id int, quota int, chargedAt int64) error {
 		} else {
 			addNewRecord(BatchUpdateTypeUserQuota, id, quota)
 		}
-	} else if err := refundUserQuotaDB(id, quota, chargedAt); err != nil {
-		return err
+	} else {
+		done := false
+		err := repeatTransaction(func(tx *gorm.DB) (err error) {
+			done, err = refundUnsettledChargeTx(tx, id, quota, chargedAt)
+			return err
+		})
+		if err == nil && !done {
+			err = repeatTransaction(func(tx *gorm.DB) error { return refundSettledChargeTx(tx, id, quota, chargedAt) })
+		}
+		if err != nil {
+			return err
+		}
 	}
 	if common.RedisEnabled {
 		gopool.Go(func() {
@@ -1711,49 +1741,49 @@ func RefundUserQuota(id int, quota int, chargedAt int64) error {
 	return nil
 }
 
-// refundUserQuotaDB writes a usage refund directly. The common case, a charge
-// applied after the last settlement, is one statement; a refund that may
-// cross a settlement is booked under the account lock.
-func refundUserQuotaDB(id int, quota int, chargedAt int64) error {
+// refundUnsettledChargeTx writes the refund of a usage charge that no bonus
+// settlement has attributed, the common case, in one statement. It is false,
+// and nothing is written, when the charge may be older than the last settlement:
+// refundSettledChargeTx is for that. In a transaction it has to be the first
+// statement on the user, for it locks like every other scoped UPDATE.
+func refundUnsettledChargeTx(tx *gorm.DB, id int, quota int, chargedAt int64) (done bool, err error) {
 	if chargedAt <= 0 {
-		return increaseUserQuota(id, quota)
+		return true, increaseUserQuotaTx(tx, id, quota)
 	}
-	result := DB.Model(&User{}).
+	result := tx.Model(&User{}).
 		Where("id = ? AND quota <= ? AND bonus_settled_at < ?", id, common.MaxWalletQuota-quota, chargedAt-bonusRefundSkewSeconds).
 		Updates(map[string]any{
 			"quota":              gorm.Expr("quota + ?", quota),
 			"wallet_spent_quota": gorm.Expr("wallet_spent_quota - ?", quota),
 		})
-	if result.Error != nil {
-		return result.Error
+	return result.RowsAffected == 1, result.Error
+}
+
+// refundSettledChargeTx books a refund that may cross a settlement under the
+// account lock.
+func refundSettledChargeTx(tx *gorm.DB, id int, quota int, chargedAt int64) error {
+	acct, err := lockBonusAccount(tx, id)
+	if err != nil {
+		return err
 	}
-	if result.RowsAffected == 1 {
-		return nil
+	if acct.DeletedAt.Valid {
+		return gorm.ErrRecordNotFound
 	}
-	return DB.Transaction(func(tx *gorm.DB) error {
-		acct, err := lockBonusAccount(tx, id)
-		if err != nil {
-			return err
-		}
-		if acct.DeletedAt.Valid {
-			return gorm.ErrRecordNotFound
-		}
-		if acct.Quota > common.MaxWalletQuota-int64(quota) {
-			return ErrWalletQuotaLimitExceeded
-		}
-		booking, err := bookWalletRefundTx(tx, acct, int64(quota), chargedAt, common.GetTimestamp())
-		if err != nil {
-			return err
-		}
-		updates := map[string]any{"quota": gorm.Expr("quota + ?", quota)}
-		if booking.spentDecrease > 0 {
-			updates["wallet_spent_quota"] = gorm.Expr("wallet_spent_quota - ?", booking.spentDecrease)
-		}
-		if booking.paidDecrease > 0 {
-			updates["bonus_settled_paid"] = gorm.Expr("bonus_settled_paid - ?", booking.paidDecrease)
-		}
-		return tx.Unscoped().Model(&User{}).Where("id = ?", id).Updates(updates).Error
-	})
+	if acct.Quota > common.MaxWalletQuota-int64(quota) {
+		return ErrWalletQuotaLimitExceeded
+	}
+	booking, err := bookWalletRefundTx(tx, acct, int64(quota), chargedAt, common.GetTimestamp())
+	if err != nil {
+		return err
+	}
+	updates := map[string]any{"quota": gorm.Expr("quota + ?", quota)}
+	if booking.spentDecrease > 0 {
+		updates["wallet_spent_quota"] = gorm.Expr("wallet_spent_quota - ?", booking.spentDecrease)
+	}
+	if booking.paidDecrease > 0 {
+		updates["bonus_settled_paid"] = gorm.Expr("bonus_settled_paid - ?", booking.paidDecrease)
+	}
+	return tx.Unscoped().Model(&User{}).Where("id = ?", id).Updates(updates).Error
 }
 
 // DecreaseUserQuota debits the wallet for USAGE: every caller must be billing.
@@ -1768,6 +1798,13 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 	if quota == 0 {
 		return nil
 	}
+	if !db && common.BatchUpdateEnabled {
+		addWalletUsageDebitRecord(id, quota)
+	} else if err := repeatTransaction(func(tx *gorm.DB) error {
+		return tx.Model(&User{}).Where("id = ?", id).Updates(walletUsageDebitUpdates(quota)).Error
+	}); err != nil {
+		return err
+	}
 	if common.RedisEnabled {
 		gopool.Go(func() {
 			err := cacheDecrUserQuota(id, int64(quota))
@@ -1776,11 +1813,7 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 			}
 		})
 	}
-	if !db && common.BatchUpdateEnabled {
-		addWalletUsageDebitRecord(id, quota)
-		return nil
-	}
-	return DB.Model(&User{}).Where("id = ?", id).Updates(walletUsageDebitUpdates(quota)).Error
+	return nil
 }
 
 // walletUsageDebitUpdates is the column set of a wallet usage debit: the
@@ -1870,7 +1903,7 @@ type batchedUserDeltas struct {
 // charges all came after the last settlement lower W in the same single
 // UPDATE; otherwise the flush books them under the account lock exactly like
 // a direct refund, with the earliest charge time standing for all of them.
-// certainlyNotApplied tells what its error means for the deltas.
+// IsWriteResultUnknown tells what its error means for the deltas.
 func updateUserQuotaUsedQuotaAndRequestCount(db *gorm.DB, id int, deltas batchedUserDeltas) error {
 	updates := map[string]any{
 		"quota":         gorm.Expr("quota + ?", deltas.quota),
@@ -1898,7 +1931,7 @@ func updateUserQuotaUsedQuotaAndRequestCount(db *gorm.DB, id int, deltas batched
 // settlement. A missing or soft-deleted user is skipped, as the plain flush
 // UPDATE would.
 func flushUserRefundsLocked(db *gorm.DB, id int, deltas batchedUserDeltas) error {
-	return inTransaction(db, func(tx *gorm.DB) error {
+	return transactOn(db, func(tx *gorm.DB) error {
 		acct, err := lockBonusAccount(tx, id)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil

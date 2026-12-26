@@ -148,7 +148,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `common/constants.go`、`model/log_other.go`、`web/src/features/system-settings/maintenance/log-settings-section.tsx` | 「在使用日志中显示响应模型」开关（默认关；关闭时日志接口不返回 `response_model`，黄色「响应模型」标记对所有人隐藏） |
 | `model/log.go`（`LogCountCap`、`countLogsUpToCap`、`boundLogPage`，`GetAllLogs` / `GetUserLogs` 多返回 `totalCapped`）、`controller/log.go`（`logPage`、`logPageQuery`）；前端 `web/src/components/data-table/hooks/use-data-table.ts`（`totalCountCapped`、`isPlaceholderData`，跳转完成前不重复调 `ensurePageInRange`）、`web/src/hooks/use-table-url-state.ts`（`ensurePageInRange` 用 `useCallback` 保持同一个函数，并返回是否跳转）、`core/pagination.tsx`、`web/src/tanstack-table.d.ts`（`TableMeta`，`ColumnMeta` 改用库自己的类型参数）、`features/usage-logs/components/usage-logs-table.tsx`（把 `total_capped` 和 `isPlaceholderData` 交给表格；同一文件还有第二十节第 9 条的加载失败重试和 `other` 只解析一次）、`web/src/routes/_authenticated/usage-logs/$section.tsx`（`pageSize` 最多 100） | 使用日志列表最多数 1 万条，超过时返回 `total_capped`、显示「10,000+」并可继续往后翻页（见第二十一节）；页码或每页条数小于 1 时按默认值，不会一次返回全部日志；上游改这两个列表函数时保留有上限的计数和每页条数；上游改这两个分页 hook 时保留「只跳一次」的写法，否则打开最后一页之后的页会卡住标签页 |
 | `model/subscription.go`、`service/{billing_session,funding_source,quota,task_billing}.go`、`relay/common/relay_info.go`、`service/log_info_generate.go` | 结算超出订阅剩余额度时，订阅扣满、超出部分按套餐设置转扣钱包（见第九节）；订阅优先回退钱包：`user_subscriptions` 只按列更新（不再整行 `Save`），「是否允许回退钱包」看套餐当前设置而不是购买时的快照（见第九节） |
-| 新文件 `model/batch_flush.go`（`batchUpdate`、`flushUserBatchedDeltas` 从 `model/utils.go` 搬来重写）、`model/write_failure.go`（哪些数据库错误肯定没有写入）、`model/postgres_conn.go`（`model/main.go` 用 `openPostgres` 连接 PostgreSQL，不让 pgx 把丢了回答的语句报成没发出去）、`model/shutdown_save.go`、`service/server_stop.go`（停机时等退款和结算；`middleware.TrackRequest` 在 `router/relay-router.go` 最前面和 `controller/responses_websocket.go`，`main.go` 的 `ConnContext`）、`model/subscription_active.go`（`HasActiveUserSubscription` 从 `model/subscription.go` 搬来加了缓存）、`common/redis_pause.go`；`model/user.go`（`updateUserQuotaUsedQuotaAndRequestCount`、`flushUserRefundsLocked` 返回错误）、`model/usedata.go`（`SaveQuotaDataCache`）、`model/subscription.go`（预扣、结算、重置套餐）、`model/channel_quota_limit.go`、`model/audit_log.go`（`RecordAuditLogForUsers`）、`main.go`（停机）、`common/redis.go`（`ParseRedisOption`）、`common/init.go`（`RELAY_HTTP2_PING_IDLE_TIMEOUT` 默认 30）、`relay/helper/stream_scanner.go`（`RenewStreamWriteDeadline`，由 `controller.Relay` 最后调用）、`pkg/cachex/hybrid_cache.go`、`middleware/rate-limit.go`（`common.RedisWithFallback`）；测试 `model/batch_update_flush_test.go`、`model/subscription_reset_test.go`、`model/channel_quota_limit_snapshot_test.go`、`common/redis_test.go`、`service/billing_session_test.go` | 用量不丢、不重复，请求不排队等数据库（见第四十四节）。上游改了这几个函数时，保留「一行一条语句、不包默认事务」「结果不明的语句不重复执行」「数据库出错不当成没有订阅」「退款做完才退出」四点 |
+| 新文件 `model/batch_flush.go`（`batchUpdate`、`flushUserBatchedDeltas` 从 `model/utils.go` 搬来重写）、`model/postgres_conn.go`（`model/main.go` 用 `openPostgres` 连接 PostgreSQL，不让 pgx 把丢了回答的语句报成没发出去）、`model/shutdown_save.go`、`service/server_stop.go`（停机时等退款和结算；`middleware.TrackRequest` 在 `router/relay-router.go` 最前面和 `controller/responses_websocket.go`，`main.go` 的 `ConnContext`）、`model/subscription_active.go`（`HasActiveUserSubscription` 从 `model/subscription.go` 搬来加了缓存）、`common/redis_pause.go`；`model/user.go`（`updateUserQuotaUsedQuotaAndRequestCount`、`flushUserRefundsLocked` 返回错误）、`model/usedata.go`（`SaveQuotaDataCache`）、`model/subscription.go`（预扣、结算、重置套餐）、`model/channel_quota_limit.go`、`model/audit_log.go`（`RecordAuditLogForUsers`）、`main.go`（停机）、`common/redis.go`（`ParseRedisOption`）、`common/init.go`（`RELAY_HTTP2_PING_IDLE_TIMEOUT` 默认 30）、`relay/helper/stream_scanner.go`（`RenewStreamWriteDeadline`，由 `controller.Relay` 最后调用）、`pkg/cachex/hybrid_cache.go`、`middleware/rate-limit.go`（`common.RedisWithFallback`）；测试 `model/batch_update_flush_test.go`、`model/subscription_reset_test.go`、`model/channel_quota_limit_snapshot_test.go`、`common/redis_test.go`、`service/billing_session_test.go` | 用量不丢、不重复，请求不排队等数据库（见第四十四节）。上游改了这几个函数时，保留「一行一条语句、不包默认事务」「结果不明的语句不重复执行」「数据库出错不当成没有订阅」「退款做完才退出」四点 |
 | 新文件 `setting/operation_setting/group_access_setting.go`、`model/group_access.go`、`service/group_access.go`、`middleware/group_access.go`，以及 `middleware/auth.go`、`middleware/distributor.go`、`service/group.go`、`controller/{group,pricing,token,option}.go`、`model/{option,user_cache}.go`、`constant/context_key.go`、`i18n/` 里的小钩子 | 分组充值门槛 + 白名单（见第八节） |
 | `web/src/features/system-settings/billing/group-access-*`、`features/keys/*`、`features/pricing/*` | 分组充值门槛的后台设置页、令牌分组锁定显示、模型广场门槛标记 |
 | `web/src/components/layout/components/public-header.tsx` | 手机端首页顶栏直接显示「模型广场」和公告铃铛；平板横屏后不再锁死页面滚动 |
@@ -229,9 +229,10 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `setting/operation_setting/quota_setting.go`（`EnableSubscriptionBalancePay`，默认关）、`model/subscription.go`（`PurchaseSubscriptionWithBalance` 开头的检查；管理员分配不受限购限制）、`controller/subscription.go`（`GetSubscriptionPlans` 关闭时把 `allow_balance_pay` 返回成 `false`）、新文件 `web/src/features/subscriptions/components/dialogs/assign-plan-dialog.tsx`、`web/src/features/subscriptions/{types.ts,components/data-table-row-actions.tsx,components/subscriptions-dialogs.tsx,components/subscriptions-provider.tsx,components/subscriptions-mutate-drawer.tsx,components/dialogs/subscription-purchase-dialog.tsx}`、`web/src/features/system-settings/{types.ts,billing/index.tsx,billing/section-registry.tsx,general/quota-settings-section.tsx}`、`web/src/i18n/`；测试 `model/bonus_test.go`、`web/src/features/subscriptions/components/__tests__/subscription-plans.test.tsx` | 余额不能买订阅、手动分配套餐（第三十八节） |
 | `model/pricing.go`（`GetPricing` 在后台读取，卡住时先用上一份；`updatePricing` 建好整份列表再一次换上）、`pkg/perf_metrics/summary_cache.go`（同上，另加「3 秒没结果再读一次」）、`web/src/lib/http-client.ts`（`askAgainWhenSlow`：5 秒没有结果再发一次） | 见第三十九节。上游在 `updatePricing` 里新增的全局变量也要改成先放进局部变量、最后在 `pricingStateLock` 下一起换上，否则别人会读到只建了一半的列表。新增只读列表接口时可以带上 `askAgainWhenSlow`，会改数据的 GET 不能带 |
 | `service/group.go`（`SelectableGroups`）、`controller/group.go`（`GetGroups` 的 `?selectable=true`）、`web/src/features/users/api.ts`（`getSelectableGroups`）、`web/src/features/usage-logs/components/common-logs-filter-bar.tsx`；测试 `service/group_auto_groups_test.go`、`web/src/features/usage-logs/components/__tests__/group-filter.test.tsx` | 管理员看使用日志时，分组筛选只列用户能选的分组（包括只给某些用户分组开放的），下架的不列出来；要查下架分组的旧日志，直接输入分组名。渠道、用户等页面仍然列出全部分组 |
-| 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`common/tcp.go`、`common/tcp_linux.go`、`common/tcp_other.go`（`NewSilenceLimitedDialer`，数据库和 `service/http_client.go` 的 `newUpstreamDialer` 都用；时限内必须探测好几次，否则丢一个包就会切断正常的连接）、`model/main.go`（`mysqlConnector`：登录的时限；`completeMySQLDSN`：给 MySQL 加 `interpolateParams=true` 并关掉 `PrepareStmt`，改回去会让一条断掉的连接卡住所有相同的查询）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令）、`model/log_hours.go`（表 `log_hours`，`model/main.go` 的两处迁移列表；任务 `log_hours` 在 `model/system_task.go`、`controller/system_task_handlers.go`、`web/src/features/system-info/constants.ts`），以及 `model/log.go`（`logUserId`、`selectLogs`、`LogFilter.userIndexHint`：让 MySQL 只用 `idx_logs_user_usage`，丢了没有测试会发现，只是按密钥等筛选的统计又变慢；`logPageColumns`、`logPageDB`、`logPageError`、`ErrLogSearchTooLong`：日志页面的查询最多 30 秒；`SumUsedQuota` 没有筛选条件时调用 `sumSiteQuota`；`countLogsUpToCap` 多一个 `hint` 参数，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`model/log_hours_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
+| 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`common/tcp.go`、`common/tcp_linux.go`、`common/tcp_other.go`（`NewSilenceLimitedDialer`，数据库和 `service/http_client.go` 的 `newUpstreamDialer` 都用；时限内必须探测好几次，否则丢一个包就会切断正常的连接）、`mysqlConnector`（登录的时限；连不上、登录不成的错误一律标成拨号错误，`IsWriteResultUnknown` 才知道语句没有发出去）、`model/main.go`（`completeMySQLDSN`：给 MySQL 加 `interpolateParams=true` 并关掉 `PrepareStmt`，改回去会让一条断掉的连接卡住所有相同的查询）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令）、`model/log_hours.go`（表 `log_hours`，`model/main.go` 的两处迁移列表；任务 `log_hours` 在 `model/system_task.go`、`controller/system_task_handlers.go`、`web/src/features/system-info/constants.ts`），以及 `model/log.go`（`logUserId`、`selectLogs`、`LogFilter.userIndexHint`：让 MySQL 只用 `idx_logs_user_usage`，丢了没有测试会发现，只是按密钥等筛选的统计又变慢；`logPageColumns`、`logPageDB`、`logPageError`、`ErrLogSearchTooLong`：日志页面的查询最多 30 秒；`SumUsedQuota` 没有筛选条件时调用 `sumSiteQuota`；`countLogsUpToCap` 多一个 `hint` 参数，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`model/log_hours_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
 | `model/{redemption,topup,user}.go`（`GetAllRedemptions`、`SearchRedemptions`、`GetUserTopUps`、`GetAllTopUps`、`SearchAllTopUps`、`SearchUserTopUps`、`GetAllUsers`、`SearchUsers`）、`model/main.go`（`configureConnectionPool`） | 只读的列表不再开事务：开始、提交和重新准备语句要多跑 4 到 7 个来回，数据库离得远时每次多等 0.1 秒以上。上游改这几个函数时保留不开事务的写法。连接池见第三十九节 |
 | 新文件 `web/src/features/model-pricing/{batch-pricing,price-table,pricing-reload,use-pricing-currency}.ts`、`web/src/features/system-settings/models/{batch-pricing-dialog,batch-pricing-summary,price-table-dialog}.tsx`、`use-batch-pricing-context.ts`（同一目录），以及 `web/src/features/model-pricing/pricing.ts`（`applyModelPrices`：很多模型一起改时每张价格表只读写一次）、`pricing-amount-input.tsx`、`web/src/features/system-settings/models/`（`model-ratio-visual-editor.tsx` 的勾选、供应商筛选和两个按钮，`model-ratio-form.tsx` 和 `ratio-settings-card.tsx` 的「恢复上次保存前的价格」、保存失败后重新加载时保留未保存的修改、离开页面前的提醒，`price-change-diff.tsx` 的分页，`upstream-price-adjustment.ts` 的 `mapSyncPriceAmounts`）、`web/src/components/data-table/toolbar/bulk-actions.tsx`（`selectedCount`、`selectionNote`）、`web/src/features/model-pricing/currency.ts`（换算成站点货币时去掉小数尾巴）、`web/src/lib/server-error-message.ts`（`isUnansweredRequest`）。`batch-pricing.ts` 里的 `sharedPriceName` 照抄后端 `FormatMatchingModelName` 的规则，上游改了那个函数时要一起改；测试 `web/src/features/model-pricing/__tests__/{batch-pricing,price-table,pricing-reload,currency}.test.ts`、`web/src/features/system-settings/models/__tests__/batch-pricing.test.tsx`，`pkg/billingexpr/testdata/frontend_simulation.json` 里 `batch:` 开头的样例（前端和 Go 计费引擎共用） | 模型定价的批量改价、粘贴价格表和撤销（见第四十一节）。只写进页面上未保存的修改，保存仍走原来的确认列表和 `PATCH /api/option/model_pricing` |
+| 新文件 `model/write_outcome.go`（`transact`、`RepeatFailedWrite`、`IsWriteResultUnknown`）和测试 `model/write_outcome_test.go`，以及 `model/topup.go`（`settleTopUpOrder`、`PaymentOrderRefused`；`GetTopUpByTradeNo` 多返回一个错误）、`controller/topup_{stripe,creem,waffo,waffo_pancake}.go`、`controller/subscription_payment_epay.go`、`service/waffo_pancake.go`（付款回调）、`model/subscription.go`（`RefundSubscriptionPreConsume` 和它用的 `postConsumeUserSubscriptionDeltaTx`）、`service/{billing,billing_session,funding_source,quota,text_quota,violation_fee}.go`（`SettleRequest`）、`model/task.go`（`ReturnQuota`、`RefundAll`、`FinishRefund`、`RefundDue`、`GetTasksWithRefundDue`、`AwaitInsertResult`，去掉了 `TaskBulkUpdateByID`）、测试用的 `internal/dbfault/dbfault.go`、`service/{task_billing,task_polling}.go`、`relay/channel/task/jsplugin/adaptor.go`（`service.DoTaskPollRequest`）、`controller/relay.go`（任务提交后的结算）、`model/redemption.go`（`CreateRedemptions`）、`common/email.go`、`model/user.go`（`NewAffCode`、`ExplainTakenAccountValue`）、`controller/user_quota.go`（`writeMoneyActionError`） | 见第四十五节。合并时注意：改余额、订阅、任务额度的写入，只有一条语句的也一样，用 `repeatTransaction` 或 `transact`（只有它们分得清提交前后断开；批量更新为了快不开事务，结果不明时只记日志），数据库错误的判断只写在 `model/write_outcome.go` 一处，只有确定没写入的错误才能重试，**不要给它们加普通的重试**；付款回调里读订单出错不能当成「订单不存在」；上游新加的结算路径用 `SettleRequest` 而不是只记一行日志；任务失败要经过 `UpdateWithStatus`（它写退款标记，不写额度），退款要经过 `RefundAll` 或 `ReturnQuota`；轮询上游的请求要经过 `DoTaskPollRequest` |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
@@ -2906,7 +2907,7 @@ services:
 
 1. **批量更新**（用户余额、令牌额度、渠道已用，先在内存里攒 `BATCH_UPDATE_INTERVAL` 秒）：以前一行接一行写，每行 4 次往返，出错就丢，这部分用量没人付费。现在一行一条语句，8 行同时写，先写用户。肯定没写进去的留到下次；连接在等结果时断掉的，不知道有没有写进去，再写可能扣两次，所以不再写，日志里记下用户和数额。
 2. **停机**：收到停止信号马上写一次，等请求结束时每 2 秒写一次，最后再写一次，看板数据也一样。超过 `SHUTDOWN_TIMEOUT_SECONDS` 还没结束的回复会断开，按已经输出的部分计费；WebSocket 会话在其他请求都结束后断开，同样计费。然后等失败请求的退款做完（最多 15 秒）再退出。最后仍写不进去、退不完的，逐条记在日志里。
-3. **订阅**：预扣时最后一步才锁订阅那一行，只锁一次往返，一个用户的很多并发请求不再一个等一个；结算通常只有一条语句。数据库出错就报错（500），不再当成「没有订阅」去扣钱包或返回 403。重置整个套餐的用量是一条语句，订阅用户的请求不用等它。
+3. **订阅**：预扣时最后一步才锁订阅那一行，只锁一次往返，一个用户的很多并发请求不再一个等一个；结算也只锁一次往返。数据库出错就报错（500），不再当成「没有订阅」去扣钱包或返回 403。重置整个套餐的用量是一条语句，订阅用户的请求不用等它。
 4. **设了限额的渠道**：用量先在内存里加起来，每 1.5 秒写一次，请求不再排队等那一行。本节点马上计入，其他节点最多约 12 秒后看到。每日重置按服务器自己的时区，每台的 `TZ` 要相同。
 5. **有没有订阅**：这个判断在内存里保留 30 秒，用户和令牌信息都在缓存里时，钱包用户的请求发往上游之前不用查数据库。在一台服务器上购买、分配或取消订阅后，其他服务器最多晚 30 秒知道，这段时间里可能先扣钱包；钱包不够付时会先查一次数据库，有订阅就用订阅，不会因此拒绝请求。
 6. **Redis**：连接串里没写超时时，连接、读、写各等 1 秒，等连接 2 秒，重试 1 次（以前每次调用最多等 16 秒）。一次超时后的 5 秒内，能用数据库或内存代替的调用直接用它们，之后先放一个调用去试。让缓存失效、登录锁定这类没有替代办法的，照旧每次都问 Redis。要更长的超时就写在连接串里。
@@ -2937,3 +2938,57 @@ services:
 | 上游的 HTTP/2 连接断掉后，恢复要 | 约 15 分钟 | 45 秒 |
 
 **升级与回滚：** 不改表结构。回滚到旧版本不需要改数据；`stop_grace_period` 和 `SHUTDOWN_TIMEOUT_SECONDS` 对旧版本也有好处，可以留着。
+
+## 四十五、付款、退款和任务：数据库断一下，不丢钱也不重复算
+
+不用改任何设置，也不改表结构；几台服务器可以一台一台更新。
+
+**付款回调：** Stripe、Creem、Waffo、Waffo Pancake 的回调，处理时数据库没回应就返回 500（Waffo 返回失败），支付平台会过一会儿再发一次。以前 Stripe 总是返回成功，Creem 和 Waffo Pancake 有时也是，平台不再发，钱付了却不到账。已经处理过的订单、本站没有的订单、别的支付方式的订单都返回成功，不会让平台一直重发。同一个订单不管回调几次只入账一次。过期、付款失败的通知同样处理。易支付和以前一样，失败返回 `fail`。
+
+- 付了款但不能入账的订单（订单已过期、套餐或用户被删、超过限购次数）也返回成功，因为再发也一样。服务器日志里有一行错误，写着订单号和原因，需要手动补单；
+- Waffo 的「付款进行中」「等待授权」通知不再把订单标成失败，以前这样的订单后来付成功了也不入账。
+
+**扣费和退款：** 确定没写进数据库的错误（死锁、等锁超时、连不上、还没提交连接就断了）最多自动试 3 次。提交以后等结果时断掉的，不知道有没有生效，不会再试，免得算两次。最后还是没成功的写进服务器日志，搜下面这些字（没有设 `DEFAULT_LANGUAGE=zh-CN` 时日志是英文，搜 `settlement` 和 `not made`），每行都有用户、额度、请求或任务编号：
+
+| 日志里的字 | 意思和处理 |
+|---|---|
+| `结算失败` | 请求已经回答，差额没扣或没退。「还差」是正数就从用户余额里减，负数就加；「结果不明: true」先核对用户余额的变化再决定 |
+| `没有退还预扣` | 请求失败了，预扣的额度没退。写着 `wallet` 的给用户余额加回去，`subscription` 的是订阅用量，`token` 只影响令牌自己的剩余额度 |
+| `任务 … 结算失败` | 视频、图片等异步任务没退款或没补扣差额。失败任务的退款会自动再试（见下），包括「结果不明: true」的，不用手动补 |
+| `数据库没有确认任务` | 提交任务时数据库断开，不知道任务存进去没有。预扣先不退，后台一直查，最多 15 分钟：存进去了就照常结算，没有就退还。后面又出现 `一直查不到任务` 的才要处理：按任务编号在 `tasks` 表里找，没有这个任务就把预扣加回用户余额。查的过程中程序重启的，也这样处理 |
+| `改动余额或订阅的操作结果不明` | 见下面「结果不明」 |
+
+结算确定失败时，使用日志记的是实际扣了多少（预扣的额度），日志的管理员信息里有 `settlement_failure`，写着本来应该扣多少。
+
+**异步任务：**
+
+- 任务失败但退款没成功的，轮询时会自动补退，10 分钟后开始，最多试 3 天；退给用户、退给令牌和任务上的额度变化是同一个事务，不会退两次。退款日志没来得及写的也会补上，这期间任务上的额度显示为负数，是正常的；
+- 退款和查询任务状态同时进行，每轮最多等退款 1 分钟。给某个用户退款时数据库一直没做成（比如他的余额被别的连接锁住），这个用户的退款停 10 分钟再试，不影响别人；
+- 更新之前就失败、没退款的任务不会自动补，因为分不清哪些已经退过。所有服务器都更新完以后，可以这样找。把时间改成最后一台更新完的时间，按数据库的时区写（`SELECT NOW()` 可以看到）：
+
+  ```sql
+  SELECT task_id, user_id, quota, fail_reason FROM tasks
+  WHERE status = 'FAILURE' AND quota > 0 AND created_at > UNIX_TIMESTAMP() - 30 * 86400
+    AND updated_at < UNIX_TIMESTAMP('2026-01-01 12:00:00')
+    AND COALESCE(CAST(private_data AS CHAR), '') NOT LIKE '%"refund_due": true%';
+  ```
+
+  **更新之后失败的任务不要手动补**，它们会自动退，手动加了就退两次，上面的条件已经排除。查出来的每一条，在使用日志里搜任务编号：除了提交时那条扣费，还有退款或差额记录的，已经退过或者按实际用量收过费，不用管；只有提交时那条扣费的，手动加回余额。有的渠道任务失败也按用量收费，用量正好等于预扣时没有差额记录，这样的渠道先核对再加；
+
+- 渠道删掉后，它没完成的任务标记为失败并退款（以前不退）。只是停用渠道不受影响；
+- 一家上游不回应，不再拖住其他任务：同时查询最多 8 个渠道；一次查询 40 秒没有动静就放弃，最多 2 分钟；一个渠道每轮最多查 1 分钟，没查到的任务下一轮先查，下一轮由哪台服务器做都一样（位置记在后台任务的结果 `resume_after` 里）；一个渠道有多个凭证账号、按批查询的，按账号轮流。上游一直不回应时，每 10 分钟才算一次查询失败，按 `TASK_POLL_MAX_FAILURES` 的默认值 20，约 3 个多小时后任务失败并退款，上游恢复后重新计数。
+
+**结果不明：** 调整用户余额、分配套餐、用余额买套餐、生成兑换码时，如果数据库连接中断，页面会提示「不确定这次操作是否已生效」。**先看用户余额、订阅或兑换码列表，确认没生效再重做**，直接重做可能加两次。
+
+**兑换码：** 一次生成的兑换码要么全部成功，要么一个都没有；兑换时不再故意等 0 到 3 秒。
+
+**发邮件（SMTP）：** 连接最多等 10 秒，连接加发送一共 25 秒，超过就提示发送失败，不会自动再发。邮件服务器收下邮件后断开的，算发送成功。
+
+**邀请码：** 新账号的邀请码是 8 位，以前是 4 位，账号多了容易重复，重复时注册会失败。已有的邀请码和邀请链接照常能用。
+
+| 每次往返 40 毫秒，MySQL 8.0 | 以前 | 现在 |
+|---|---|---|
+| 生成 100 个兑换码 | 12.6 秒 | 0.3 秒 |
+| 兑换一个兑换码 | 0.9 到 2.9 秒 | 0.5 秒 |
+| 一家上游不回应时，其他 9 个渠道的任务状态 | 1 分钟后一个都没更新，最长要等 30 分钟 | 5 秒内全部更新 |
+| 邮件服务器不回应 | 一直等 | 25 秒后提示失败 |

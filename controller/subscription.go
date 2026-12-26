@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -113,7 +114,7 @@ func SubscriptionRequestBalancePay(c *gin.Context) {
 	}
 
 	if err := model.PurchaseSubscriptionWithBalance(userId, req.PlanId); err != nil {
-		common.ApiError(c, err)
+		writeMoneyActionError(c, err, fmt.Sprintf("plan %d bought with the balance", req.PlanId))
 		return
 	}
 	common.ApiSuccess(c, nil)
@@ -375,7 +376,7 @@ func AdminBindSubscription(c *gin.Context) {
 	}
 	msg, err := model.AdminBindSubscription(req.UserId, req.PlanId, "")
 	if err != nil {
-		common.ApiError(c, err)
+		writeMoneyActionError(c, err, fmt.Sprintf("plan %d assigned to user %d", req.PlanId, req.UserId))
 		return
 	}
 	subscriptionChangeSuccess(c, msg)
@@ -458,7 +459,7 @@ func AdminCreateUserSubscription(c *gin.Context) {
 	}
 	msg, err := model.AdminBindSubscription(userId, req.PlanId, "")
 	if err != nil {
-		common.ApiError(c, err)
+		writeMoneyActionError(c, err, fmt.Sprintf("plan %d assigned to user %d", req.PlanId, userId))
 		return
 	}
 	subscriptionChangeSuccess(c, msg)

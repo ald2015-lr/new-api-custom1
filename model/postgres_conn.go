@@ -46,18 +46,19 @@ func (c postgresConnector) Connect(ctx context.Context) (driver.Conn, error) {
 // server works on a statement or a COMMIT of the simple protocol. pgx drops
 // that error and reports "conn closed" instead, the error of a statement that
 // was never sent. database/sql then sends the statement once more on another
-// connection, and everything that relies on the error (certainlyNotApplied)
+// connection, and everything that relies on the error (IsWriteResultUnknown)
 // does the same: a charge counts twice.
 type postgresConn struct{ *stdlib.Conn }
 
 // lostAnswer returns the error of something sent on the connection, which was
 // closed before or not. When the connection closed meanwhile, an error that
-// claims that nothing was sent becomes one that leaves the result open.
+// claims that nothing was sent, or that does not tell, becomes one that leaves
+// the result open.
 func (c *postgresConn) lostAnswer(ctx context.Context, closedBefore bool, err error) error {
-	if err == nil || closedBefore || !c.Conn.Conn().IsClosed() || !errors.Is(err, driver.ErrBadConn) && !pgconn.SafeToRetry(err) {
+	if err == nil || closedBefore || !c.Conn.Conn().IsClosed() || errors.As(err, new(*pgconn.PgError)) {
 		return err
 	}
-	return fmt.Errorf("the connection was lost before the answer: %w", cmp.Or(ctx.Err(), io.ErrUnexpectedEOF))
+	return fmt.Errorf("the connection was lost before the answer (%v): %w", err, cmp.Or(ctx.Err(), io.ErrUnexpectedEOF))
 }
 
 func (c *postgresConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {

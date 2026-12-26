@@ -122,12 +122,14 @@ func Redeem(key string, userId int) (quota int, err error) {
 	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
 		keyCol = `"key"`
 	}
-	common.RandomSleep()
 	applied := false // every write of the transaction went through
 	err = DB.Transaction(func(tx *gorm.DB) error {
 		err := lockForUpdate(tx).Where(keyCol+" = ?", key).First(redemption).Error
-		if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return errors.New("invalid redemption code")
+		}
+		if err != nil {
+			return err
 		}
 		if redemption.Status != common.RedemptionCodeStatusEnabled {
 			return errors.New("redemption code already used")
@@ -179,16 +181,35 @@ func Redeem(key string, userId int) (quota int, err error) {
 	return redemption.Quota, nil
 }
 
-func (redemption *Redemption) Insert() error {
-	if redemption.Quota <= 0 {
-		return errors.New("redemption quota must be positive")
+// CreateRedemptions stores new codes in one statement: all of them or none. When
+// the connection is lost before the answer, one of the codes is looked up: their
+// keys are random and new, so it is there only if this call stored them.
+func CreateRedemptions(redemptions []*Redemption) error {
+	if len(redemptions) == 0 {
+		return errors.New("no redemption codes")
 	}
-	if err := common.ValidateWalletQuota(redemption.Quota); err != nil {
+	for _, redemption := range redemptions {
+		if redemption.Quota <= 0 {
+			return errors.New("redemption quota must be positive")
+		}
+		if err := common.ValidateWalletQuota(redemption.Quota); err != nil {
+			return err
+		}
+	}
+	err := repeatTransaction(func(tx *gorm.DB) error { return tx.Create(&redemptions).Error })
+	if !IsWriteResultUnknown(err) {
 		return err
 	}
-	var err error
-	err = DB.Create(redemption).Error
-	return err
+	var stored int64
+	readErr := DB.Unscoped().Model(&Redemption{}).Where(commonKeyCol+" = ?", redemptions[0].Key).Count(&stored).Error
+	switch {
+	case readErr != nil:
+		return err
+	case stored == 0:
+		return errors.New("redemption codes not created: the database connection was lost")
+	default:
+		return nil
+	}
 }
 
 func (redemption *Redemption) SelectUpdate() error {

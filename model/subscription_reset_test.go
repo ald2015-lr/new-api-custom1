@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -453,21 +454,25 @@ func TestSubscriptionUsageDatabaseMatrix(t *testing.T) {
 }
 
 // The subscription is read before the transaction, whose last statement before
-// COMMIT takes the only lock on its row; the settlement is one statement.
+// COMMIT takes the only lock on its row. The settlement has nothing else in its
+// transaction, which only tells whether a lost connection leaves the result open.
 func TestSubscriptionChargeLocksTheRowLast(t *testing.T) {
 	faults := useFaultyDB(t)
 	seedUsageSubscriptions(t, SubscriptionResetNever)
 	faults.set(nil)
 	_, err := PreConsumeUserSubscription("order", 1, "m", 0, 100)
 	require.NoError(t, err)
-	var verbs []string
-	for _, step := range faults.ran("") {
-		verb, _, _ := strings.Cut(step, " ")
-		if table := strings.Split(step, "`"); len(table) > 1 {
-			verb += " " + table[1]
+	statements := func() (verbs []string) {
+		for _, step := range faults.ran("") {
+			verb, _, _ := strings.Cut(step, " ")
+			if table := strings.Split(step, "`"); len(table) > 1 {
+				verb += " " + table[1]
+			}
+			verbs = append(verbs, verb)
 		}
-		verbs = append(verbs, verb)
+		return verbs
 	}
+	verbs := statements()
 	assert.Equal(t, []string{"begin", "INSERT subscription_pre_consume_records", "UPDATE user_subscriptions", "commit"}, verbs[len(verbs)-4:])
 	for _, verb := range verbs[:len(verbs)-4] {
 		assert.True(t, strings.HasPrefix(verb, "SELECT"), verb)
@@ -476,7 +481,8 @@ func TestSubscriptionChargeLocksTheRowLast(t *testing.T) {
 	_, err = ConsumeUserSubscriptionUpTo(11, 50)
 	require.NoError(t, err)
 	require.NoError(t, PostConsumeUserSubscriptionDelta(11, -20))
-	assert.Len(t, faults.ran(""), 2, "one statement each, no transaction")
+	charge := []string{"begin", "UPDATE user_subscriptions", "commit"}
+	assert.Equal(t, slices.Concat(charge, charge), statements())
 	assert.EqualValues(t, 130, usedOf(t, 11))
 }
 

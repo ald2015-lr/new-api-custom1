@@ -209,7 +209,7 @@ func writeBatchFlushRows(rows []*batchFlushRow) {
 			finishBatchFlushRow(row, false)
 			return
 		}
-		if certainlyNotApplied(err) {
+		if !IsWriteResultUnknown(err) {
 			common.SysError(common.LogText("batch update: not written and kept for the next flush: %s: %v", row, err))
 			finishBatchFlushRow(row, true)
 			return

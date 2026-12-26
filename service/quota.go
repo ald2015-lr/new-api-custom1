@@ -233,12 +233,12 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d",
 			relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, modelName, relayInfo.FinalPreConsumedQuota))
 	} else {
-		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
 		model.UpdateChannelUsedQuotaForRequest(relayInfo.ChannelId, quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
+	quota = SettleRequest(ctx, relayInfo, quota)
+	if totalTokens != 0 {
+		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
 	}
 
 	logModel := modelName
@@ -249,6 +249,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)
+	attachSettlementFailure(relayInfo, other)
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     usage.InputTokens,
@@ -372,12 +373,12 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d",
 			relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, billingModelName, relayInfo.FinalPreConsumedQuota))
 	} else {
-		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
 		model.UpdateChannelUsedQuotaForRequest(relayInfo.ChannelId, quota)
 	}
 
-	if err := SettleBilling(ctx, relayInfo, quota); err != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
+	quota = SettleRequest(ctx, relayInfo, quota)
+	if totalTokens != 0 || fixedPriceBilling {
+		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
 	}
 
 	logModel := billingModelName
@@ -391,6 +392,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 		other.SetAdmin("answered", requestAnswered(ctx, relayInfo))
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)
+	attachSettlementFailure(relayInfo, other)
 	model.RecordConsumeLog(ctx, relayInfo.UserId, model.RecordConsumeLogParams{
 		ChannelId:        relayInfo.ChannelId,
 		PromptTokens:     usage.PromptTokens,
@@ -455,14 +457,14 @@ func postConsumeQuotaWithResult(relayInfo *relaycommon.RelayInfo, quota int, pre
 		}
 		delta := int64(quota)
 		if delta > 0 {
-			subscriptionCharged, walletCharged, err := chargeSubscriptionOverage(relayInfo.UserId, relayInfo.SubscriptionId, delta)
+			subscriptionCharged, walletCharged, err := chargeSubscriptionOverage(relayInfo.RequestId, relayInfo.UserId, relayInfo.SubscriptionId, delta)
 			if err != nil {
 				return result, err
 			}
 			relayInfo.SubscriptionPostDelta += subscriptionCharged
 			relayInfo.SubscriptionWalletOverflow += walletCharged
 		} else if delta < 0 {
-			if err := model.PostConsumeUserSubscriptionDelta(relayInfo.SubscriptionId, delta); err != nil {
+			if err := returnSubscriptionQuota(relayInfo.SubscriptionId, -delta); err != nil {
 				return result, err
 			}
 			relayInfo.SubscriptionPostDelta += delta
@@ -487,7 +489,7 @@ func postConsumeQuotaWithResult(relayInfo *relaycommon.RelayInfo, quota int, pre
 			err = model.IncreaseTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, -quota)
 		}
 		if err != nil {
-			return result, err
+			return result, tokenQuotaError{err}
 		}
 		result.TokenApplied = true
 	}

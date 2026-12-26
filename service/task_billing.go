@@ -7,6 +7,8 @@ import (
 	"maps"
 	"math"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -78,6 +80,7 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 	}
 	appendTaskLogInfo(task, other)
 	attachQuotaSaturation(c, info, other)
+	attachSettlementFailure(info, other)
 	if len(info.RequestPluginSteps) > 0 {
 		other.SetAdmin("request_plugins", info.RequestPluginSteps)
 	}
@@ -111,47 +114,44 @@ func resolveTokenKey(ctx context.Context, tokenId int, taskID string) string {
 	return token.Key
 }
 
-// taskIsSubscription 判断任务是否通过订阅计费。
-func taskIsSubscription(task *model.Task) bool {
-	return task.PrivateData.BillingSource == BillingSourceSubscription && task.PrivateData.SubscriptionId > 0
-}
-
-// taskAdjustFunding 调整任务的资金来源（钱包或订阅），delta > 0 表示扣费，delta < 0 表示退还。
-func taskAdjustFunding(task *model.Task, delta int) error {
-	if task.PrivateData.BillingSource == BillingSourceFreeGroup {
+// chargeTaskDifference charges what a task cost more than was reserved for it.
+// The way back, giving quota back, is Task.ReturnQuota.
+func chargeTaskDifference(task *model.Task, difference int) error {
+	switch {
+	case task.PrivateData.BillingSource == BillingSourceFreeGroup:
 		return nil
+	case task.PrivateData.BillingSource == BillingSourceSubscription && task.PrivateData.SubscriptionId > 0:
+		_, _, err := chargeSubscriptionOverage(task.TaskID, task.UserId, task.PrivateData.SubscriptionId, int64(difference))
+		return err
+	default:
+		return model.DecreaseUserQuota(task.UserId, difference, false)
 	}
-	if taskIsSubscription(task) {
-		if delta > 0 {
-			_, _, err := chargeSubscriptionOverage(task.UserId, task.PrivateData.SubscriptionId, int64(delta))
-			return err
-		}
-		return model.PostConsumeUserSubscriptionDelta(task.PrivateData.SubscriptionId, int64(delta))
-	}
-	if delta > 0 {
-		return model.DecreaseUserQuota(task.UserId, delta, false)
-	}
-	return model.RefundUserQuota(task.UserId, -delta, task.PrivateData.WalletChargedAt)
 }
 
-// taskAdjustTokenQuota 调整任务的令牌额度，delta > 0 表示扣费，delta < 0 表示退还。
+// logTaskMoneyFailure writes all that is needed to correct by hand what a task
+// was charged. missing is what the user still has to pay, negative when the
+// user has to get it back.
+func logTaskMoneyFailure(ctx context.Context, task *model.Task, missing int, err error) {
+	requestId := ""
+	if task.PrivateData.Execution != nil {
+		requestId = task.PrivateData.Execution.RequestID
+	}
+	logger.LogError(ctx, common.LogText("settlement of task %s failed: request %s, user %d, token %d, billing source %s, subscription %d, charged so far %d quota, still to be charged %d (negative: to be given back), result unknown: %t: %s",
+		task.TaskID, requestId, task.UserId, task.PrivateData.TokenId, task.PrivateData.BillingSource, task.PrivateData.SubscriptionId, task.Quota, missing, model.IsWriteResultUnknown(err), err.Error()))
+}
+
+// chargeTaskToken 补扣任务的令牌额度；退还在 Task.ReturnQuota 的事务里。
 // 需要通过 resolveTokenKey 运行时获取 key（不从 PrivateData 中读取）。
-func taskAdjustTokenQuota(ctx context.Context, task *model.Task, delta int) {
-	if task.PrivateData.TokenId <= 0 || delta == 0 || task.PrivateData.BillingSource == BillingSourceFreeGroup {
+func chargeTaskToken(ctx context.Context, task *model.Task, difference int) {
+	if task.PrivateData.TokenId <= 0 || task.PrivateData.BillingSource == BillingSourceFreeGroup {
 		return
 	}
 	tokenKey := resolveTokenKey(ctx, task.PrivateData.TokenId, task.TaskID)
 	if tokenKey == "" {
 		return
 	}
-	var err error
-	if delta > 0 {
-		err = model.DecreaseTokenQuota(task.PrivateData.TokenId, tokenKey, delta)
-	} else {
-		err = model.IncreaseTokenQuota(task.PrivateData.TokenId, tokenKey, -delta)
-	}
-	if err != nil {
-		logger.LogWarn(ctx, common.LogText("failed to adjust token quota (delta=%d, task=%s): %s", delta, task.TaskID, err.Error()))
+	if err := model.DecreaseTokenQuota(task.PrivateData.TokenId, tokenKey, difference); err != nil {
+		logger.LogWarn(ctx, common.LogText("failed to adjust token quota (delta=%d, task=%s): %s", difference, task.TaskID, err.Error()))
 	}
 }
 
@@ -268,29 +268,81 @@ func taskModelName(task *model.Task) string {
 	return task.Properties.OriginModelName
 }
 
+// taskRefundsPaused holds, per user id, until when no refund of a failed task is
+// tried: the database did not make the last one, for instance because a lost
+// connection still holds the lock on the user. Each try waits for minutes then,
+// and the tasks behind it with it.
+var taskRefundsPaused sync.Map
+
+// taskRefundPause is not longer than the time after which a refund that did not
+// go through is due again, so it delays nobody's refund.
+const taskRefundPause = 10 * time.Minute
+
+func taskRefundsPausedFor(userID int) bool {
+	until, paused := taskRefundsPaused.Load(userID)
+	return paused && time.Now().Before(until.(time.Time))
+}
+
+// refundFailedTask refunds a task that was stored as failed. During the pause
+// above it leaves that to a later pass (refundOverdueTasks).
+func refundFailedTask(ctx context.Context, task *model.Task, reason string) bool {
+	if task.Quota != 0 && taskRefundsPausedFor(task.UserId) {
+		logger.LogInfo(ctx, common.LogText("refund of failed task %s left to a later pass: the last refund to user %d did not go through", task.TaskID, task.UserId))
+		return false
+	}
+	return RefundTaskQuota(ctx, task, reason)
+}
+
 // RefundTaskQuota 统一的任务失败退款逻辑。
 // 当异步任务失败时，退还资金与令牌额度，并回减用户和渠道用量。
-// 返回资金来源是否已成功退还；失败时保留 quota，供显式重试或人工对账。
+// 返回资金来源是否已成功退还；失败时保留 quota，由轮询稍后重试
+// （refundOverdueTasks）。退款和 quota 的变化在同一个事务里，重复调用只退一次；
+// 退款之后没来得及记的用量和日志，也由轮询补上，同样只记一次。
 func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool {
-	quota := task.Quota
-	if quota == 0 {
+	if task.Quota == 0 {
 		return true
 	}
 
-	// 1. 退还资金来源（钱包或订阅）
-	if err := taskAdjustFunding(task, -quota); err != nil {
-		logger.LogWarn(ctx, common.LogText("failed to refund the funding source, task %s: %s", task.TaskID, err.Error()))
-		return false
+	// 1. 退还资金来源（钱包或订阅）和令牌额度
+	quota := task.Quota
+	if quota > 0 {
+		paid, err := task.RefundAll()
+		if err != nil {
+			logTaskMoneyFailure(ctx, task, -quota, err)
+			if model.IsDatabaseFailure(err) {
+				taskRefundsPaused.Store(task.UserId, time.Now().Add(taskRefundPause))
+			} else if task.PrivateData.RefundDue {
+				// The user or the subscription is gone, or the wallet is full:
+				// trying again changes nothing.
+				if clearErr := task.ClearRefundDue(); clearErr != nil {
+					logger.LogWarn(ctx, common.LogText("failed to end the refund attempts of task %s: %s", task.TaskID, clearErr.Error()))
+				}
+			}
+			return false
+		}
+		taskRefundsPaused.Delete(task.UserId)
+		if !paid {
+			logger.LogInfo(ctx, common.LogText("task %s was already refunded", task.TaskID))
+			return true
+		}
+	}
+	if task.Quota < 0 {
+		quota = -task.Quota
+		first, err := task.FinishRefund()
+		if err != nil {
+			logger.LogError(ctx, common.LogText("task %s was refunded, but its log is still missing: user %d, %d quota: %s", task.TaskID, task.UserId, quota, err.Error()))
+		}
+		task.Quota = 0
+		if !first {
+			return true
+		}
 	}
 
-	// 2. 退还令牌额度
-	taskAdjustTokenQuota(ctx, task, -quota)
-
-	// 3. 回减预扣时累计的用户和渠道用量，请求次数保持不变
+	// 2. 回减预扣时累计的用户和渠道用量，请求次数保持不变
 	model.UpdateUserUsedQuota(task.UserId, -quota)
 	model.UpdateChannelUsedQuotaForRequestRefund(task.ChannelId, -quota)
 
-	// 4. 记录日志
+	// 3. 记录日志
 	other := taskBillingOther(task)
 	other.SetPublic("task_id", task.TaskID)
 	other.SetPublic("reason", reason)
@@ -304,13 +356,6 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 		Group:     task.Group,
 		Other:     other,
 	})
-
-	// 5. 资金退款完成后再清除持久化标记。
-	// 回写失败必须显式告警，避免漏掉潜在的重复退款风险。
-	task.Quota = 0
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, common.LogText("refund succeeded but clearing the task quota failed, task %s: %s", task.TaskID, err.Error()))
-	}
 	return true
 }
 
@@ -339,18 +384,27 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		reason.Error(),
 	))
 
-	// 调整资金来源
-	if err := taskAdjustFunding(task, quotaDelta); err != nil {
-		logger.LogError(ctx, common.LogText("failed to adjust funding for the difference, task %s: %s", task.TaskID, err.Error()))
-		return
-	}
-
-	// 调整令牌额度
-	taskAdjustTokenQuota(ctx, task, quotaDelta)
-
-	task.Quota = actualQuota
-	if err := task.UpdateQuota(); err != nil {
-		logger.LogError(ctx, common.LogText("failed to write back the settled task quota, task %s: %s", task.TaskID, err.Error()))
+	// 调整资金来源、令牌额度和任务记录的 quota
+	if quotaDelta < 0 {
+		paid, err := task.ReturnQuota(actualQuota)
+		if err != nil {
+			logTaskMoneyFailure(ctx, task, quotaDelta, err)
+			return
+		}
+		if !paid {
+			logger.LogInfo(ctx, common.LogText("task %s was already settled", task.TaskID))
+			return
+		}
+	} else {
+		if err := chargeTaskDifference(task, quotaDelta); err != nil {
+			logTaskMoneyFailure(ctx, task, quotaDelta, err)
+			return
+		}
+		task.Quota = actualQuota
+		if err := task.UpdateQuota(); err != nil {
+			logger.LogError(ctx, common.LogText("failed to write back the settled task quota, task %s: %s", task.TaskID, err.Error()))
+		}
+		chargeTaskToken(ctx, task, quotaDelta)
 	}
 
 	// 提交阶段已经累计过一次请求；结算阶段只调整最终用量。
