@@ -276,6 +276,24 @@ it('takes no second batch action while the first is being saved', async () => {
   await waitFor(() => expect(disable).toBeEnabled())
 })
 
+it('has the batch actions on a phone too', async () => {
+  const original = window.matchMedia
+  vi.spyOn(window, 'matchMedia').mockImplementation((query) => ({
+    ...original(query),
+    matches: query.includes('max-width'),
+  }))
+  const user = userEvent.setup()
+  await renderChannels(true)
+
+  await user.click(
+    (await screen.findAllByRole('checkbox', { name: 'Select row' }))[0]
+  )
+
+  expect(
+    screen.getByRole('button', { name: 'Disable selected channels' })
+  ).toBeEnabled()
+})
+
 function OpenOnTag(props: { dialog: typeof EditTagDialog }) {
   const { setCurrentTag } = useChannels()
   useEffect(() => setCurrentTag('team'), [setCurrentTag])

@@ -754,6 +754,7 @@ export function ChannelsTable() {
           bulkActions={
             batchMode ? <DataTableBulkActions table={table} /> : null
           }
+          showMobileBulkActions
         />
       </div>
     </ChannelPriorityContext.Provider>
