@@ -37,8 +37,12 @@ const (
 	mainSchemaCheck = "main"
 	// schemaCheckers is how many tables are checked at the same time. The
 	// tables do not depend on each other.
-	schemaCheckers = 16
+	schemaCheckers      = 16
+	schemaCheckAttempts = 3
 )
+
+// schemaCheckRetryPause is the pause between the attempts. Tests lower it.
+var schemaCheckRetryPause = 3 * time.Second
 
 // errSchemaIncomplete reports that a step of migrateTables failed that a start
 // goes on without. The next start tries again.
@@ -57,27 +61,37 @@ var migrationSource embed.FS
 // it.
 func checkSchema(db *gorm.DB, tables []any, migrate func() error) error {
 	begin := time.Now()
+	// Without the table there was no check yet. It is created before the tables
+	// are looked at, or it would count as a change.
+	var last SchemaCheck
+	silent := db.Session(&gorm.Session{Logger: logger.Discard})
+	lastErr := silent.Where("name = ?", mainSchemaCheck).Take(&last).Error
+	if lastErr != nil && !errors.Is(lastErr, gorm.ErrRecordNotFound) {
+		if err := db.AutoMigrate(&SchemaCheck{}); err != nil && !db.Migrator().HasTable(&SchemaCheck{}) {
+			return err
+		}
+	}
 	wanted, wantedErr := wantedSchema(db, tables)
 	before, foundErr := foundSchema(db, tables)
 	if err := errors.Join(wantedErr, foundErr); err != nil {
 		common.SysError(common.LogText("failed to read the database schema, checking all tables: %v", err))
 	}
 	known := wantedErr == nil && foundErr == nil
-	if known && !common.GetEnvOrDefaultBool("FORCE_SCHEMA_CHECK", false) {
-		var last SchemaCheck
-		// Without the table there was no check yet.
-		silent := db.Session(&gorm.Session{Logger: logger.Discard})
-		err := silent.Where("name = ?", mainSchemaCheck).Take(&last).Error
-		if err == nil && last.Wanted == wanted && last.Found == before {
-			common.SysLog(common.LogText("database schema unchanged since the last check, not checking %d tables again (FORCE_SCHEMA_CHECK=true checks them)", len(tables)))
-			return nil
-		}
+	if known && lastErr == nil && last.Wanted == wanted && last.Found == before && !common.GetEnvOrDefaultBool("FORCE_SCHEMA_CHECK", false) {
+		common.SysLog(common.LogText("database schema unchanged since the last check, not checking %d tables again (FORCE_SCHEMA_CHECK=true checks them)", len(tables)))
+		return nil
 	}
 
-	incomplete := false
-	if err := migrate(); errors.Is(err, errSchemaIncomplete) {
-		incomplete = true
-	} else if err != nil {
+	err := migrate()
+	for attempt := 2; err != nil && !errors.Is(err, errSchemaIncomplete) && attempt <= schemaCheckAttempts; attempt++ {
+		// Usually another node that started at the same moment has just added
+		// the same column. Every step looks first, so it may run again.
+		common.SysError(common.LogText("checking the database schema failed, trying again (attempt %d of %d): %v", attempt, schemaCheckAttempts, err))
+		time.Sleep(schemaCheckRetryPause)
+		err = migrate()
+	}
+	incomplete := errors.Is(err, errSchemaIncomplete)
+	if err != nil && !incomplete {
 		return err
 	}
 	common.SysLog(common.LogText("checked the schema of %d tables in %s", len(tables), time.Since(begin).Round(time.Millisecond)))

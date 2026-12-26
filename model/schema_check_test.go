@@ -40,7 +40,7 @@ func useSchemaTestDB(t *testing.T, dialect string) *migrationSQLRecorder {
 	recorder := &migrationSQLRecorder{}
 	db = db.Session(&gorm.Session{Logger: recorder})
 	drop := func() {
-		for _, table := range append(mainTables(), &SubscriptionPlan{}) {
+		for _, table := range append(mainTables(), &SubscriptionPlan{}, &SchemaCheck{}) {
 			_ = db.Migrator().DropTable(table)
 		}
 	}
@@ -80,8 +80,12 @@ func TestRestartChecksTheTablesOnlyAfterAChange(t *testing.T) {
 				return len(recorder.all()) > len(mainTables())
 			}
 			require.True(t, start(), "creates the tables")
+			// As after an update from a version without schema_checks.
+			require.NoError(t, DB.Migrator().DropTable(&SchemaCheck{}))
 			require.True(t, start(), "the first check that finds nothing to do")
-			require.Empty(t, recorder.schemaMutations())
+			mutations := recorder.schemaMutations()
+			require.Len(t, mutations, 1)
+			require.Contains(t, mutations[0], "schema_checks")
 			require.False(t, start())
 			assert.LessOrEqual(t, len(recorder.all()), 12, "round trips: %v", recorder.all())
 			for _, statement := range recorder.all() {
@@ -132,6 +136,9 @@ func TestRestartChecksTheTablesOnlyAfterAChange(t *testing.T) {
 func TestSchemaCheckIsRememberedOnlyWhenItProvedTheTables(t *testing.T) {
 	useSchemaTestDB(t, "sqlite")
 	require.NoError(t, migrateDB())
+	previousPause := schemaCheckRetryPause
+	schemaCheckRetryPause = 0
+	t.Cleanup(func() { schemaCheckRetryPause = previousPause })
 	tables := []any{&Vendor{}}
 	remembered := func() bool {
 		var count int64
@@ -143,8 +150,21 @@ func TestSchemaCheckIsRememberedOnlyWhenItProvedTheTables(t *testing.T) {
 	assert.True(t, remembered())
 
 	refused := errors.New("the database refused")
-	require.ErrorIs(t, checkSchema(DB, tables, func() error { return refused }), refused)
+	attempts := 0
+	require.ErrorIs(t, checkSchema(DB, tables, func() error { attempts++; return refused }), refused)
+	assert.Equal(t, schemaCheckAttempts, attempts)
 	assert.False(t, remembered())
+
+	// Another node has just added the same column.
+	attempts = 0
+	require.NoError(t, checkSchema(DB, tables, func() error {
+		if attempts++; attempts == 1 {
+			return errors.New("Duplicate column name")
+		}
+		return nil
+	}))
+	assert.Equal(t, 2, attempts)
+	assert.True(t, remembered())
 
 	require.NoError(t, checkSchema(DB, tables, func() error { return errSchemaIncomplete }), "a start goes on without that step")
 	assert.False(t, remembered())
