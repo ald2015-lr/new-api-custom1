@@ -378,6 +378,86 @@ func TestSettlementWritesRepeatOnlyCertainFailures(t *testing.T) {
 	})
 }
 
+// What changed nothing cannot be in doubt: a transaction that found nothing to
+// change is not committed, so no answer can be lost, and a lost read, also one next
+// to a write, is not an unknown result.
+func TestNothingWrittenIsNotAnUnknownResult(t *testing.T) {
+	onWriteOutcomeDialects(t, func(t *testing.T, pool *dbfault.Pool) {
+		user := createMoneyUser(t, 100)
+		token := &Token{UserId: user.Id, Key: common.GetRandomString(48), RemainQuota: 100}
+		require.NoError(t, DB.Create(token).Error)
+		plan := &SubscriptionPlan{Title: "Plan", Enabled: true, DurationUnit: SubscriptionDurationMonth, DurationValue: 1, TotalAmount: 1000}
+		require.NoError(t, DB.Create(plan).Error)
+		usedUp := &UserSubscription{UserId: user.Id, PlanId: plan.Id, AmountTotal: 1000, AmountUsed: 1000, Status: "active", EndTime: time.Now().Unix() + 86400}
+		require.NoError(t, DB.Create(usedUp).Error)
+
+		pool.LoseCommit, pool.Applied, pool.Commits = true, false, 0
+		reserved, err := TryReserveUserQuota(user.Id, 101)
+		require.NoError(t, err)
+		assert.False(t, reserved)
+		reserved, err = TryReserveTokenQuota(token.Id, token.Key, 101, false)
+		require.NoError(t, err)
+		assert.False(t, reserved)
+		charged, err := ConsumeUserSubscriptionUpTo(usedUp.Id, 101)
+		require.NoError(t, err)
+		assert.Zero(t, charged)
+		assert.Zero(t, pool.Commits)
+		// A bonus settlement after the charge: the short way finds nothing to
+		// change, the long way pays.
+		now := time.Now().Unix()
+		require.NoError(t, DB.Session(&gorm.Session{SkipDefaultTransaction: true}).Model(user).Update("bonus_settled_at", now).Error)
+		pool.LoseCommit = false
+		require.NoError(t, RefundUserQuota(user.Id, 50, now))
+		assert.Equal(t, 1, pool.Commits)
+		assert.Equal(t, 150, storedUserQuota(t, user.Id))
+		// The last part of a subscription: the amount in question comes back
+		// with the error.
+		require.NoError(t, DB.Model(usedUp).Update("amount_used", 940).Error)
+		pool.LoseCommit = true
+		charged, err = ConsumeUserSubscriptionUpTo(usedUp.Id, 101)
+		assert.True(t, IsWriteResultUnknown(err), "%v", err)
+		assert.EqualValues(t, 60, charged)
+
+		lostReads := 0
+		require.NoError(t, DB.Callback().Query().Before("gorm:query").Register("test:lose_reads", func(tx *gorm.DB) {
+			if lostReads > 0 {
+				lostReads--
+				_ = tx.AddError(mysqldriver.ErrInvalidConn)
+			}
+		}))
+		for _, lost := range []int{1, 2, 3} {
+			lostReads = lost
+			allowed, err := UserActiveSubscriptionsAllowWalletOverflow(user.Id)
+			assert.Equal(t, lost < 3, allowed)
+			if lost < 3 {
+				require.NoError(t, err)
+				continue
+			}
+			require.Error(t, err)
+			assert.False(t, IsWriteResultUnknown(err), "%v", err)
+		}
+		buy := func() error { return PurchaseSubscriptionWithBalance(user.Id, plan.Id) }
+		assign := func() error { _, err := AdminBindSubscription(user.Id, plan.Id, ""); return err }
+		for _, write := range []func() error{buy, assign} {
+			InvalidateSubscriptionPlanCache(plan.Id)
+			lostReads = 1
+			err := write()
+			require.Error(t, err)
+			assert.False(t, IsWriteResultUnknown(err), "the plan: %v", err)
+			pool.LoseBegins = 1
+			err = write()
+			require.Error(t, err)
+			assert.False(t, IsWriteResultUnknown(err), "START TRANSACTION: %v", err)
+			if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+				continue // the clock of the database takes a second connection
+			}
+			pool.SetMaxOpenConns(2)
+			pool.LoseCommit = true
+			assert.True(t, IsWriteResultUnknown(write()), "COMMIT")
+		}
+	})
+}
+
 // A database that does not answer must not make a paid order look unknown.
 func TestPaymentOrderReadFailureIsNotAMissingOrder(t *testing.T) {
 	onWriteOutcomeDialects(t, func(t *testing.T, _ *dbfault.Pool) {

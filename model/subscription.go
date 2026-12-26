@@ -780,10 +780,10 @@ func AdminBindSubscription(userId int, planId int, sourceNote string) (*common.M
 	}
 	plan, err := GetSubscriptionPlanById(planId)
 	if err != nil {
-		return nil, err
+		return nil, nothingWritten(err)
 	}
 	groupChanged := false
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	err = transact(func(tx *gorm.DB) error {
 		// 与 CompleteSubscriptionOrder 一致：先锁用户行，再改用户分组。
 		var userRow User
 		if err := lockForUpdate(tx).Select("id").Where("id = ?", userId).First(&userRow).Error; err != nil {
@@ -832,7 +832,7 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 	var logMoney float64
 	var chargedQuota int
 	var upgradeGroup string
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	err := transact(func(tx *gorm.DB) error {
 		plan, err := getSubscriptionPlanByIdTx(tx, planId)
 		if err != nil {
 			return err
@@ -961,23 +961,25 @@ func UserActiveSubscriptionsAllowWalletOverflow(userId int) (bool, error) {
 		PlanId              int
 		AllowWalletOverflow *bool
 	}
-	if err := DB.Model(&UserSubscription{}).
-		Select("id", "plan_id", "allow_wallet_overflow").
-		Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).
-		Find(&subs).Error; err != nil {
-		return false, err
-	}
-	if len(subs) == 0 {
-		return true, nil
-	}
-	planIds := make([]int, 0, len(subs))
-	for _, sub := range subs {
-		planIds = append(planIds, sub.PlanId)
-	}
 	var plans []SubscriptionPlan
-	if err := DB.Select("id", "allow_wallet_overflow").
-		Where("id IN ?", planIds).
-		Find(&plans).Error; err != nil {
+	// The answer decides about a charge that is due, so the reads get the same
+	// second chance as its writes.
+	if err := RepeatFailedWrite(func() error {
+		subs, plans = nil, nil
+		if err := DB.Model(&UserSubscription{}).
+			Select("id", "plan_id", "allow_wallet_overflow").
+			Where("user_id = ? AND status = ? AND end_time > ?", userId, "active", now).
+			Find(&subs).Error; err != nil || len(subs) == 0 {
+			return nothingWritten(err)
+		}
+		planIds := make([]int, 0, len(subs))
+		for _, sub := range subs {
+			planIds = append(planIds, sub.PlanId)
+		}
+		return nothingWritten(DB.Select("id", "allow_wallet_overflow").
+			Where("id IN ?", planIds).
+			Find(&plans).Error)
+	}); err != nil {
 		return false, err
 	}
 	planSettings := make(map[int]*bool, len(plans))
@@ -1821,6 +1823,7 @@ func addUserSubscriptionUsage(db *gorm.DB, userSubscriptionId int, delta int64) 
 
 // ConsumeUserSubscriptionUpTo adds delta (> 0) to amount_used without going past
 // amount_total and returns the part actually applied (0 when already exhausted).
+// When its result is unknown (IsWriteResultUnknown), that is the part in question.
 // Settlement uses it so a request that costs more than the subscription has left
 // still charges the remainder instead of failing and charging nothing.
 //
@@ -1848,15 +1851,15 @@ func ConsumeUserSubscriptionUpTo(userSubscriptionId int, delta int64) (int64, er
 			applied = min(delta, max(sub.AmountTotal-sub.AmountUsed, 0))
 		}
 		if applied == 0 {
-			return nil
+			return errNothingToCommit
 		}
 		sub.AmountUsed += applied
 		return saveUserSubscriptionColumnsTx(tx, &sub, "amount_used")
 	})
-	if err != nil {
+	if err != nil && !IsWriteResultUnknown(err) {
 		return 0, err
 	}
-	return applied, nil
+	return applied, err
 }
 
 // Update subscription used amount by delta (positive consume more, negative refund).

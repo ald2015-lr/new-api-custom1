@@ -93,7 +93,7 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	if isFreeGroupRequest(relayInfo) {
 		return 0, nil
 	}
-	quota, _ := realtimeSessionQuota(relayInfo, usage)
+	quota, _, _ := realtimeSessionQuota(ctx, relayInfo, usage)
 	if quota == 0 && relayInfo.Billing == nil {
 		return 0, nil // a free model has no reservation
 	}
@@ -105,14 +105,24 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 }
 
 // realtimeSessionQuota is the price of a whole Realtime session. A price per call
-// is charged once for the session.
-func realtimeSessionQuota(relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (int, *billingexpr.TieredResult) {
-	if ok, quota, result := TryTieredSettle(relayInfo, billingexpr.TokenParams{
+// is charged once for the session, when the upstream has answered: what the client
+// sent counts as tokens before that. billable is false, and the price 0, when there
+// is nothing to charge.
+func realtimeSessionQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (quota int, billable bool, result *billingexpr.TieredResult) {
+	billable = usage.TotalTokens != 0
+	if relayInfo.PriceData.UsePrice {
+		billable = usage.OutputTokens > 0 || requestAnswered(ctx, relayInfo)
+	}
+	tiered, quota, result := TryTieredSettle(relayInfo, billingexpr.TokenParams{
 		P:   float64(usage.InputTokens),
 		C:   float64(usage.OutputTokens),
 		Len: float64(usage.InputTokens),
-	}); ok {
-		return quota, result
+	})
+	if !billable {
+		return 0, false, result
+	}
+	if tiered {
+		return quota, true, result
 	}
 	quota, clamp := calculateAudioQuota(QuotaInfo{
 		InputDetails: TokenDetails{
@@ -130,11 +140,11 @@ func realtimeSessionQuota(relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeU
 		GroupRatio: relayInfo.PriceData.GroupRatioInfo.GroupRatio,
 	})
 	noteQuotaClamp(relayInfo, clamp)
-	return quota, nil
+	return quota, true, nil
 }
 
 func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage, extraContent []*common.Message) {
-	quota, tieredResult := realtimeSessionQuota(relayInfo, usage)
+	quota, billable, tieredResult := realtimeSessionQuota(ctx, relayInfo, usage)
 
 	useTimeSeconds := time.Now().Unix() - relayInfo.StartTime.Unix()
 	tokenName := ctx.GetString("token_name")
@@ -148,7 +158,6 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usa
 	modelPrice := relayInfo.PriceData.ModelPrice
 	usePrice := relayInfo.PriceData.UsePrice
 
-	totalTokens := usage.TotalTokens
 	var logContent []*common.Message
 	if !usePrice {
 		logContent = append(logContent, common.NewMessage("Model ratio {{model_ratio}}, completion ratio {{completion_ratio}}, audio ratio {{audio_ratio}}, audio completion ratio {{audio_completion_ratio}}, group ratio {{group_ratio}}", map[string]any{
@@ -166,19 +175,18 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usa
 	}
 
 	// record all the consume log even if quota is 0
-	if totalTokens == 0 {
+	if !billable {
 		// in this case, must be some error happened
 		// we cannot just return, because we may have to return the pre-consumed quota
-		quota = 0
 		logContent = append(logContent, common.NewMessage("Possibly an upstream timeout"))
-		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d",
-			relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, billingModelName, relayInfo.FinalPreConsumedQuota))
+		logger.LogError(ctx, common.LogText("realtime session without an answer, nothing is charged: user %d, channel %d, token %d, model %s, pre-consumed quota %d, counted tokens %d",
+			relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, billingModelName, relayInfo.FinalPreConsumedQuota, usage.TotalTokens))
 	} else {
 		model.UpdateChannelUsedQuotaForRequest(relayInfo.ChannelId, quota)
 	}
 
 	quota = SettleRequest(ctx, relayInfo, quota)
-	if totalTokens != 0 {
+	if billable {
 		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, quota)
 	}
 

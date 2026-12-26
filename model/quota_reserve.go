@@ -146,7 +146,9 @@ func reserveUserQuotaDB(id int, quota int) (reserved bool, err error) {
 		result := tx.Model(&User{}).
 			Where("id = ? AND quota >= ?", id, quota).
 			Updates(walletUsageDebitUpdates(quota))
-		reserved = result.RowsAffected == 1
+		if reserved = result.RowsAffected == 1; result.Error == nil && !reserved {
+			return errNothingToCommit
+		}
 		return result.Error
 	})
 	return reserved && err == nil, err
@@ -161,7 +163,9 @@ func reserveTokenQuotaDB(id int, quota int) (reserved bool, err error) {
 				"used_quota":    gorm.Expr("used_quota + ?", quota),
 				"accessed_time": common.GetTimestamp(),
 			})
-		reserved = result.RowsAffected == 1
+		if reserved = result.RowsAffected == 1; result.Error == nil && !reserved {
+			return errNothingToCommit
+		}
 		return result.Error
 	})
 	return reserved && err == nil, err

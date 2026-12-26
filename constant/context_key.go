@@ -97,7 +97,8 @@ const (
 	ContextKeyAdminRejectReason ContextKey = "admin_reject_reason"
 
 	// ContextKeyAnswered is true once the answer held output, or when the
-	// client asked for none (service.NoteAnswerOutput).
+	// client asked for none (service.NoteAnswerOutput). For a Realtime session: once
+	// the upstream has answered.
 	ContextKeyAnswered ContextKey = "answered"
 
 	// ContextKeyGeminiFreeKeyAudit stores the *geminifreekey.Audit of the

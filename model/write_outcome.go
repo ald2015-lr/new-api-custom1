@@ -30,10 +30,24 @@ var writeRepeatPause = 200 * time.Millisecond
 
 // undoneTransactionError is a write that left nothing behind although its
 // connection was lost: the loss came before COMMIT was sent, and the server
-// undoes such a transaction, or a look at the database showed it.
+// undoes such a transaction, or a look at the database showed it. A read that
+// failed is one too.
 type undoneTransactionError struct{ error }
 
 func (e undoneTransactionError) Unwrap() error { return e.error }
+
+// nothingWritten marks err, the failure of a read next to a write, so that
+// IsWriteResultUnknown does not take it for that of the write.
+func nothingWritten(err error) error {
+	if IsWriteResultUnknown(err) {
+		return undoneTransactionError{err}
+	}
+	return err
+}
+
+// errNothingToCommit ends a transaction that changed nothing, which is no error.
+// It is rolled back, so a connection lost at its end leaves nothing open.
+var errNothingToCommit = errors.New("nothing to commit")
 
 // transact runs fn in a transaction. Unlike with DB.Transaction, the error
 // tells whether a lost connection leaves the result open: only when the COMMIT
@@ -53,8 +67,11 @@ func transactOn(db *gorm.DB, fn func(tx *gorm.DB) error) error {
 		commitSent = true
 		return nil
 	})
-	if !commitSent && IsWriteResultUnknown(err) {
-		return undoneTransactionError{err}
+	if errors.Is(err, errNothingToCommit) {
+		return nil
+	}
+	if !commitSent {
+		return nothingWritten(err)
 	}
 	return err
 }
@@ -83,8 +100,9 @@ func RepeatFailedWrite(write func() error) error {
 // effect: the connection was lost while its answer was outstanding, or the
 // answer does not tell. Every other error means that nothing was changed.
 //
-// err is that of one statement outside a transaction or that of transact. The
-// error of DB.Transaction does not tell whether COMMIT had been sent.
+// err is that of one writing statement outside a transaction or that of transact.
+// The error of DB.Transaction does not tell whether COMMIT had been sent, and that
+// of a read goes through nothingWritten first.
 func IsWriteResultUnknown(err error) bool {
 	if err == nil || writeNeverSent(err) || errors.As(err, new(undoneTransactionError)) {
 		return false

@@ -2,9 +2,11 @@ package openai
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -268,6 +270,12 @@ func (m *realtimeMeter) countFromUpstream(c *gin.Context, info *relaycommon.Rela
 		return nil, nil
 	}
 	info.SetFirstResponseTime()
+	// Output of any kind, also one that is not counted here, or a finished
+	// response. One that failed before its output is no answer.
+	if strings.HasPrefix(event.Type, "response.") && strings.HasSuffix(event.Type, ".delta") ||
+		event.Type == dto.RealtimeEventTypeResponseDone && (event.Response == nil || event.Response.Status != "failed") {
+		common.SetContextKey(c, constant.ContextKeyAnswered, true)
+	}
 	switch event.Type {
 	case dto.RealtimeEventTypeResponseDone:
 		if event.Response != nil && event.Response.Usage != nil {

@@ -41,17 +41,23 @@ const (
 
 	// Instructions for the fake upstream.
 	breakBeforeTheAnswer, stopInTheAnswer, breakAfterTheAnswer = "break before the answer", "stop in the answer", "break after the answer"
+	stopInTheText, refuse, failTheAnswer                       = "stop in the text", "refuse", "fail the answer"
+
+	// Of the session.update that opens every session.
+	realtimeInstructions = "You are a friendly assistant."
+
+	speechModel = "gpt-4o-mini-tts"
 )
 
 // realtimeBilling is a gateway with one Realtime channel in front of a fake
 // upstream, which answers a response.create with a response.done and, told so by
-// its instructions, breaks the connection before or after that, or stops in the
-// middle.
+// its instructions, breaks the connection before or after that, stops in the
+// middle, or has no balance. Its speech lasts one second.
 type realtimeBilling struct {
 	db      *gorm.DB
 	answers atomic.Int32 // of the upstream
 	gateway string
-	ended   chan struct{} // one value for each session the gateway has settled
+	ended   chan struct{} // one value for each session or request the gateway has settled
 	users   int
 }
 
@@ -80,6 +86,10 @@ func newRealtimeBilling(t *testing.T, kind, dsn string) *realtimeBilling {
 	})
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/audio/speech" {
+			_, _ = w.Write(make([]byte, 24000*2))
+			return
+		}
 		ws, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
 		if !assert.NoError(t, err) {
 			return
@@ -90,28 +100,45 @@ func newRealtimeBilling(t *testing.T, kind, dsn string) *realtimeBilling {
 			if err != nil {
 				return
 			}
-			if strings.Contains(string(message), breakBeforeTheAnswer) {
+			instructed := func(instruction string) bool { return strings.Contains(string(message), `"`+instruction+`"`) }
+			event := ""
+			switch {
+			case instructed("session.update"):
+				continue
+			case instructed(breakBeforeTheAnswer):
 				_ = ws.UnderlyingConn().Close()
 				return
+			case instructed(refuse):
+				event = `{"type":"error","error":{"type":"insufficient_quota","code":"insufficient_quota","message":"You exceeded your current quota."}}`
+			case instructed(failTheAnswer):
+				event = `{"type":"response.done","response":{"status":"failed","status_details":{"type":"failed","error":{"type":"insufficient_quota"}},"usage":null}}`
+			}
+			if event != "" {
+				_ = ws.WriteMessage(websocket.TextMessage, []byte(event))
+				return
+			}
+			if instructed(stopInTheText) {
+				_ = ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.text.delta","delta":"Hello"}`))
+				continue
 			}
 			if ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.audio_transcript.delta","delta":"Hello"}`)) != nil {
 				return
 			}
-			if strings.Contains(string(message), stopInTheAnswer) {
+			if instructed(stopInTheAnswer) {
 				continue
 			}
 			billing.answers.Add(1)
 			if ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.done","response":{"usage":{"total_tokens":180,"input_tokens":120,"output_tokens":60,"input_token_details":{"text_tokens":100,"audio_tokens":20},"output_token_details":{"text_tokens":50,"audio_tokens":10}}}}`)) != nil {
 				return
 			}
-			if strings.Contains(string(message), breakAfterTheAnswer) {
+			if instructed(breakAfterTheAnswer) {
 				_ = ws.UnderlyingConn().Close()
 				return
 			}
 		}
 	}))
 	t.Cleanup(upstream.Close)
-	models := strings.Join([]string{realtimeByRatio, realtimeByPrice, realtimeByTokens}, ",")
+	models := strings.Join([]string{realtimeByRatio, realtimeByPrice, realtimeByTokens, speechModel}, ",")
 	channel := &model.Channel{Id: 1, Name: "realtime", Key: "test-only", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "default", Models: models, BaseURL: &upstream.URL}
 	require.NoError(t, billing.db.Create(channel).Error)
 	require.NoError(t, channel.AddAbilities(billing.db))
@@ -121,9 +148,13 @@ func newRealtimeBilling(t *testing.T, kind, dsn string) *realtimeBilling {
 		defer func() { billing.ended <- struct{}{} }()
 		Relay(c, types.RelayFormatOpenAIRealtime)
 	})
+	engine.POST("/v1/audio/speech", middleware.TokenAuth(), middleware.Distribute(), func(c *gin.Context) {
+		defer func() { billing.ended <- struct{}{} }()
+		Relay(c, types.RelayFormatOpenAIAudio)
+	})
 	server := httptest.NewServer(engine)
 	t.Cleanup(server.Close)
-	billing.gateway = "ws" + strings.TrimPrefix(server.URL, "http")
+	billing.gateway = strings.TrimPrefix(server.URL, "http://")
 	return billing
 }
 
@@ -140,10 +171,31 @@ type realtimeAccounts struct {
 	logged                      []int
 }
 
-// session runs one session: a response.create for each of the instructions,
-// waiting for the answer to each, and then a client that leaves, unless the
-// gateway has ended the session already.
+// session runs one session: a session.update, a response.create for each of the
+// instructions, waiting for the answer to each, and then a client that leaves,
+// unless the gateway has ended the session already.
 func (b *realtimeBilling) session(t *testing.T, modelName string, can realtimeUser, instructions ...string) realtimeAccounts {
+	t.Helper()
+	return b.spend(t, modelName, can, func(key string) {
+		client, _, err := websocket.DefaultDialer.Dial("ws://"+b.gateway+"/v1/realtime?model="+modelName, http.Header{"Authorization": {"Bearer " + key}})
+		require.NoError(t, err)
+		defer client.Close()
+		require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"type":"session.update","session":{"instructions":"`+realtimeInstructions+`"}}`)))
+		for _, instruction := range instructions {
+			if client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","response":{"instructions":"`+instruction+`"}}`)) != nil {
+				break
+			}
+			for done := false; !done; {
+				_, message, err := client.ReadMessage()
+				done = err != nil || strings.Contains(string(message), "response.done") || instruction == stopInTheAnswer || instruction == stopInTheText
+			}
+		}
+	})
+}
+
+// spend runs use, one session or request, with the API key of a new user and
+// returns what that cost.
+func (b *realtimeBilling) spend(t *testing.T, modelName string, can realtimeUser, use func(key string)) realtimeAccounts {
 	t.Helper()
 	b.users++
 	user := &model.User{Id: b.users, Username: fmt.Sprintf("realtime-%d", b.users), AffCode: fmt.Sprint(b.users), Status: common.UserStatusEnabled, Group: "default", Quota: can.wallet, AuthVersion: 1}
@@ -159,23 +211,11 @@ func (b *realtimeBilling) session(t *testing.T, modelName string, can realtimeUs
 	var before model.Channel
 	require.NoError(t, b.db.Take(&before, 1).Error)
 
-	client, _, err := websocket.DefaultDialer.Dial(b.gateway+"/v1/realtime?model="+modelName, http.Header{"Authorization": {"Bearer sk-" + token.Key}})
-	require.NoError(t, err)
-	defer client.Close()
-	for _, instruction := range instructions {
-		if client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","response":{"instructions":"`+instruction+`"}}`)) != nil {
-			break
-		}
-		for done := false; !done; {
-			_, message, err := client.ReadMessage()
-			done = err != nil || strings.Contains(string(message), "response.done") || instruction == stopInTheAnswer
-		}
-	}
-	_ = client.Close()
+	use("sk-" + token.Key)
 	select {
 	case <-b.ended:
 	case <-time.After(10 * time.Second):
-		t.Fatal("the session did not end")
+		t.Fatal("the request did not end")
 	}
 
 	var stored model.User
@@ -219,14 +259,15 @@ func TestRealtimeSessionIsChargedOnce(t *testing.T) {
 			}
 			billing := newRealtimeBilling(t, dialect.kind, dsn)
 			t.Run("each answer is covered", func(t *testing.T) { testRealtimeAnswersAreCovered(t, billing) })
-			hello := tokenkit.Count(realtimeByRatio, "Hello")
+			hello, sent := tokenkit.Count(realtimeByRatio, "Hello"), tokenkit.Count(realtimeByRatio, realtimeInstructions)
 			for _, price := range []struct {
 				model             string
 				one, two, stopped int // the last with an unfinished answer
+				unanswered, text  int // sessions with the session.update only, and with text that is not counted
 			}{
-				{realtimeByRatio, realtimeRatioCost, 2 * realtimeRatioCost, realtimeRatioCost + hello*4*2},
-				{realtimeByPrice, realtimePrice, realtimePrice, realtimePrice},
-				{realtimeByTokens, realtimeTokenCost, 2 * realtimeTokenCost, realtimeTokenCost + hello*8/2},
+				{realtimeByRatio, realtimeRatioCost, 2 * realtimeRatioCost, realtimeRatioCost + hello*4*2, sent * 2, sent * 2},
+				{realtimeByPrice, realtimePrice, realtimePrice, realtimePrice, 0, realtimePrice},
+				{realtimeByTokens, realtimeTokenCost, 2 * realtimeTokenCost, realtimeTokenCost + hello*8/2, sent * 2 / 2, sent * 2 / 2},
 			} {
 				for _, funding := range []struct {
 					name string
@@ -245,6 +286,9 @@ func TestRealtimeSessionIsChargedOnce(t *testing.T) {
 						{"client leaves during the answer", []string{"", stopInTheAnswer}, price.stopped},
 						{"upstream breaks after the answer", []string{"", breakAfterTheAnswer}, price.two},
 						{"upstream breaks before the answer", []string{"", breakBeforeTheAnswer}, price.one},
+						{"upstream refuses", []string{refuse}, price.unanswered},
+						{"upstream fails the answer", []string{failTheAnswer}, price.unanswered},
+						{"client leaves during the text", []string{stopInTheText}, price.text},
 					} {
 						t.Run(price.model+"/"+funding.name+"/"+ending.name, func(t *testing.T) {
 							want := realtimeAccounts{token: ending.cost, used: ending.cost, channel: ending.cost, logged: []int{ending.cost}}
@@ -294,4 +338,24 @@ func testRealtimeAnswersAreCovered(t *testing.T, billing *realtimeBilling) {
 			assert.EqualValues(t, tc.answers, billing.answers.Load())
 		})
 	}
+}
+
+// Without a price of the owner's own, speech costs the built-in price per token,
+// which is OpenAI's $0.015 per minute: not a price per request.
+func TestSpeechCostsTheBuiltInPrice(t *testing.T) {
+	billing := newRealtimeBilling(t, "sqlite", "")
+	ratio_setting.InitRatioSettings()
+	spent := billing.spend(t, speechModel, realtimeUser{wallet: 1_000_000}, func(key string) {
+		request, err := http.NewRequest(http.MethodPost, "http://"+billing.gateway+"/v1/audio/speech", strings.NewReader(`{"model":"`+speechModel+`","input":"Hi","voice":"alloy","response_format":"pcm"}`))
+		require.NoError(t, err)
+		request.Header.Set("Authorization", "Bearer "+key)
+		request.Header.Set("Content-Type", "application/json")
+		response, err := http.DefaultClient.Do(request)
+		require.NoError(t, err)
+		defer response.Body.Close()
+		require.Equal(t, http.StatusOK, response.StatusCode)
+	})
+	// A second is 17 tokens at $15 per million, "Hi" is one at $0.60.
+	const cost = 128
+	assert.Equal(t, realtimeAccounts{wallet: cost, token: cost, used: cost, channel: cost, logged: []int{cost}}, spent)
 }

@@ -18,8 +18,10 @@ import (
 type Pool struct {
 	*sql.DB
 	// LoseCommit loses the connection at the next COMMIT. The database got it and
-	// carries it out if Applied; otherwise it undoes the transaction.
+	// carries it out if Applied; otherwise it undoes the transaction. SkipCommits
+	// is how many go through before that.
 	LoseCommit, Applied bool
+	SkipCommits         int
 	// GoAway takes the database Down together with that COMMIT.
 	GoAway bool
 	// Down: no statement reaches the database.
@@ -75,6 +77,10 @@ func (tx *transaction) Commit() error {
 	pool := tx.pool
 	pool.Commits++
 	if !pool.LoseCommit {
+		return tx.Tx.Commit()
+	}
+	if pool.SkipCommits > 0 {
+		pool.SkipCommits--
 		return tx.Tx.Commit()
 	}
 	pool.LoseCommit = false

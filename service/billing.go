@@ -78,14 +78,14 @@ func SettleRequest(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, quota int
 	if err == nil {
 		return quota
 	}
-	if errors.As(err, new(tokenQuotaError)) {
-		logger.LogError(ctx, common.LogText("user %d was charged %d quota, but the remaining quota of token %d was not changed by the settlement (result unknown: %t): %s",
-			relayInfo.UserId, quota, relayInfo.TokenId, model.IsWriteResultUnknown(err), err.Error()))
-		return quota
-	}
 	reserved := relayInfo.FinalPreConsumedQuota
 	if relayInfo.Billing != nil {
 		reserved = relayInfo.Billing.GetPreConsumedQuota()
+	}
+	if errors.As(err, new(tokenQuotaError)) {
+		logger.LogError(ctx, common.LogText("user %d was charged %d quota, but the settlement did not take the last %d (negative: give back) from the remaining quota of token %d (result unknown: %t): %s",
+			relayInfo.UserId, quota, quota-reserved, relayInfo.TokenId, model.IsWriteResultUnknown(err), err.Error()))
+		return quota
 	}
 	failure := &relaycommon.SettlementFailure{Quota: quota, Charged: reserved, ResultUnknown: model.IsWriteResultUnknown(err)}
 	relayInfo.SettlementFailure = failure

@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -394,16 +396,8 @@ func TestServerStopWaitsForCharges(t *testing.T) {
 	require.NoError(t, response.Body.Close())
 	<-refunding
 	DrainServer(srv, time.Minute)
-	var logs bytes.Buffer
-	common.LogWriterMu.Lock()
-	previousWriter := gin.DefaultErrorWriter
-	gin.DefaultErrorWriter = &logs
-	common.LogWriterMu.Unlock()
-	WaitForBilling(time.Millisecond)
-	common.LogWriterMu.Lock()
-	gin.DefaultErrorWriter = previousWriter
-	common.LogWriterMu.Unlock()
-	assert.Contains(t, logs.String(), "refund of failed request req-fails: user 890, funding subscription, 2000 to be given back")
+	logs := captureErrorLog(func() { WaitForBilling(time.Millisecond) })
+	assert.Contains(t, logs, "refund of failed request req-fails: user 890, funding subscription, 2000 to be given back")
 	ended := make(chan struct{})
 	go func() {
 		WaitForBilling(time.Minute)
@@ -433,6 +427,69 @@ func TestServerStopWaitsForCharges(t *testing.T) {
 	DrainServer(srv, time.Millisecond)
 	WaitForBilling(time.Minute)
 	assert.EqualValues(t, 500, getSubscriptionUsed(t, subId))
+}
+
+// captureErrorLog returns what run writes to the error log.
+func captureErrorLog(run func()) string {
+	var logs bytes.Buffer
+	swap := func(writer io.Writer) (previous io.Writer) {
+		common.LogWriterMu.Lock()
+		defer common.LogWriterMu.Unlock()
+		previous, gin.DefaultErrorWriter = gin.DefaultErrorWriter, writer
+		return previous
+	}
+	previous := swap(&logs)
+	defer swap(previous)
+	run()
+	return logs.String()
+}
+
+// A process that exits while a reservation still waits for the database names it:
+// what was charged so far and what is being charged, before a request is sent as
+// well as for the next answer of a Realtime session.
+func TestServerStopNamesAWaitingReservation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	truncate(t)
+	const userId, planId, subId = 895, 896, 897
+	seedUser(t, userId, 1_000_000)
+	seedActiveSubscription(t, userId, planId, subId)
+	const callback = "test:hold_reservation"
+	waiting, release := make(chan struct{}), make(chan struct{})
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "user_subscriptions" || tx.Statement.Table == "users" {
+			waiting <- struct{}{}
+			<-release
+		}
+	}))
+	t.Cleanup(func() { _ = model.DB.Callback().Update().Remove(callback) })
+
+	for i, source := range []string{BillingSourceSubscription, BillingSourceWallet} {
+		relayInfo := &relaycommon.RelayInfo{UserId: userId, TokenId: 7, RequestId: fmt.Sprintf("req-waits-%d", i), IsPlayground: true, ForcePreConsume: true, OriginModelName: "gpt-test", RelayFormat: types.RelayFormatOpenAIRealtime}
+		relayInfo.UserSetting.BillingPreference = source + "_only"
+		request := httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = request
+			defer TrackRequest(ctx)()
+			for _, target := range []int{2000, 3400} {
+				if apiErr := PreConsumeBilling(ctx, target, relayInfo); apiErr != nil {
+					t.Error(apiErr)
+				}
+			}
+			if err := relayInfo.Billing.Settle(3400); err != nil {
+				t.Error(err)
+			}
+		}()
+		for _, want := range []string{"charged so far 0, now being charged 2000", "charged so far 2000, now being charged 1400"} {
+			<-waiting
+			logs := captureErrorLog(func() { WaitForBilling(time.Millisecond) })
+			assert.Contains(t, logs, fmt.Sprintf("reservation for request %s: user %d, funding %s, %s, token 7", relayInfo.RequestId, userId, source, want))
+			release <- struct{}{}
+		}
+		<-ended
+	}
 }
 
 // The settlement after an answer. An error that shows that the database changed
@@ -578,19 +635,12 @@ func TestRealtimeChargeWithoutAnAnswer(t *testing.T) {
 				require.Nil(t, PreConsumeBilling(ctx, reserved, relayInfo))
 
 				usage := &dto.RealtimeUsage{InputTokens: cost, TotalTokens: cost, InputTokenDetails: dto.InputTokenDetails{TextTokens: cost}}
-				var logs bytes.Buffer
-				common.LogWriterMu.Lock()
-				previousWriter := gin.DefaultErrorWriter
-				gin.DefaultErrorWriter = &logs
-				common.LogWriterMu.Unlock()
 				tc.lose()
-				_, err := PreWssConsumeQuota(ctx, relayInfo, usage)
-				common.LogWriterMu.Lock()
-				gin.DefaultErrorWriter = previousWriter
-				common.LogWriterMu.Unlock()
+				var err error
+				logs := captureErrorLog(func() { _, err = PreWssConsumeQuota(ctx, relayInfo, usage) })
 				assert.Equal(t, tc.wantRefused, err != nil, "%v", err)
 				if tc.wantLogged != "" {
-					assert.Contains(t, logs.String(), tc.wantLogged)
+					assert.Contains(t, logs, tc.wantLogged)
 				}
 				PostWssConsumeQuota(ctx, relayInfo, usage, nil)
 
@@ -603,6 +653,146 @@ func TestRealtimeChargeWithoutAnAnswer(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The subscription pays the first 100 of an answer that costs 300 more and is used
+// up then, the wallet pays the rest. Whatever connection is lost on the way, only
+// the part whose own COMMIT got no answer is left open, and the log names it with
+// its payer.
+func TestRealtimeOverflowWithALostConnection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const quota, reserved, left, cost = 1_000_000, 500, 100, 800
+	pool := dbfault.Use(t, model.DB)
+	// The reads that tell whether the wallet may pay: first the subscriptions,
+	// then their plans.
+	readsBefore, lostReads := 0, 0
+	const callback = "test:lose_reads"
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if !slices.Contains(tx.Statement.Selects, "allow_wallet_overflow") || lostReads == 0 {
+			return
+		}
+		if readsBefore > 0 {
+			readsBefore--
+			return
+		}
+		lostReads--
+		_ = tx.AddError(mysqldriver.ErrInvalidConn)
+	}))
+	t.Cleanup(func() { require.NoError(t, model.DB.Callback().Query().Remove(callback)) })
+	loseCommit := func(before int, applied bool) func() {
+		return func() { pool.LoseCommit, pool.SkipCommits, pool.Applied = true, before, applied }
+	}
+	const unknown, kept = "%d quota was reserved for request %s, it is not known whether it was charged, please check: user %d, %s,", "reserved quota was not given back: user %[3]d, %[4]s, %[1]d quota"
+
+	for i, tc := range []struct {
+		name         string
+		full         bool // the subscription has nothing left
+		smallToken   bool
+		lose         func()
+		atSettlement bool // instead of after the answer; its first COMMIT is that of the channel
+		settledAt    int  // instead of cost
+		wantRefused  bool
+
+		wantSubscription, wantWallet int
+		wantLogged                   string // "" for no amount in doubt
+		amount                       int
+		payer                        string
+	}{
+		{name: "a read of the subscriptions", lose: func() { lostReads = 1 }, wantSubscription: 600, wantWallet: 200},
+		{name: "a read of the plans", lose: func() { readsBefore, lostReads = 1, 1 }, wantSubscription: 600, wantWallet: 200},
+		{name: "every read", lose: func() { lostReads = 3 }, wantRefused: true, wantSubscription: 600, wantWallet: 200},
+		{name: "every read, nothing left", full: true, lose: func() { lostReads = 3 }, wantRefused: true, wantSubscription: 500, wantWallet: 300},
+		{name: "subscription charged", lose: loseCommit(0, true), wantSubscription: 600, wantWallet: 200, wantLogged: unknown, amount: 100, payer: BillingSourceSubscription},
+		{name: "subscription not charged", lose: loseCommit(0, false), wantSubscription: 500, wantWallet: 200, wantLogged: unknown, amount: 100, payer: BillingSourceSubscription},
+		{name: "wallet charged", lose: loseCommit(1, true), wantSubscription: 600, wantWallet: 200, wantLogged: unknown, amount: 200, payer: BillingSourceWallet},
+		{name: "wallet not charged", lose: loseCommit(1, false), wantSubscription: 600, wantWallet: 0, wantLogged: unknown, amount: 200, payer: BillingSourceWallet},
+		{name: "nothing left, wallet not charged", full: true, lose: loseCommit(0, false), wantSubscription: 500, wantWallet: 0, wantLogged: unknown, amount: 300, payer: BillingSourceWallet},
+		{name: "token too small, wallet not given back", smallToken: true, lose: loseCommit(2, false), wantRefused: true, wantSubscription: 600, wantWallet: 400, wantLogged: kept, amount: 200, payer: BillingSourceWallet},
+		{name: "token too small, subscription not given back", smallToken: true, lose: loseCommit(3, false), wantRefused: true, wantSubscription: 600, wantWallet: 300, wantLogged: kept, amount: 100, payer: BillingSourceSubscription},
+		{name: "settlement, subscription charged", atSettlement: true, lose: loseCommit(1, true), wantSubscription: 600, wantWallet: 200, wantLogged: "whether its last %d quota were charged", amount: 100},
+		{name: "settlement, subscription not charged", atSettlement: true, lose: loseCommit(1, false), wantSubscription: 500, wantWallet: 200, wantLogged: "whether its last %d quota were charged", amount: 100},
+		{name: "settlement below the reservation, wallet not given back", atSettlement: true, settledAt: 550, lose: loseCommit(1, false), wantSubscription: 550, wantWallet: 200, wantLogged: kept, amount: 200, payer: BillingSourceWallet},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			userId := 1200 + i
+			requestId := fmt.Sprintf("req-overflow-%d", userId)
+			seedUser(t, userId, quota)
+			seedActiveSubscription(t, userId, userId, userId)
+			relayInfo := &relaycommon.RelayInfo{
+				UserId: userId, RequestId: requestId, IsPlayground: !tc.smallToken, ForcePreConsume: true,
+				OriginModelName: "gpt-test", StartTime: time.Now(), ChannelMeta: &relaycommon.ChannelMeta{}, RelayFormat: types.RelayFormatOpenAIRealtime,
+				UserSetting: dto.UserSetting{BillingPreference: "subscription_only"},
+				PriceData:   hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+			}
+			if tc.smallToken {
+				seedToken(t, userId, userId, requestId, reserved+50)
+				relayInfo.TokenId, relayInfo.TokenKey = userId, requestId
+			}
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+			require.Nil(t, PreConsumeBilling(ctx, reserved, relayInfo))
+			total := reserved + left
+			if tc.full {
+				total = reserved
+			}
+			require.NoError(t, model.DB.Model(&model.UserSubscription{}).Where("id = ?", userId).Update("amount_total", total).Error)
+
+			usageOf := func(tokens int) *dto.RealtimeUsage {
+				return &dto.RealtimeUsage{InputTokens: tokens, TotalTokens: tokens, InputTokenDetails: dto.InputTokenDetails{TextTokens: tokens}}
+			}
+			settledAt := cost
+			if tc.settledAt > 0 {
+				settledAt = tc.settledAt
+				_, err := PreWssConsumeQuota(ctx, relayInfo, usageOf(cost))
+				require.NoError(t, err)
+			}
+			logs := captureErrorLog(func() {
+				if tc.lose(); !tc.atSettlement {
+					_, err := PreWssConsumeQuota(ctx, relayInfo, usageOf(cost))
+					assert.Equal(t, tc.wantRefused, err != nil, "%v", err)
+				}
+				PostWssConsumeQuota(ctx, relayInfo, usageOf(settledAt), nil)
+			})
+			assert.False(t, pool.LoseCommit, "nothing was lost")
+			assert.Zero(t, lostReads, "nothing was lost")
+
+			assert.EqualValues(t, tc.wantSubscription, getSubscriptionUsed(t, userId))
+			assert.Equal(t, quota-tc.wantWallet, getUserQuota(t, userId))
+			assert.Equal(t, settledAt, getLastLog(t).Quota)
+			switch tc.wantLogged {
+			case "":
+				assert.NotContains(t, logs, "it is not known")
+				assert.NotContains(t, logs, "result unknown: true")
+			case unknown, kept:
+				assert.Contains(t, logs, fmt.Sprintf(tc.wantLogged, tc.amount, requestId, userId, tc.payer))
+			default:
+				assert.Contains(t, logs, fmt.Sprintf(tc.wantLogged, tc.amount))
+			}
+		})
+	}
+}
+
+// A pre-charge of the token whose COMMIT got no answer: the request is refused, and
+// what the token may have lost is in the log.
+func TestLostPreChargeOfTheTokenIsLogged(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	truncate(t)
+	const userId, tokenId, quota = 1190, 1191, 1_000_000
+	seedUser(t, userId, quota)
+	seedToken(t, tokenId, userId, "lost-token", quota)
+	pool := dbfault.Use(t, model.DB)
+	relayInfo := &relaycommon.RelayInfo{UserId: userId, TokenId: tokenId, TokenKey: "lost-token", RequestId: "req-lost-token", ForcePreConsume: true, OriginModelName: "gpt-test", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}}
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	pool.LoseCommit, pool.Applied = true, true
+	var apiErr *types.NewAPIError
+	logs := captureErrorLog(func() { apiErr = PreConsumeBilling(ctx, 728, relayInfo) })
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	assert.Contains(t, logs, "728 quota was reserved for request req-lost-token, it is not known whether it was charged, please check: user 1190, token, subscription 0, token 1191:")
+	assert.Equal(t, quota, getUserQuota(t, userId))
+	assert.Equal(t, quota-728, getTokenRemainQuota(t, tokenId))
 }
 
 // Speech with a price per call costs that price, although its usage states audio

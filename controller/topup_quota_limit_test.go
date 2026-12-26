@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/internal/dbfault"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
@@ -700,18 +701,16 @@ func TestMoneyActionWithUnknownResultSaysSo(t *testing.T) {
 	plan := &model.SubscriptionPlan{Title: "Plan", DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1, Enabled: true}
 	require.NoError(t, db.Create(plan).Error)
 	model.InvalidateSubscriptionPlanCache(plan.Id)
-	var failure error
-	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:lost", func(tx *gorm.DB) {
-		if tx.Statement.Table == "users" {
-			_ = tx.AddError(failure)
-		}
-	}))
+	pool := dbfault.Use(t, db)
 	assign := func() string {
 		return topUpPromotionRequest(AdminBindSubscription, http.MethodPost, fmt.Sprintf(`{"user_id":%d,"plan_id":%d}`, topUpPromotionTestUser, plan.Id)).Body.String()
 	}
 
-	failure = mysqldriver.ErrInvalidConn
-	assert.Contains(t, assign(), `"message_key":"The connection to the database was lost, so it is unknown whether this took effect. Check the current state before trying again."`)
-	failure = &mysqldriver.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"}
-	assert.Contains(t, assign(), "Lock wait timeout exceeded", "nothing was changed, so an ordinary error")
+	const unknown = "it is unknown whether this took effect"
+	pool.LoseBegins = 1
+	assert.NotContains(t, assign(), unknown, "nothing was changed, so an ordinary error")
+	pool.SetMaxOpenConns(2) // the clock of the database takes a second connection
+	pool.LoseCommit = true
+	assert.Contains(t, assign(), `"message_key":"The connection to the database was lost, so `+unknown+`. Check the current state before trying again."`)
+	assert.False(t, pool.LoseCommit)
 }

@@ -1721,7 +1721,9 @@ func RefundUserQuota(id int, quota int, chargedAt int64) error {
 	} else {
 		done := false
 		err := repeatTransaction(func(tx *gorm.DB) (err error) {
-			done, err = refundUnsettledChargeTx(tx, id, quota, chargedAt)
+			if done, err = refundUnsettledChargeTx(tx, id, quota, chargedAt); err == nil && !done {
+				return errNothingToCommit
+			}
 			return err
 		})
 		if err == nil && !done {
