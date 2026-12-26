@@ -144,6 +144,30 @@ it.each([
   await dropped
 })
 
+it.each([
+  ['before it is sent again', 0, 1],
+  ['after it was sent again', SLOW_READ_MS, 2],
+])('ends a read its caller gave up %s', async (_, wait, requests) => {
+  const caller = new AbortController()
+  const read = api.get('/api/token/', {
+    askAgainWhenSlow: true,
+    signal: caller.signal,
+  })
+  const ended = expect(read).rejects.toThrow('canceled')
+  await vi.advanceTimersByTimeAsync(wait)
+  expect(sent).toHaveLength(requests)
+
+  caller.abort()
+  for (const request of sent) {
+    expect(request.config.signal?.aborted).toBe(true)
+    request.fail()
+  }
+
+  await ended
+  await vi.advanceTimersByTimeAsync(10 * SLOW_READ_MS)
+  expect(sent).toHaveLength(requests)
+})
+
 it('sends a public read again when the session was restored meanwhile', async () => {
   const read = api.get('/api/status', { askAgainWhenSlow: true })
   await vi.advanceTimersByTimeAsync(0)

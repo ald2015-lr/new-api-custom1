@@ -41,7 +41,6 @@ import {
   hasPermission,
 } from '@/lib/admin-permissions'
 import {
-  createServerError,
   getServerErrorMessage,
   getServerErrorStatus,
   getServerPayloadMessage,
@@ -49,17 +48,14 @@ import {
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
-import {
-  DEFAULT_LOGS_DATA,
-  LOG_TYPE_ALL_VALUE,
-  LOG_TYPE_ENUM,
-} from '../constants'
+import { LOG_TYPE_ALL_VALUE, LOG_TYPE_ENUM } from '../constants'
+import { useLogSearch } from '../hooks/use-log-search'
 import { shouldShowBillingSource } from '../lib/billing-source'
 import { useColumnsByCategory } from '../lib/columns'
 import { getLogOther } from '../lib/format'
-import { fetchLogsByCategory } from '../lib/utils'
 import type { LogCategory } from '../types'
 import { CommonLogsFilterBar } from './common-logs-filter-bar'
+import { LogSearchProgress } from './log-search-progress'
 import { TaskLogsFilterBar } from './task-logs-filter-bar'
 import { UsageLogsMobileList } from './usage-logs-mobile-card'
 import { useLogsViewScope, type LogsViewAccess } from './usage-logs-provider'
@@ -187,55 +183,15 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     ],
   })
 
-  const {
-    data,
-    isLoading,
-    isFetching,
-    isPlaceholderData,
-    isError,
-    error,
-    refetch,
-  } = useQuery({
-    queryKey: [
-      'logs',
-      logCategory,
-      viewAccess,
-      hideRechargeTypes,
-      pagination.pageIndex + 1,
-      pagination.pageSize,
-      columnFilters,
-      searchParams,
-      t,
-    ],
-    queryFn: async () => {
-      const result = await fetchLogsByCategory({
-        logCategory,
-        isAdmin,
-        page: pagination.pageIndex + 1,
-        pageSize: pagination.pageSize,
-        searchParams,
-        columnFilters,
-        hideRechargeTypes,
-      })
-
-      if (!result?.success) {
-        throw createServerError(result, t('Failed to load logs'))
-      }
-
-      return result.data || DEFAULT_LOGS_DATA
-    },
-    placeholderData: (previousData, previousQuery) => {
-      if (
-        previousQuery?.queryKey[1] === logCategory &&
-        previousQuery.queryKey[2] === viewAccess
-      ) {
-        return previousData
-      }
-      return undefined
-    },
+  const search = useLogSearch({
+    logCategory,
+    viewAccess,
+    hideRechargeTypes,
+    pageIndex: pagination.pageIndex,
+    pageSize: pagination.pageSize,
+    searchParams,
   })
-
-  const logs = data?.items || []
+  const logs = search.logs
   // The public plan list stays empty until root confirms payment compliance,
   // while plans bound by an admin still bill consume logs; without the admin
   // list, a listed subscription-billed log shows that the system has plans.
@@ -243,10 +199,10 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     () =>
       isAdmin &&
       !canReadAdminPlans &&
-      ((data?.items ?? []) as Array<{ other?: string }>).some(
+      (logs as Array<{ other?: string }>).some(
         (log) => getLogOther(log)?.billing_source === 'subscription'
       ),
-    [isAdmin, canReadAdminPlans, data?.items]
+    [isAdmin, canReadAdminPlans, logs]
   )
   const showBillingSource = plansShowBillingSource || listsSubscriptionBilling
   const columns = useColumnsByCategory(
@@ -254,9 +210,8 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     isAdmin,
     isRoot,
     showBillingSource,
-    data?.reject_texts
+    search.rejectTexts
   )
-  const isLoadingData = isLoading || (isFetching && !data)
 
   const { table } = useDataTable({
     data: logs as Record<string, unknown>[],
@@ -272,36 +227,41 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     onColumnFiltersChange,
     manualPagination: true,
     manualFiltering: true,
-    totalCount: data?.total || 0,
-    totalCountCapped: data?.total_capped === true,
-    isPlaceholderData,
+    totalCount: search.total.count,
+    totalCountCapped: search.total.capped,
+    totalCountPending: search.total.pending,
+    hasNextPage: search.hasNextPage,
+    isPlaceholderData: search.isProvisional,
     ensurePageInRange,
   })
 
   const isCommon = logCategory === 'common'
 
-  // A failed load is not an empty log: say so and offer a retry.
-  const loadFailed = isError && !data
   let emptyTitle = t('No Logs Found')
   let emptyDescription = t(
     'No usage logs available. Logs will appear here once API calls are made.'
   )
   let emptyAction: React.ReactNode
-  if (loadFailed) {
+  if (search.error) {
+    // A failed load is not an empty log: say so and offer a retry.
     emptyTitle = t('Failed to load logs')
     // What the server said: its message, or the wait a 429 asks for. A network
     // error or a proxy's error page only has the HTTP client's English text.
     const reason =
-      getServerErrorStatus(error) === 429
-        ? getServerErrorMessage(error, '')
-        : getServerPayloadMessage(error)
+      getServerErrorStatus(search.error) === 429
+        ? getServerErrorMessage(search.error, '')
+        : getServerPayloadMessage(search.error)
     emptyDescription =
       reason && reason !== emptyTitle ? reason : t('Please try again later.')
     emptyAction = (
-      <Button variant='outline' onClick={() => void refetch()}>
+      <Button variant='outline' onClick={search.refetch}>
         {t('Retry')}
       </Button>
     )
+  } else if (search.progress) {
+    // Neither is a search that was stopped.
+    emptyTitle = t('Nothing found yet')
+    emptyDescription = t('Only a part of the period was searched.')
   }
 
   return (
@@ -309,8 +269,8 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       table={table}
       compactPagination={isMobile && isCommon}
       columns={columns as ColumnDef<Record<string, unknown>>[]}
-      isLoading={isLoadingData}
-      isFetching={isFetching}
+      isLoading={search.isLoading}
+      isFetching={search.isRefreshing}
       emptyTitle={emptyTitle}
       emptyDescription={emptyDescription}
       emptyAction={emptyAction}
@@ -319,10 +279,22 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       tableClassName={cn(
         '[&_[data-slot=table]]:text-[13px] [&_[data-slot=table]_td]:text-[13px] [&_[data-slot=table]_td_*]:text-[13px] [&_[data-slot=table]_th]:text-[13px] [&_[data-slot=table]_th_*]:text-[13px]'
       )}
+      beforeTable={
+        search.progress && (
+          <LogSearchProgress
+            searchParams={searchParams}
+            searchedTo={search.progress.searchedTo}
+            searching={search.progress.searching}
+            found={logs.length > 0}
+            onContinue={search.goOn}
+            onStop={search.stop}
+          />
+        )
+      }
       mobile={
         <UsageLogsMobileList
           table={table}
-          isLoading={isLoadingData}
+          isLoading={search.isLoading}
           emptyTitle={emptyTitle}
           emptyDescription={emptyDescription}
           emptyAction={emptyAction}

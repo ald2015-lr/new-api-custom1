@@ -106,6 +106,13 @@ type UseDataTableOptions<TData> = DataTableFeatureOptions<TData> &
      * For server-paginated tables, where data holds the current page.
      */
     totalCountCapped?: boolean
+    /** totalCount is still being counted: the pagination says so. */
+    totalCountPending?: boolean
+    /**
+     * With totalCountCapped, whether another page follows, when the server says
+     * so. Without it a full page is taken to have a next one.
+     */
+    hasNextPage?: boolean
     /**
      * data is a stand-in shown while the current page loads (react-query's
      * placeholderData, usually the previous page), not the server's answer
@@ -318,6 +325,8 @@ export function useDataTable<TData>(options: UseDataTableOptions<TData>) {
     columns,
     totalCount,
     totalCountCapped = false,
+    totalCountPending = false,
+    hasNextPage,
     isPlaceholderData = false,
     pageCount: explicitPageCount,
     ensurePageInRange,
@@ -421,8 +430,12 @@ export function useDataTable<TData>(options: UseDataTableOptions<TData>) {
     // The count stopped at a cap, so the server's page tells whether another
     // follows: a full page has a next one, a short page is the last. A
     // stand-in shown while the page loads tells nothing.
+    const endsHere =
+      hasNextPage === undefined
+        ? !isPlaceholderData && data.length < pagination.pageSize
+        : !hasNextPage
     const isLastPage =
-      (!isPlaceholderData && data.length < pagination.pageSize) ||
+      endsHere ||
       (cappedLastPage !== null && isSamePosition(cappedLastPage, pagination))
     resolvedPageCount = isLastPage
       ? pagination.pageIndex + 1
@@ -439,7 +452,7 @@ export function useDataTable<TData>(options: UseDataTableOptions<TData>) {
     columns,
     rowCount: totalCount,
     pageCount: resolvedPageCount,
-    meta: { totalCountCapped },
+    meta: { totalCountCapped, totalCountPending },
     state: {
       sorting,
       columnVisibility,

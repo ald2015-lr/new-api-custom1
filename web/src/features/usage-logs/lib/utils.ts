@@ -40,6 +40,8 @@ import type {
   FetchLogsConfig,
   GetMidjourneyLogsParams,
   GetTaskLogsParams,
+  LogSearchStep,
+  LogsPage,
 } from '../types'
 
 export { buildQueryParams } from './query-params'
@@ -252,6 +254,13 @@ export function buildApiParams(config: {
 // Data Fetching
 // ============================================================================
 
+/** Whether an answer is a step of a search; an older server sends whole pages. */
+export function isLogSearchStep(
+  answer: LogsPage | LogSearchStep
+): answer is LogSearchStep {
+  return 'next' in answer
+}
+
 /**
  * Fetch logs based on category type
  */
@@ -260,6 +269,7 @@ export async function fetchLogsByCategory(
 ): Promise<GetLogsResponse> {
   const { logCategory, isAdmin, page, pageSize, searchParams, columnFilters } =
     config
+  const signal = config.signal
 
   if (logCategory === 'common') {
     const params = buildApiParams({
@@ -270,7 +280,12 @@ export async function fetchLogsByCategory(
       isAdmin,
       hideRechargeTypes: config.hideRechargeTypes,
     })
-    return isAdmin ? await getAllLogs(params) : await getUserLogs(params)
+    params.fast = 1
+    params.cursor = config.step?.cursor
+    params.limit = config.step?.limit
+    return isAdmin
+      ? await getAllLogs(params, signal)
+      : await getUserLogs(params, signal)
   }
 
   // For drawing and task logs
@@ -293,12 +308,18 @@ export async function fetchLogsByCategory(
 
   if (logCategory === 'drawing') {
     return isAdmin
-      ? await getAllMidjourneyLogs(paramsWithFilter as GetMidjourneyLogsParams)
-      : await getUserMidjourneyLogs(paramsWithFilter as GetMidjourneyLogsParams)
+      ? await getAllMidjourneyLogs(
+          paramsWithFilter as GetMidjourneyLogsParams,
+          signal
+        )
+      : await getUserMidjourneyLogs(
+          paramsWithFilter as GetMidjourneyLogsParams,
+          signal
+        )
   }
 
   // task logs
   return isAdmin
-    ? await getAllTaskLogs(paramsWithFilter as GetTaskLogsParams)
-    : await getUserTaskLogs(paramsWithFilter as GetTaskLogsParams)
+    ? await getAllTaskLogs(paramsWithFilter as GetTaskLogsParams, signal)
+    : await getUserTaskLogs(paramsWithFilter as GetTaskLogsParams, signal)
 }

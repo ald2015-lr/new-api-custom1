@@ -541,6 +541,17 @@ export interface TaskArtifactsResponse {
 export interface GetLogsParams {
   p?: number
   page_size?: number
+  /**
+   * Usage logs only: 1 asks for a page without its total, as soon as there is
+   * something to show (LogSearchStep). An older server ignores it.
+   */
+  fast?: 1
+  /** With fast: next of the answer before, to go on from there. */
+  cursor?: string
+  /** With fast: how many logs the page still lacks. */
+  limit?: number
+  /** Usage logs only: 'only' asks for the total alone. */
+  count?: 'only'
   type?: number
   username?: string
   token_name?: string
@@ -561,22 +572,42 @@ export type RejectTexts = Partial<
   Record<string, { label?: string; explanation?: string }>
 >
 
+/** A page with its total. */
+export interface LogsPage {
+  items: UsageLog[] | MidjourneyLog[] | TaskLog[]
+  total: number
+  /** Usage logs only: counting stopped at total and more logs match. */
+  total_capped?: boolean
+  /** Usage logs only: left out while the administrator set none. */
+  reject_texts?: RejectTexts
+  page?: number
+  page_size?: number
+}
+
+/** What a search of the usage logs found within a few seconds. */
+export interface LogSearchStep {
+  items: UsageLog[]
+  /** Where the logs after these begin; empty when none are left. */
+  next: string
+  /**
+   * Not 0 when the time was up before the page was full: the second (Unix time)
+   * since which every log was searched, and none before it.
+   */
+  searched_to: number
+  reject_texts?: RejectTexts
+}
+
 export interface GetLogsResponse {
   success: boolean
   message?: string
-  data?: {
-    items: UsageLog[] | MidjourneyLog[] | TaskLog[]
-    total: number
-    /** Usage logs only: counting stopped at total and more logs match. */
-    total_capped?: boolean
-    /** Usage logs only: left out while the administrator set none. */
-    reject_texts?: RejectTexts
-    page: number
-    page_size: number
-  }
+  data?: LogsPage | LogSearchStep
 }
 
 export interface GetLogStatsParams {
+  /** 1 asks for the part that was added up within a few seconds. */
+  fast?: 1
+  /** With fast: next of the answer before, to go on from there. */
+  cursor?: string
   type?: number
   username?: string
   token_name?: string
@@ -592,7 +623,8 @@ export interface GetLogStatsParams {
 export interface GetLogStatsResponse {
   success: boolean
   message?: string
-  data?: LogStatistics
+  /** next and searched_to as in LogSearchStep; an older server leaves them out. */
+  data?: LogStatistics & { next?: string; searched_to?: number }
 }
 
 // ============================================================================
@@ -634,8 +666,11 @@ export interface FetchLogsConfig {
   page: number
   pageSize: number
   searchParams: Record<string, unknown>
-  columnFilters: Array<{ id: string; value: unknown }>
+  columnFilters?: Array<{ id: string; value: unknown }>
   hideRechargeTypes?: boolean
+  /** Usage logs only: where the page or the rest of it begins, if known. */
+  step?: { cursor?: string; limit?: number }
+  signal?: AbortSignal
 }
 
 // ============================================================================

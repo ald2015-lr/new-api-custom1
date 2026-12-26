@@ -16,25 +16,34 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { useInfiniteQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
+import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Skeleton } from '@/components/ui/skeleton'
-import { formatLogQuota } from '@/lib/format'
+import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
 import { getLogStats, getUserLogStats } from '../api'
 import { DEFAULT_LOG_STATS } from '../constants'
 import { buildApiParams } from '../lib/utils'
+import type { GetLogStatsParams, GetLogStatsResponse } from '../types'
 import { useLogsViewScope, useUsageLogsContext } from './usage-logs-provider'
 
 const route = getRouteApi('/_authenticated/usage-logs/$section')
 
+type LogStatsPart = NonNullable<GetLogStatsResponse['data']>
+
+/** After this many requests of a few seconds the sum stays incomplete. */
+const MAX_PARTS = 5
+
 function StatBadge(props: {
   label: string
   value: string | number
+  /** What to know about the value, e.g. that it is not complete. */
+  note?: string
   accent: string
 }) {
   return (
@@ -44,6 +53,9 @@ function StatBadge(props: {
       <span className='text-foreground/85 font-mono font-semibold tabular-nums'>
         {props.value}
       </span>
+      {props.note && (
+        <span className='text-muted-foreground'>{props.note}</span>
+      )}
     </span>
   )
 }
@@ -51,33 +63,60 @@ function StatBadge(props: {
 export function CommonLogsStats() {
   const { t } = useTranslation()
   const { isAdminView: isAdmin, hideRechargeTypes } = useLogsViewScope()
-  const searchParams = route.useSearch()
+  // The page shown does not matter.
+  const { page: _page, pageSize: _size, ...filters } = route.useSearch()
   const { sensitiveVisible } = useUsageLogsContext()
 
-  const { data: stats, isLoading } = useQuery({
-    queryKey: ['usage-logs-stats', isAdmin, hideRechargeTypes, searchParams],
-    queryFn: async () => {
-      const params = buildApiParams({
-        page: 1,
-        pageSize: 1,
-        searchParams,
-        columnFilters: [],
-        isAdmin,
-        hideRechargeTypes,
-      })
-
-      const result = isAdmin
-        ? requireServerSuccess(await getLogStats(params))
-        : requireServerSuccess(await getUserLogStats(params))
-
-      return result.success
-        ? result.data || DEFAULT_LOG_STATS
-        : DEFAULT_LOG_STATS
+  const query = useInfiniteQuery({
+    queryKey: ['usage-logs-stats', isAdmin, hideRechargeTypes, filters],
+    initialPageParam: '',
+    queryFn: async ({ pageParam, signal }): Promise<LogStatsPart> => {
+      const params: GetLogStatsParams = {
+        ...buildApiParams({
+          page: 1,
+          pageSize: 1,
+          searchParams: filters,
+          isAdmin,
+          hideRechargeTypes,
+        }),
+        fast: 1,
+        cursor: pageParam,
+      }
+      const result = requireServerSuccess(
+        isAdmin
+          ? await getLogStats(params, signal)
+          : await getUserLogStats(params, signal)
+      )
+      return result.data || DEFAULT_LOG_STATS
     },
+    getNextPageParam: (last: LogStatsPart) => last.next || undefined,
     placeholderData: (previousData) => previousData,
   })
+  const parts = query.data?.pages ?? []
+  // The logs are added up from the newest back, a few seconds per request. The
+  // list never waits for that, and it does not go on forever.
+  const goesOn =
+    query.hasNextPage &&
+    !query.isPlaceholderData &&
+    !query.isError &&
+    parts.length < MAX_PARTS
+  const { isFetching, fetchNextPage } = query
+  useEffect(() => {
+    if (goesOn && !isFetching) void fetchNextPage()
+  }, [goesOn, isFetching, fetchNextPage])
 
-  if (isLoading) {
+  const quota = parts.reduce((sum, part) => sum + part.quota, 0)
+  const searchedTo = query.hasNextPage ? parts.at(-1)?.searched_to : undefined
+  let quotaLabel = sensitiveVisible ? formatLogQuota(quota) : '••••'
+  let quotaNote: string | undefined
+  if (searchedTo) {
+    if (sensitiveVisible) quotaLabel = t('{{total}}+', { total: quotaLabel })
+    quotaNote = goesOn
+      ? t('Adding up…')
+      : t('since {{time}}', { time: formatTimestampToDate(searchedTo) })
+  }
+
+  if (query.isLoading) {
     return (
       <div className='flex items-center gap-2'>
         <Skeleton className='h-7 w-[150px] rounded-md' />
@@ -88,20 +127,28 @@ export function CommonLogsStats() {
   }
 
   return (
-    <div className='flex flex-wrap items-center gap-2'>
+    <div
+      // Those of the search before are not to be taken for the new ones.
+      aria-busy={query.isPlaceholderData}
+      className={cn(
+        'flex flex-wrap items-center gap-2 transition-opacity',
+        query.isPlaceholderData && 'opacity-40'
+      )}
+    >
       <StatBadge
         label={t('Usage')}
-        value={sensitiveVisible ? formatLogQuota(stats?.quota || 0) : '••••'}
+        value={quotaLabel}
+        note={quotaNote}
         accent='bg-sky-500/70'
       />
       <StatBadge
         label={t('RPM')}
-        value={stats?.rpm || 0}
+        value={parts[0]?.rpm || 0}
         accent='bg-rose-500/65'
       />
       <StatBadge
         label={t('TPM')}
-        value={stats?.tpm || 0}
+        value={parts[0]?.tpm || 0}
         accent='bg-slate-400/70'
       />
     </div>

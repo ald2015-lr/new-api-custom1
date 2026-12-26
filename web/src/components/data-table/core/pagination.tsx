@@ -61,9 +61,14 @@ export function DataTablePagination<TData>({
   // the last page is not known until a short page arrives.
   const totalCapped = table.options.meta?.totalCountCapped === true
   const lastPageKnown = !totalCapped || !table.getCanNextPage()
-  const totalLabel = totalCapped
-    ? t('{{total}}+', { total: totalRows.toLocaleString() })
-    : totalRows.toLocaleString()
+  let totalLabel = totalRows.toLocaleString()
+  if (table.options.meta?.totalCountPending === true) {
+    totalLabel = t('Counting…')
+  } else if (totalCapped && totalRows === 0) {
+    totalLabel = '—' // none is known yet, which is not the same as none
+  } else if (totalCapped) {
+    totalLabel = t('{{total}}+', { total: totalLabel })
+  }
   const pageCountLabel = lastPageKnown
     ? Math.max(1, totalPages)
     : t('{{total}}+', { total: totalPages })
