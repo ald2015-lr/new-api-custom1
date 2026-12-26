@@ -557,6 +557,50 @@ func TestRunChannelTestWorkersCountsAPanickingTestAsFailed(t *testing.T) {
 	assert.Equal(t, channelTestSummary{Tested: 2, Succeeded: 1, Failed: 1}, summary)
 }
 
+// One upstream that takes the request and stays silent, before its answer or in
+// the middle of it, is a failed test and does not hold up the other channels.
+func TestChannelTestsGoOnPastASilentUpstream(t *testing.T) {
+	db, user, _, _ := setupChannelTestGolden(t)
+	originalTimeout, originalThreshold := channelTestMinTimeout, common.ChannelDisableThreshold
+	originalAutoDisable, originalInterval := common.AutomaticDisableChannelEnabled, common.RequestInterval
+	channelTestMinTimeout, common.ChannelDisableThreshold = 300*time.Millisecond, -10
+	common.AutomaticDisableChannelEnabled, common.RequestInterval = false, 0
+	t.Cleanup(func() {
+		channelTestMinTimeout, common.ChannelDisableThreshold = originalTimeout, originalThreshold
+		common.AutomaticDisableChannelEnabled, common.RequestInterval = originalAutoDisable, originalInterval
+	})
+	silent := func(sendFirst string) string {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if sendFirst != "" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(sendFirst))
+				_ = http.NewResponseController(w).Flush()
+			}
+			<-r.Context().Done()
+		}))
+		t.Cleanup(server.Close)
+		return server.URL
+	}
+	const chatReply = `{"id":"1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`
+	answering, _ := newChannelTestUpstream(t, http.StatusOK, "application/json", chatReply)
+	var channels []*model.Channel
+	for _, baseURL := range []string{silent(""), silent(`{"id":"1",`), answering} {
+		channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "c", Key: "k", Status: common.ChannelStatusEnabled, BaseURL: &baseURL, Models: "golden-chat", Group: "default"}
+		require.NoError(t, db.Create(channel).Error)
+		channels = append(channels, channel)
+	}
+
+	done := make(chan channelTestSummary, 1)
+	go func() { done <- performChannelTests(context.Background(), channels, user.Id, true, 1, nil) }()
+	select {
+	case summary := <-done:
+		assert.Equal(t, channelTestSummary{Tested: 3, Succeeded: 1, Failed: 2}, summary)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the tests wait for the silent upstream")
+	}
+}
+
 // A test that stops before building its request (here an unsupported channel
 // type; in production also a failed test-user lookup on a stalled database)
 // must not reach the disable path, which used to dereference the missing

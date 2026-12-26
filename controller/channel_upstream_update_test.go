@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -36,6 +37,37 @@ func newAdvancedCustomModelListChannel(baseURL string, key string, upstreamPath 
 	}
 	channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: config})
 	return channel
+}
+
+// The check of all channels asks one upstream after the other, so one that
+// stays silent must not hold it up.
+func TestReadingTheModelListOfASilentUpstreamEnds(t *testing.T) {
+	originalTimeout := upstreamModelListTimeout
+	upstreamModelListTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { upstreamModelListTimeout = originalTimeout })
+	for name, sendFirst := range map[string]string{"before the answer": "", "in the middle of the answer": `{"data":[`} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if sendFirst != "" {
+					_, _ = w.Write([]byte(sendFirst))
+					_ = http.NewResponseController(w).Flush()
+				}
+				<-r.Context().Done()
+			}))
+			defer server.Close()
+			done := make(chan error, 1)
+			go func() {
+				_, err := fetchChannelUpstreamModelIDs(&model.Channel{Type: constant.ChannelTypeOpenAI, Key: "k", BaseURL: &server.URL})
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("still waiting for the upstream")
+			}
+		})
+	}
 }
 
 func TestParseOpenAIModelIDsStrictResponseContract(t *testing.T) {
