@@ -135,3 +135,18 @@ func TestMySQLDialerRemembersAddresses(t *testing.T) {
 		assert.Len(t, f.lookups, lookups, "an IP address needs no query")
 	})
 }
+
+// The driver escapes parameters for UTF-8, so only a DSN that keeps the
+// default character set, or names a UTF-8 one, gets them put into the text.
+func TestInterpolateMySQLParamsOnlyWithUTF8(t *testing.T) {
+	for dsn, want := range map[string]string{
+		"u:p@tcp(h:3306)/db": "u:p@tcp(h:3306)/db?interpolateParams=true",
+		"u:p@tcp(h:3306)/db?parseTime=true&charset=utf8mb4":         "u:p@tcp(h:3306)/db?parseTime=true&charset=utf8mb4&interpolateParams=true",
+		"u:a?b/c=1@tcp(h)/db?collation=utf8mb4_bin":                 "u:a?b/c=1@tcp(h)/db?collation=utf8mb4_bin&interpolateParams=true",
+		"u:p@tcp(h:3306)/db?charset=gbk&parseTime=true":             "u:p@tcp(h:3306)/db?charset=gbk&parseTime=true",
+		"u:p@tcp(h:3306)/db?parseTime=true&collation=sjis_bin":      "u:p@tcp(h:3306)/db?parseTime=true&collation=sjis_bin",
+		"u:p@tcp(h:3306)/db?interpolateParams=false&parseTime=true": "u:p@tcp(h:3306)/db?interpolateParams=false&parseTime=true",
+	} {
+		assert.Equal(t, want, interpolateMySQLParams(dsn))
+	}
+}
