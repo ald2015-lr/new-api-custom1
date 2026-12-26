@@ -63,6 +63,21 @@ export function PricingProblemsAlert(props: {
   )
 }
 
+/** Models whose price is not the one the page showed before. */
+export function PriceSurpriseAlert(props: { text: string; models: string[] }) {
+  if (props.models.length === 0) return null
+  return (
+    <Alert className='mb-3 shrink-0 border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-100'>
+      <AlertDescription className='text-inherit'>
+        <p className='font-medium'>{props.text}</p>
+        <p className='max-h-24 overflow-y-auto break-all'>
+          {props.models.join(', ')}
+        </p>
+      </AlertDescription>
+    </Alert>
+  )
+}
+
 /** The model and what is wrong with it; the server often names it itself. */
 function refusalText(t: TFunction, refusal: ModelPricingRefusal): string {
   const model = refusal.model_name
@@ -81,6 +96,8 @@ export function FailedSaveAlert(props: {
   error: unknown
   /** Whether it, or one before it, may be stored all the same. */
   uncertain: boolean
+  /** Whether that is one before a save that succeeded. */
+  isOvertaken?: boolean
   isReloading: boolean
   onReload: () => void
 }) {
@@ -93,6 +110,10 @@ export function FailedSaveAlert(props: {
   if (isConflict) {
     problem = t(
       'Some prices are no longer the ones this page loaded, so nothing was saved. Reload them: your other unsaved changes stay.'
+    )
+  } else if (props.uncertain && props.isOvertaken) {
+    problem = t(
+      'An earlier save still has no answer. It may still be running and change the prices of its models. Reload the prices to see what became of it.'
     )
   } else if (props.uncertain) {
     problem = t(

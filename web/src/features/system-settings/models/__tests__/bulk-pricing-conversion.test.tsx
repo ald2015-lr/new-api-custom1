@@ -354,7 +354,7 @@ it('keeps the confirmation disabled and writes nothing when no model can be conv
   expect(post).toHaveBeenCalledTimes(1)
 })
 
-it('ends a save with its answer: no second read of the prices, and a new edit survives the refresh of the settings', async () => {
+it('ends a save with its answer while the lists are read again, and a new edit survives the refresh of the settings', async () => {
   const user = userEvent.setup()
   const success = vi.spyOn(toast, 'success')
   const { get } = renderCard(preview)
@@ -405,7 +405,7 @@ it('ends a save with its answer: no second read of the prices, and a new edit su
   )
   expect(
     get.mock.calls.filter(([url]) => url === '/api/option/model_pricing')
-  ).toEqual([])
+  ).toHaveLength(1)
 
   // Another edit is typed before the settings of the page arrive again.
   fireEvent.input(prices(), { target: { value: '{"priced":2,"next":3}' } })
@@ -434,6 +434,9 @@ it('ends a save with its answer: no second read of the prices, and a new edit su
 it('warns about unsaved prices only while there are any, and takes the converted prices from the answer', async () => {
   const user = userEvent.setup()
   const { get, post } = renderCard(preview)
+  await screen.findByRole('button', { name: 'Switch to JSON' })
+  // The saved prices can only come from the answers.
+  get.mockImplementation(() => new Promise(() => {}))
   const entry = (configured: PricingValues, version: string) => ({
     model_name: 'per-call-model',
     version,
@@ -479,7 +482,6 @@ it('warns about unsaved prices only while there are any, and takes the converted
     'billing_setting.billing_mode': 'tiered_expr',
     'billing_setting.billing_expr': 'tier("request", fixed(0.35))',
   }
-  get.mockClear()
   post.mockResolvedValueOnce({
     data: {
       success: true,
@@ -494,9 +496,6 @@ it('warns about unsaved prices only while there are any, and takes the converted
     within(dialog).getByRole('button', { name: 'Convert 2 models' })
   )
   await waitFor(() => expect(prices).toHaveValue('{}'))
-  expect(
-    get.mock.calls.filter(([url]) => url === '/api/option/model_pricing')
-  ).toEqual([])
   expect(
     await screen.findByRole('button', {
       name: 'Restore prices from before the last save',

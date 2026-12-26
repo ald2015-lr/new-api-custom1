@@ -55,6 +55,23 @@ export function pricingVersions(
   return (name) => versions.get(name) ?? config.empty_version
 }
 
+/** Whether both lists hold the same models with the same prices. */
+export function sameModelPricing(
+  first: ModelPricingConfig,
+  second: ModelPricingConfig
+): boolean {
+  const versions = new Map(
+    first.entries.map((entry) => [entry.model_name, entry.version])
+  )
+  return (
+    first.entries.length === second.entries.length &&
+    second.entries.every(
+      (entry) => versions.get(entry.model_name) === entry.version
+    ) &&
+    JSON.stringify(first.problems) === JSON.stringify(second.problems)
+  )
+}
+
 /**
  * What a save of these models replaced: the former price of each one that has
  * another price now. Without `now`, that is any of them.
@@ -83,7 +100,9 @@ export function replacedPrices(
 /**
  * Puts unsaved price changes onto prices that were loaded again. A model whose
  * saved price changed meanwhile keeps that price, and is named in `dropped`
- * when the draft wanted another one; `own` are models this page changed itself.
+ * when the draft wanted another one. `own` are models this page changed itself:
+ * they keep the draft, and those without one that get another price are named
+ * in `late`.
  */
 export function carryPriceDraft(props: {
   before: ModelPricingConfig
@@ -92,7 +111,7 @@ export function carryPriceDraft(props: {
   draft: PricingOptions
   now: ModelPricingConfig
   own: ReadonlySet<string>
-}): { draft: PricingOptions; dropped: string[] } {
+}): { draft: PricingOptions; dropped: string[]; late: string[] } {
   const versionNow = pricingVersions(props.now)
   const wanted = pricingValuesByModel(props.draft)
   const current = pricingValuesByModel(props.now.options)
@@ -113,5 +132,8 @@ export function carryPriceDraft(props: {
       dropped.push(name)
     }
   }
-  return { draft: applyModelPrices(props.now.options, kept), dropped }
+  const late = [...props.own].filter(
+    (name) => !kept.has(name) && !samePrice(wanted.get(name), current.get(name))
+  )
+  return { draft: applyModelPrices(props.now.options, kept), dropped, late }
 }

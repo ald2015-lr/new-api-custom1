@@ -26,15 +26,23 @@ import {
   Outlet,
   RouterProvider,
 } from '@tanstack/react-router'
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
-import type {
-  ModelPricingChange,
-  ModelPricingEntry,
+import {
+  refreshAfterPricingSave,
+  type ModelPricingChange,
+  type ModelPricingEntry,
 } from '@/features/model-pricing/api'
 import {
   PRICING_KEYS,
@@ -49,8 +57,9 @@ import {
   useSystemConfigStore,
 } from '@/stores/system-config-store'
 
+import { getBillingSectionContent } from '../../billing/section-registry.tsx'
 import { SettingsPageProvider } from '../../components/settings-page-context'
-import { RatioSettingsCard } from '../ratio-settings-card'
+import type { BillingSettings } from '../../types'
 
 // The pricing endpoints of the server, reduced to what the page relies on:
 // one version per model, a PATCH that replaces the price of each model and
@@ -79,6 +88,9 @@ class PricingServer {
   saves: ModelPricingChange[][] = []
   /** Ends the next save this way, after it was carried out. */
   failures: { save?: Error; check?: Error; option?: Error } = {}
+  /** Carries out the save that `delayNextSave` made wait on its way here. */
+  arrive?: () => void
+  private isNextSaveDelayed = false
 
   entry(name: string): ModelPricingEntry {
     const configured = this.prices[name] ?? {}
@@ -124,6 +136,10 @@ class PricingServer {
     return []
   }
 
+  delayNextSave() {
+    this.isNextSaveDelayed = true
+  }
+
   wanted(change: ModelPricingChange): PricingValues {
     return change.reset ? {} : change.pricing
   }
@@ -143,7 +159,12 @@ class PricingServer {
     return changes.map((change) => this.entry(change.model_name))
   }
 
-  patch = async (_url: string, body: { changes: ModelPricingChange[] }) => {
+  patch = async (url: string, body: { changes: ModelPricingChange[] }) => {
+    if (this.isNextSaveDelayed) {
+      this.isNextSaveDelayed = false
+      this.arrive = () => void this.patch(url, body).catch(() => undefined)
+      throw new Error('Network Error')
+    }
     this.saves.push(body.changes)
     const open = new Set(this.notStored(body.changes))
     const conflicts = body.changes.filter(
@@ -188,6 +209,43 @@ class PricingServer {
     }
   }
 
+  convertAll = async (body: {
+    dry_run: boolean
+    expected_versions?: Record<string, string>
+  }) => {
+    const names = Object.keys(this.prices).filter(
+      (name) =>
+        this.prices[name].ModelPrice !== undefined &&
+        this.prices[name]['billing_setting.billing_mode'] !== 'tiered_expr'
+    )
+    const expression = (name: string) =>
+      `tier("request", fixed(${this.prices[name].ModelPrice}))`
+    const result = {
+      dry_run: body.dry_run,
+      converted: names.map((name) => ({
+        model: name,
+        expression: expression(name),
+      })),
+      skipped: [],
+      suspicious: [],
+    }
+    if (!body.dry_run) {
+      await this.patch('', {
+        changes: names.map((name) => ({
+          model_name: name,
+          expected_version:
+            body.expected_versions?.[name] ?? this.entry(name).version,
+          pricing: {
+            ...this.prices[name],
+            'billing_setting.billing_mode': 'tiered_expr',
+            'billing_setting.billing_expr': expression(name),
+          },
+        })),
+      })
+    }
+    return { ...result, entries: names.map((name) => this.entry(name)) }
+  }
+
   /** How often the page read the prices of all models. */
   get fullReads(): number {
     return this.requests.filter(
@@ -226,40 +284,40 @@ afterEach(() => {
     .setConfig({ currency: DEFAULT_CURRENCY_CONFIG })
 })
 
+// The settings the two pricing sections read; the prices come from the server.
+const settings = {
+  ...Object.fromEntries(
+    [
+      ...PRICING_KEYS,
+      'GroupRatio',
+      'TopupGroupRatio',
+      'UserUsableGroups',
+      'GroupGroupRatio',
+      'group_ratio_setting.group_special_usable_group',
+      'tool_price_setting.prices',
+    ].map((key) => [key, '{}'])
+  ),
+  AutoGroups: '[]',
+  MaxTokenAutoGroups: 1,
+  DefaultUseAutoGroup: false,
+  ExposeRatioEnabled: false,
+} as BillingSettings
+
 function Page() {
   const [actions, setActions] = useState<HTMLDivElement | null>(null)
-  const empty = '{}'
+  const [section, setSection] = useState<'model-pricing' | 'group-pricing'>(
+    'model-pricing'
+  )
   return (
     <SettingsPageProvider actionsContainer={actions}>
       <div ref={setActions} />
-      <RatioSettingsCard
-        modelDefaults={{
-          ModelPrice: empty,
-          ModelRatio: empty,
-          CacheRatio: empty,
-          CreateCacheRatio: empty,
-          CompletionRatio: empty,
-          ImageRatio: empty,
-          AudioRatio: empty,
-          AudioCompletionRatio: empty,
-          ExposeRatioEnabled: false,
-          BillingMode: empty,
-          BillingExpr: empty,
-          PluginBillingExpr: empty,
-        }}
-        groupDefaults={{
-          GroupRatio: empty,
-          TopupGroupRatio: empty,
-          UserUsableGroups: empty,
-          GroupGroupRatio: empty,
-          AutoGroups: '[]',
-          MaxTokenAutoGroups: 1,
-          DefaultUseAutoGroup: false,
-          GroupSpecialUsableGroup: empty,
-        }}
-        toolPricesDefault={empty}
-        visibleTabs={['models']}
-      />
+      <button type='button' onClick={() => setSection('model-pricing')}>
+        Model section
+      </button>
+      <button type='button' onClick={() => setSection('group-pricing')}>
+        Group section
+      </button>
+      {getBillingSectionContent(section, settings)}
     </SettingsPageProvider>
   )
 }
@@ -292,6 +350,10 @@ async function openPage() {
       const data = await server.check(body as { changes: ModelPricingChange[] })
       return { data: { success: true, data } }
     }
+    if (url.endsWith('/convert_all')) {
+      const data = await server.convertAll(body as { dry_run: boolean })
+      return { data: { success: true, data } }
+    }
     return {
       data: {
         success: true,
@@ -308,6 +370,7 @@ async function openPage() {
     component: () => (
       <>
         <Link to='/about'>Another page</Link>
+        <Link to='/'>Prices</Link>
         <Outlet />
       </>
     ),
@@ -381,6 +444,29 @@ async function save(user: User) {
   await waitFor(() => expect(client.isFetching()).toBe(0))
 }
 
+// Leaves the page and comes back within the time its list is kept.
+async function reopenPage(user: User) {
+  await user.click(screen.getByRole('link', { name: 'Another page' }))
+  await screen.findByRole('heading', { name: 'Somewhere else' })
+  await user.click(screen.getByRole('link', { name: 'Prices' }))
+  await screen.findByRole('row', { name: /chat-large/ })
+}
+
+const priceRow = (name: string) =>
+  screen.getByRole('row', { name: new RegExp(name) })
+
+// An open editor may have one of its own below it.
+const pageAlert = () => screen.getAllByRole('alert')[0]
+
+// Puts the saved price of one model back into the draft.
+async function withdrawChange(user: User, name: string) {
+  await user.click(within(priceRow(name)).getByText(name))
+  const change = await screen.findByRole('region', {
+    name: 'Unsaved price changes',
+  })
+  await user.click(within(change).getByRole('button', { name: 'Undo changes' }))
+}
+
 const passTime = (milliseconds: number) =>
   act(() => vi.advanceTimersByTimeAsync(milliseconds))
 
@@ -442,9 +528,9 @@ it('raises models ticked in two searches from their saved price with one request
 
   const { fullReads } = server
   await save(user)
-  // One PATCH, whose answer has the new prices: no list is read again for them.
+  // One PATCH, and one read of the list for what others have changed.
   expect(server.saves).toHaveLength(1)
-  expect(server.fullReads).toBe(fullReads)
+  expect(server.fullReads).toBe(fullReads + 1)
   expect(screen.getByRole('row', { name: /image-maker/ })).toHaveTextContent(
     '$0.044'
   )
@@ -796,13 +882,11 @@ it('restores the price from before a save whose answer was lost', async () => {
   await raise(user, ['image-maker'], '100')
   server.failures.save = httpError(504, '<html>Gateway Timeout</html>')
   success.mockClear()
-  const { fullReads } = server
   await save(user)
   // The server was asked, and has the prices.
   expect(success).toHaveBeenCalledWith('Model pricing saved')
   expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.16 })
   expect(server.saves).toHaveLength(2)
-  expect(server.fullReads).toBe(fullReads)
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   expect(screen.getByRole('row', { name: /image-maker/ })).toHaveTextContent(
     '$0.16'
@@ -843,6 +927,260 @@ it('finds a save that was stored while the server could not be asked, and keeps 
   expect(server.prices['chat-large'].ModelRatio).toBe(3)
 })
 
+it('shows what a save without an answer changed when another save succeeds after it', async () => {
+  const user = await openPage()
+  await raise(user, ['image-maker', 'chat-large'], '100')
+  server.failures.save = new Error('Network Error')
+  server.failures.check = new Error('Network Error')
+  await saveWithoutAnswer(user)
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.08 })
+  // The page still shows 0.04, and the change to 0.08 is withdrawn.
+  await withdrawChange(user, 'image-maker')
+  delete server.failures.check
+  await save(user)
+
+  expect(server.saves.at(-1)?.map((change) => change.model_name)).toEqual([
+    'chat-large',
+  ])
+  await waitFor(() =>
+    expect(pageAlert()).toHaveTextContent(
+      /The save that got no answer did go through. These 1 models have its prices now.image-maker/
+    )
+  )
+  expect(priceRow('image-maker')).toHaveTextContent('$0.08')
+
+  // Both saves are undone together.
+  await user.click(restoreButton() ?? document.body)
+  await save(user)
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.04 })
+  expect(server.prices['chat-large'].ModelRatio).toBe(1.5)
+})
+
+it('keeps saying that a save has no answer after another one, until the server tells its end', async () => {
+  const user = await openPage()
+  await raise(user, ['image-maker', 'chat-large'], '100')
+  server.delayNextSave()
+  await saveWithoutAnswer(user)
+  await withdrawChange(user, 'image-maker')
+  await save(user)
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Reload pricing' })).toBeEnabled()
+  )
+  expect(pageAlert()).toHaveTextContent(/An earlier save still has no answer/)
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.04 })
+
+  server.arrive?.()
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.08 })
+  await user.click(screen.getByRole('button', { name: 'Reload pricing' }))
+  await waitFor(() =>
+    expect(pageAlert()).toHaveTextContent(
+      /did go through. These 1 models have its prices now.image-maker/
+    )
+  )
+  expect(priceRow('image-maker')).toHaveTextContent('$0.08')
+  expect(
+    screen.queryByRole('button', { name: 'Reload pricing' })
+  ).not.toBeInTheDocument()
+})
+
+it('goes on asking for a save that is still running when an earlier one turns out to be stored', async () => {
+  const info = vi.spyOn(toast, 'info')
+  const success = vi.spyOn(toast, 'success')
+  const user = await openPage()
+  await raise(user, ['image-maker'], '100')
+  server.failures.save = new Error('Network Error')
+  server.failures.check = new Error('Network Error')
+  await saveWithoutAnswer(user)
+  await raise(user, ['chat-large'], '100')
+  server.delayNextSave()
+  await confirmSave(user)
+  await passTime(6_000)
+  delete server.failures.check
+  success.mockClear()
+
+  await user.click(screen.getByRole('button', { name: 'Reload pricing' }))
+  await waitFor(() =>
+    expect(info).toHaveBeenLastCalledWith(
+      expect.stringContaining('it is not known yet')
+    )
+  )
+  expect(success).not.toHaveBeenCalled()
+  // The first one is taken over, the second one is still an unsaved change.
+  expect(priceRow('image-maker')).not.toHaveTextContent('Modified')
+  expect(priceRow('chat-large')).toHaveTextContent('Modified')
+
+  server.arrive?.()
+  await user.click(screen.getByRole('button', { name: 'Reload pricing' }))
+  await waitFor(() =>
+    expect(success).toHaveBeenLastCalledWith(
+      'The last save did go through. These are the saved prices.'
+    )
+  )
+  expect(priceRow('chat-large')).not.toHaveTextContent('Modified')
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+})
+
+it('shows the prices others have changed after a save of its own, without waiting for them', async () => {
+  const user = await openPage()
+  await raise(user, ['chat-large'], '100')
+  server.prices['image-maker'] = { ModelPrice: 0.77 }
+  // The list that is read again after the save takes its time.
+  let sendList = () => {}
+  const listIsSent = new Promise<void>((resolve) => {
+    sendList = resolve
+  })
+  const answer = vi.mocked(api.get).getMockImplementation()
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/option/model_pricing') await listIsSent
+    return answer?.(url, config)
+  })
+  await confirmSave(user)
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
+  expect(priceRow('image-maker')).toHaveTextContent('$0.04')
+  // Another change is made before it is there.
+  await raise(user, ['video-maker'], '100')
+
+  sendList()
+  await waitFor(() =>
+    expect(priceRow('image-maker')).toHaveTextContent('$0.77')
+  )
+  expect(priceRow('video-maker')).toHaveTextContent('Modified')
+  await save(user)
+  expect(server.prices['video-maker']).toEqual({ ModelPrice: 1 })
+})
+
+it('shows prices that another tab of the page has saved', async () => {
+  const user = await openPage()
+  await raise(user, ['chat-large'], '100')
+  server.prices['image-maker'] = { ModelPrice: 0.77 }
+  // What the upstream price sync does after its save.
+  act(() => refreshAfterPricingSave(client, [server.entry('image-maker')]))
+
+  await waitFor(() =>
+    expect(priceRow('image-maker')).toHaveTextContent('$0.77')
+  )
+  expect(priceRow('chat-large')).toHaveTextContent('Modified')
+  await raise(user, ['image-maker'], '100')
+  await save(user)
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 1.54 })
+})
+
+it('starts from the prices the server has whenever the page is opened again', async () => {
+  const user = await openPage()
+  server.prices['image-maker'] = { ModelPrice: 0.77 }
+  await reopenPage(user)
+  expect(priceRow('image-maker')).toHaveTextContent('$0.77')
+
+  // Also when only the section was changed.
+  server.prices['image-maker'] = { ModelPrice: 0.5 }
+  await user.click(screen.getByRole('button', { name: 'Group section' }))
+  await user.click(screen.getByRole('button', { name: 'Model section' }))
+  await screen.findByRole('row', { name: /chat-large/ })
+  expect(priceRow('image-maker')).toHaveTextContent('$0.5')
+
+  // Also when the page was left before the end of a save was known.
+  await raise(user, ['image-maker'], '100')
+  server.failures.save = new Error('Network Error')
+  server.failures.check = new Error('Network Error')
+  await saveWithoutAnswer(user)
+  await user.click(screen.getByRole('link', { name: 'Another page' }))
+  await user.click(await screen.findByRole('button', { name: 'Leave' }))
+  await user.click(await screen.findByRole('link', { name: 'Prices' }))
+  await screen.findByRole('row', { name: /chat-large/ })
+  expect(priceRow('image-maker')).toHaveTextContent('$1')
+})
+
+it('shows a price somebody else changed in the open editor too', async () => {
+  const user = await openPage()
+  await raise(user, ['chat-large'], '100')
+  await user.click(within(priceRow('image-maker')).getByText('image-maker'))
+  const price = () => screen.findByRole('textbox', { name: 'Fixed price' })
+  expect(await price()).toHaveValue('0.04')
+  server.prices['image-maker'] = { ModelPrice: 0.77 }
+  await save(user)
+
+  await waitFor(async () => expect(await price()).toHaveValue('0.77'))
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.77 })
+})
+
+it('restores what the server had before a conversion, not what the page showed', async () => {
+  const user = await openPage()
+  server.prices['image-maker'] = { ModelPrice: 0.77 }
+  const convertAll = async () => {
+    await user.click(
+      screen.getByRole('button', { name: 'Convert all to expressions' })
+    )
+    return within(
+      await screen.findByRole('alertdialog', {
+        name: 'Convert all to expressions',
+      })
+    ).findByRole('button', { name: 'Convert 2 models' })
+  }
+  await user.click(await convertAll())
+  await waitFor(() => expect(restoreButton()).toBeVisible())
+  expect(server.prices['image-maker']).toMatchObject({
+    'billing_setting.billing_expr': 'tier("request", fixed(0.77))',
+  })
+  await user.click(restoreButton() ?? document.body)
+  await save(user)
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.77 })
+
+  // A price changed after the preview is not converted.
+  const confirm = await convertAll()
+  server.prices['image-maker'] = { ModelPrice: 0.9 }
+  await user.click(confirm)
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'image-maker: changed after this page loaded its price'
+  )
+  expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  expect(server.prices['image-maker']).toEqual({ ModelPrice: 0.9 })
+  expect(server.prices['video-maker']).toEqual({ ModelPrice: 0.5 })
+})
+
+it('does not save a model that was only looked at', async () => {
+  const user = await openPage()
+  await raise(user, ['image-maker'], '100')
+  await user.click(within(priceRow('chat-large')).getByText('chat-large'))
+  await screen.findByRole('region', { name: 'Edit model pricing' })
+  await save(user)
+  expect(server.saves[0].map((change) => change.model_name)).toEqual([
+    'image-maker',
+  ])
+
+  // Nor when its price is copied to another one.
+  await tick(user, 'image-maker')
+  await user.click(
+    screen.getByRole('button', { name: 'Copy chat-large pricing' })
+  )
+  await save(user)
+  expect(server.saves[1].map((change) => change.model_name)).toEqual([
+    'image-maker',
+  ])
+  expect(server.prices['image-maker']).toMatchObject({ ModelRatio: 1.5 })
+})
+
+it('does not save the other prices while the open editor holds something that is no price', async () => {
+  server.status = { quota_display_type: 'CNY', usd_exchange_rate: 0.5 }
+  usePricingPreferencesStore.setState({ currency: 'site' })
+  const user = await openPage()
+  await raise(user, ['image-maker'], '100')
+  await user.click(within(priceRow('chat-small')).getByText('chat-small'))
+  const [price] = await screen.findAllByRole('textbox', {
+    name: /Input price/,
+  })
+  await user.clear(price)
+  fireEvent.change(price, { target: { value: '9'.repeat(400) } })
+  await user.click(
+    screen.getAllByRole('button', { name: /Save model prices/ })[0]
+  )
+
+  expect(price).toBeInvalid()
+  expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  expect(server.saves).toEqual([])
+})
+
 it('calls a save without an answer lost only when the server cannot be saving it any more', async () => {
   const info = vi.spyOn(toast, 'info')
   const user = await openPage()
@@ -862,7 +1200,7 @@ it('calls a save without an answer lost only when the server cannot be saving it
   await user.click(screen.getByRole('button', { name: 'Reload pricing' }))
   await waitFor(() =>
     expect(info).toHaveBeenLastCalledWith(
-      'The last save did not go through. Your changes are still unsaved.'
+      'The save that got no answer was not stored. What you have not saved yet is still on the page.'
     )
   )
   expect(screen.queryByRole('alert')).not.toBeInTheDocument()
@@ -940,7 +1278,6 @@ it('resets all prices with one request and restores them from its answer', async
   await waitFor(() => expect(restoreButton()).toBeVisible())
   expect(server.prices).toEqual({})
   expect(screen.queryByText('image-maker')).not.toBeInTheDocument()
-  expect(server.fullReads).toBe(1)
 
   await user.click(restoreButton() ?? document.body)
   await save(user)

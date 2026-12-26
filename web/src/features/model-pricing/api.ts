@@ -148,7 +148,7 @@ export type ModelPricingBulkConversion = {
   converted: ModelPricingBulkConversionItem[]
   skipped: ModelPricingBulkConversionItem[]
   suspicious: ModelPricingSuspiciousExpression[]
-  /** The saved prices of the converted models. */
+  /** The prices the models to convert have now: before it, or after it. */
   entries?: ModelPricingEntry[]
 }
 
@@ -163,34 +163,46 @@ export function convertibleModels(
   ].map((item) => item.model)
 }
 
-export async function convertAllModelPricing(
-  dryRun: boolean
-): Promise<ModelPricingBulkConversion> {
-  const url = '/api/option/model_pricing/convert_all'
-  const response = dryRun
-    ? await api.post(url, { dry_run: true })
-    : await api.post(url, { dry_run: false }, { timeout: SAVE_TIMEOUT_MS })
+export async function previewBulkPricingConversion(): Promise<ModelPricingBulkConversion> {
+  const response = await api.post('/api/option/model_pricing/convert_all', {
+    dry_run: true,
+  })
   if (!response.data.success) {
     throw createServerError(
       response.data,
-      dryRun
-        ? t('Failed to prepare pricing conversion')
-        : t('Failed to save model pricing')
+      t('Failed to prepare pricing conversion')
     )
   }
   return response.data.data
 }
 
 /**
- * Saves the conversion shown in `preview`. When its answer does not arrive, it
- * looks whether the models have the expressions of the preview.
+ * Saves the conversion shown in `preview`, or nothing when one of its models
+ * has another price since. When its answer does not arrive, it looks whether
+ * the models have the expressions of the preview.
  */
 export async function saveBulkPricingConversion(
   preview: ModelPricingBulkConversion
 ): Promise<ModelPricingBulkConversion> {
   const sentAt = performance.now()
   try {
-    return await convertAllModelPricing(false)
+    const response = await api.post(
+      '/api/option/model_pricing/convert_all',
+      {
+        dry_run: false,
+        // A node that still runs an older version sent no prices to check.
+        expected_versions:
+          preview.entries &&
+          Object.fromEntries(
+            preview.entries.map((entry) => [entry.model_name, entry.version])
+          ),
+      },
+      { timeout: SAVE_TIMEOUT_MS }
+    )
+    if (!response.data.success) {
+      throw createServerError(response.data, t('Failed to save model pricing'))
+    }
+    return response.data.data
   } catch (error) {
     if (!isEndUnknown(error)) throw error
     const converted = new Map<string, string | undefined>()
@@ -287,32 +299,40 @@ export async function getModelPricing(
 ): Promise<ModelPricingConfig> {
   const params = new URLSearchParams()
   for (const name of names) params.append('model', name)
-  const res = await api.get('/api/option/model_pricing', { params, ...options })
+  const res = await api.get('/api/option/model_pricing', {
+    params,
+    // A read after a save must not get the answer of one from before it.
+    disableDuplicate: true,
+    ...options,
+  })
   if (!res.data.success) {
     throw createServerError(res.data, t('Failed to load model pricing'))
   }
   return res.data.data
 }
 
-export function useModelPricing(names: string[] = [], enabled = true) {
+/**
+ * An editor asks for `staleTime: 0` and waits for `isFetchedAfterMount`: prices
+ * kept from an earlier visit may have been changed by somebody else since.
+ */
+export function useModelPricing(
+  names: string[] = [],
+  enabled = true,
+  options?: { staleTime: number }
+) {
   const canView = useCanViewModelPricing()
   return useQuery({
     queryKey: ['model-pricing-config', ...names],
     queryFn: () => getModelPricing(names),
     enabled: enabled && canView,
     refetchOnWindowFocus: false,
+    ...options,
   })
 }
 
 export async function invalidateModelPricing(client: QueryClient) {
   await Promise.all([
     client.invalidateQueries({ queryKey: ['model-pricing-config'] }),
-    invalidatePriceLists(client),
-  ])
-}
-
-async function invalidatePriceLists(client: QueryClient) {
-  await Promise.all([
     client.invalidateQueries({ queryKey: ['model-pricing-preview'] }),
     client.invalidateQueries({ queryKey: ['system-options'] }),
     client.invalidateQueries({ queryKey: ['pricing'] }),
@@ -560,20 +580,15 @@ export function refreshAfterPricingSave(
   client: QueryClient,
   saved: ModelPricingEntry[] | undefined
 ) {
-  // Not awaited: the save is done, whatever these reads take.
-  if (!saved) {
-    void invalidateModelPricing(client)
-    return
-  }
   // Other lists are kept under the same key, such as the pricing issues.
   const isConfig = (query: Query) =>
     query.queryKey.slice(1).every((name) => typeof name === 'string')
-  const queries = client.getQueriesData<ModelPricingConfig>({
-    queryKey: ['model-pricing-config'],
-    predicate: isConfig,
-  })
-  for (const [queryKey, config] of queries) {
-    if (!config) continue
+  const filters = { queryKey: ['model-pricing-config'], predicate: isConfig }
+  // A read that began before the save would bring the old prices back.
+  void client.cancelQueries(filters)
+  const queries = client.getQueriesData<ModelPricingConfig>(filters)
+  for (const [queryKey, config] of saved ? queries : []) {
+    if (!config || !saved) continue
     const names = queryKey.slice(1)
     client.setQueryData(
       queryKey,
@@ -589,16 +604,9 @@ export function refreshAfterPricingSave(
         : mergeModelPricing(config, saved)
     )
   }
-  void client.invalidateQueries({
-    queryKey: ['model-pricing-config'],
-    predicate: isConfig,
-    refetchType: 'none', // up to date already
-  })
-  void client.invalidateQueries({
-    queryKey: ['model-pricing-config'],
-    predicate: (query) => !isConfig(query),
-  })
-  void invalidatePriceLists(client)
+  // Not awaited: the save is done, whatever these reads take. They bring what
+  // others have changed meanwhile.
+  void invalidateModelPricing(client)
 }
 
 export function useSaveModelPricing() {

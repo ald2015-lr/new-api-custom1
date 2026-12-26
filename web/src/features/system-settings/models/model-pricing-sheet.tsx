@@ -139,6 +139,8 @@ type ModelPricingEditorPanelProps = Omit<
 
 export type ModelPricingEditorPanelHandle = {
   commitDraft: () => Promise<ModelRatioData | null>
+  /** Whether a field holds something that is no price, which it then shows. */
+  hasInvalidInput: () => boolean
 }
 
 const DEFAULT_TOKEN_BILLING_EXPR = 'tier("base", p * 0 + c * 0)'
@@ -821,22 +823,23 @@ export const ModelPricingEditorPanel = forwardRef<
     setEditorReloadToken((token) => token + 1)
   }
 
+  // Such a field leaves the draft as it was, so it does not make it dirty.
+  const hasInvalidInput = useCallback(() => {
+    const element = formElementRef.current
+    if (!element) return false
+    if (element.querySelector('[data-billing-invalid="true"]')) return true
+    const amounts = element.querySelectorAll<HTMLInputElement>(
+      'input[data-pricing-amount]'
+    )
+    return [...amounts].some((input) => !input.reportValidity())
+  }, [])
+
   useImperativeHandle(
     ref,
     () => ({
+      hasInvalidInput,
       commitDraft: async () => {
-        if (
-          formElementRef.current?.querySelector('[data-billing-invalid="true"]')
-        ) {
-          return null
-        }
-        const amounts =
-          formElementRef.current?.querySelectorAll<HTMLInputElement>(
-            'input[data-pricing-amount]'
-          )
-        if (amounts && [...amounts].some((input) => !input.reportValidity())) {
-          return null
-        }
+        if (hasInvalidInput()) return null
         const isValid = await form.trigger()
         if (!isValid || !validatePricingValues()) return null
         if (pricingMode === 'tiered_expr' && legacyPricesNeedConversion) {
@@ -847,6 +850,7 @@ export const ModelPricingEditorPanel = forwardRef<
     }),
     [
       form,
+      hasInvalidInput,
       validatePricingValues,
       buildSubmitData,
       pricingMode,

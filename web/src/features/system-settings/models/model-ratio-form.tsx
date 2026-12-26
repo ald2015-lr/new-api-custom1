@@ -104,8 +104,11 @@ type ModelRatioFormProps = {
     string,
     Pick<ModelPricingEntry, 'configured' | 'effective'>
   > | null
-  /** Whether the open editor holds edits that are not in the draft yet. */
-  onPendingEditorChange?: (pending: boolean) => void
+  /**
+   * Whether the open editor holds edits that are not in the draft yet, or the
+   * draft is being confirmed.
+   */
+  onEditingChange?: (isEditing: boolean) => void
   onSave: (values: ModelFormValues) => Promise<void>
   onReset: () => void
   onConvertAll?: () => void
@@ -212,7 +215,7 @@ export const ModelRatioForm = memo(function ModelRatioForm({
   form,
   savedValues,
   previousPrices,
-  onPendingEditorChange,
+  onEditingChange,
   onSave,
   onReset,
   onConvertAll,
@@ -261,10 +264,11 @@ export const ModelRatioForm = memo(function ModelRatioForm({
   )
   // The open editor commits its edits into the draft when saving.
   const pendingEditor = editMode === 'visual' && editorDirty
+  const isEditing = pendingEditor || confirmOpen
   useEffect(() => {
-    onPendingEditorChange?.(pendingEditor)
-    return () => onPendingEditorChange?.(false)
-  }, [pendingEditor, onPendingEditorChange])
+    onEditingChange?.(isEditing)
+    return () => onEditingChange?.(false)
+  }, [isEditing, onEditingChange])
   const hasChanges =
     changeRows.length > 0 ||
     pendingEditor ||

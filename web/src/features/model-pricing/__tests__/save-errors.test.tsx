@@ -35,6 +35,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import { usePricingPreferencesStore } from '@/stores/pricing-preferences-store'
 
 import {
+  getModelPricing,
   lookUpSave,
   mergeModelPricing,
   refreshAfterPricingSave,
@@ -163,6 +164,42 @@ it.each([200, 400])(
     expect(requests[0]).toContain('p * 3')
   }
 )
+
+it('edits the price the server has, not one kept from an earlier visit', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'administrator', role: 100 })
+  usePricingPreferencesStore.setState({ currency: 'USD' })
+  const config = (ModelPrice: number) => ({
+    entries: [
+      {
+        model_name: 'example',
+        version: String(ModelPrice),
+        configured: { ModelPrice },
+        effective: { ModelPrice },
+      },
+    ],
+    options: pricingOptions({}),
+    empty_version: 'empty',
+  })
+  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      data: url === '/api/option/model_pricing' ? config(0.77) : [],
+      vendors: [],
+    },
+  }))
+  client = createAppQueryClient()
+  client.setQueryData(['model-pricing-config', 'example'], config(0.04))
+  render(
+    <QueryClientProvider client={client}>
+      <ModelPricingPanel modelName='example' />
+    </QueryClientProvider>
+  )
+  expect(
+    await screen.findByRole('textbox', { name: 'Fixed price' })
+  ).toHaveValue('0.77')
+})
 
 describe('a save whose answer does not arrive', () => {
   const changes = [
@@ -439,31 +476,42 @@ describe('the prices after a save', () => {
     expect(merged.problems).toEqual([{ key: 'ModelPrice', models: ['other'] }])
   })
 
-  it('are shown at once, without reading the configuration again', async () => {
+  it('are shown at once, and a read from before the save does not bring the old ones back', async () => {
     client = createAppQueryClient()
-    const readConfig = vi.fn(async () => config)
-    const readIssues = vi.fn(async () => [])
-    const issuesKey = ['model-pricing-config', { issues: true }]
-    const observers = [
-      new QueryObserver(client, {
-        queryKey: ['model-pricing-config'],
-        queryFn: readConfig,
-      }),
-      new QueryObserver(client, { queryKey: issuesKey, queryFn: readIssues }),
-    ].map((observer) => observer.subscribe(() => {}))
-    await waitFor(() => expect(readConfig).toHaveBeenCalledTimes(1))
-    await waitFor(() => expect(client?.isFetching()).toBe(0))
+    const answers: ((config: ModelPricingConfig) => void)[] = []
+    vi.spyOn(api, 'get').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          answers.push((data) => resolve({ data: { success: true, data } }))
+        })
+    )
+    const stop = new QueryObserver(client, {
+      queryKey: ['model-pricing-config'],
+      queryFn: () => getModelPricing(),
+    }).subscribe(() => {})
+    const shown = () =>
+      client?.getQueryData<ModelPricingConfig>(['model-pricing-config'])
+        ?.entries[0]
+    answers[0](config)
+    await waitFor(() => expect(shown()).toMatchObject({ version: 'v1' }))
+    void client.refetchQueries({ queryKey: ['model-pricing-config'] })
+    await waitFor(() => expect(answers).toHaveLength(2))
 
     refreshAfterPricingSave(client, [
       { model_name: 'first', version: 'v2', ...values(2) },
     ])
+    expect(shown()).toMatchObject({ version: 'v2', ...values(2) })
+    await waitFor(() => expect(answers).toHaveLength(3))
+    answers[1](config)
+    await Promise.resolve()
+    expect(shown()).toMatchObject({ version: 'v2' })
 
-    const shown = client.getQueryData<ModelPricingConfig>([
-      'model-pricing-config',
-    ])
-    expect(shown?.entries[0]).toMatchObject({ version: 'v2', ...values(2) })
-    await waitFor(() => expect(readIssues).toHaveBeenCalledTimes(2))
-    expect(readConfig).toHaveBeenCalledTimes(1)
-    observers.forEach((unsubscribe) => unsubscribe())
+    // What somebody else saved after it comes with the next read.
+    answers[2]({
+      ...config,
+      entries: [{ model_name: 'first', version: 'v3', ...values(3) }],
+    })
+    await waitFor(() => expect(shown()).toMatchObject({ version: 'v3' }))
+    stop()
   })
 })
