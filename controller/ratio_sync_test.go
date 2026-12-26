@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"fmt"
 	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
@@ -13,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 	"net/http"
 	"net/http/httptest"
 )
@@ -193,4 +196,33 @@ func TestFetchUpstreamRatiosSendsChannelKeyOnlyToTheChannelBaseURL(t *testing.T)
 		map[string]any{"upstreams": []map[string]any{{"id": channel.Id + 1000, "name": "missing", "base_url": attacker.URL, "endpoint": "openrouter"}}}, nil)
 	assert.Contains(t, recorder.Body.String(), "No valid upstream channel")
 	assert.Zero(t, attackerKeys.Load())
+}
+
+// The picker of the price sync lists the same channels in the same order as
+// before, without reading their keys.
+func TestSyncableChannelsAreReadWithoutTheirKeys(t *testing.T) {
+	db := modelManagementDB(t, "sqlite", "")
+	priority := func(value int64) *int64 { return &value }
+	address := func(value string) *string { return &value }
+	require.NoError(t, db.Create(&[]model.Channel{
+		{Id: 1, Name: "own address", Key: "secret-one", BaseURL: address("https://one.example.com"), Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Priority: priority(1)},
+		{Id: 2, Name: "default address", Key: "secret-two", BaseURL: address(""), Status: common.ChannelStatusManuallyDisabled, Type: constant.ChannelTypeOpenAI, Priority: priority(5)},
+		{Id: 3, Name: "no address", Key: "secret-three", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeAzure},
+	}).Error)
+	var statements []string
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:statements", func(tx *gorm.DB) {
+		statements = append(statements, tx.Statement.SQL.String())
+	}))
+	answer := callLogHandler(t, GetSyncableChannels, 1, common.RoleRootUser, "")[0]
+	require.Equal(t, true, answer["success"])
+	var got []string
+	for _, item := range answer["data"].([]any) {
+		channel := item.(map[string]any)
+		got = append(got, fmt.Sprintf("%v %v %v", channel["name"], channel["base_url"], channel["status"]))
+	}
+	require.Len(t, got, 4)
+	assert.Equal(t, []string{"default address https://api.openai.com 2", "own address https://one.example.com 1"}, got[:2])
+	require.Len(t, statements, 1)
+	assert.NotContains(t, statements[0], "key")
+	assert.NotContains(t, statements[0], "*")
 }
