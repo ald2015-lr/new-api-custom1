@@ -190,11 +190,15 @@ const (
 	MsgEmailSecurityNoticeSubject = "email.security_notice.subject"
 	MsgEmailSecurityNoticeChanged = "email.security_notice.changed"
 	MsgEmailSecurityNoticeAdvice  = "email.security_notice.advice"
+	// For a change the reader cannot have made: an administrator did.
+	MsgEmailSecurityNoticeAdviceAdmin = "email.security_notice.advice_admin"
 
 	MsgSecurityEventPasswordUpdated      = "email.security_event.password_updated"
 	MsgSecurityEventEmailChangeRequested = "email.security_event.email_change_requested"
 	MsgSecurityEventEmailChanged         = "email.security_event.email_changed"
 	MsgSecurityEventEmailConfirmed       = "email.security_event.email_confirmed"
+	MsgSecurityEventEmailChangedByAdmin  = "email.security_event.email_changed_by_admin"
+	MsgSecurityEventEmailRemovedByAdmin  = "email.security_event.email_removed_by_admin"
 	MsgSecurityEventLoginLinked          = "email.security_event.login_linked"
 	MsgSecurityEventLoginUnlinked        = "email.security_event.login_unlinked"
 	MsgSecurityEventWeChatLinked         = "email.security_event.wechat_linked"

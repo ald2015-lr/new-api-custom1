@@ -625,8 +625,8 @@ func TestUpdateUserRefusesRechargePermissionsForDeputyAdmins(t *testing.T) {
 	assert.Equal(t, []string{"g role:deputy", "p channel secret_view deny"}, userCasbinRules(t, db, deputy.Id))
 }
 
-// Resetting a user's password, 2FA or passkey lets the operator sign in as that
-// user and read the user's own recharge records, so it needs billing:read.
+// Resetting a user's password, 2FA or passkey, or giving the account another
+// email address, lets the operator sign in as that user and read the user's own recharge records, so it needs billing:read.
 func TestCredentialResetsRequireBillingRead(t *testing.T) {
 	db := setupManageUserTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.TwoFABackupCode{}))
@@ -657,6 +657,7 @@ func TestCredentialResetsRequireBillingRead(t *testing.T) {
 
 	resets := []struct {
 		name, scope, method, path string
+		context                   string // fields of the proof besides user_id
 		handler                   gin.HandlerFunc
 		body                      func(target model.User) string
 		reset                     func(t *testing.T, target model.User) bool
@@ -687,6 +688,17 @@ func TestCredentialResetsRequireBillingRead(t *testing.T) {
 				return errors.Is(err, model.ErrPasskeyNotFound)
 			},
 		},
+		{
+			// The password reset links go to the address.
+			name: "email", scope: service.VerificationScopeAdminUserEmailUpdate, method: http.MethodPut, path: "/api/user/:id/email", handler: AdminUpdateUserEmail,
+			context: `,"email":"replacement@example.com"`,
+			body:    func(model.User) string { return `{"email":"replacement@example.com"}` },
+			reset: func(t *testing.T, target model.User) bool {
+				stored, err := model.GetUserById(target.Id, false)
+				require.NoError(t, err)
+				return stored.Email == "replacement@example.com"
+			},
+		},
 	}
 	for _, operator := range []struct {
 		kind    string
@@ -699,7 +711,7 @@ func TestCredentialResetsRequireBillingRead(t *testing.T) {
 				target := createUser(fmt.Sprintf("target-%d-%s", operator.user.Id, reset.name), common.RoleCommonUser)
 				require.NoError(t, db.Create(&model.TwoFA{UserId: target.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
 				require.NoError(t, db.Create(&model.PasskeyCredential{UserID: target.Id, CredentialID: target.Username, PublicKey: "public-key"}).Error)
-				binding, err := service.BindVerificationOperation(service.VerificationOperation{Scope: reset.scope, Context: []byte(fmt.Sprintf(`{"user_id":%d}`, target.Id))})
+				binding, err := service.BindVerificationOperation(service.VerificationOperation{Scope: reset.scope, Context: []byte(fmt.Sprintf(`{"user_id":%d%s}`, target.Id, reset.context))})
 				require.NoError(t, err)
 				// The operator's own valid proof: step-up verification proves who
 				// the operator is, not what the operator may do.
@@ -719,7 +731,7 @@ func TestCredentialResetsRequireBillingRead(t *testing.T) {
 				assert.Contains(t, recorder.Body.String(), "Unauthorized, insufficient privileges")
 				assert.False(t, reset.reset(t, target), "nothing is reset")
 				var resetAudits int64
-				require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).Where("action IN ?", []string{"user.update", "user.2fa_disable", "user.reset_passkey"}).Where("user_id = ?", operator.user.Id).Count(&resetAudits).Error)
+				require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).Where("action IN ?", []string{"user.update", "user.2fa_disable", "user.reset_passkey", "user.email_change"}).Where("user_id = ?", operator.user.Id).Count(&resetAudits).Error)
 				assert.Zero(t, resetAudits)
 			})
 		}

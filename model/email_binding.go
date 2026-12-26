@@ -195,7 +195,9 @@ func validateEmailBindingAccountWithTx(tx *gorm.DB, identity AuthSessionIdentity
 		return err
 	}
 	var user User
-	if err := tx.Select("email").First(&user, identity.UserID).Error; err != nil {
+	// A locking read: on MySQL the snapshot of this transaction can be older
+	// than an address an administrator just stored (ReplaceUserEmail).
+	if err := lockForUpdate(tx).Select("email").First(&user, identity.UserID).Error; err != nil {
 		return err
 	}
 	if NormalizeEmail(user.Email) != state.CurrentEmail || state.CurrentEmail == state.Email {
