@@ -74,8 +74,18 @@ func TestEmptyRefundQuota(t *testing.T) {
 			quota, skip := emptyRefundQuota(&log, on)
 			assert.Equal(t, tc.quota, quota)
 			assert.Equal(t, tc.skip, skip)
-			_, skip = emptyRefundQuota(&log, operation_setting.EmptyRefundSetting{ExcludedModels: on.ExcludedModels})
+			off := operation_setting.EmptyRefundSetting{ExcludedModels: on.ExcludedModels}
+			_, skip = emptyRefundQuota(&log, off)
 			assert.Equal(t, tc.offSkip, skip)
+
+			// Who closed a request only after a long wait gave up on a silent
+			// model. The wait changes nothing else.
+			off.AbortedWaitSeconds = 30
+			for useTime, want := range map[int]string{0: tc.offSkip, 29: tc.offSkip, 30: strings.TrimSuffix(tc.offSkip, EmptyRefundSkipAborted), 83: strings.TrimSuffix(tc.offSkip, EmptyRefundSkipAborted)} {
+				log.UseTime = useTime
+				_, skip = emptyRefundQuota(&log, off)
+				assert.Equal(t, want, skip, "%d seconds", useTime)
+			}
 		})
 	}
 }
@@ -179,6 +189,25 @@ func TestEmptyRefund(t *testing.T) {
 				recharged, err := GetUserRechargeQuota(user.Id)
 				require.NoError(t, err)
 				assert.Zero(t, recharged, "a refund is no recharge")
+			})
+
+			t.Run("a client that gave up after a long wait gets its money back", func(t *testing.T) {
+				user := setup(t, 1000)
+				setting := operation_setting.GetEmptyRefundSetting()
+				setting.RefundAborted, setting.AbortedWaitSeconds = false, 30
+				operation_setting.SetEmptyRefundSetting(setting)
+				for age, useTime := range map[int64]int{100: 5, 90: 29, 80: 40, 70: 83} {
+					empty(t, user.Id, age, useTime)
+					require.NoError(t, LOG_DB.Model(&Log{}).Where("request_id = ?", fmt.Sprintf("r-%d-%d", user.Id, age)).
+						Updates(map[string]any{"use_time": useTime, "other": `{"billing_source":"wallet","request_path":"/v1/chat/completions","stream_status":{"status":"error","end_reason":"client_gone"}}`}).Error)
+				}
+				scan, err := ScanEmptyRefund(ctx, user.Id, 1)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{40 + 83, 2, 2}, []int64{scan.Quota, int64(scan.Count), int64(scan.Skipped[EmptyRefundSkipAborted])})
+				refund, _, err := RefundEmptyResponses(ctx, user.Id, scan.Since, scan.Until, scan.Quota)
+				require.NoError(t, err)
+				require.NotNil(t, refund)
+				assert.Equal(t, 1000+40+83, getUserQuotaFromDB(t, user.Id))
 			})
 
 			t.Run("a search goes past what is never refunded", func(t *testing.T) {

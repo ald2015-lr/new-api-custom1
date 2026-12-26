@@ -88,7 +88,6 @@ const emptyScan: RefundScan = {
   count: 0,
   deferred_count: 0,
   too_large_count: 0,
-  skipped: {},
   truncated: false,
   items: [],
 }
@@ -99,7 +98,6 @@ const foundScan: RefundScan = {
   count: 2,
   deferred_count: 1,
   too_large_count: 1,
-  skipped: { model: 2, aborted: 1 },
   truncated: true,
   items: [
     item('request-ok', 'ok', 1500000),
@@ -252,12 +250,6 @@ describe('empty response refund page', () => {
       "1 more requests exceed today's limit. You can refund them on another day.1 requests cost more than the daily limit each. Contact the administrator.There are more requests than one search covers. Refund these first or choose a shorter period."
     )
     expect(
-      screen.getByText('Not a text request, or an excluded model: 2')
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText('Connection closed by the client: 1')
-    ).toBeInTheDocument()
-    expect(
       screen.getByText('Only the latest 3 of 4 requests are listed.')
     ).toBeInTheDocument()
 
@@ -368,16 +360,16 @@ describe('empty response refund page', () => {
     ).toBeDisabled()
   })
 
-  it('says that nothing was found and still why requests are left out', async () => {
-    mockReads({ scans: [{ ...emptyScan, skipped: { refused: 1200 } }] })
+  it('says that nothing was found, without what an old server adds', async () => {
+    mockReads({
+      scans: [{ ...emptyScan, skipped: { refused: 1200 } } as RefundScan],
+    })
     const user = renderPage()
 
     await search(user)
 
     expect(await screen.findByText('Nothing to refund')).toBeInTheDocument()
-    expect(
-      screen.getByText('Refused or blocked by a content filter: 1,200')
-    ).toBeInTheDocument()
+    expect(screen.queryByText(/1,?200|refused/i)).toBeNull()
     expect(screen.queryByRole('button', { name: /^Refund/ })).toBeNull()
   })
 

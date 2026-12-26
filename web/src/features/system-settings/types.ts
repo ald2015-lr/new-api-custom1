@@ -449,6 +449,7 @@ export type BillingSettings = {
   'empty_refund_setting.start_time': number
   'empty_refund_setting.refund_refused': boolean
   'empty_refund_setting.refund_aborted': boolean
+  'empty_refund_setting.aborted_wait_seconds': number
   /** One part of a model name per line */
   'empty_refund_setting.excluded_models': string
   PayAddress: string

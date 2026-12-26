@@ -61,6 +61,7 @@ const defaults = {
   start_time: 0,
   refund_refused: true,
   refund_aborted: false,
+  aborted_wait_seconds: 30,
   excluded_models: '',
 }
 
@@ -257,6 +258,11 @@ describe('Empty response refund settings', () => {
     await user.clear(limit)
     await user.type(limit, '500000')
     expect(limit).toHaveAccessibleDescription('$1 per user and Beijing day')
+    const wait = screen.getByRole('spinbutton', {
+      name: 'Refund after a long wait (seconds)',
+    })
+    await user.clear(wait)
+    await user.type(wait, '0')
     await user.type(
       screen.getByRole('textbox', { name: 'Excluded models' }),
       'first-model{enter}second'
@@ -274,6 +280,7 @@ describe('Empty response refund settings', () => {
           options: {
             'empty_refund_setting.enabled': true,
             'empty_refund_setting.daily_limit_quota': 500000,
+            'empty_refund_setting.aborted_wait_seconds': 0,
             'empty_refund_setting.excluded_models': 'first-model\nsecond',
           },
         },

@@ -78,7 +78,18 @@ func ScanEmptyRefund(c *gin.Context) {
 		answerEmptyRefundError(ctx, c, err)
 		return
 	}
-	common.ApiSuccess(c, scan)
+	answerEmptyRefundScan(c, scan, scan)
+}
+
+// answerEmptyRefundScan answers data with scan in it, or without one when scan
+// is nil. Users are not told what else they were charged for and why it is not
+// refunded: the site decides that. The field stays for pages of older versions,
+// which cannot do without it.
+func answerEmptyRefundScan(c *gin.Context, scan *model.EmptyRefundScan, data any) {
+	if scan != nil {
+		scan.Skipped = map[string]int{}
+	}
+	common.ApiSuccess(c, data)
 }
 
 // CreateEmptyRefund refunds what a scan between the same times finds now if it
@@ -104,7 +115,7 @@ func CreateEmptyRefund(c *gin.Context) {
 		answerEmptyRefundError(ctx, c, err)
 		return
 	}
-	common.ApiSuccess(c, gin.H{"refund": refund, "scan": scan})
+	answerEmptyRefundScan(c, scan, gin.H{"refund": refund, "scan": scan})
 }
 
 // answerEmptyRefunds answers a page of refunds: the user's own, or with ownerId

@@ -17,26 +17,32 @@ const EmptyRefundOptionPrefix = "empty_refund_setting."
 const (
 	// EmptyRefundMaxDays bounds how far back a refund looks.
 	EmptyRefundMaxDays                 = 90
+	emptyRefundMaxAbortedWait          = 3600
 	emptyRefundMaxExcludedModelsLength = 2000
 )
 
 // EmptyRefundSetting is the empty response refund's options.
 type EmptyRefundSetting struct {
-	Enabled         bool   `json:"enabled"`
-	MaxDays         int    `json:"max_days"`
-	DailyLimitQuota int64  `json:"daily_limit_quota"` // per user and Beijing day
-	StartTime       int64  `json:"start_time"`        // requests before this Unix time are never refunded; 0 = not set yet
-	RefundRefused   bool   `json:"refund_refused"`    // answers the model refused or a content filter blocked
-	RefundAborted   bool   `json:"refund_aborted"`    // streams the client left before any output
-	ExcludedModels  string `json:"excluded_models"`   // one part of a model name per line
+	Enabled         bool  `json:"enabled"`
+	MaxDays         int   `json:"max_days"`
+	DailyLimitQuota int64 `json:"daily_limit_quota"` // per user and Beijing day
+	StartTime       int64 `json:"start_time"`        // requests before this Unix time are never refunded; 0 = not set yet
+	RefundRefused   bool  `json:"refund_refused"`    // answers the model refused or a content filter blocked
+	RefundAborted   bool  `json:"refund_aborted"`    // streams the client left before any output
+	// AbortedWaitSeconds: with RefundAborted off, such a stream is refunded all
+	// the same when the client had waited this long. Whoever closes requests on
+	// purpose does not wait; whoever gave up on a silent model did. 0 = none.
+	AbortedWaitSeconds int    `json:"aborted_wait_seconds"`
+	ExcludedModels     string `json:"excluded_models"` // one part of a model name per line
 }
 
 var (
 	emptyRefundMu      sync.RWMutex
 	emptyRefundSetting = EmptyRefundSetting{
-		MaxDays:         EmptyRefundMaxDays,
-		DailyLimitQuota: 150_000_000, // $300 at the default quota per unit
-		RefundRefused:   true,
+		MaxDays:            EmptyRefundMaxDays,
+		DailyLimitQuota:    150_000_000, // $300 at the default quota per unit
+		RefundRefused:      true,
+		AbortedWaitSeconds: 30,
 	}
 )
 
@@ -88,6 +94,10 @@ func ValidateEmptyRefundOption(key string, value string) error {
 	case "start_time":
 		if err != nil || number < 0 || number > inviteCommissionMaxSince {
 			return common.NewMessage("Invalid refund start time")
+		}
+	case "aborted_wait_seconds":
+		if err != nil || number < 0 || number > emptyRefundMaxAbortedWait {
+			return common.NewMessage("The waiting time must be an integer between 0 and {{max}} seconds", map[string]any{"max": emptyRefundMaxAbortedWait})
 		}
 	case "excluded_models":
 		if utf8.RuneCountInString(value) > emptyRefundMaxExcludedModelsLength {

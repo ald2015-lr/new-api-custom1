@@ -60,6 +60,7 @@ import { EmptyRefundOverview } from './empty-refund-overview'
 // The bounds the server enforces
 // (setting/operation_setting/empty_refund_setting.go).
 const MAX_DAYS = 90
+const MAX_ABORTED_WAIT_SECONDS = 3600
 const MAX_EXCLUDED_MODELS_LENGTH = 2000
 const MAX_UNIX_TIME = 253402300799
 
@@ -85,6 +86,11 @@ const emptyRefundSchema = z.object({
       ),
       refund_refused: z.boolean(),
       refund_aborted: z.boolean(),
+      aborted_wait_seconds: integerRangeSchema(
+        0,
+        MAX_ABORTED_WAIT_SECONDS,
+        'The waiting time must be an integer between 0 and {{max}} seconds'
+      ),
       excluded_models: z.string().max(MAX_EXCLUDED_MODELS_LENGTH, {
         error: () =>
           i18next.t('The excluded models can have at most {{max}} characters', {
@@ -312,6 +318,35 @@ export function EmptyRefundSection(props: EmptyRefundSectionProps) {
                   />
                 </FormControl>
               </SettingsSwitchItem>
+            )}
+          />
+
+          <FormField
+            control={form.control}
+            name='empty_refund_setting.aborted_wait_seconds'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Refund after a long wait (seconds)')}</FormLabel>
+                <FormControl>
+                  <Input
+                    type='number'
+                    min={0}
+                    max={MAX_ABORTED_WAIT_SECONDS}
+                    step={1}
+                    value={field.value ?? ''}
+                    onChange={clearableNumberChange(field.onChange)}
+                    name={field.name}
+                    onBlur={field.onBlur}
+                    ref={field.ref}
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t(
+                    'With the switch above off, a request the client closed is still refunded if it had waited at least this long without a single word. 0 refunds none of them.'
+                  )}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
             )}
           />
 

@@ -41,14 +41,3 @@ export const REFUND_STATES: Record<
   deferred: { labelKey: 'Another day', variant: 'warning' },
   too_large: { labelKey: 'Over the daily limit', variant: 'danger' },
 }
-
-/** Why a charged request without output is not refunded. */
-export const SKIP_REASON_LABEL_KEYS: Record<string, string> = {
-  not_charged: 'Not charged',
-  subscription: 'Paid by a subscription',
-  model: 'Not a text request, or an excluded model',
-  answered:
-    'Answered (a tool call, an image or uncounted text), or no output requested',
-  refused: 'Refused or blocked by a content filter',
-  aborted: 'Connection closed by the client',
-}
