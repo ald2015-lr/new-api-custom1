@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -291,6 +292,57 @@ func TestDeleteChannelBatchReportsAndAuditsActualDeletedCount(t *testing.T) {
 	assert.Equal(t, float64(1), auditData.Operation.Params["count"])
 }
 
+// Nobody can fetch the result of a task whose channel was deleted. It was
+// marked failed, but the user got nothing back. A channel this server's cache
+// does not know, or a database that does not answer, ends no task.
+func TestMidjourneyTasksOfADeletedChannelAreRefunded(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	service.InitHttpClient()
+	require.NoError(t, db.AutoMigrate(&model.Midjourney{}, &model.Token{}, &model.Log{}))
+	originalCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() { common.MemoryCacheEnabled = originalCache })
+	user := model.User{Username: "painter", Status: common.UserStatusEnabled, Group: "default", Quota: 1000, UsedQuota: 700}
+	require.NoError(t, db.Create(&user).Error)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("[]")) }))
+	t.Cleanup(upstream.Close)
+	added := &model.Channel{Type: constant.ChannelTypeMidjourney, Name: "not cached yet", Key: "k", Status: common.ChannelStatusEnabled, BaseURL: &upstream.URL}
+	require.NoError(t, db.Create(added).Error)
+	tasks := []model.Midjourney{
+		{UserId: user.Id, MjId: "gone", ChannelId: 4711, Status: "IN_PROGRESS", Progress: "10%", Quota: 700},
+		{UserId: user.Id, MjId: "running", ChannelId: added.Id, Status: "IN_PROGRESS", Progress: "10%", Quota: 50},
+	}
+	require.NoError(t, db.Create(&tasks).Error)
+
+	failReads := true
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_channels", func(tx *gorm.DB) {
+		if _, channel := tx.Statement.Model.(*model.Channel); channel && failReads {
+			_ = tx.AddError(errors.New("invalid connection"))
+		}
+	}))
+	state := func() (balance int, unfinished []string) {
+		require.NoError(t, db.Model(&model.User{}).Where("id = ?", user.Id).Pluck("quota", &balance).Error)
+		require.NoError(t, db.Model(&model.Midjourney{}).Where("progress <> ?", "100%").Order("mj_id").Pluck("mj_id", &unfinished).Error)
+		return balance, unfinished
+	}
+	runMidjourneyTaskUpdateOnce(context.Background(), nil)
+	balance, unfinished := state()
+	assert.Equal(t, 1000, balance)
+	assert.Equal(t, []string{"gone", "running"}, unfinished)
+
+	failReads = false
+	for range 2 {
+		runMidjourneyTaskUpdateOnce(context.Background(), nil)
+		balance, unfinished = state()
+		assert.Equal(t, 1700, balance)
+		assert.Equal(t, []string{"running"}, unfinished)
+	}
+	var refunds []model.Log
+	require.NoError(t, db.Where("type = ?", model.LogTypeRefund).Find(&refunds).Error)
+	require.Len(t, refunds, 1)
+	assert.Equal(t, 700, refunds[0].Quota)
+}
+
 func TestSettleTestQuotaUsesTieredBilling(t *testing.T) {
 	info := &relaycommon.RelayInfo{
 		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
@@ -555,6 +607,53 @@ func TestRunChannelTestWorkersCountsAPanickingTestAsFailed(t *testing.T) {
 	})
 
 	assert.Equal(t, channelTestSummary{Tested: 2, Succeeded: 1, Failed: 1}, summary)
+}
+
+// One upstream that takes the request and stays silent, before its answer or in
+// the middle of it, is a failed test and does not hold up the other channels.
+func TestChannelTestsGoOnPastASilentUpstream(t *testing.T) {
+	db, user, _, _ := setupChannelTestGolden(t)
+	originalTimeout, originalThreshold := channelTestMinTimeout, common.ChannelDisableThreshold
+	originalAutoDisable, originalInterval := common.AutomaticDisableChannelEnabled, common.RequestInterval
+	channelTestMinTimeout, common.ChannelDisableThreshold = 300*time.Millisecond, -10
+	common.AutomaticDisableChannelEnabled, common.RequestInterval = false, 0
+	t.Cleanup(func() {
+		channelTestMinTimeout, common.ChannelDisableThreshold = originalTimeout, originalThreshold
+		common.AutomaticDisableChannelEnabled, common.RequestInterval = originalAutoDisable, originalInterval
+	})
+	silent := func(sendFirst string) string {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if sendFirst != "" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(sendFirst))
+				_ = http.NewResponseController(w).Flush()
+			}
+			<-r.Context().Done()
+		}))
+		t.Cleanup(func() {
+			server.CloseClientConnections() // Close waits for them
+			server.Close()
+		})
+		return server.URL
+	}
+	const chatReply = `{"id":"1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`
+	answering, _ := newChannelTestUpstream(t, http.StatusOK, "application/json", chatReply)
+	var channels []*model.Channel
+	for _, baseURL := range []string{silent(""), silent(`{"id":"1",`), answering} {
+		channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: "c", Key: "k", Status: common.ChannelStatusEnabled, BaseURL: &baseURL, Models: "golden-chat", Group: "default"}
+		require.NoError(t, db.Create(channel).Error)
+		channels = append(channels, channel)
+	}
+
+	done := make(chan channelTestSummary, 1)
+	go func() { done <- performChannelTests(context.Background(), channels, user.Id, true, 1, nil) }()
+	select {
+	case summary := <-done:
+		assert.Equal(t, channelTestSummary{Tested: 3, Succeeded: 1, Failed: 2}, summary)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the tests wait for the silent upstream")
+	}
 }
 
 // A test that stops before building its request (here an unsupported channel
@@ -986,7 +1085,7 @@ func TestTestChannelGolden(t *testing.T) {
 			wantRequest: channelTestUpstreamRequest{Method: http.MethodPost, Path: "/v1/responses", Header: bearerStream,
 				Body: `{"model":"golden-responses","input":[{"role":"user","content":"hi"}],"stream":true}`},
 			upstreamModel: "golden-responses", wantBody: responsesStream,
-			conversion: "OpenAI Responses", requestPath: "/v1/responses", wantOther: map[string]any{"stream_status": streamEOF},
+			conversion: "OpenAI Responses", requestPath: "/v1/responses", wantOther: map[string]any{"stream_status": streamDone},
 		},
 		{
 			name: "anthropic", channelType: constant.ChannelTypeAnthropic, endpoint: "anthropic", model: "golden-messages", reply: messagesReply,
@@ -1091,11 +1190,6 @@ func TestTestChannelGolden(t *testing.T) {
 				"request_conversion": []any{tc.conversion}, "request_path": tc.requestPath,
 			}
 			maps.Copy(wantOther, tc.wantOther)
-			// response.completed ends the stream in one goroutine, the end of
-			// the body in another; both are normal, and the first one counts.
-			if status, ok := other["stream_status"].(map[string]any); ok && tc.endpoint == "openai-response" && status["end_reason"] == "done" {
-				status["end_reason"] = "eof"
-			}
 			assert.Equal(t, wantOther, other)
 
 			logged := serverLog.String()

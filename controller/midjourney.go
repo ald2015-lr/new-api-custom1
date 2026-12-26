@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // midjourneyPollSummary is the result recorded on a midjourney_poll system task
@@ -89,18 +91,22 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 		}
 		midjourneyChannel, err := model.CacheGetChannel(channelId)
 		if err != nil {
-			logger.LogError(ctx, common.LogText("CacheGetChannel: %v", err))
-			err := model.MjBulkUpdate(taskIds, map[string]any{
-				"fail_reason": "Failed to get the channel information. Please contact the administrator",
-				"status":      "FAILURE",
-				"progress":    "100%",
-			})
-			if err != nil {
-				logger.LogInfo(ctx, common.LogText("UpdateMidjourneyTask error: %v", err))
+			// The cache of this server may not know a new channel yet, and a
+			// database that does not answer says nothing about the channel.
+			midjourneyChannel, err = model.GetChannelById(channelId, true)
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// The channel was deleted: nobody can fetch the results any more.
+			for _, id := range taskIds {
+				failMidjourneyTask(ctx, taskM[id], "Failed to get the channel information. Please contact the administrator")
 			}
 			continue
 		}
-		requestUrl := fmt.Sprintf("%s/mj/task/list-by-condition", *midjourneyChannel.BaseURL)
+		if err != nil {
+			logger.LogError(ctx, common.LogText("CacheGetChannel: %v", err))
+			continue
+		}
+		requestUrl := fmt.Sprintf("%s/mj/task/list-by-condition", midjourneyChannel.GetBaseURL())
 
 		body, err := common.Marshal(map[string]any{
 			"ids": taskIds,
@@ -221,6 +227,19 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 		report(totalChannels, totalChannels)
 	}
 	return summary
+}
+
+// failMidjourneyTask ends a task that will never have a result and gives the
+// user back what it cost, once.
+func failMidjourneyTask(ctx context.Context, task *model.Midjourney, reason string) {
+	previousStatus := task.Status
+	task.Status, task.Progress, task.FailReason = "FAILURE", "100%", reason
+	won, err := task.UpdateWithStatus(previousStatus)
+	if err != nil {
+		logger.LogError(ctx, common.LogText("UpdateMidjourneyTask task error: %s", err.Error()))
+	} else if won {
+		service.RefundMidjourneyQuota(ctx, task, reason)
+	}
 }
 
 func checkMjTaskNeedUpdate(oldTask *model.Midjourney, newTask dto.MidjourneyDto) bool {

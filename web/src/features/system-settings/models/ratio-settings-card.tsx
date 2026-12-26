@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch, type UseFormReturn } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
@@ -27,6 +27,7 @@ import * as z from 'zod'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import {
@@ -38,12 +39,28 @@ import {
   useSaveModelPricing,
   type ModelPricingBulkConversion,
   type ModelPricingConfig,
+  type ModelPricingEntry,
 } from '@/features/model-pricing/api'
 import { BulkPricingConversionDialog } from '@/features/model-pricing/bulk-pricing-conversion-dialog'
-import { pricingOptions } from '@/features/model-pricing/pricing'
+import {
+  buildPriceChangeRows,
+  pricingFormValues,
+  pricingOptions,
+  type PricingOptions,
+} from '@/features/model-pricing/pricing'
+import {
+  carryPriceDraft,
+  modelsStoredBy,
+  type UnansweredSave,
+} from '@/features/model-pricing/pricing-reload'
 import { useMediaQuery } from '@/hooks'
 import { handleServerError } from '@/lib/handle-server-error'
+import {
+  getServerErrorStatus,
+  isUnansweredRequest,
+} from '@/lib/server-error-message'
 
+import { FormNavigationGuard } from '../components/form-navigation-guard'
 import { SettingsPageTitleStatusPortal } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
@@ -162,6 +179,35 @@ type RatioTabId =
   | 'tool-prices'
   | 'upstream-sync'
 
+type PreviousPrice = Pick<
+  ModelPricingEntry,
+  'configured' | 'effective' | 'version'
+>
+
+/** Asks before the page is left while price changes are not saved. */
+function PriceDraftGuard(props: {
+  form: UseFormReturn<ModelFormValues>
+  savedValues: ModelFormValues
+  pendingEditor: boolean
+}) {
+  const draft = useWatch({
+    control: props.form.control,
+    compute: (values: ModelFormValues) => ({
+      options: pricingOptions(values),
+      exposeRatio: values.ExposeRatioEnabled,
+    }),
+  })
+  const { savedValues } = props
+  const changed = useMemo(
+    () =>
+      draft.exposeRatio !== savedValues.ExposeRatioEnabled ||
+      buildPriceChangeRows(pricingOptions(savedValues), draft.options).length >
+        0,
+    [draft, savedValues]
+  )
+  return <FormNavigationGuard when={changed || props.pendingEditor} />
+}
+
 type RatioSettingsCardProps = {
   modelDefaults: ModelFormValues
   groupDefaults: GroupFormValues
@@ -189,46 +235,126 @@ export function RatioSettingsCard({
     useState<ModelPricingBulkConversion | null>(null)
   const [pricingBaseline, setPricingBaseline] =
     useState<ModelPricingConfig | null>(null)
+  // Kept until the page is left, so a wrong batch change can be taken back.
+  const [previousPrices, setPreviousPrices] = useState<ReadonlyMap<
+    string,
+    PreviousPrice
+  > | null>(null)
+  // Set while a save has failed, until the prices are loaded again.
+  const [failedSave, setFailedSave] = useState<{
+    unanswered: UnansweredSave[]
+    status?: number
+  } | null>(null)
+  // Models whose unsaved change gave way to a price somebody else saved.
+  const [droppedChanges, setDroppedChanges] = useState<string[]>([])
+  const [pendingEditor, setPendingEditor] = useState(false)
+  // Unsaved changes that go back into the form once it holds reloaded prices.
+  const carriedDraft = useRef<{
+    prices: PricingOptions
+    exposeRatio: boolean
+  } | null>(null)
+  const rememberPrices = useCallback(
+    (names: string[]) => {
+      // Without a changed price there is nothing to restore, and an earlier
+      // save stays the last one.
+      if (names.length === 0) return
+      const entries = new Map(
+        pricingBaseline?.entries.map((entry) => [entry.model_name, entry])
+      )
+      const unpriced = {
+        configured: {},
+        effective: {},
+        version: pricingBaseline?.empty_version ?? '',
+      }
+      setPreviousPrices(
+        new Map(names.map((name) => [name, entries.get(name) ?? unpriced]))
+      )
+    },
+    [pricingBaseline]
+  )
+  // Models that have their former price again need no restoring.
+  const restorablePrices = useMemo(() => {
+    if (!previousPrices || !pricingBaseline) return null
+    const versions = new Map(
+      pricingBaseline.entries.map((entry) => [entry.model_name, entry.version])
+    )
+    const changed = [...previousPrices].filter(
+      ([name, price]) =>
+        (versions.get(name) ?? pricingBaseline.empty_version) !== price.version
+    )
+    return changed.length > 0 ? new Map(changed) : null
+  }, [previousPrices, pricingBaseline])
+  const noteFailedSave = useCallback((error: unknown, save: UnansweredSave) => {
+    setFailedSave((previous) => ({
+      unanswered: [
+        ...(previous?.unanswered ?? []),
+        ...(isUnansweredRequest(error) ? [save] : []),
+      ],
+      status: getServerErrorStatus(error),
+    }))
+  }, [])
+  const noteStoredSave = useCallback(() => {
+    setFailedSave(null)
+    setDroppedChanges([])
+  }, [])
+  // A failed reload returns the old list. It must not pass for the saved
+  // prices, so the page then waits for one that succeeds.
+  const { refetch: refetchPricing } = pricingQuery
+  const reloadBaseline = useCallback(async () => {
+    const refreshed = await refetchPricing()
+    const config = refreshed.isSuccess ? refreshed.data : null
+    setPricingBaseline(config)
+    return config
+  }, [refetchPricing])
   useEffect(() => {
-    if (!pricingBaseline && pricingQuery.data) {
+    if (!pricingBaseline && pricingQuery.isSuccess) {
       setPricingBaseline(pricingQuery.data)
     }
-  }, [pricingBaseline, pricingQuery.data])
-  const modelDefaults = useMemo(
+  }, [pricingBaseline, pricingQuery.isSuccess, pricingQuery.data])
+  // Everything but the switch comes from the baseline: other settings that are
+  // saved or loaded again must not reset the form and drop the draft.
+  const exposeRatioDefault = initialModelDefaults.ExposeRatioEnabled
+  const baselineDefaults = useMemo(
     () =>
-      pricingBaseline
-        ? {
-            ...initialModelDefaults,
-            ...pricingBaseline.options,
-            BillingMode:
-              pricingBaseline.options['billing_setting.billing_mode'],
-            BillingExpr:
-              pricingBaseline.options['billing_setting.billing_expr'],
-            PluginBillingExpr:
-              pricingBaseline.options['billing_setting.plugin_billing_expr'],
-          }
-        : initialModelDefaults,
-    [initialModelDefaults, pricingBaseline]
+      pricingBaseline && {
+        ...pricingFormValues(pricingBaseline.options),
+        ExposeRatioEnabled: exposeRatioDefault,
+      },
+    [exposeRatioDefault, pricingBaseline]
   )
+  const modelDefaults = baselineDefaults ?? initialModelDefaults
   const resetMutation = useMutation({
     mutationFn: async () => {
       if (!pricingBaseline) return
-      await savePricing.mutateAsync(
-        pricingBaseline.entries.map((entry) => ({
-          model_name: entry.model_name,
-          expected_version: entry.version,
-          pricing: {},
-          reset: true,
-        }))
+      try {
+        await savePricing.mutateAsync(
+          pricingBaseline.entries.map((entry) => ({
+            model_name: entry.model_name,
+            expected_version: entry.version,
+            pricing: {},
+            reset: true,
+          }))
+        )
+      } catch (error) {
+        noteFailedSave(error, 'all')
+        throw error
+      }
+      noteStoredSave()
+      const config = await reloadBaseline()
+      rememberPrices(
+        config
+          ? modelsStoredBy('all', pricingBaseline, config)
+          : pricingBaseline.entries.map((entry) => entry.model_name)
       )
-      const refreshed = await pricingQuery.refetch()
-      setPricingBaseline(refreshed.data ?? null)
     },
     onSuccess: () => {
       toast.success(t('Model prices reset successfully'))
       setConfirmOpen(false)
     },
-    onError: (error) => handleServerError(error),
+    onError: (error) => {
+      handleServerError(error)
+      if (isUnansweredRequest(error)) setConfirmOpen(false)
+    },
   })
 
   const bulkConversionPreview = useMutation({
@@ -239,10 +365,19 @@ export function RatioSettingsCard({
   })
   const bulkConversionSave = useMutation({
     mutationFn: async () => {
-      const result = await convertAllModelPricing(false)
+      const result = await convertAllModelPricing(false).catch((error) => {
+        noteFailedSave(error, 'all')
+        throw error
+      })
+      noteStoredSave()
+      rememberPrices([
+        ...result.converted.map((item) => item.model),
+        ...result.suspicious
+          .filter((item) => item.reconverted)
+          .map((item) => item.model),
+      ])
       await invalidateModelPricing(queryClient)
-      const refreshed = await pricingQuery.refetch()
-      setPricingBaseline(refreshed.data ?? null)
+      await reloadBaseline()
       return result
     },
     onSuccess: (result) => {
@@ -253,7 +388,10 @@ export function RatioSettingsCard({
         })
       )
     },
-    onError: (error) => handleServerError(error),
+    onError: (error) => {
+      handleServerError(error)
+      if (isUnansweredRequest(error)) setBulkConversion(null)
+    },
   })
 
   const modelNormalizedDefaults = useRef({
@@ -363,6 +501,17 @@ export function RatioSettingsCard({
       BillingExpr: formatJsonForTextarea(modelDefaults.BillingExpr),
       PluginBillingExpr: formatJsonForTextarea(modelDefaults.PluginBillingExpr),
     })
+    const carried = carriedDraft.current
+    carriedDraft.current = null
+    if (!carried) return
+    for (const [field, value] of Object.entries({
+      ...pricingFormValues(carried.prices),
+      ExposeRatioEnabled: carried.exposeRatio,
+    })) {
+      modelForm.setValue(field as keyof ModelFormValues, value, {
+        shouldDirty: true,
+      })
+    }
   }, [modelDefaults, modelForm])
 
   useEffect(() => {
@@ -410,28 +559,38 @@ export function RatioSettingsCard({
       }
 
       if (!pricingBaseline) return
+      const visibilityChanged =
+        normalized.ExposeRatioEnabled !==
+        modelNormalizedDefaults.current.ExposeRatioEnabled
       try {
         const changes = buildPricingChanges(
           pricingBaseline,
           pricingOptions(modelNormalizedDefaults.current),
           pricingOptions(normalized)
         )
-        const visibilityChanged =
-          normalized.ExposeRatioEnabled !==
-          modelNormalizedDefaults.current.ExposeRatioEnabled
         if (!changes.length && !visibilityChanged) {
           toast.info(t('No model price changes to save'))
           return
         }
-        await savePricing.mutateAsync(changes)
-        if (visibilityChanged) {
-          await updateOption.mutateAsync({
-            key: 'ExposeRatioEnabled',
-            value: normalized.ExposeRatioEnabled,
-          })
+        try {
+          await savePricing.mutateAsync(changes)
+        } catch (error) {
+          noteFailedSave(error, changes)
+          throw error
         }
-        const refreshed = await pricingQuery.refetch()
-        setPricingBaseline(refreshed.data ?? null)
+        noteStoredSave()
+        rememberPrices(changes.map((change) => change.model_name))
+        try {
+          if (visibilityChanged) {
+            await updateOption.mutateAsync({
+              key: 'ExposeRatioEnabled',
+              value: normalized.ExposeRatioEnabled,
+            })
+          }
+        } finally {
+          // The prices are stored whatever became of the switch.
+          await reloadBaseline()
+        }
         modelNormalizedDefaults.current = normalized
         setSavedModelValues(normalized)
         toast.success(t('Model pricing saved'))
@@ -439,8 +598,69 @@ export function RatioSettingsCard({
         handleServerError(error)
       }
     },
-    [t, updateOption, pricingBaseline, savePricing, pricingQuery]
+    [
+      t,
+      updateOption,
+      pricingBaseline,
+      savePricing,
+      reloadBaseline,
+      rememberPrices,
+      noteFailedSave,
+      noteStoredSave,
+    ]
   )
+
+  // Takes over the saved prices after a failed save, without giving up what is
+  // not saved yet.
+  const handleReloadPricing = useCallback(async () => {
+    const refreshed = await refetchPricing()
+    if (!refreshed.isSuccess || !pricingBaseline) return
+    const unanswered = failedSave?.unanswered ?? []
+    const stored =
+      unanswered
+        .map((save) => modelsStoredBy(save, pricingBaseline, refreshed.data))
+        .find((names) => names.length > 0) ?? []
+    let carried: ReturnType<typeof carryPriceDraft>
+    try {
+      carried = carryPriceDraft({
+        before: pricingBaseline,
+        saved: pricingOptions(modelNormalizedDefaults.current),
+        draft: pricingOptions(modelForm.getValues()),
+        now: refreshed.data,
+        own: new Set(stored),
+      })
+    } catch {
+      toast.error(t('JSON is invalid. Please check the syntax.'))
+      return
+    }
+    // Unchanged prices leave the form, and with it the draft, as it is.
+    if (refreshed.data !== pricingBaseline) {
+      carriedDraft.current = {
+        prices: carried.draft,
+        exposeRatio: modelForm.getValues('ExposeRatioEnabled'),
+      }
+      setPricingBaseline(refreshed.data)
+    }
+    rememberPrices(stored)
+    setFailedSave(null)
+    setDroppedChanges(carried.dropped)
+    if (stored.length > 0) {
+      toast.success(
+        t('The last save did go through. These are the saved prices.')
+      )
+    } else if (unanswered.length > 0 && carried.dropped.length === 0) {
+      toast.info(
+        t('The last save did not go through. Your changes are still unsaved.')
+      )
+    }
+  }, [
+    failedSave,
+    modelForm,
+    pricingBaseline,
+    refetchPricing,
+    rememberPrices,
+    t,
+  ])
 
   const saveGroupRatios = useCallback(
     async (values: GroupFormValues) => {
@@ -505,35 +725,65 @@ export function RatioSettingsCard({
     }[visibleTabs.length] ?? 'grid-cols-4'
   const defaultTab = visibleTabs[0] ?? 'models'
 
+  let saveProblem = t('Nothing was saved.')
+  if (failedSave?.status === 409) {
+    saveProblem = t(
+      'Some prices are no longer the ones this page loaded, so nothing was saved. Reload them: your other unsaved changes stay.'
+    )
+  } else if (failedSave && failedSave.unanswered.length > 0) {
+    saveProblem = t(
+      'The server did not answer. The prices may be saved or not: reload them before you change them again.'
+    )
+  }
+
   const renderTabContent = (tab: RatioTabId) => {
     if (tab === 'models' || tab === 'unset-models') {
       if (pricingQuery.isError) {
         return (
           <ErrorState
             description={pricingQuery.error.message}
-            onRetry={() => void pricingQuery.refetch()}
+            onRetry={() => void handleReloadPricing()}
           />
         )
       }
       if (!pricingBaseline) return <LoadingState />
       return (
         <>
-          {savePricing.isError && (
-            <Button
-              variant='outline'
-              size='sm'
-              onClick={async () => {
-                const refreshed = await pricingQuery.refetch()
-                if (refreshed.data) setPricingBaseline(refreshed.data)
-                savePricing.reset()
-              }}
-            >
-              {t('Reload pricing')}
-            </Button>
+          {failedSave && (
+            <Alert variant='destructive' className='mb-3 shrink-0'>
+              <AlertDescription className='flex flex-wrap items-center gap-3'>
+                <span className='min-w-0'>{saveProblem}</span>
+                <Button
+                  variant='outline'
+                  size='sm'
+                  disabled={pricingQuery.isFetching}
+                  onClick={() => void handleReloadPricing()}
+                >
+                  {t('Reload pricing')}
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )}
+          {droppedChanges.length > 0 && (
+            <Alert className='mb-3 shrink-0 border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-100'>
+              <AlertDescription className='text-inherit'>
+                <p className='font-medium'>
+                  {t(
+                    'Somebody else changed these {{count}} models meanwhile. Their new saved price stays, and your change to them is gone.',
+                    { count: droppedChanges.length }
+                  )}
+                </p>
+                <p className='max-h-24 overflow-y-auto break-all'>
+                  {droppedChanges.join(', ')}
+                </p>
+              </AlertDescription>
+            </Alert>
           )}
           <ModelRatioForm
             form={modelForm}
             savedValues={savedModelValues}
+            previousPrices={restorablePrices}
+            onPendingEditorChange={setPendingEditor}
             onSave={saveModelRatios}
             onReset={handleResetRatios}
             onConvertAll={() => bulkConversionPreview.mutate()}
@@ -625,6 +875,12 @@ export function RatioSettingsCard({
           </SettingsSection>
         </Tabs>
       )}
+
+      <PriceDraftGuard
+        form={modelForm}
+        savedValues={savedModelValues}
+        pendingEditor={pendingEditor}
+      />
 
       <ConfirmDialog
         open={confirmOpen}

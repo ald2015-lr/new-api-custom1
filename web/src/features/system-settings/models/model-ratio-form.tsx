@@ -20,6 +20,7 @@ import { useQuery } from '@tanstack/react-query'
 import {
   Code2,
   Eye,
+  History,
   MoreHorizontal,
   RotateCcw,
   Save,
@@ -29,6 +30,7 @@ import {
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useWatch, type UseFormReturn } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import { DataTableRowActionMenu } from '@/components/data-table'
 import { JsonCodeEditor } from '@/components/json-code-editor'
@@ -46,13 +48,23 @@ import {
 } from '@/components/ui/form'
 import { Switch } from '@/components/ui/switch'
 import { getEnabledModels } from '@/features/channels/api'
+import type { ModelPricingEntry } from '@/features/model-pricing/api'
 import {
+  applyModelPrices,
   buildPriceChangeRows,
+  pricingFormValues,
   pricingOptions,
+  pricingSnapshot,
 } from '@/features/model-pricing/pricing'
 import { useMediaQuery } from '@/hooks'
+import {
+  ADMIN_PERMISSION_ACTIONS,
+  ADMIN_PERMISSION_RESOURCES,
+  holdsAdminPermission,
+} from '@/lib/admin-permissions'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { FormDirtyIndicator } from '../components/form-dirty-indicator'
 import {
@@ -61,6 +73,7 @@ import {
   SettingsSwitchItem,
 } from '../components/settings-form-layout'
 import { SettingsPageActionsPortal } from '../components/settings-page-context'
+import type { ModelPricingSnapshot } from './model-pricing-snapshots'
 import {
   ModelRatioVisualEditor,
   type ModelRatioVisualEditorHandle,
@@ -86,6 +99,13 @@ type ModelFormValues = {
 type ModelRatioFormProps = {
   form: UseFormReturn<ModelFormValues>
   savedValues: ModelFormValues
+  /** What the models of the last save had before it. */
+  previousPrices?: ReadonlyMap<
+    string,
+    Pick<ModelPricingEntry, 'configured' | 'effective'>
+  > | null
+  /** Whether the open editor holds edits that are not in the draft yet. */
+  onPendingEditorChange?: (pending: boolean) => void
   onSave: (values: ModelFormValues) => Promise<void>
   onReset: () => void
   onConvertAll?: () => void
@@ -191,6 +211,8 @@ function ModelJsonTextareaField(props: {
 export const ModelRatioForm = memo(function ModelRatioForm({
   form,
   savedValues,
+  previousPrices,
+  onPendingEditorChange,
   onSave,
   onReset,
   onConvertAll,
@@ -214,28 +236,56 @@ export const ModelRatioForm = memo(function ModelRatioForm({
     control: form.control,
     name: 'ExposeRatioEnabled',
   })
+  // A built-in price is only known from before the model got its own.
+  const builtinPrices = useMemo(() => {
+    const prices = new Map<string, ModelPricingSnapshot>()
+    for (const [name, { configured, effective }] of previousPrices ?? []) {
+      const expression = effective['billing_setting.billing_expr']
+      if (Object.keys(configured).length > 0 || !expression) continue
+      const snapshot = pricingSnapshot(name, {
+        'billing_setting.billing_mode': 'tiered_expr',
+        'billing_setting.billing_expr': expression,
+      })
+      if (snapshot) prices.set(name, snapshot)
+    }
+    return prices
+  }, [previousPrices])
   const changeRows = useMemo(
-    () => buildPriceChangeRows(pricingOptions(savedValues), draftOptions),
-    [savedValues, draftOptions]
+    () =>
+      buildPriceChangeRows(
+        pricingOptions(savedValues),
+        draftOptions,
+        builtinPrices
+      ),
+    [savedValues, draftOptions, builtinPrices]
   )
   // The open editor commits its edits into the draft when saving.
   const pendingEditor = editMode === 'visual' && editorDirty
+  useEffect(() => {
+    onPendingEditorChange?.(pendingEditor)
+    return () => onPendingEditorChange?.(false)
+  }, [pendingEditor, onPendingEditorChange])
   const hasChanges =
     changeRows.length > 0 ||
     pendingEditor ||
     exposeRatioEnabled !== savedValues.ExposeRatioEnabled
 
+  const canListEnabledModels = useAuthStore((state) =>
+    holdsAdminPermission(
+      state.auth.user,
+      ADMIN_PERMISSION_RESOURCES.CHANNEL,
+      ADMIN_PERMISSION_ACTIONS.READ
+    )
+  )
   const enabledModelsQuery = useQuery({
     queryKey: ['enabled-models'],
     queryFn: async () => requireServerSuccess(await getEnabledModels()),
-    enabled: isUnsetVariant,
+    enabled: isUnsetVariant || canListEnabledModels,
   })
 
-  const enabledModelsError = isUnsetVariant
-    ? enabledModelsQuery.isError ||
-      (enabledModelsQuery.data !== undefined &&
-        !enabledModelsQuery.data.success)
-    : false
+  const enabledModelsError =
+    enabledModelsQuery.isError ||
+    (enabledModelsQuery.data !== undefined && !enabledModelsQuery.data.success)
   const enabledModelsErrorMessage = enabledModelsQuery.data?.message
 
   useEffect(() => {
@@ -308,6 +358,35 @@ export const ModelRatioForm = memo(function ModelRatioForm({
       PluginBillingExpr: formatJsonForTextarea(savedValues.PluginBillingExpr),
     })
   }, [form, savedValues])
+
+  // Undoes the last save in the draft only: the admin checks and saves it like
+  // any other change.
+  const handleRestorePrevious = useCallback(async () => {
+    if (!previousPrices) return
+    if (pendingEditor) {
+      const committed = await visualEditorRef.current?.commitOpenEditor()
+      if (committed === false) return
+    }
+    if (!(await form.trigger())) return
+    visualEditorRef.current?.closeEditor()
+    const restored = applyModelPrices(
+      pricingOptions(form.getValues()),
+      new Map(
+        [...previousPrices].map(([name, { configured }]) => [
+          name,
+          { 'billing_setting.plugin_billing_expr': {}, ...configured },
+        ])
+      )
+    )
+    for (const [field, value] of Object.entries(pricingFormValues(restored))) {
+      handleFieldChange(field as keyof ModelFormValues, value)
+    }
+    toast.success(
+      t(
+        'The prices from before the last save are back as unsaved changes. Check them, then save.'
+      )
+    )
+  }, [form, handleFieldChange, pendingEditor, previousPrices, t])
 
   const editModeLabel =
     editMode === 'visual' ? t('Switch to JSON') : t('Switch to Visual')
@@ -390,6 +469,15 @@ export const ModelRatioForm = memo(function ModelRatioForm({
                   <EditModeIcon />
                   {editModeLabel}
                 </DropdownMenuItem>
+                {previousPrices && (
+                  <DropdownMenuItem
+                    onClick={() => void handleRestorePrevious()}
+                    disabled={isSaving}
+                  >
+                    <History />
+                    {t('Restore prices from before the last save')}
+                  </DropdownMenuItem>
+                )}
                 {hasChanges && (
                   <DropdownMenuItem onClick={handleDiscard} disabled={isSaving}>
                     <Undo2 />
@@ -432,6 +520,18 @@ export const ModelRatioForm = memo(function ModelRatioForm({
                   <EditModeIcon data-icon='inline-start' />
                   {editModeLabel}
                 </Button>
+                {previousPrices && (
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    onClick={() => void handleRestorePrevious()}
+                    disabled={isSaving}
+                  >
+                    <History data-icon='inline-start' />
+                    {t('Restore prices from before the last save')}
+                  </Button>
+                )}
                 {hasChanges && (
                   <Button
                     type='button'
@@ -489,9 +589,8 @@ export const ModelRatioForm = memo(function ModelRatioForm({
               billingMode={form.watch('BillingMode')}
               billingExpr={form.watch('BillingExpr')}
               pluginBillingExpr={form.watch('PluginBillingExpr')}
-              candidateModelNames={
-                isUnsetVariant ? enabledModelsQuery.data?.data : undefined
-              }
+              candidateModelNames={enabledModelsQuery.data?.data}
+              builtinPrices={builtinPrices}
               candidateModelsLoading={
                 isUnsetVariant && enabledModelsQuery.isLoading
               }

@@ -21,9 +21,13 @@ import { useTranslation } from 'react-i18next'
 
 import { Input } from '@/components/ui/input'
 import { InputGroupInput } from '@/components/ui/input-group'
-import { formatPricingNumber } from '@/features/system-settings/models/pricing-format'
+import { roundPrice } from '@/features/system-settings/models/pricing-format'
 
-import { USD_PRICING_CURRENCY, type PricingCurrency } from './currency'
+import {
+  formatPricingInCurrency,
+  USD_PRICING_CURRENCY,
+  type PricingCurrency,
+} from './currency'
 
 type PricingAmountInputProps = Omit<
   ComponentProps<'input'>,
@@ -55,14 +59,12 @@ export function PricingAmountInput({
   let displayed = ''
   if (value !== '') {
     displayed = String(displayAmount)
-    if (Number.isFinite(displayAmount)) {
-      displayed = Number(formatPricingNumber(displayAmount)).toLocaleString(
-        'en-US',
-        {
-          useGrouping: false,
-          maximumFractionDigits: 12,
-        }
-      )
+    const formatted = formatPricingInCurrency(value, currency)
+    if (formatted !== null) {
+      displayed = Number(formatted).toLocaleString('en-US', {
+        useGrouping: false,
+        maximumFractionDigits: 12,
+      })
     }
   }
   const text =
@@ -110,7 +112,7 @@ export function PricingAmountInput({
             return
           }
           const canonical =
-            next === '' || next === '.' ? '' : formatPricingNumber(nextUSD)
+            next === '' || next === '.' ? '' : String(roundPrice(nextUSD))
           const nextSource =
             typeof value === 'number' ? String(Number(canonical)) : canonical
           setDraft({

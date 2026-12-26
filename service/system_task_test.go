@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -10,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // withSystemTaskRegistry swaps the package registry for the given handlers for
@@ -231,4 +235,137 @@ func TestEnqueueSystemTaskReportsCreatedAndExistingActive(t *testing.T) {
 	require.True(t, created)
 	require.NotNil(t, second)
 	assert.NotEqual(t, first.TaskID, second.TaskID)
+}
+
+// A renewal that fails says nothing about the lease: the run goes on as long as
+// the last successful one lasts, and ends before another node may start.
+func TestSystemTaskRunLastsAsLongAsItsLease(t *testing.T) {
+	refused := errors.New("no connection")
+	hang := func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+	fail := func(context.Context) error { return refused }
+	renewed := func(context.Context) error { return nil }
+	tests := []struct {
+		name string
+		// renewals are the answers to the renewals in turn, the last one to all
+		// further ones.
+		renewals []func(ctx context.Context) error
+		want     error
+		endsAt   time.Duration
+	}{
+		{name: "renewed", renewals: []func(context.Context) error{renewed}, endsAt: time.Hour},
+		{name: "errors in between", renewals: []func(context.Context) error{fail, fail, renewed, hang, fail, renewed}, endsAt: time.Hour},
+		{name: "lease lost", renewals: []func(context.Context) error{renewed, func(context.Context) error { return model.ErrSystemTaskLockLost }}, want: model.ErrSystemTaskLockLost, endsAt: 40 * time.Second},
+		// The last renewal began after 20 s, so its lease ends after 80 s.
+		{name: "database gone", renewals: []func(context.Context) error{renewed, fail}, want: refused, endsAt: 67 * time.Second},
+		{name: "every renewal hangs", renewals: []func(context.Context) error{renewed, hang}, want: context.DeadlineExceeded, endsAt: 70 * time.Second},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				defer cancel()
+				begin, renewal := time.Now(), 0
+				err := keepSystemTaskLease(ctx, begin.Add(systemTaskLockTTL), func(ctx context.Context) error {
+					answer := test.renewals[min(renewal, len(test.renewals)-1)]
+					renewal++
+					return answer(ctx)
+				})
+				require.ErrorIs(t, err, test.want)
+				assert.Equal(t, test.endsAt, time.Since(begin).Round(time.Second))
+			})
+		})
+	}
+	t.Run("claiming took long", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			begin := time.Now()
+			err := keepSystemTaskLease(t.Context(), begin.Add(5*time.Second), hang)
+			require.Error(t, err)
+			assert.Less(t, time.Since(begin), 5*time.Second)
+		})
+	})
+}
+
+func TestLogCleanupGoesOnAfterErrors(t *testing.T) {
+	truncate(t)
+	previousPause, previousRetryPause, previousStateEvery := logCleanupPause, logCleanupRetryPause, logCleanupStateEvery
+	logCleanupPause, logCleanupRetryPause, logCleanupStateEvery = 0, time.Millisecond, time.Hour
+	t.Cleanup(func() {
+		logCleanupPause, logCleanupRetryPause, logCleanupStateEvery = previousPause, previousRetryPause, previousStateEvery
+	})
+	// The database fails the deletes and the savings of the progress whose
+	// number is listed. The answers to the unanswered deletes are lost.
+	failing, unanswered, deletes, savings := map[int]bool{}, map[int]bool{}, 0, 0
+	undeletable := false
+	require.NoError(t, model.DB.Callback().Delete().Before("gorm:delete").Register("test:fail_delete", func(tx *gorm.DB) {
+		if tx.Statement.Table == "logs" {
+			if deletes++; failing[deletes] {
+				_ = tx.AddError(errors.New("invalid connection"))
+			}
+			if undeletable {
+				tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "1 = 0"}}})
+			}
+		}
+	}))
+	require.NoError(t, model.DB.Callback().Delete().After("gorm:delete").Register("test:lose_answer", func(tx *gorm.DB) {
+		if tx.Statement.Table == "logs" && unanswered[deletes] {
+			_ = tx.AddError(errors.New("invalid connection"))
+		}
+	}))
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register("test:fail_progress", func(tx *gorm.DB) {
+		if changes, ok := tx.Statement.Dest.(map[string]any); ok && tx.Statement.Table == "system_tasks" && changes["state"] != nil {
+			if savings++; savings == 1 {
+				_ = tx.AddError(errors.New("invalid connection"))
+			}
+		}
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, model.DB.Callback().Delete().Remove("test:fail_delete"))
+		require.NoError(t, model.DB.Callback().Delete().Remove("test:lose_answer"))
+		require.NoError(t, model.DB.Callback().Update().Remove("test:fail_progress"))
+	})
+	run := func(logs int) *model.SystemTask {
+		t.Helper()
+		require.NoError(t, model.LOG_DB.Exec("DELETE FROM logs").Error)
+		require.NoError(t, model.LOG_DB.Exec("INSERT INTO logs (user_id, created_at) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) SELECT 1, 1000 FROM n", logs).Error)
+		// An older version stored batches of 100 with the task.
+		task, err := model.CreateSystemTask(model.SystemTaskTypeLogCleanup, LogCleanupPayload{TargetTimestamp: 2000, BatchSize: 100}, LogCleanupState{})
+		require.NoError(t, err)
+		task, claimed, err := model.ClaimSystemTask(task.ID, task.Type, "runner-a", systemTaskLockUntil())
+		require.NoError(t, err)
+		require.True(t, claimed)
+		deletes, savings = 0, 0
+		runLogCleanupTask(t.Context(), task, "runner-a")
+		task, err = model.GetSystemTaskByTaskID(task.TaskID)
+		require.NoError(t, err)
+		return task
+	}
+
+	failing = map[int]bool{1: true, 3: true, 4: true, 5: true, 6: true}
+	task := run(9000)
+	assert.Equal(t, model.SystemTaskStatusSucceeded, task.Status, task.Error)
+	assert.JSONEq(t, `{"deleted_count":9000}`, task.Result)
+	assert.JSONEq(t, `{"total":9000,"processed":9000,"progress":100,"remaining":0}`, task.State)
+	assert.Equal(t, 5+len(failing), deletes)
+	assert.Equal(t, 2, savings, "at the beginning and the end, and not with every batch")
+
+	// The logs are gone although the answer to their only DELETE was lost.
+	failing, unanswered = nil, map[int]bool{1: true}
+	task = run(1500)
+	assert.Equal(t, model.SystemTaskStatusSucceeded, task.Status, task.Error)
+	assert.JSONEq(t, `{"deleted_count":1500}`, task.Result)
+	assert.JSONEq(t, `{"total":1500,"processed":1500,"progress":100,"remaining":0}`, task.State)
+
+	// The task does not go on for ever with logs that stay.
+	unanswered, undeletable = nil, true
+	task = run(1500)
+	assert.Equal(t, model.SystemTaskStatusFailed, task.Status)
+	assert.Equal(t, "no log rows were deleted", task.Error)
+	undeletable = false
+
+	// An error that stays ends the task.
+	failing = map[int]bool{2: true, 3: true, 4: true, 5: true, 6: true}
+	task = run(9000)
+	assert.Equal(t, model.SystemTaskStatusFailed, task.Status)
+	assert.Equal(t, "invalid connection", task.Error)
+	assert.Equal(t, 6, deletes)
 }

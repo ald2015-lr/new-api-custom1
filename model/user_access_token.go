@@ -303,12 +303,17 @@ func checkAccessTokenIdentity(tx *gorm.DB, tokenID int, identity AuthSessionIden
 // start (now + 30 days) and loads the stored value. The first node to start
 // wins; later starts and other nodes only read it.
 func EnsureLegacyAccessTokenRetireAt(now int64) error {
-	deadline := strconv.FormatInt(now+legacyAccessTokenTransitionDays*24*60*60, 10)
-	if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{Key: legacyAccessTokenRetireAtKey, Value: deadline}).Error; err != nil {
-		return err
-	}
 	var option Option
-	if err := DB.Where(&Option{Key: legacyAccessTokenRetireAtKey}).First(&option).Error; err != nil {
+	stored := DB.Where(&Option{Key: legacyAccessTokenRetireAtKey})
+	err := stored.Session(&gorm.Session{}).Take(&option).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		deadline := strconv.FormatInt(now+legacyAccessTokenTransitionDays*24*60*60, 10)
+		if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{Key: legacyAccessTokenRetireAtKey, Value: deadline}).Error; err != nil {
+			return err
+		}
+		err = stored.Session(&gorm.Session{}).Take(&option).Error
+	}
+	if err != nil {
 		return err
 	}
 	retireAt, err := strconv.ParseInt(strings.TrimSpace(option.Value), 10, 64)

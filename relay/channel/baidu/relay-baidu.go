@@ -223,7 +223,7 @@ func getBaiduAccessTokenHelper(apiKey string) (*BaiduAccessToken, error) {
 	}
 	req.Header.Add("Content-Type", "application/json")
 	req.Header.Add("Accept", "application/json")
-	res, err := service.GetHttpClient().Do(req)
+	res, err := service.WithTotalTimeout(service.GetHttpClient(), 30*time.Second).Do(req)
 	if err != nil {
 		return nil, err
 	}

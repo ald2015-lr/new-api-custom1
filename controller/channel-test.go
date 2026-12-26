@@ -1093,14 +1093,35 @@ type channelTestSummary struct {
 	Enabled   int `json:"enabled"`
 }
 
+// channelTestMinTimeout is how long the automatic test of one channel may take
+// at least. Tests lower it.
+var channelTestMinTimeout = 2 * time.Minute
+
+// channelTestTimeout bounds the automatic test of one channel: an upstream that
+// takes the request and stays silent would hold up all channels after it, for
+// half an hour or without end. It is above the response time that disables a
+// channel, so that the longer test an administrator allows there still ends.
+func channelTestTimeout() time.Duration {
+	return max(channelTestMinTimeout, time.Duration((common.ChannelDisableThreshold+10)*float64(time.Second)))
+}
+
 func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, testUserID int, allowDisable bool, disableThreshold int64) channelTestSummary {
 	summary := channelTestSummary{}
 	isChannelEnabled := channel.Status == common.ChannelStatusEnabled
+	timeout := channelTestTimeout()
+	testCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	tik := time.Now()
-	result := testChannel(ctx, channel, testUserID, "", "", shouldUseStreamForAutomaticChannelTest(channel))
+	result := testChannel(testCtx, channel, testUserID, "", "", shouldUseStreamForAutomaticChannelTest(channel))
 	milliseconds := time.Since(tik).Milliseconds()
+	// The task lost its lease: nothing is known about this channel.
 	if ctx.Err() != nil {
 		return summary
+	}
+	if testCtx.Err() != nil {
+		// Whatever the upstream sent until then is no complete answer.
+		result.localErr = fmt.Errorf("the channel did not finish the test within %s", timeout)
+		result.newAPIError = types.NewOpenAIError(result.localErr, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
 	}
 	// No request context means the test stopped before reaching the channel:
 	// an unsupported channel type, or a local failure such as a failed

@@ -267,6 +267,23 @@ func PublishUserAuthCache(userId int) error {
 
 // InitializeUserAuthVersions must run after AutoMigrate when upgrading an
 // existing database. It is idempotent and portable across all supported DBs.
+// It runs on every start, because a node with an older version may add such
+// rows: reading first takes no locks, while one UPDATE for all users holds up
+// every change of a balance on the other nodes.
 func InitializeUserAuthVersions() error {
-	return DB.Model(&User{}).Where("auth_version IS NULL OR auth_version < ?", 1).Update("auth_version", 1).Error
+	const atOnce = 2000
+	missing := DB.Session(&gorm.Session{SkipDefaultTransaction: true}).Model(&User{}).Where("auth_version IS NULL OR auth_version < ?", 1)
+	for last := 0; ; {
+		var ids []int
+		if err := missing.Session(&gorm.Session{}).Where("id > ?", last).Order("id").Limit(atOnce).Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		if err := missing.Session(&gorm.Session{}).Where("id IN ?", ids).Update("auth_version", 1).Error; err != nil {
+			return err
+		}
+		last = ids[len(ids)-1]
+	}
 }

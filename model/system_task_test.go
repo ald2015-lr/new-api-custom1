@@ -427,18 +427,18 @@ func TestRenewSystemTaskLock(t *testing.T) {
 	require.True(t, claimed)
 
 	newLockUntil := common.GetTimestamp() + 600
-	require.NoError(t, RenewSystemTaskLock(task.TaskID, runnerID, newLockUntil))
+	require.NoError(t, RenewSystemTaskLock(context.Background(), task.TaskID, runnerID, newLockUntil))
 
 	var lock SystemTaskLock
 	require.NoError(t, DB.Where("task_id = ?", task.TaskID).First(&lock).Error)
 	assert.Equal(t, newLockUntil, lock.LockedUntil)
 
 	// A different runner cannot renew a lease it does not hold.
-	assert.ErrorIs(t, RenewSystemTaskLock(task.TaskID, "runner-b", common.GetTimestamp()+600), ErrSystemTaskLockLost)
+	assert.ErrorIs(t, RenewSystemTaskLock(context.Background(), task.TaskID, "runner-b", common.GetTimestamp()+600), ErrSystemTaskLockLost)
 
 	// After the task finishes it is no longer running, so renew fails.
 	require.NoError(t, FinishSystemTask(task.TaskID, runnerID, SystemTaskStatusSucceeded, nil, ""))
-	assert.ErrorIs(t, RenewSystemTaskLock(task.TaskID, runnerID, common.GetTimestamp()+600), ErrSystemTaskLockLost)
+	assert.ErrorIs(t, RenewSystemTaskLock(context.Background(), task.TaskID, runnerID, common.GetTimestamp()+600), ErrSystemTaskLockLost)
 }
 
 func TestFinishSystemTaskRetainsExecutor(t *testing.T) {
