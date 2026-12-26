@@ -181,7 +181,7 @@ export async function convertAllModelPricing(
 
 /**
  * Saves the conversion shown in `preview`. When its answer does not arrive, it
- * looks whether the models are still to be converted.
+ * looks whether the models have the expressions of the preview.
  */
 export async function saveBulkPricingConversion(
   preview: ModelPricingBulkConversion
@@ -191,16 +191,41 @@ export async function saveBulkPricingConversion(
     return await convertAllModelPricing(false)
   } catch (error) {
     if (!isEndUnknown(error)) throw error
-    const models = convertibleModels(preview)
-    const readStored = async () => {
-      const left = new Set(
-        convertibleModels(await convertAllModelPricing(true))
-      )
-      const names = models.filter((name) => !left.has(name))
-      return { names, complete: names.length === models.length, entries: [] }
+    const converted = new Map<string, string | undefined>()
+    // A free model that gets the free expression it has tells nothing.
+    const unchanged = new Set<string>()
+    for (const item of preview.converted) {
+      converted.set(item.model, item.expression)
     }
-    await requireStored({ sentAt, readStored }, error)
-    return preview
+    for (const item of preview.suspicious) {
+      if (!item.replacement) continue
+      converted.set(item.model, item.replacement)
+      if (item.replacement === item.expression) unchanged.add(item.model)
+    }
+    const readStored = async () => {
+      const names = [...converted.keys()]
+      const config = await getModelPricing(names.length > 50 ? [] : names, {
+        timeout: STORED_CHECK_TIMEOUT_MS,
+      })
+      const entries = config.entries.filter((entry) =>
+        converted.has(entry.model_name)
+      )
+      const stored = entries.filter(
+        ({ model_name, configured }) =>
+          configured['billing_setting.billing_mode'] === 'tiered_expr' &&
+          configured['billing_setting.billing_expr'] ===
+            converted.get(model_name)
+      )
+      return {
+        names: stored
+          .map((entry) => entry.model_name)
+          .filter((name) => !unchanged.has(name)),
+        complete: stored.length === converted.size,
+        entries,
+      }
+    }
+    const { entries } = await requireStored({ sentAt, readStored }, error)
+    return { ...preview, entries }
   }
 }
 
@@ -255,11 +280,12 @@ export function useCanEditModelPricing() {
 }
 
 export async function getModelPricing(
-  names: string[] = []
+  names: string[] = [],
+  options?: { timeout: number }
 ): Promise<ModelPricingConfig> {
   const params = new URLSearchParams()
   for (const name of names) params.append('model', name)
-  const res = await api.get('/api/option/model_pricing', { params })
+  const res = await api.get('/api/option/model_pricing', { params, ...options })
   if (!res.data.success) {
     throw createServerError(res.data, t('Failed to load model pricing'))
   }
@@ -308,7 +334,7 @@ export type StoredSave = {
   names: string[]
   /** Whether nothing of the save is missing. */
   complete: boolean
-  /** The prices its models have now, if the server told them. */
+  /** The prices its models have now. */
   entries: ModelPricingEntry[]
 }
 

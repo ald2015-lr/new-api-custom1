@@ -48,7 +48,9 @@ async function getPricingEntries(
     requests.at(-1)?.push(name)
     length += size
   }
-  const configs = await Promise.all(requests.map(getModelPricing))
+  const configs = await Promise.all(
+    requests.map((request) => getModelPricing(request))
+  )
   return configs.flatMap((config) => config.entries)
 }
 

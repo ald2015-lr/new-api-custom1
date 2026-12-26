@@ -235,10 +235,10 @@ it('previews a dry run, then converts every listed model after confirmation and 
   )
 })
 
-it('waits for a list it can read when a conversion got no answer, and can then restore what it changed', async () => {
+it('waits for a list it can read when an older server does not answer a conversion with the prices, and can then restore them', async () => {
   const user = userEvent.setup()
   const success = vi.spyOn(toast, 'success')
-  const { get, post } = renderCard(preview)
+  const { get } = renderCard(preview)
   const pricing = (ModelPrice: number, version: string) => ({
     data: {
       success: true,
@@ -273,14 +273,6 @@ it('waits for a list it can read when a conversion got no answer, and can then r
   })
   serve(() => {
     throw new Error('Network Error')
-  })
-  // The answer is lost. Asked again, the server has nothing left to convert.
-  post.mockRejectedValueOnce(new Error('timeout of 60000ms exceeded'))
-  post.mockResolvedValueOnce({
-    data: {
-      success: true,
-      data: { ...preview, converted: [], suspicious: [] },
-    },
   })
   await user.click(convert)
 
@@ -483,6 +475,10 @@ it('warns about unsaved prices only while there are any, and takes the converted
   const dialog = await openConversion()
   expect(dialog).not.toHaveTextContent(warning)
 
+  const converted = {
+    'billing_setting.billing_mode': 'tiered_expr',
+    'billing_setting.billing_expr': 'tier("request", fixed(0.35))',
+  }
   get.mockClear()
   post.mockResolvedValueOnce({
     data: {
@@ -490,15 +486,7 @@ it('warns about unsaved prices only while there are any, and takes the converted
       data: {
         ...preview,
         dry_run: false,
-        entries: [
-          entry(
-            {
-              'billing_setting.billing_mode': 'tiered_expr',
-              'billing_setting.billing_expr': 'tier("request", fixed(0.35))',
-            },
-            'v3'
-          ),
-        ],
+        entries: [entry(converted, 'v3')],
       },
     },
   })

@@ -372,9 +372,9 @@ export function RatioSettingsCard({
         throw error
       })
       refreshAfterPricingSave(queryClient, result.entries)
-      // Without the converted prices in the answer, the list that is being
-      // read again now has them. A list that failed to load must not pass for
-      // the saved prices: the page then waits for one that succeeds.
+      // A node that still runs an older version answers without the prices, but
+      // the list that is being read again now has them. One that failed to load
+      // must not pass for the saved prices: the page then waits for the next.
       let config: ModelPricingConfig | null = null
       if (pricingBaseline && result.entries) {
         config = mergeModelPricing(pricingBaseline, result.entries)

@@ -318,22 +318,45 @@ describe('a save whose answer does not arrive', () => {
     expect(check).not.toHaveBeenCalled()
   })
 
+  const free = 'tier("base", p * 0 + c * 0)'
   const preview = {
     dry_run: true,
     converted: [{ model: 'example', expression: 'tier("base", p * 1)' }],
     skipped: [],
-    suspicious: [],
+    // It charges nothing before and after, and can be converted every time.
+    suspicious: [
+      {
+        model: 'free',
+        expression: free,
+        legacy_pricing: { ModelRatio: 0 },
+        replacement: free,
+        reconverted: false,
+      },
+    ],
   }
+  const priced = (model_name: string, expression: string) => ({
+    model_name,
+    version: expression,
+    configured: {
+      'billing_setting.billing_mode': 'tiered_expr',
+      'billing_setting.billing_expr': expression,
+    },
+    effective: {},
+  })
+  const read = (entries: unknown[]) => ({
+    data: { success: true, data: { entries } },
+  })
 
   it.each([
     ['not known yet', 'a moment', failsAtOnce],
     ['not saved', 'a minute', failsAfterAMinute],
   ])(
-    'is %s when a bulk conversion got no answer for %s and models are left',
+    'is %s when a bulk conversion got no answer for %s and the models have their old prices',
     async (outcome, _time, send) => {
-      vi.spyOn(api, 'post')
-        .mockImplementationOnce(send)
-        .mockResolvedValue({ data: { success: true, data: preview } })
+      vi.spyOn(api, 'post').mockImplementationOnce(send)
+      vi.spyOn(api, 'get').mockResolvedValue(
+        read([{ ...entry, version: 'v1' }, priced('free', free)])
+      )
       const failure = expect(
         saveBulkPricingConversion(preview)
       ).rejects.toThrow(outcome)
@@ -342,15 +365,18 @@ describe('a save whose answer does not arrive', () => {
     }
   )
 
-  it('counts a bulk conversion as saved when nothing is left to convert', async () => {
-    vi.spyOn(api, 'post')
-      .mockRejectedValueOnce(noAnswer())
-      .mockResolvedValue({
-        data: { success: true, data: { ...preview, converted: [] } },
-      })
+  it('counts a bulk conversion as saved when the models have the expressions of the preview', async () => {
+    const entries = [
+      priced('example', 'tier("base", p * 1)'),
+      priced('free', free),
+    ]
+    vi.spyOn(api, 'post').mockRejectedValueOnce(noAnswer())
+    vi.spyOn(api, 'get').mockResolvedValue(
+      read([...entries, priced('another', 'tier("base", p * 5)')])
+    )
     const saved = saveBulkPricingConversion(preview)
     await vi.runAllTimersAsync()
-    await expect(saved).resolves.toEqual(preview)
+    await expect(saved).resolves.toEqual({ ...preview, entries })
   })
 })
 
