@@ -929,6 +929,8 @@
   "system task %s failed to save failure state: %v": "系统任务 %s 保存失败状态时出错: %v",
   "system task %s failed: %v": "系统任务 %s 失败: %v",
   "system task %s lock lost": "系统任务 %s 的执行锁已失效",
+  "system task %s stops: %v": "系统任务 %s 停止运行: %v",
+  "system task %s: attempt %d of %d failed: %v": "系统任务 %s: 第 %d 次尝试失败（最多 %d 次）: %v",
   "system task %s update failed: %v": "系统任务 %s 更新失败: %v",
   "system task claim failed: %v": "领取系统任务失败: %v",
   "system task runner query failed: %v": "查询待执行的系统任务失败: %v",
