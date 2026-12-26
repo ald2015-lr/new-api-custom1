@@ -154,6 +154,8 @@ func SaveQuotaDataCache() {
 			return
 		}
 		lost.Add(1)
+		common.SysError(common.LogText("dashboard data: a record could not be saved, or its write got no answer, and is not written again: user %d, model %s, hour %d, requests %d, quota %d, tokens %d: %v",
+			quotaData.UserID, quotaData.ModelName, quotaData.CreatedAt, quotaData.Count, quotaData.Quota, quotaData.TokenUsed, err))
 	})
 	for _, quotaData := range untried {
 		keep(quotaData)

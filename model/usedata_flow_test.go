@@ -581,8 +581,9 @@ func TestSaveQuotaDataCacheDatabaseMatrix(t *testing.T) {
 				require.NoError(t, DB.Callback().Update().Before("gorm:update").Register(failUpdate, func(tx *gorm.DB) {
 					_ = tx.AddError(mysql.ErrInvalidConn)
 				}))
-				SaveQuotaDataCache()
+				logs := captureSystemLog(t, SaveQuotaDataCache)
 				require.NoError(t, DB.Callback().Update().Remove(failUpdate))
+				assert.Contains(t, logs, "user 1, model model-a, hour "+fmt.Sprint(quotaDataTestHour)+", requests 1, quota 10, tokens 1")
 
 				var rows []*QuotaData
 				require.NoError(t, DB.Table("quota_data").Find(&rows).Error)

@@ -408,6 +408,7 @@
   "refund of failed request %s: user %d, funding %s, %d to be given back, token %d: %d to be given back": "退还失败的请求 %s：用户 %d，资金来源 %s，要退 %d；令牌 %d 要退 %d",
   "request %s did not end: user %d, funding %s, %d charged in advance is neither settled nor given back, token %d": "请求 %s 没有结束：用户 %d，资金来源 %s，预扣的 %d 没有结算也没有退还，令牌 %d",
   "dashboard data: %d records are kept for the next save, %d were lost": "看板数据：%d 条留到下次保存，%d 条丢失",
+  "dashboard data: a record could not be saved, or its write got no answer, and is not written again: user %d, model %s, hour %d, requests %d, quota %d, tokens %d: %v": "看板数据：一条没有存进去，或写入时连接断开、不知道有没有存进去，不会再写：用户 %d，模型 %s，整点 %d，%d 次请求，%d 额度，%d token：%v",
   "the database cannot be reached, dashboard data is kept for the next save: %v": "连不上数据库，看板数据留到下次保存: %v",
   "the connection was lost while %d quota was reserved for request %s, it is not known whether it was charged, please check: user %d, %s, subscription %d, token %d: %s": "预扣 %d 额度时连接断开（请求 %s），不知道有没有扣，请核对：用户 %d，%s，订阅 %d，令牌 %d：%s",
   "the connection was lost while the usage of limited channel %d was written, it is not known whether it counted: quota %+d, requests %+d: %v": "写入限额渠道 %d 的用量时连接断开，不知道有没有计入：额度 %+d，次数 %+d: %v",
