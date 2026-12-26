@@ -15,8 +15,9 @@ import (
 // as the user cache keeps the balance, so that a user who is active needs no
 // database before the request goes upstream. This node forgets it when it
 // changes a subscription of the user; another node may answer from before the
-// change until it is activeSubscriptionTTL old. That is harmless: a charge
-// looks at the subscriptions themselves.
+// change until it is activeSubscriptionTTL old. A charge looks at the
+// subscriptions themselves, and a request is refused for want of balance only
+// after QueryActiveUserSubscription.
 const (
 	activeSubscriptionTTL = 30 * time.Second
 	// activeSubscriptionRefreshAge is when a request that uses the answer has
@@ -52,11 +53,11 @@ func HasActiveUserSubscription(userId int) (bool, error) {
 	now := time.Now()
 	known, found, _ := activeSubscriptions().Get(userId)
 	if !found || !now.Before(known.validUntil) {
-		return loadActiveSubscription(userId)
+		return QueryActiveUserSubscription(userId)
 	}
 	if now.Sub(known.checkedAt) > activeSubscriptionRefreshAge && known.refreshing.CompareAndSwap(false, true) {
 		go func() {
-			if _, err := loadActiveSubscription(userId); err != nil {
+			if _, err := QueryActiveUserSubscription(userId); err != nil {
 				common.SysLog(common.LogText("failed to refresh whether user %d has a subscription: %v", userId, err))
 				known.refreshing.Store(false)
 			}
@@ -65,7 +66,9 @@ func HasActiveUserSubscription(userId int) (bool, error) {
 	return known.active, nil
 }
 
-func loadActiveSubscription(userId int) (bool, error) {
+// QueryActiveUserSubscription is HasActiveUserSubscription with an answer from
+// the database, never one from memory.
+func QueryActiveUserSubscription(userId int) (bool, error) {
 	activeSubscriptionMu.Lock()
 	changes := activeSubscriptionChanges
 	activeSubscriptionMu.Unlock()

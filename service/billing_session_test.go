@@ -277,3 +277,39 @@ func TestSubscriptionDatabaseErrorDoesNotChargeTheWallet(t *testing.T) {
 	assert.EqualValues(t, 2000, getSubscriptionUsed(t, subId))
 	assert.Equal(t, walletQuota, getUserQuota(t, userId))
 }
+
+// Another server can sell or assign a subscription while this one still
+// remembers that the user has none. A user whose wallet cannot pay gets the
+// subscription at once instead of a refusal.
+func TestSubscriptionOfAnotherServerIsUsedBeforeARefusal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	truncate(t)
+	const userId, planId, subId = 880, 881, 882
+	seedUser(t, userId, 0)
+	request := func(requestId string) (*relaycommon.RelayInfo, *types.NewAPIError) {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		relayInfo := &relaycommon.RelayInfo{UserId: userId, RequestId: requestId, IsPlayground: true, OriginModelName: "gpt-test"}
+		_, apiErr := NewBillingSession(ctx, relayInfo, 2000)
+		return relayInfo, apiErr
+	}
+	_, apiErr := request("req-no-subscription")
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+
+	seedActiveSubscription(t, userId, planId, subId)
+	relayInfo, apiErr := request("req-sold-elsewhere")
+	require.Nil(t, apiErr)
+	assert.Equal(t, BillingSourceSubscription, relayInfo.BillingSource)
+	assert.EqualValues(t, 2000, getSubscriptionUsed(t, subId))
+}
+
+// seedActiveSubscription writes a plan and an active subscription past the
+// caches of this server.
+func seedActiveSubscription(t *testing.T, userId int, planId int, subId int) {
+	t.Helper()
+	require.NoError(t, model.DB.Create(&model.SubscriptionPlan{Id: planId, Title: "Trial", DurationUnit: model.SubscriptionDurationYear, DurationValue: 1, TotalAmount: 100_000}).Error)
+	model.InvalidateSubscriptionPlanCache(planId)
+	t.Cleanup(func() { model.InvalidateSubscriptionPlanCache(planId) })
+	require.NoError(t, model.DB.Create(&model.UserSubscription{Id: subId, UserId: userId, PlanId: planId, AmountTotal: 100_000, EndTime: time.Now().Unix() + 86400, Status: "active"}).Error)
+}

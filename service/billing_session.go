@@ -486,7 +486,20 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 			return nil, types.NewError(subCheckErr, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
 		}
 		if !hasSub {
-			return tryWallet()
+			session, apiErr := tryWallet()
+			if apiErr == nil || apiErr.GetErrorCode() != types.ErrorCodeInsufficientUserQuota {
+				return session, apiErr
+			}
+			// The answer above can be from memory, from before another server
+			// sold or assigned a subscription: the database decides before the
+			// request is refused.
+			hasSub, subCheckErr = model.QueryActiveUserSubscription(relayInfo.UserId)
+			if subCheckErr != nil {
+				return nil, types.NewError(subCheckErr, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
+			}
+			if !hasSub {
+				return nil, apiErr
+			}
 		}
 		session, apiErr := trySubscription()
 		if apiErr != nil {
