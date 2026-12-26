@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +30,28 @@ func init() {
 		dial:   (&net.Dialer{}).DialContext,
 		hosts:  map[string]*mysqlHost{},
 	}).DialContext)
+}
+
+// interpolateMySQLParams makes the driver put the parameters of a statement
+// that was not prepared into its text: one round trip instead of preparing it,
+// running it and closing it. GORM prepares its statements itself and is not
+// affected; the transactions of runSave do without. The driver escapes for UTF-8,
+// so a DSN that asks for another character set stays as it is, like one that
+// decides on the parameter itself.
+func interpolateMySQLParams(dsn string) string {
+	// The parameters follow the last slash; a password can hold a "?".
+	_, query, hasQuery := strings.Cut(dsn[strings.LastIndex(dsn, "/")+1:], "?")
+	for param := range strings.SplitSeq(query, "&") {
+		name, value, _ := strings.Cut(param, "=")
+		if name == "interpolateParams" || (name == "charset" || name == "collation") && !strings.HasPrefix(strings.ToLower(value), "utf8") {
+			return dsn
+		}
+	}
+	separator := "?"
+	if hasQuery {
+		separator = "&"
+	}
+	return dsn + separator + "interpolateParams=true"
 }
 
 // mysqlDialer opens the connections to MySQL servers. Requests keep waiting for

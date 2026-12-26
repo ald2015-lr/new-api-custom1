@@ -7,6 +7,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Topics of the data each node keeps a copy of in memory. A write to that
@@ -35,9 +36,11 @@ func SyncTaskTopic(taskType string) (string, bool) {
 	return strings.CutPrefix(taskType, syncTaskTypePrefix)
 }
 
-// SyncTaskPayload names the node whose write added a sync task.
+// SyncTaskPayload names the node whose write added a sync task and, for a
+// save of channels, the channels it changed.
 type SyncTaskPayload struct {
-	Node string `json:"node"`
+	Node     string `json:"node"`
+	Channels []int  `json:"channels,omitempty"`
 }
 
 // BumpSyncTopic adds a sync task for topic. Call it after the write to the
@@ -45,36 +48,58 @@ type SyncTaskPayload struct {
 // reloads still carry the change to the other nodes. Data that no periodic
 // reload covers bumps with bumpSyncTopic inside its write transaction.
 func BumpSyncTopic(topic string) {
-	if err := addSyncTask(DB, topic); err != nil {
+	task, err := newSyncTask(topic)
+	if err == nil {
+		err = autocommit(DB).Create(task).Error
+	}
+	if err != nil {
 		common.SysError(common.LogText("failed to bump sync topic %s: %v", topic, err))
 	}
 }
 
-// bumpSyncTopic adds the sync task on tx, inside the transaction of a write:
-// the write and its task commit or fail together. It first locks the newest
-// task of the topic, so concurrent writers add their tasks in commit order. A
-// node that loaded the topic after seeing a task then also has every write
-// whose task is older.
-func bumpSyncTopic(tx *gorm.DB, topic string) error {
-	var newest SystemTask
-	if err := lockForUpdate(tx).Select("id").Where("type = ?", SyncTaskType(topic)).Order("id desc").Limit(1).Find(&newest).Error; err != nil {
-		return err
-	}
-	return addSyncTask(tx, topic)
-}
+// syncTopicLockUntil keeps a topic's row in system_task_locks from counting as
+// the lease of a runner that is gone.
+const syncTopicLockUntil = 1 << 53
 
-// addSyncTask inserts a pending sync task. Every write gets its own row, so
-// no write is lost; the master marks the rows done once the nodes applied them.
-func addSyncTask(db *gorm.DB, topic string) error {
-	taskID, err := GenerateSystemTaskID()
+// bumpSyncTopic adds the sync task on tx, inside the transaction of a write:
+// the write and its task commit or fail together. Call it last.
+func bumpSyncTopic(tx *gorm.DB, topic string) error {
+	task, err := newSyncTask(topic)
 	if err != nil {
 		return err
+	}
+	return addSyncTaskInOrder(tx, topic, task)
+}
+
+// addSyncTaskInOrder inserts task on tx once tx holds the topic's lock, so
+// concurrent writers add their tasks in commit order: a node that loaded the
+// topic after seeing a task then also has every write whose task is older. The
+// lock is one row that always exists. Locking the newest task instead makes
+// two writers wait for each other on MySQL, whose locking reads also lock the
+// gap the other one inserts into.
+func addSyncTaskInOrder(tx *gorm.DB, topic string, task *SystemTask) error {
+	lock := SystemTaskLock{Type: SyncTaskType(topic), LockedUntil: syncTopicLockUntil}
+	if err := tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "type"}},
+		DoUpdates: clause.Assignments(map[string]any{"locked_until": syncTopicLockUntil}),
+	}).Create(&lock).Error; err != nil {
+		return err
+	}
+	return tx.Create(task).Error
+}
+
+// newSyncTask makes a pending sync task. Every write gets its own row, so no
+// write is lost; the master marks the rows done once the nodes applied them.
+func newSyncTask(topic string) (*SystemTask, error) {
+	taskID, err := GenerateSystemTaskID()
+	if err != nil {
+		return nil, err
 	}
 	payload, err := marshalSystemTaskJSON(SyncTaskPayload{Node: common.NodeName})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return db.Create(&SystemTask{TaskID: taskID, Type: SyncTaskType(topic), Status: SystemTaskStatusPending, Payload: payload}).Error
+	return &SystemTask{TaskID: taskID, Type: SyncTaskType(topic), Status: SystemTaskStatusPending, Payload: payload}, nil
 }
 
 // GetLatestSyncRevisions returns the id of the newest sync task of every

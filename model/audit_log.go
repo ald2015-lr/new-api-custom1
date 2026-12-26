@@ -166,8 +166,11 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 		logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): log database unavailable", entry.RequestId))
 		return
 	}
+	db := LOG_DB
 	var row any = &entry
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		db = autocommit(db)
+	} else {
 		encoded, err := common.Marshal(entry.Other)
 		if err != nil {
 			logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): %v", entry.RequestId, err))
@@ -181,7 +184,7 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 			EncodedOther string `gorm:"column:other;type:json"`
 		}{AuditLog: entry, EncodedOther: string(encoded)}
 	}
-	if err := LOG_DB.Table("audit_logs").Create(row).Error; err != nil {
+	if err := db.Table("audit_logs").Create(row).Error; err != nil {
 		logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): %v", entry.RequestId, err))
 	}
 }
