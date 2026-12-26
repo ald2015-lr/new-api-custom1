@@ -1097,6 +1097,23 @@ func TestQuerySummaryAllMatchesReference(t *testing.T) {
 						require.Equal(t, string(wantJSON), string(gotJSON), label)
 					}
 				}
+				// The dashboard's numbers are the same, without status points.
+				// Rows without requests, which are never stored, count there.
+				require.NoError(t, model.DB.Where("request_count = 0").Delete(&model.PerfMetric{}).Error)
+				for range 3 {
+					hours, groups, _ := fixture.randomRequest()
+					label := fmt.Sprintf("dashboard: seed=%d hours=%d groups=%q", seed, hours, groups)
+					want, err := querySummaryAllReference(now, hours, groups, 300, 6)
+					require.NoError(t, err, label)
+					want.StatusWindowHours, want.StatusPointSeconds, want.StatusPointCount, want.RecentSuccessSeries = 0, 0, 0, nil
+					for i := range want.Models {
+						want.Models[i].RecentSuccessSeries = nil
+					}
+					sortModelTies(want.Models)
+					got, err := querySummaryTotals(now, hours, groups, 300)
+					require.NoError(t, err, label)
+					require.Equal(t, want, got, label)
+				}
 			}
 			t.Logf("coverage: %+v", coverage)
 			require.Positive(t, coverage.rejected)

@@ -282,7 +282,7 @@ func (l *countingLogger) Trace(context.Context, time.Time, func() (string, int64
 // TestPerfMetricsSummaryServesRepeatsFromMemory checks that the pricing
 // page's summary answers a request it answered a moment ago for the same
 // groups without reading the database again, that visitors with other groups
-// get their own summary, and that the dashboard's summary is read every time.
+// get their own summary, and that the dashboard's own summary is kept as well.
 // The page asks without model names: one statement, every model's series in
 // models[]; an older page that names its models, with other hours, is answered
 // from the same summary.
@@ -347,9 +347,10 @@ func TestPerfMetricsSummaryServesRepeatsFromMemory(t *testing.T) {
 	require.Len(t, internal.Models, 2)
 	assert.Contains(t, internal.RecentSuccessSeries, "private-only")
 
-	for range 2 {
-		assert.Equal(t, int64(1), statementsOf(func() {
-			modelSquareData[perfmetrics.SummaryAllResult](t, GetDashboardPerfMetricsSummary, "/api/data/perf-metrics/summary", "")
+	for _, statements := range []int64{1, 0} {
+		assert.Equal(t, statements, statementsOf(func() {
+			dashboard := modelSquareData[perfmetrics.SummaryAllResult](t, GetDashboardPerfMetricsSummary, "/api/data/perf-metrics/summary", "")
+			assert.Len(t, dashboard.Models, 2)
 		}))
 	}
 }

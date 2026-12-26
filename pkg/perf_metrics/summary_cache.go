@@ -15,14 +15,14 @@ import (
 	"gorm.io/gorm"
 )
 
-// summaryCacheTTL is how long the pricing page's summary is answered from
-// memory after it was read. Its status points are one or more buckets of the
-// configured size (five minutes by default), what other nodes record reaches
-// the database once per flush interval (a minute by default), and the page
-// asks again every minute, so a summary up to thirty seconds old adds little
-// delay. Within that time, visitors with the same groups share one reading,
-// which is one statement. ClearSummaryCache empties the cache after an
-// administrator's check recorded new samples on this node.
+// summaryCacheTTL is how long the pricing page's summary, and that of the
+// dashboard, is answered from memory after it was read. Its status points are
+// one or more buckets of the configured size (five minutes by default), what
+// other nodes record reaches the database once per flush interval (a minute by
+// default), and the page asks again every minute, so a summary up to thirty
+// seconds old adds little delay. Within that time, visitors with the same
+// groups share one reading, which is one statement. ClearSummaryCache empties
+// the cache after an administrator's check recorded new samples on this node.
 //
 // A reading goes through every row of the status window: a week of
 // one-minute buckets of a few hundred models takes MySQL many seconds. A
@@ -57,12 +57,22 @@ const summaryCacheMaxEntries = 64
 // summaryCacheKey holds everything a summary depends on besides the data:
 // the database handle it was read from (so tests on another database never
 // share one; the key keeps the handle alive, so its address is not reused),
-// the status bucket size, the status window and the set of allowed groups.
+// the status bucket size, the window, the set of allowed groups, and whether it
+// is the dashboard's (querySummaryTotals) or the pricing page's
+// (queryStatusSummary).
 type summaryCacheKey struct {
 	db            *gorm.DB
 	bucketSeconds int64
 	windowHours   int
 	groups        string
+	dashboard     bool
+}
+
+func (key summaryCacheKey) read(groups []string) (SummaryAllResult, error) {
+	if key.dashboard {
+		return querySummaryTotals(time.Now(), key.windowHours, groups, key.bucketSeconds)
+	}
+	return queryStatusSummary(time.Now(), groups, key.bucketSeconds, key.windowHours)
 }
 
 type summaryCacheEntry struct {
@@ -107,7 +117,7 @@ func QuerySummaryAllCached(_ int, groups []string, recentModels ...string) (Summ
 	if len(recentModels) > MaxRecentModels {
 		return SummaryAllResult{}, common.NewMessage("Invalid parameters")
 	}
-	result, err := cachedStatusSummary(groups)
+	result, err := cachedSummary(newSummaryCacheKey(model.DB, perf_metrics_setting.GetBucketSeconds(), perf_metrics_setting.GetStatusWindowHours(), groups), groups)
 	if err != nil {
 		return result, err
 	}
@@ -119,13 +129,24 @@ func QuerySummaryAllCached(_ int, groups []string, recentModels ...string) (Summ
 	return result.withSeriesOf(recentModels), nil
 }
 
-func cachedStatusSummary(groups []string) (SummaryAllResult, error) {
-	bucketSeconds, windowHours := perf_metrics_setting.GetBucketSeconds(), perf_metrics_setting.GetStatusWindowHours()
+// QueryDashboardSummary is the administrator's overview: the numbers of every
+// model over the last hours, answered from memory like QuerySummaryAllCached,
+// without status points. Only a request that names recentModels, for which the
+// console has no use, is answered by QuerySummaryAll.
+func QueryDashboardSummary(hours int, groups []string, recentModels ...string) (SummaryAllResult, error) {
+	if len(recentModels) > 0 {
+		return QuerySummaryAll(hours, groups, recentModels...)
+	}
+	key := newSummaryCacheKey(model.DB, perf_metrics_setting.GetBucketSeconds(), hours, groups)
+	key.dashboard = true
+	return cachedSummary(key, groups)
+}
+
+func cachedSummary(key summaryCacheKey, groups []string) (SummaryAllResult, error) {
 	if groups != nil && len(groups) == 0 {
 		// Nothing allowed: answered without the database.
-		return queryStatusSummary(time.Now(), groups, bucketSeconds, windowHours)
+		return key.read(groups)
 	}
-	key := newSummaryCacheKey(model.DB, bucketSeconds, windowHours, groups)
 	now := summaryCacheNow()
 	summaryCacheMu.Lock()
 	entry, kept := summaryCache[key]
@@ -165,12 +186,12 @@ func (reading *summaryReading) run(key summaryCacheKey, groups []string, waitedF
 		secondRead = time.After(summarySecondReadAfter)
 	}
 	attempts := make(chan summaryAttempt, 2)
-	go readStatusSummary(key, groups, summaryCacheNow(), attempts)
+	go readSummary(key, groups, summaryCacheNow(), attempts)
 	var attempt summaryAttempt
 	select {
 	case attempt = <-attempts:
 	case <-secondRead:
-		go readStatusSummary(key, groups, summaryCacheNow(), attempts)
+		go readSummary(key, groups, summaryCacheNow(), attempts)
 		if attempt = <-attempts; attempt.err != nil {
 			attempt = <-attempts
 		}
@@ -197,9 +218,9 @@ type summaryAttempt struct {
 	err    error
 }
 
-// readStatusSummary sends one reading's outcome to attempts. It runs outside
+// readSummary sends one reading's outcome to attempts. It runs outside
 // any request, so a panic becomes an error instead of ending the process.
-func readStatusSummary(key summaryCacheKey, groups []string, began time.Time, attempts chan<- summaryAttempt) {
+func readSummary(key summaryCacheKey, groups []string, began time.Time, attempts chan<- summaryAttempt) {
 	attempt := summaryAttempt{began: began}
 	defer func() {
 		if cause := recover(); cause != nil {
@@ -207,7 +228,7 @@ func readStatusSummary(key summaryCacheKey, groups []string, began time.Time, at
 		}
 		attempts <- attempt
 	}()
-	attempt.result, attempt.err = queryStatusSummary(time.Now(), groups, key.bucketSeconds, key.windowHours)
+	attempt.result, attempt.err = key.read(groups)
 }
 
 // ClearSummaryCache drops every summary this node keeps, and the result of
