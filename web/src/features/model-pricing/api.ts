@@ -23,6 +23,7 @@ import {
   type Query,
   type QueryClient,
 } from '@tanstack/react-query'
+import { isAxiosError } from 'axios'
 import { t } from 'i18next'
 
 import {
@@ -43,6 +44,7 @@ import {
   createServerError,
   getServerErrorSources,
   isAnswerMissing,
+  isServerErrorCancelled,
 } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -408,12 +410,14 @@ const SAVE_UNCERTAIN_KEY =
 
 /** Whether a save failed without anybody telling if it is stored. */
 function isEndUnknown(error: unknown): boolean {
-  return (
-    isAnswerMissing(error) ||
-    getServerErrorSources(error).some(
-      (source) => source.message_key === SAVE_UNCERTAIN_KEY
-    )
+  if (isAnswerMissing(error)) return true
+  if (isServerErrorCancelled(error)) return false
+  const answer = getServerErrorSources(error).find(
+    (source) => 'success' in source
   )
+  if (answer) return answer.message_key === SAVE_UNCERTAIN_KEY
+  // Something came, but not from our server or for another user.
+  return !isAxiosError(error)
 }
 
 /**

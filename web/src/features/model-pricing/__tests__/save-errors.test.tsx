@@ -277,8 +277,11 @@ describe('a save whose answer does not arrive', () => {
   it.each([
     ['the server lost its database during the save', databaseGone],
     ['the answer was for somebody else', answeredForAnotherUser],
+    ['a proxy answers with a page of its own', undefined],
   ])('is looked up when %s', async (_name, error) => {
-    vi.spyOn(api, 'patch').mockRejectedValue(error())
+    const patch = vi.spyOn(api, 'patch')
+    if (error) patch.mockRejectedValue(error())
+    else patch.mockResolvedValue({ data: '<html>Please sign in</html>' })
     vi.spyOn(api, 'post').mockResolvedValue(checked([]))
     await expect(saveModelPricing(changes)).resolves.toEqual([entry])
   })
