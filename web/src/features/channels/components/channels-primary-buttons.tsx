@@ -102,6 +102,7 @@ export function ChannelsPrimaryButtons() {
   const listSorting = channelListSorting(sorting, v5Filtered, v5SortChosen)
   const queryClient = useQueryClient()
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
+  const [isDeletingDisabled, setIsDeletingDisabled] = useState(false)
   const [showConsistencyDialog, setShowConsistencyDialog] = useState(false)
   const [isRepairingConsistency, setIsRepairingConsistency] = useState(false)
   const currentUser = useAuthStore((s) => s.auth.user)
@@ -319,13 +320,16 @@ export function ChannelsPrimaryButtons() {
           'This will permanently delete all manually and automatically disabled channels. This action cannot be undone.'
         )}
         destructive
-        handleConfirm={() => {
+        isLoading={isDeletingDisabled}
+        handleConfirm={async () => {
           if (!canEditSensitive) return
-          handleDeleteAllDisabled(queryClient, (_count) => {
-            // eslint-disable-next-line no-console
-            console.log(`Deleted ${_count} channels`)
-          })
-          setShowDeleteDialog(false)
+          setIsDeletingDisabled(true)
+          try {
+            await handleDeleteAllDisabled(queryClient)
+            setShowDeleteDialog(false)
+          } finally {
+            setIsDeletingDisabled(false)
+          }
         }}
       />
 
@@ -334,17 +338,14 @@ export function ChannelsPrimaryButtons() {
         onOpenChange={setShowConsistencyDialog}
         title={t('Repair channel consistency?')}
         desc={t(
-          'This will rebuild the channel routing index from every channel configuration, including supported models, groups, priorities, and weights. Routing may be briefly incomplete while the rebuild is running. Continue?'
+          'This will rebuild the channel routing index from every channel configuration, including supported models, groups, priorities, and weights. Requests are served as usual meanwhile. Continue?'
         )}
         confirmText={t('Repair')}
         isLoading={isRepairingConsistency}
         handleConfirm={async () => {
           setIsRepairingConsistency(true)
           try {
-            await handleFixAbilities(queryClient, (_result) => {
-              // eslint-disable-next-line no-console
-              console.log('Repair channel consistency result:', _result)
-            })
+            await handleFixAbilities(queryClient)
             setShowConsistencyDialog(false)
           } finally {
             setIsRepairingConsistency(false)

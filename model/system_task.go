@@ -27,6 +27,9 @@ const (
 	SystemTaskTypeChannelBalance = "channel_balance"
 	SystemTaskTypeCleanup        = "system_task_cleanup"
 	SystemTaskTypeLogHours       = "log_hours"
+	// SystemTaskTypeChannelSaveWithdrawn marks a channel save that will never
+	// be stored, see WithdrawChannelSave. Nothing runs it.
+	SystemTaskTypeChannelSaveWithdrawn = "channel_save_withdrawn"
 	// SystemTaskTypeFingerprintRegister registers a model fingerprint
 	// baseline. It is started by an administrator, never scheduled.
 	SystemTaskTypeFingerprintRegister = "fingerprint_register"

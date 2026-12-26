@@ -32,7 +32,6 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
-import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import {
@@ -41,7 +40,13 @@ import {
   getAllModels,
   getGroups,
 } from '../../api'
-import { channelsQueryKeys } from '../../lib'
+import { ERROR_MESSAGES } from '../../constants'
+import {
+  areGroupsStorable,
+  areModelNamesStorable,
+  channelsQueryKeys,
+  reportFailedChange,
+} from '../../lib'
 import type { TagOperationParams } from '../../types'
 import { useChannels } from '../channels-provider'
 
@@ -71,6 +76,8 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
         await (currentTag ? getTagModels(currentTag) : null)
       ),
     enabled: open && !!currentTag,
+    // Saving writes the list back to every channel, so it must not be an old one.
+    staleTime: 0,
   })
 
   // Fetch all available models
@@ -98,14 +105,13 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
       setModelMapping('')
       setSelectedGroups([])
       setCustomModel('')
+    }
+  }, [open, currentTag])
 
-      // Load tag models
-      if (tagModelsData?.data) {
-        const models = tagModelsData.data.split(',').filter(Boolean)
-        setSelectedModels(models)
-      } else {
-        setSelectedModels([])
-      }
+  // The models arrive later and leave what was entered meanwhile.
+  useEffect(() => {
+    if (open && currentTag) {
+      setSelectedModels(tagModelsData?.data?.split(',').filter(Boolean) ?? [])
     }
   }, [open, currentTag, tagModelsData])
 
@@ -149,6 +155,14 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
         return false
       }
     }
+    if (!areModelNamesStorable(selectedModels.join(','))) {
+      toast.error(t(ERROR_MESSAGES.MODEL_NAME_TOO_LONG))
+      return false
+    }
+    if (!areGroupsStorable(selectedGroups)) {
+      toast.error(t(ERROR_MESSAGES.GROUPS_TOO_LONG))
+      return false
+    }
     return true
   }
 
@@ -170,10 +184,11 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
 
     setIsSubmitting(true)
     try {
-      const params: Record<string, string | null> = { tag: currentTag }
+      const params: TagOperationParams = { tag: currentTag }
 
-      if (newTag && newTag !== currentTag) {
-        params.new_tag = newTag || null
+      // An empty name takes the tag off the channels.
+      if (newTag !== currentTag) {
+        params.new_tag = newTag
       }
 
       if (modelMapping.trim()) {
@@ -188,19 +203,18 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
         params.groups = selectedGroups.join(',')
       }
 
-      const response = await editTagChannels(
-        params as unknown as TagOperationParams
-      )
+      const response = await editTagChannels(params)
 
       if (response.success) {
         toast.success(t('Tag updated successfully'))
         queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+        queryClient.removeQueries({ queryKey: ['tag-models'] })
         onOpenChange(false)
       } else {
-        handleServerError(response, t('Failed to update tag'))
+        reportFailedChange(response, t('Failed to update tag'), queryClient)
       }
     } catch (error: unknown) {
-      handleServerError(error, t('Failed to update tag'))
+      reportFailedChange(error, t('Failed to update tag'), queryClient)
     } finally {
       setIsSubmitting(false)
     }

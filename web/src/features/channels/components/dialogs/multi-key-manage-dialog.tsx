@@ -208,15 +208,16 @@ export function MultiKeyManageDialog({
     setIsPerformingAction(true)
     try {
       const { type, keyIndex } = confirmAction
+      const keyCount = enabledCount + manualDisabledCount + autoDisabledCount
       let response
 
       // Execute the appropriate action
       if (type === 'enable' && keyIndex !== undefined) {
-        response = await enableMultiKey(currentRow.id, keyIndex)
+        response = await enableMultiKey(currentRow.id, keyIndex, keyCount)
       } else if (type === 'disable' && keyIndex !== undefined) {
-        response = await disableMultiKey(currentRow.id, keyIndex)
+        response = await disableMultiKey(currentRow.id, keyIndex, keyCount)
       } else if (type === 'delete' && keyIndex !== undefined) {
-        response = await deleteMultiKey(currentRow.id, keyIndex)
+        response = await deleteMultiKey(currentRow.id, keyIndex, keyCount)
       } else if (type === 'enable-all') {
         response = await enableAllMultiKeys(currentRow.id)
       } else if (type === 'disable-all') {
@@ -243,9 +244,12 @@ export function MultiKeyManageDialog({
         }
       } else {
         handleServerError(response, t('Operation failed'))
+        // The key numbers may have moved.
+        void loadKeyStatus(currentPage, pageSize)
       }
     } catch (error: unknown) {
       handleServerError(error, t('Operation failed'))
+      void loadKeyStatus(currentPage, pageSize)
     } finally {
       setIsPerformingAction(false)
       setConfirmAction(null)
@@ -300,9 +304,10 @@ export function MultiKeyManageDialog({
         description={t(
           'Manage multi-key status and configuration for this channel'
         )}
-        // Key balances add a column, which needs the wider dialog.
+        // As wide as the table, whose last column has the key actions; key
+        // balances add a column.
         contentClassName={cn(
-          'flex max-h-[min(90dvh,var(--dialog-available-height))] max-w-5xl flex-col',
+          'flex max-h-[min(90dvh,var(--dialog-available-height))] flex-col sm:max-w-4xl',
           keyBalances && 'sm:max-w-5xl'
         )}
         titleClassName='flex items-center gap-2'

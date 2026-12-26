@@ -132,10 +132,14 @@ func fetchCodexChannelWhamData(
 
 			encoded, encErr := common.Marshal(oauthKey)
 			if encErr == nil {
-				if model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("key", string(encoded)).Error == nil {
-					model.BumpSyncTopic(model.SyncTopicChannels)
+				if _, err := model.UpdateChannelLocked(ch.Id, func(stored *model.Channel) error {
+					if stored.Key == ch.Key {
+						stored.Key = string(encoded)
+					}
+					return nil
+				}); err != nil {
+					common.SysError(common.LogText("failed to store the refreshed Codex credential of channel #%d: %v", ch.Id, err))
 				}
-				model.InitChannelCache()
 			}
 
 			ctx2, cancel2 := context.WithTimeout(c.Request.Context(), 15*time.Second)

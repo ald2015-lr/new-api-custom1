@@ -70,8 +70,11 @@ export function createAppQueryClient(
     queryCache: new QueryCache({
       onError: (error, query) => {
         if (query.meta?.errorToast !== false) handleServerError(error)
+        // A refresh that fails leaves what the page shows, and the forms open
+        // on it, in place.
         if (
           getServerErrorStatus(error) === 500 &&
+          query.state.data === undefined &&
           query.meta?.errorPage !== false
         ) {
           onInternalServerError?.()

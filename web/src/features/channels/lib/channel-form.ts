@@ -229,6 +229,22 @@ function isVertexJsonKey(value: string | undefined): boolean {
   }
 }
 
+/** The database counts characters, not UTF-16 units. */
+function characterCount(value: string): number {
+  return [...value].length
+}
+
+export function areModelNamesStorable(models: string): boolean {
+  return models.split(',').every((name) => characterCount(name.trim()) <= 255)
+}
+
+export function areGroupsStorable(groups: string[]): boolean {
+  return (
+    characterCount(groups.join(',')) <= 1024 &&
+    groups.every((group) => characterCount(group) <= 64)
+  )
+}
+
 function addRequiredIssue(
   ctx: z.RefinementCtx,
   path: string,
@@ -251,8 +267,14 @@ export const channelFormSchema = z
     request_plugins: z.array(z.string()).optional(),
     key: z.string(),
     openai_organization: z.string().optional(),
-    models: z.string().min(1, ERROR_MESSAGES.REQUIRED_MODELS),
-    group: z.array(z.string()).min(1, ERROR_MESSAGES.REQUIRED_GROUP),
+    models: z
+      .string()
+      .min(1, ERROR_MESSAGES.REQUIRED_MODELS)
+      .refine(areModelNamesStorable, ERROR_MESSAGES.MODEL_NAME_TOO_LONG),
+    group: z
+      .array(z.string())
+      .min(1, ERROR_MESSAGES.REQUIRED_GROUP)
+      .refine(areGroupsStorable, ERROR_MESSAGES.GROUPS_TOO_LONG),
     model_mapping: z
       .string()
       .optional()

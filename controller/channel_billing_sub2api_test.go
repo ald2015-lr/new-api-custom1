@@ -30,6 +30,7 @@ func setupSub2APIBalanceTest(t *testing.T) {
 	require.NoError(t, database.AutoMigrate(&model.Channel{}))
 	model.DB = database
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB = originalDB
 	})
 }

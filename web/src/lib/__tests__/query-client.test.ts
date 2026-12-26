@@ -143,6 +143,19 @@ describe('the /500 page', () => {
     expect(toast.error).toHaveBeenCalledTimes(1)
   })
 
+  test('a 500 on the refresh of a query with data keeps the page', async () => {
+    vi.spyOn(toast, 'error').mockReturnValue('toast')
+    const openErrorPage = vi.fn()
+    const client = createAppQueryClient(openErrorPage)
+    client.setQueryData(['probe', undefined], 'shown', { updatedAt: 1 })
+
+    await failQuery(client)
+
+    expect(openErrorPage).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledTimes(1)
+    expect(client.getQueryData(['probe', undefined])).toBe('shown')
+  })
+
   test('a failed /api/status never replaces the page', () => {
     expect(statusQueryOptions.meta).toEqual({ errorPage: false })
   })

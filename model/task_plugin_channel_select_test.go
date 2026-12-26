@@ -60,8 +60,8 @@ func identityFilters(key string, channelTypes []int) []dto.ChannelFilter {
 func TestSharedPluginKeysFilterBothChannelSources(t *testing.T) {
 	truncateTables(t)
 	originalMemoryCache := common.MemoryCacheEnabled
-	common.MemoryCacheEnabled = true
-	t.Cleanup(func() { common.MemoryCacheEnabled = originalMemoryCache; InitChannelCache() })
+	setMemoryCache(true)
+	t.Cleanup(func() { setMemoryCache(originalMemoryCache); InitChannelCache() })
 	filters := []dto.ChannelFilter{{Kind: dto.FilterTaskPluginIdentity, TaskPluginKey: "alpha", TaskPluginKeys: []string{"alpha", "beta"}}}
 	var abilities []Ability
 	for index, key := range []string{"alpha", "beta", "unrelated"} {
@@ -121,12 +121,12 @@ func TestNewAPIChannelServesExtendedTaskPlugins(t *testing.T) {
 func TestModelModifierNamesRouteWithAndWithoutMemoryCache(t *testing.T) {
 	truncateTables(t)
 	originalMemoryCache := common.MemoryCacheEnabled
-	t.Cleanup(func() { common.MemoryCacheEnabled = originalMemoryCache; InitChannelCache() })
+	t.Cleanup(func() { setMemoryCache(originalMemoryCache); InitChannelCache() })
 	channel := Channel{Id: 930001, Type: constant.ChannelTypeDeepSeek, Status: common.ChannelStatusEnabled, Name: "deepseek", Models: "deepseek-flash", Group: "default"}
 	require.NoError(t, channel.Insert())
 
 	for _, memoryCache := range []bool{false, true} {
-		common.MemoryCacheEnabled = memoryCache
+		setMemoryCache(memoryCache)
 		InitChannelCache()
 		selected, err := GetRandomSatisfiedChannel("default", "deepseek-flash@effort:max", 0, nil)
 		require.NoError(t, err)

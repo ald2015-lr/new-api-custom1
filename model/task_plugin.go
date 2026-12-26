@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/schema"
@@ -43,24 +45,23 @@ func GetTaskPluginUsage(key string) ([]TaskPluginChannelRef, int64, error) {
 // whether the channel changed. A New API gateway channel keeps serving its other
 // plugins and its ordinary traffic.
 func UnbindTaskPlugin(channelID int, key string) (bool, error) {
-	channel, err := GetChannelById(channelID, false)
+	saved, err := channelSave{id: channelID, change: func(stored *Channel) (bool, error) {
+		var setting dto.ChannelSettings
+		if stored.Setting == nil || common.UnmarshalJsonStr(*stored.Setting, &setting) != nil || !setting.BindsTaskPlugin(key) {
+			return false, nil
+		}
+		if setting.TaskPluginKey == key {
+			setting.TaskPluginKey = ""
+		}
+		setting.TaskExtendPluginKeys = slices.DeleteFunc(setting.TaskExtendPluginKeys, func(bound string) bool { return bound == key })
+		stored.SetSetting(setting)
+		return true, nil
+	}}.run(context.Background())
 	if err != nil {
 		return false, err
 	}
-	setting := channel.GetSetting()
-	if !setting.BindsTaskPlugin(key) {
-		return false, nil
-	}
-	if setting.TaskPluginKey == key {
-		setting.TaskPluginKey = ""
-	}
-	setting.TaskExtendPluginKeys = slices.DeleteFunc(setting.TaskExtendPluginKeys, func(bound string) bool { return bound == key })
-	channel.SetSetting(setting)
-	if err = DB.Model(&Channel{}).Where("id = ?", channelID).Update("setting", channel.Setting).Error; err != nil {
-		return true, err
-	}
-	BumpSyncTopic(SyncTopicChannels)
-	return true, nil
+	saved.publish()
+	return saved.written, nil
 }
 
 // LongText is a string column sized for plugin payloads on every supported

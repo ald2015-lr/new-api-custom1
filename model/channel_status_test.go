@@ -53,13 +53,14 @@ func TestBatchSetChannelTagDatabaseMatrix(t *testing.T) {
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
 			initCol()
 			t.Cleanup(func() {
+				WaitForChannelReloads()
 				DB = previousDB
 				common.SetMainDatabaseType(previousType)
 				initCol()
-				assert.NoError(t, db.Migrator().DropTable(&Ability{}, &Channel{}, &SystemTask{}))
+				assert.NoError(t, db.Migrator().DropTable(&Ability{}, &Channel{}, &SystemTask{}, &SystemTaskLock{}))
 				assert.NoError(t, sqlDB.Close())
 			})
-			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}))
+			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}, &SystemTaskLock{}))
 			var version string
 			versionQuery := "SELECT version()"
 			if dialect == "sqlite" {
@@ -91,7 +92,9 @@ func TestBatchSetChannelTagDatabaseMatrix(t *testing.T) {
 				{name: "clear", tag: nil},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					require.NoError(t, BatchSetChannelTag(ids, tc.tag))
+					saved, err := BatchSetChannelTag(ids, tc.tag)
+					require.NoError(t, err)
+					assert.Equal(t, ids, saved)
 					for i, channel := range channels {
 						wantTag := tc.tag
 						if i == 2 {
@@ -132,9 +135,9 @@ func setupChannelStatusTest(t *testing.T) {
 	require.NoError(t, DB.Exec("DELETE FROM channels").Error)
 
 	memoryCacheEnabled := common.MemoryCacheEnabled
-	common.MemoryCacheEnabled = false
+	setMemoryCache(false)
 	t.Cleanup(func() {
-		common.MemoryCacheEnabled = memoryCacheEnabled
+		setMemoryCache(memoryCacheEnabled)
 	})
 }
 
@@ -171,6 +174,7 @@ func TestUpdateChannelStatusPersistsMultiKeyState(t *testing.T) {
 // columns write returns for the channel it reads.
 func writeAfterNextChannelRead(t *testing.T, channelID int, write func(stored *Channel) map[string]any) {
 	t.Helper()
+	WaitForChannelReloads() // one would be the next read
 	var done atomic.Bool
 	require.NoError(t, DB.Callback().Query().After("gorm:query").Register("test:other_node_write", func(tx *gorm.DB) {
 		if !strings.HasSuffix(tx.Statement.Table, "channels") || !done.CompareAndSwap(false, true) {
@@ -183,32 +187,45 @@ func writeAfterNextChannelRead(t *testing.T, channelID int, write func(stored *C
 	t.Cleanup(func() { _ = DB.Callback().Query().Remove("test:other_node_write") })
 }
 
-// A writer of other_info writes back only while no other writer, on any node,
-// changed it since the read; otherwise it reads again, so both changes are
-// kept. It writes its own columns only, so a stale read never puts back the
-// key, counters, models or channel_info another writer stored.
+// A status change locks the row it reads, and another writer of other_info
+// writes back only while no other writer, on any node, changed it since the
+// read; otherwise it reads again, so both changes are kept. Both write their
+// own columns only, so nothing puts back the key, counters, models or
+// channel_info another writer stored.
 func TestChannelOtherInfoWritesKeepConcurrentChanges(t *testing.T) {
 	useScheduledChannelDatabase(t)
-	common.MemoryCacheEnabled = false
+	setMemoryCache(false)
 
 	t.Run("a status change and a balance query of another node", func(t *testing.T) {
 		channel := Channel{Name: "status-race", Key: "original-key", Status: common.ChannelStatusEnabled, Models: "original-model", Group: "default", UsedQuota: 100}
 		require.NoError(t, channel.Insert())
 		concurrentInfo := ChannelInfo{MultiKeyMode: constant.MultiKeyModePolling, MultiKeyPollingIndex: 1}
-		writeAfterNextChannelRead(t, channel.Id, func(stored *Channel) map[string]any {
-			info := stored.GetOtherInfo()
-			info[channelBalanceDetailKey] = map[string]any{"amount": 7, "currency": "USD"}
-			stored.SetOtherInfo(info)
-			return map[string]any{
-				"other_info":   stored.OtherInfo,
-				"key":          "rotated-key",
-				"used_quota":   gorm.Expr("used_quota + ?", 250),
-				"models":       "concurrent-model",
-				"channel_info": concurrentInfo,
+		// Another node changed what this one does not know of.
+		require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Updates(map[string]any{
+			"key":          "rotated-key",
+			"used_quota":   gorm.Expr("used_quota + ?", 250),
+			"models":       "concurrent-model",
+			"channel_info": concurrentInfo,
+		}).Error)
+		// And it stores a balance while the status change holds the row.
+		amount := 7.0
+		balance := make(chan error, 1)
+		var started atomic.Bool
+		WaitForChannelReloads()
+		require.NoError(t, DB.Callback().Query().After("gorm:query").Register("test:balance_query", func(tx *gorm.DB) {
+			if strings.HasSuffix(tx.Statement.Table, "channels") && started.CompareAndSwap(false, true) {
+				go func() {
+					_, err := UpdateChannelBalanceDetail(channel.Id, func(*ChannelBalanceDetail) (*ChannelBalanceDetail, *float64) {
+						return &ChannelBalanceDetail{BalanceResult: jsplugin.BalanceResult{Amount: &amount, Currency: "USD"}}, &amount
+					})
+					balance <- err
+				}()
 			}
-		})
+		}))
+		t.Cleanup(func() { _ = DB.Callback().Query().Remove("test:balance_query") })
 
 		require.True(t, UpdateChannelStatus(channel.Id, "", common.ChannelStatusManuallyDisabled, "manual operation"))
+		require.NoError(t, <-balance)
 
 		var stored Channel
 		require.NoError(t, DB.First(&stored, channel.Id).Error)
@@ -282,7 +299,7 @@ func TestAutoDisableKeepsManualDisable(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("cache=%t/%s", cacheEnabled, tc.name), func(t *testing.T) {
 				setupChannelStatusTest(t)
-				common.MemoryCacheEnabled = cacheEnabled
+				setMemoryCache(cacheEnabled)
 
 				channel := Channel{Name: t.Name(), Key: "key-a", Status: tc.initialStatus, Models: "test-model", Group: "default"}
 				usingKey := "key-a"
@@ -326,7 +343,7 @@ func TestAutoDisableKeepsManualDisable(t *testing.T) {
 // Changing a channel's type to or from NovelAI clears its balance (Anlas are
 // not USD), the balance time and the stored balance detail, and nothing else,
 // on every supported database: the rest of other_info stays.
-func TestClearBalanceDatabaseMatrix(t *testing.T) {
+func TestTypeChangeForgetsTheBalanceDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			var driver gorm.Dialector
@@ -355,12 +372,13 @@ func TestClearBalanceDatabaseMatrix(t *testing.T) {
 			DB = db
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
 			t.Cleanup(func() {
-				require.NoError(t, db.Migrator().DropTable(&Channel{}))
+				WaitForChannelReloads()
+				require.NoError(t, db.Migrator().DropTable(&Channel{}, &Ability{}, &SystemTask{}, &SystemTaskLock{}))
 				DB = previousDB
 				common.SetMainDatabaseType(previousType)
 				require.NoError(t, sqlDB.Close())
 			})
-			require.NoError(t, db.AutoMigrate(&Channel{}))
+			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}, &SystemTaskLock{}))
 			var version string
 			query := "SELECT version()"
 			if dialect == "sqlite" {
@@ -373,7 +391,12 @@ func TestClearBalanceDatabaseMatrix(t *testing.T) {
 				OtherInfo: `{"status_reason":"kept","balance_detail":{"amount":10250,"currency":"Anlas","unlimited":false,"windows":[]},"novelai_account":{"keys":{"0":{"read_at":1700000000,"tier":3,"active":true}}}}`}
 			require.NoError(t, db.Create(channel).Error)
 
-			channel.ClearBalance()
+			channel = &Channel{Id: channel.Id, Type: constant.ChannelTypeOpenAI}
+			_, err = SaveChannelEdit(channel, "", func(_, edited *Channel) error {
+				edited.ForgetBalance()
+				return nil
+			})
+			require.NoError(t, err)
 
 			assert.Zero(t, channel.Balance)
 			assert.Zero(t, channel.BalanceUpdatedTime)
@@ -386,7 +409,7 @@ func TestClearBalanceDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, map[string]any{"status_reason": "kept"}, stored.GetOtherInfo())
 			assert.Equal(t, "pst-kept", stored.Key)
 			assert.Equal(t, "novelai", stored.Name)
-			assert.Equal(t, constant.ChannelTypeNovelAI, stored.Type)
+			assert.Equal(t, constant.ChannelTypeOpenAI, stored.Type)
 			assert.Equal(t, int64(42), stored.UsedQuota)
 		})
 	}
@@ -399,7 +422,7 @@ func TestUpdateChannelStatusBumpsChannelsOnlyForChangesByHand(t *testing.T) {
 	for _, cacheEnabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cache=%t", cacheEnabled), func(t *testing.T) {
 			setupChannelStatusTest(t)
-			common.MemoryCacheEnabled = cacheEnabled
+			setMemoryCache(cacheEnabled)
 			revision := func() int64 { return channelsRevision(t) }
 			single := Channel{Name: "status-single", Key: "key-a", Status: common.ChannelStatusEnabled, Models: "status-model", Group: "default"}
 			multi := Channel{Name: "status-multi", Key: "key-a\nkey-b", Status: common.ChannelStatusEnabled, Models: "status-model", Group: "default",
@@ -508,17 +531,18 @@ func TestNovelAIAccountReadingsDatabaseMatrix(t *testing.T) {
 			previousDB, previousType, previousCache := DB, common.MainDatabaseType(), common.MemoryCacheEnabled
 			DB = db
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
-			common.MemoryCacheEnabled = false
+			setMemoryCache(false)
 			initCol()
 			t.Cleanup(func() {
+				WaitForChannelReloads()
 				DB = previousDB
 				common.SetMainDatabaseType(previousType)
-				common.MemoryCacheEnabled = previousCache
+				setMemoryCache(previousCache)
 				initCol()
-				assert.NoError(t, db.Migrator().DropTable(&Channel{}, &SystemTask{}))
+				assert.NoError(t, db.Migrator().DropTable(&Channel{}, &Ability{}, &SystemTask{}, &SystemTaskLock{}))
 				assert.NoError(t, sqlDB.Close())
 			})
-			require.NoError(t, db.AutoMigrate(&Channel{}, &SystemTask{}))
+			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}, &SystemTaskLock{}))
 			var version string
 			versionQuery := "SELECT version()"
 			if dialect == "sqlite" {

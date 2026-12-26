@@ -2,6 +2,8 @@ package model
 
 import (
 	"errors"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -300,6 +302,7 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 	}
 	sort.Ints(modelIDs)
 	names := make(map[string]struct{}, len(modelIDs))
+	var remainingModels map[int]string // of the changed channels
 	deleteRecords := func(tx *gorm.DB) error {
 		var records []Model
 		if err := lockForUpdate(tx).Where("id IN ?", modelIDs).Order("id").Find(&records).Error; err != nil {
@@ -321,7 +324,10 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 			if err := lockForUpdate(tx).Select("id", "models", "status", "group", "priority", "weight", "tag").Order("id").Find(&channels).Error; err != nil {
 				return err
 			}
-			for _, channel := range channels {
+			remainingModels = map[int]string{}
+			var changed []*Channel
+			for i := range channels {
+				channel := &channels[i]
 				models := channel.GetModels()
 				remaining := make([]string, 0, len(models))
 				for _, name := range models {
@@ -333,14 +339,22 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 					continue
 				}
 				channel.Models = strings.Join(remaining, ",")
-				if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).Update("models", channel.Models).Error; err != nil {
-					return err
-				}
-				if err := channel.UpdateAbilities(tx); err != nil {
-					return err
-				}
-				result.UpdatedChannels++
+				changed, remainingModels[channel.Id] = append(changed, channel), channel.Models
 			}
+			for chunk := range slices.Chunk(changed, channelsPerSave) {
+				ids := make([]int, len(chunk))
+				for i, channel := range chunk {
+					ids[i] = channel.Id
+				}
+				if err := tx.Model(&Channel{}).Where("id IN ?", ids).
+					Update("models", caseByID("id", "models", ids, func(id int) string { return remainingModels[id] })).Error; err != nil {
+					return err
+				}
+				if _, err := syncAbilities(tx, chunk); err != nil {
+					return err
+				}
+			}
+			result.UpdatedChannels = len(changed)
 		}
 		if err := tx.Where("id IN ?", modelIDs).Delete(&Model{}).Error; err != nil {
 			return err
@@ -380,8 +394,9 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 		BumpSyncTopic(SyncTopicModels)
 	}
 	if result.UpdatedChannels > 0 {
-		InitChannelCache()
 		BumpSyncTopic(SyncTopicChannels)
+		changeCachedChannels(slices.Collect(maps.Keys(remainingModels)), func(channel *Channel) { channel.Models = remainingModels[channel.Id] })
+		ReloadChannelCacheInBackground()
 	}
 	RefreshPricing()
 	return result, nil
