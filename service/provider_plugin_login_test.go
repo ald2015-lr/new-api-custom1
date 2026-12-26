@@ -154,25 +154,43 @@ func TestPluginLoginPasteRejectsBadAddresses(t *testing.T) {
 }
 
 func TestPluginLoginDevice(t *testing.T) {
+	const interval = 300 * time.Second
 	f := newLoginFixture(t, "login-device", "device")
 	f.server.devicePend.Store(1)
 
+	before := time.Now()
 	started := f.start(t)
 
 	require.Equal(t, "device", started.Step.Type)
 	assert.Equal(t, "ABCD-EFGH", started.Step.UserCode)
 	assert.Equal(t, f.server.URL+"/device", started.Step.VerificationURI)
-	assert.Equal(t, 1, started.Step.Interval)
-	assert.InDelta(t, time.Now().Add(10*time.Minute).Unix(), started.Step.ExpiresAt, 5)
+	assert.Equal(t, 300, started.Step.Interval)
+	assert.GreaterOrEqual(t, started.Step.ExpiresAt, before.Add(10*time.Minute).Unix())
+	assert.LessOrEqual(t, started.Step.ExpiresAt, time.Now().Add(10*time.Minute).Unix())
+
+	// passInterval moves the stored time of the next poll back by the interval
+	// instead of waiting for it, and returns the time it was.
+	passInterval := func() int64 {
+		t.Helper()
+		var payload pluginLoginPayload
+		require.NoError(t, common.UnmarshalJsonStr(flowRow(t, started.Flow).Payload, &payload))
+		nextPoll := payload.NextPollAtMs
+		payload.NextPollAtMs -= interval.Milliseconds()
+		encoded, err := common.Marshal(payload)
+		require.NoError(t, err)
+		require.NoError(t, model.DB.Model(&model.AuthFlow{}).Where("purpose = ?", model.AuthFlowPurposePluginLogin).Update("payload", string(encoded)).Error)
+		return nextPoll
+	}
 
 	poll := PluginLoginInput{Poll: true}
 	early, err := ContinuePluginLogin(context.Background(), loginAdmin, f.channel.Id, started.Flow, poll)
 	require.NoError(t, err)
 	assert.Equal(t, "pending", early.Step.Type)
-	assert.Equal(t, 1, early.Step.Interval)
+	assert.Equal(t, 300, early.Step.Interval)
 	assert.Zero(t, f.server.devicePolls.Load(), "a poll that comes too early does not reach the plugin")
 
-	time.Sleep(1100 * time.Millisecond)
+	assert.GreaterOrEqual(t, passInterval(), before.Add(interval).UnixMilli(), "the plugin is called again after a whole interval, not up to a second earlier")
+	before = time.Now()
 	pending, err := ContinuePluginLogin(context.Background(), loginAdmin, f.channel.Id, started.Flow, poll)
 	require.NoError(t, err)
 	assert.Equal(t, "pending", pending.Step.Type)
@@ -183,7 +201,7 @@ func TestPluginLoginDevice(t *testing.T) {
 	assert.Equal(t, "pending", early.Step.Type)
 	assert.EqualValues(t, 1, f.server.devicePolls.Load())
 
-	time.Sleep(1100 * time.Millisecond)
+	assert.GreaterOrEqual(t, passInterval(), before.Add(interval).UnixMilli(), "a pending answer starts a whole interval too")
 	done, err := ContinuePluginLogin(context.Background(), loginAdmin, f.channel.Id, started.Flow, poll)
 	require.NoError(t, err)
 	assert.Equal(t, "done", done.Step.Type)
