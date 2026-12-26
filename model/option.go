@@ -495,40 +495,31 @@ func UpdateOptionsBulk(values map[string]string) error {
 		return nil
 	}
 	for key := range values {
-		if IsPasskeyDomainOption(key) {
-			_, err := UpdatePasskeyDomainOptions(values, false, "")
-			return err
-		}
-	}
-	for key := range values {
 		if IsModelPricingOption(key) {
 			// They have a transaction of their own (mutateModelPricingOptions).
 			return fmt.Errorf("model prices cannot be saved together with other settings: %s", key)
 		}
 	}
+	for key := range values {
+		if IsPasskeyDomainOption(key) {
+			_, err := UpdatePasskeyDomainOptions(values, false, "")
+			return err
+		}
+	}
 	if err := validateOptions(values); err != nil {
 		return err
 	}
-	var policySnapshot *RequestPolicySnapshot
 	for key := range values {
 		if IsRequestPolicyOption(key) {
 			requestPolicyOptionMutex.Lock()
 			defer requestPolicyOptionMutex.Unlock()
-			options := maps.Clone(CurrentRequestPolicy().Options)
-			for key, value := range values {
-				if IsRequestPolicyOption(key) {
-					options[key] = value
-				}
-			}
-			var err error
-			policySnapshot, err = BuildRequestPolicy(options)
-			if err != nil {
-				return err
-			}
 			break
 		}
 	}
-
+	policySnapshot, err := requestPolicyWith(values)
+	if err != nil {
+		return err
+	}
 	if err := storeOptions(values); err != nil {
 		return err
 	}

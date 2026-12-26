@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -180,6 +181,127 @@ func TestModelPricingSaveSurvivesDatabaseTrouble(t *testing.T) {
 			assert.Equal(t, price, inForce)
 			assert.Equal(t, tasks+2+int64(i), storedSyncTaskCount(t, db), "the first attempt is rolled back")
 		}
+
+		// The saves before it on this node took all of its time.
+		late, cancel := context.WithTimeout(context.Background(), 0)
+		defer cancel()
+		_, err = saveModelPricing(late, []ModelPricingChange{priceChange(t, "model", PricingValues{"ModelPrice": 9.0})})
+		var message *common.Message
+		require.ErrorAs(t, err, &message)
+		assert.Contains(t, message.Error(), "Nothing was saved")
+		assert.JSONEq(t, `{"model":5}`, storedOption(t, "ModelPrice"))
+	})
+}
+
+// Taking a model out of the channels needs the more time the more channels
+// there are, so nothing cuts it off: a limit would do that in every attempt.
+// Trouble with the database is handled as in the other saves.
+func TestModelDeletionFromChannelsIsNotCutOff(t *testing.T) {
+	forEachOptionSaveDatabase(t, func(t *testing.T, db *gorm.DB) {
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		attempts, limited, deadlock := 0, false, false
+		const name = "option_save_test:deletion"
+		require.NoError(t, db.Callback().Update().Before("gorm:update").Register(name, func(tx *gorm.DB) {
+			if tx.Statement.Table == "channels" {
+				attempts++
+				_, limited = tx.Statement.Context.Deadline()
+			}
+		}))
+		require.NoError(t, db.Callback().Create().Before("gorm:create").Register(name, func(tx *gorm.DB) {
+			if deadlock && tx.Statement.Table == "system_tasks" {
+				_ = tx.AddError(&mysql.MySQLError{Number: 1213})
+				deadlock = false
+			}
+		}))
+		for _, trouble := range []string{"none", "deadlock", "lost commit"} {
+			t.Run(trouble, func(t *testing.T) {
+				metadata := Model{ModelName: "gone", Status: 1}
+				require.NoError(t, metadata.Insert())
+				channel := Channel{Name: "one", Type: constant.ChannelTypeOpenAI, Key: "sk", Status: common.ChannelStatusEnabled, Group: "default", Models: "gone,kept"}
+				require.NoError(t, db.Create(&channel).Error)
+				require.NoError(t, UpdateModelPricing([]ModelPricingChange{
+					priceChange(t, "gone", PricingValues{"ModelPrice": 1.0}), priceChange(t, "kept", PricingValues{"ModelPrice": 2.0}),
+				}))
+
+				attempts, limited, deadlock = 0, false, trouble == "deadlock"
+				previous := DB
+				if trouble == "lost commit" {
+					DB = DB.Session(&gorm.Session{Context: context.Background()}) // has its own Statement
+					DB.Statement.ConnPool = lostCommitPool{sqlDB}
+				}
+				result, err := DeleteModelMetadata([]int{metadata.Id}, true, true)
+				DB = previous
+				require.NoError(t, err)
+				assert.Equal(t, ModelDeleteResult{DeletedCount: 1, UpdatedChannels: 1}, result)
+				wanted := 1
+				if trouble == "deadlock" {
+					wanted = 2
+				}
+				assert.Equal(t, wanted, attempts)
+				assert.False(t, limited, "the transaction has a deadline")
+				require.NoError(t, db.First(&channel, channel.Id).Error)
+				assert.Equal(t, "kept", channel.Models)
+				assert.JSONEq(t, `{"kept":2}`, storedOption(t, "ModelPrice"))
+				_, priced := ratio_setting.GetModelPrice("gone", false)
+				assert.False(t, priced)
+				require.NoError(t, db.Delete(&channel).Error)
+			})
+		}
+	})
+}
+
+// One setting is saved without a transaction, so it may be stored although its
+// answer got lost. The save looks before it tells that it failed.
+func TestOptionSaveWithoutAnAnswerIsLookedUp(t *testing.T) {
+	forEachOptionSaveDatabase(t, func(t *testing.T, db *gorm.DB) {
+		previousLink := common.TopUpLink
+		t.Cleanup(func() { common.TopUpLink = previousLink })
+		require.NoError(t, UpdateOption("TopUpLink", "old"))
+		// How many reads get no answer now, and once a write got none.
+		unansweredReads, afterWrite := 0, 0
+		const name = "option_save_test:answers"
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register(name, func(tx *gorm.DB) {
+			if unansweredReads > 0 {
+				unansweredReads--
+				_ = tx.AddError(driver.ErrBadConn)
+			}
+		}))
+		require.NoError(t, db.Callback().Create().After("gorm:create").Register(name, func(tx *gorm.DB) {
+			if afterWrite > 0 && tx.Statement.Table == "options" {
+				unansweredReads, afterWrite = afterWrite, 0
+				_ = tx.AddError(driver.ErrBadConn)
+			}
+		}))
+		for _, test := range []struct {
+			name                        string
+			unansweredReads, afterWrite int
+			failure, stored             string
+		}{
+			{name: "the database is back for the look", afterWrite: 2, stored: "new"},
+			{name: "the database stays away", afterWrite: 100, failure: "it is not known whether the change was stored", stored: "new"},
+			{name: "nothing was sent", unansweredReads: 100, failure: "Nothing was saved", stored: "old"},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				require.NoError(t, UpdateOption("TopUpLink", "old"))
+				tasks := storedSyncTaskCount(t, db)
+				unansweredReads, afterWrite = test.unansweredReads, test.afterWrite
+				err := UpdateOption("TopUpLink", "new")
+				unansweredReads = 0
+				assert.Equal(t, test.stored, storedOption(t, "TopUpLink"))
+				if test.failure != "" {
+					var message *common.Message
+					require.ErrorAs(t, err, &message)
+					assert.Contains(t, message.Error(), test.failure)
+					assert.Equal(t, "old", common.TopUpLink)
+					assert.Equal(t, tasks, storedSyncTaskCount(t, db))
+					err = UpdateOption("TopUpLink", "new")
+				}
+				require.NoError(t, err)
+				assert.Equal(t, "new", common.TopUpLink)
+				assert.Equal(t, tasks+1, storedSyncTaskCount(t, db), "the other nodes are told")
+			})
+		}
 	})
 }
 
@@ -317,5 +439,25 @@ func TestOptionsSavedTogetherAreCheckedTogether(t *testing.T) {
 		incomplete["ResendApiKey"] = ""
 		assert.Error(t, UpdateOptionsBulk(incomplete))
 		assert.Equal(t, "re_test", storedOption(t, "ResendApiKey"))
+
+		// The website address goes with the Passkey domains, which have a
+		// transaction of their own. The other settings are checked all the same.
+		previousAddress, previousRetries, previousPolicy := system_setting.ServerAddress, common.RetryTimes, requestPolicySnapshot.Load()
+		previousPasskey := *system_setting.GetPasskeySettings()
+		t.Cleanup(func() {
+			system_setting.ServerAddress, common.RetryTimes = previousAddress, previousRetries
+			*system_setting.GetPasskeySettings() = previousPasskey
+			requestPolicySnapshot.Store(previousPolicy)
+		})
+		const address = "https://a.example.com"
+		assert.Error(t, UpdateOptionsBulk(map[string]string{"ServerAddress": address, "RetryTimes": "abc"}))
+		assert.Error(t, UpdateOptionsBulk(map[string]string{"ServerAddress": address, "ModelPrice": `{}`}))
+		assert.Empty(t, storedOption(t, "ServerAddress"))
+		assert.Empty(t, storedOption(t, "RetryTimes"))
+		assert.Equal(t, previousRetries, common.RetryTimes)
+		require.NoError(t, UpdateOptionsBulk(map[string]string{"ServerAddress": address, "RetryTimes": "4"}))
+		assert.Equal(t, address, storedOption(t, "ServerAddress"))
+		assert.Equal(t, 4, common.RetryTimes)
+		assert.Equal(t, 4, CurrentRequestPolicy().RetryTimes, "the new policy is in force")
 	})
 }

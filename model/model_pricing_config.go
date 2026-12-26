@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -128,6 +129,13 @@ var modelPricingOptionKeys = []string{
 }
 
 var modelPricingMutationMu sync.Mutex
+
+// modelPricingSaveLimit is how long after its start a save of prices may still
+// begin its COMMIT, the wait for the saves before it included. The console
+// relies on it: prices that are not stored SAVE_TIMEOUT_MS
+// (web/src/features/model-pricing/api.ts) after it sent them will not be stored
+// any more. All attempts of runSave fit in.
+const modelPricingSaveLimit = 50 * time.Second
 
 func IsModelPricingOption(key string) bool {
 	return slices.Contains(modelPricingOptionKeys, key)
@@ -817,6 +825,12 @@ func UpdateModelPricing(changes []ModelPricingChange) error {
 // prices already is no conflict, whatever its version: the same request was
 // saved before and only its answer got lost.
 func SaveModelPricing(changes []ModelPricingChange) ([]ModelPricingEntry, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), modelPricingSaveLimit)
+	defer cancel()
+	return saveModelPricing(ctx, changes)
+}
+
+func saveModelPricing(ctx context.Context, changes []ModelPricingChange) ([]ModelPricingEntry, error) {
 	if len(changes) == 0 {
 		return nil, errors.New("select model pricing changes before saving")
 	}
@@ -825,7 +839,7 @@ func SaveModelPricing(changes []ModelPricingChange) ([]ModelPricingEntry, error)
 	for i, change := range changes {
 		names[i] = change.ModelName
 	}
-	saved, err := mutateModelPricingOptions(func(_ *gorm.DB, stored *storedModelPricing) error {
+	saved, err := mutateModelPricingOptions(ctx, func(_ *gorm.DB, stored *storedModelPricing) error {
 		refused := &ModelPricingRefusedError{}
 		seen := make(map[string]bool, len(changes))
 		for _, change := range changes {
@@ -935,7 +949,9 @@ func damagedModelPricingError(name, key string) error {
 // price that is no longer valid stays as it is and is no reason to refuse the
 // others.
 func UpdateModelPricingOptions(updates map[string]string) error {
-	_, err := mutateModelPricingOptions(func(_ *gorm.DB, stored *storedModelPricing) error {
+	ctx, cancel := context.WithTimeout(context.Background(), modelPricingSaveLimit)
+	defer cancel()
+	_, err := mutateModelPricingOptions(ctx, func(_ *gorm.DB, stored *storedModelPricing) error {
 		previous, previousInvalid := maps.Clone(stored.values), maps.Clone(stored.invalid)
 		names := make(map[string]bool)
 		for key, raw := range updates {
@@ -985,8 +1001,9 @@ func UpdateModelPricingOptions(updates map[string]string) error {
 
 // mutateModelPricingOptions stores what mutate changes in the pricing rows,
 // puts it in force on this node and returns it. mutate runs again when the
-// transaction does (see runSave).
-func mutateModelPricingOptions(mutate func(tx *gorm.DB, stored *storedModelPricing) error) (*storedModelPricing, error) {
+// transaction does (see runSave). A ctx without a deadline is for a mutate that
+// also changes the channels (see runLongSave).
+func mutateModelPricingOptions(ctx context.Context, mutate func(tx *gorm.DB, stored *storedModelPricing) error) (*storedModelPricing, error) {
 	task, err := newSyncTask(SyncTopicOptions)
 	if err != nil {
 		return nil, err
@@ -1002,7 +1019,11 @@ func mutateModelPricingOptions(mutate func(tx *gorm.DB, stored *storedModelPrici
 	var saved *storedModelPricing
 	var rows map[string]string
 	var taskID int64
-	if err := runSave(context.Background(), func(tx *gorm.DB) error {
+	run := runSave
+	if _, limited := ctx.Deadline(); !limited {
+		run = runLongSave
+	}
+	if err := run(ctx, func(tx *gorm.DB) error {
 		taskID = 0
 		stored, err := lockModelPricing(tx)
 		if err != nil {
@@ -1035,6 +1056,10 @@ func mutateModelPricingOptions(mutate func(tx *gorm.DB, stored *storedModelPrici
 		taskID, err = addOptionSyncTask(tx, task)
 		return err
 	}, optionSaveStored(task)); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && !errors.As(err, new(*common.Message)) {
+			// ctx ended while the save waited for the ones before it.
+			err = nothingSaved(err)
+		}
 		return nil, err
 	}
 	expectNewestSyncTask(SyncTopicOptions, taskID)

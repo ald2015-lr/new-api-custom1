@@ -94,14 +94,26 @@ func validatePasskeyRPIDWithTx(tx *gorm.DB, rpID string) error {
 // including unrelated keys from UpdateOptionsBulk. Preview rolls back even the
 // initial default rows and never publishes a local configuration change.
 func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirmation string) (*PasskeyDomainChange, error) {
+	for key := range values {
+		if IsRequestPolicyOption(key) {
+			// Before passkeyOptionMutex, as in LoadOptionsFromDatabase.
+			requestPolicyOptionMutex.Lock()
+			defer requestPolicyOptionMutex.Unlock()
+			break
+		}
+	}
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
 	values = maps.Clone(values)
 	if err := validateOptions(values); err != nil {
 		return nil, err
 	}
+	policySnapshot, err := requestPolicyWith(values)
+	if err != nil {
+		return nil, err
+	}
 	var change *PasskeyDomainChange
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	err = DB.Transaction(func(tx *gorm.DB) error {
 		settings, serverAddress, err := lockPasskeyDomainSettings(tx)
 		if err != nil {
 			return err
@@ -240,12 +252,10 @@ func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirma
 	}
 	BumpSyncTopic(SyncTopicOptions)
 	applyPasskeyDomainOptions(values)
-	for key, value := range values {
-		if !IsPasskeyDomainOption(key) {
-			if err := updateOptionMap(key, value); err != nil {
-				return change, err
-			}
-		}
+	maps.DeleteFunc(values, func(key, _ string) bool { return IsPasskeyDomainOption(key) })
+	publishOptions(values)
+	if policySnapshot != nil {
+		requestPolicySnapshot.Store(policySnapshot)
 	}
 	return change, nil
 }

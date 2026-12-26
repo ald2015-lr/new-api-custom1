@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"math"
@@ -521,6 +522,8 @@ type ModelPricingBulkConversion struct {
 // prices. Unless dryRun is set, all conversions are saved in one versioned
 // pricing transaction, so a concurrent edit rejects the whole batch.
 func ConvertAllModelPricing(dryRun bool) (*ModelPricingBulkConversion, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), modelPricingSaveLimit)
+	defer cancel()
 	stored, err := readModelPricing(DB)
 	if err != nil {
 		return nil, err
@@ -598,7 +601,7 @@ func ConvertAllModelPricing(dryRun bool) (*ModelPricingBulkConversion, error) {
 	if dryRun || len(changes) == 0 {
 		return result, nil
 	}
-	if result.Entries, err = SaveModelPricing(changes); err != nil {
+	if result.Entries, err = saveModelPricing(ctx, changes); err != nil {
 		return nil, err
 	}
 	for i := range result.Suspicious {

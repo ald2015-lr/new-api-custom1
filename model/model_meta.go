@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"sort"
 	"strconv"
@@ -355,7 +356,14 @@ func DeleteModelMetadata(ids []int, removeFromChannels, removePricing bool) (Mod
 		// writes share one transaction; runtime prices publish only after commit.
 		metadataMutationMu.Lock()
 		defer metadataMutationMu.Unlock()
-		_, err = mutateModelPricingOptions(func(tx *gorm.DB, stored *storedModelPricing) error {
+		ctx := context.Background()
+		if !removeFromChannels {
+			// Only the channels can take longer than that.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, modelPricingSaveLimit)
+			defer cancel()
+		}
+		_, err = mutateModelPricingOptions(ctx, func(tx *gorm.DB, stored *storedModelPricing) error {
 			// The transaction may run again after a database error.
 			result = ModelDeleteResult{}
 			clear(names)

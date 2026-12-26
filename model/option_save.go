@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -68,36 +69,92 @@ func storeOptions(values map[string]string) error {
 
 // storeOption writes one option in single statements, which need no
 // transaction: the write can be repeated, and the periodic reload of the other
-// nodes makes up for a sync task that could not be added.
+// nodes makes up for a sync task that could not be added. When the answer to a
+// write got lost, it looks what is stored before it tells that anything failed.
 func storeOption(key, value string) error {
-	changed := false
+	stored := func(db *gorm.DB) (bool, error) {
+		var rows []Option
+		if err := db.Where(&Option{Key: key}).Limit(1).Find(&rows).Error; err != nil || len(rows) == 0 {
+			return false, err
+		}
+		if rows[0].Key != key {
+			return false, optionKeyTakenError([]string{key}, rows[0].Key)
+		}
+		return rows[0].Value == value, nil
+	}
+	written, unanswered := false, false
 	for attempt := 1; ; attempt++ {
-		err := func() error {
-			var rows []Option
-			if err := DB.Where(&Option{Key: key}).Limit(1).Find(&rows).Error; err != nil {
-				return err
-			}
-			if len(rows) > 0 && rows[0].Key != key {
-				return optionKeyTakenError([]string{key}, rows[0].Key)
-			}
-			if len(rows) > 0 && rows[0].Value == value {
-				return nil
-			}
-			changed = true
-			return writeOptionRows(autocommit(DB), []Option{{Key: key, Value: value}}, false)
-		}()
+		found, err := stored(DB)
+		if err == nil && !found {
+			written = true
+			err = writeOptionRows(autocommit(DB), []Option{{Key: key, Value: value}}, false)
+			unanswered = unanswered || connectionDropped(err)
+		}
 		if err == nil {
 			break
 		}
-		if attempt == saveAttempts || !connectionDropped(err) && !repeatAfterServerError(err) {
-			return err
+		again := connectionDropped(err) || repeatAfterServerError(err)
+		if again && attempt < saveAttempts {
+			saveRetryPause(attempt)
+			continue
 		}
-		saveRetryPause(attempt)
+		if unanswered {
+			if found, _ := lookForSave(stored); found {
+				break
+			}
+			return saveUncertain(err)
+		}
+		if again {
+			return nothingSaved(err)
+		}
+		return err
 	}
-	if changed {
+	common.OptionMapRWMutex.RLock()
+	known := common.OptionMap[key] == value
+	common.OptionMapRWMutex.RUnlock()
+	// A value that is stored but not known here may come from a save that was
+	// cut off before its sync task, so the other nodes may not know it either.
+	if written || !known {
 		BumpSyncTopic(SyncTopicOptions)
 	}
 	return nil
+}
+
+// nothingSaved is the answer to a save that the database did not carry out.
+func nothingSaved(err error) error {
+	return fmt.Errorf("%w (%w)", common.NewMessage("The database was busy or did not answer. Nothing was saved, please try again"), err)
+}
+
+// runLongSave is runSave for a save that takes the longer the more channels
+// there are: it has no time limit. One that needs more than saveAttemptLimit
+// would be cut off in every attempt and never be stored. After a COMMIT without
+// an answer it is looked up but not run again.
+func runLongSave(ctx context.Context, save func(tx *gorm.DB) error, stored func(db *gorm.DB) (bool, error)) error {
+	for attempt := 1; ; attempt++ {
+		committing := false
+		err := unprepared(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := save(tx); err != nil {
+				return err
+			}
+			committing = true
+			return nil
+		})
+		dropped := connectionDropped(err)
+		if err == nil || !dropped && !repeatAfterServerError(err) {
+			return err
+		}
+		if committing && dropped {
+			if found, _ := lookForSave(stored); found {
+				return nil
+			}
+			return saveUncertain(err)
+		}
+		if attempt == saveAttempts {
+			return nothingSaved(err)
+		}
+		common.SysLog(common.LogText("a save is tried again after a database error (attempt %d of %d): %v", attempt, saveAttempts, sanitizeDBError(err)))
+		saveRetryPause(attempt)
+	}
 }
 
 // optionKeyTakenError refuses a key that has no row of its own while the

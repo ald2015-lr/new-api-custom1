@@ -205,20 +205,32 @@ func refreshRequestPolicySnapshot() error {
 	return err
 }
 
+// requestPolicyWith validates the request policy as it will be once values are
+// saved, and returns nil when they hold none of its options. The caller holds
+// requestPolicyOptionMutex until it has saved them and stored the snapshot.
+func requestPolicyWith(values map[string]string) (*RequestPolicySnapshot, error) {
+	options := maps.Clone(values)
+	maps.DeleteFunc(options, func(key, _ string) bool { return !IsRequestPolicyOption(key) })
+	if len(options) == 0 {
+		return nil, nil
+	}
+	next := maps.Clone(CurrentRequestPolicy().Options)
+	maps.Copy(next, options)
+	return BuildRequestPolicy(next)
+}
+
 // UpdateRequestPolicyOptions validates the entire resulting policy before any
 // write. Unknown JSON rule fields stay in the original option string.
 func UpdateRequestPolicyOptions(values map[string]string) error {
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
-	options := maps.Clone(CurrentRequestPolicy().Options)
-	for key, value := range values {
+	for key := range values {
 		if !IsRequestPolicyOption(key) {
 			return fmt.Errorf("not a request policy option: %s", key)
 		}
-		options[key] = value
 	}
-	snapshot, err := BuildRequestPolicy(options)
-	if err != nil {
+	snapshot, err := requestPolicyWith(values)
+	if err != nil || snapshot == nil {
 		return err
 	}
 	if err := storeOptions(values); err != nil {
