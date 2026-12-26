@@ -43,6 +43,7 @@ it.each([
   ['3.3', USD_PRICING_CURRENCY, '3.3'],
   ['0', USD_PRICING_CURRENCY, '0'],
   ['0.0000000000001', USD_PRICING_CURRENCY, '1e-13'],
+  ['4', { label: 'CNY', symbol: '¥', exchangeRate: 7.3 }, '0.547945205479452'],
   [
     '0.0000001',
     { label: 'CNY', symbol: '¥', exchangeRate: 7.3 },

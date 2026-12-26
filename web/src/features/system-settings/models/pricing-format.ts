@@ -39,8 +39,8 @@ function roundToDecimals(value: number, decimals: number): number {
   return Math.round(value * factor) / factor
 }
 
-function snapFloatDrift(value: number): number {
-  const tolerance = Math.max(SNAP_EPSILON, Math.abs(value) * Number.EPSILON * 8)
+function snapFloatDrift(value: number, drift: number): number {
+  const tolerance = Math.max(drift, Math.abs(value) * Number.EPSILON * 8)
 
   for (let decimals = 0; decimals <= SNAP_DECIMALS; decimals += 1) {
     const rounded = roundToDecimals(value, decimals)
@@ -52,11 +52,15 @@ function snapFloatDrift(value: number): number {
   return value
 }
 
-export function formatPricingNumber(value: unknown): string {
+/** `drift` is how far the value may be off the price it stands for. */
+export function formatPricingNumber(
+  value: unknown,
+  drift = SNAP_EPSILON
+): string {
   const num = toNumberOrNull(value)
   if (num === null) return ''
 
-  const normalized = snapFloatDrift(num)
+  const normalized = snapFloatDrift(num, drift)
   return Number.parseFloat(normalized.toFixed(DISPLAY_DECIMALS)).toString()
 }
 

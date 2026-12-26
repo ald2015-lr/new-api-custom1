@@ -21,12 +21,13 @@ import { useTranslation } from 'react-i18next'
 
 import { Input } from '@/components/ui/input'
 import { InputGroupInput } from '@/components/ui/input-group'
-import {
-  formatPricingNumber,
-  roundPrice,
-} from '@/features/system-settings/models/pricing-format'
+import { roundPrice } from '@/features/system-settings/models/pricing-format'
 
-import { USD_PRICING_CURRENCY, type PricingCurrency } from './currency'
+import {
+  formatPricingInCurrency,
+  USD_PRICING_CURRENCY,
+  type PricingCurrency,
+} from './currency'
 
 type PricingAmountInputProps = Omit<
   ComponentProps<'input'>,
@@ -58,14 +59,12 @@ export function PricingAmountInput({
   let displayed = ''
   if (value !== '') {
     displayed = String(displayAmount)
-    if (Number.isFinite(displayAmount)) {
-      displayed = Number(formatPricingNumber(displayAmount)).toLocaleString(
-        'en-US',
-        {
-          useGrouping: false,
-          maximumFractionDigits: 12,
-        }
-      )
+    const formatted = formatPricingInCurrency(value, currency)
+    if (formatted !== null) {
+      displayed = Number(formatted).toLocaleString('en-US', {
+        useGrouping: false,
+        maximumFractionDigits: 12,
+      })
     }
   }
   const text =
@@ -112,15 +111,8 @@ export function PricingAmountInput({
             setDraft({ text: next, source, rate: currency.exchangeRate })
             return
           }
-          let canonical = ''
-          if (next !== '' && next !== '.') {
-            canonical = formatPricingNumber(nextUSD)
-            // Twelve decimals are too few for a tiny amount: rounding it there
-            // would lose digits, or turn a price above zero into a free one.
-            if (Math.abs(Number(canonical) - nextUSD) > nextUSD * 1e-7) {
-              canonical = String(roundPrice(nextUSD))
-            }
-          }
+          const canonical =
+            next === '' || next === '.' ? '' : String(roundPrice(nextUSD))
           const nextSource =
             typeof value === 'number' ? String(Number(canonical)) : canonical
           setDraft({
