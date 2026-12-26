@@ -427,6 +427,12 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 		}
 	}
 
+	// Track whether the last pass deleted anything so a fresh recount that still
+	// reports remaining rows resumes immediately instead of waiting for the lock
+	// to expire. If a whole pass deletes nothing and the recount still finds
+	// rows, they cannot be removed and we fail instead of busy-looping. Without
+	// the recount a pass whose only DELETE lost its answer would look the same.
+	progressed := true
 	for {
 		remaining, err := logCleanupStep(ctx, task, func() (int64, error) {
 			return model.CountOldLog(ctx, payload.TargetTimestamp)
@@ -440,12 +446,12 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 		if state.Remaining == 0 {
 			break
 		}
+		if !progressed {
+			failSystemTask(task, runnerID, errors.New("no log rows were deleted"))
+			return
+		}
 
-		// Track whether this pass deleted anything so a fresh recount that still
-		// reports remaining rows resumes immediately instead of waiting for the
-		// lock to expire. If a whole pass deletes nothing while rows remain, the
-		// rows cannot be removed and we fail instead of busy-looping.
-		progressed := false
+		progressed = false
 		for state.Remaining > 0 {
 			rowsAffected, err := logCleanupStep(ctx, task, func() (int64, error) {
 				return model.DeleteOldLogBatch(ctx, payload.TargetTimestamp, batchSize)
@@ -474,11 +480,6 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 			case <-ctx.Done():
 			case <-time.After(logCleanupPause):
 			}
-		}
-
-		if !progressed {
-			failSystemTask(task, runnerID, errors.New("no log rows were deleted"))
-			return
 		}
 	}
 

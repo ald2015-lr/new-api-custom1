@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // withSystemTaskRegistry swaps the package registry for the given handlers for
@@ -292,13 +293,22 @@ func TestLogCleanupGoesOnAfterErrors(t *testing.T) {
 		logCleanupPause, logCleanupRetryPause, logCleanupStateEvery = previousPause, previousRetryPause, previousStateEvery
 	})
 	// The database fails the deletes and the savings of the progress whose
-	// number is listed.
-	failing, deletes, savings := map[int]bool{}, 0, 0
+	// number is listed. The answers to the unanswered deletes are lost.
+	failing, unanswered, deletes, savings := map[int]bool{}, map[int]bool{}, 0, 0
+	undeletable := false
 	require.NoError(t, model.DB.Callback().Delete().Before("gorm:delete").Register("test:fail_delete", func(tx *gorm.DB) {
 		if tx.Statement.Table == "logs" {
 			if deletes++; failing[deletes] {
 				_ = tx.AddError(errors.New("invalid connection"))
 			}
+			if undeletable {
+				tx.Statement.AddClause(clause.Where{Exprs: []clause.Expression{clause.Expr{SQL: "1 = 0"}}})
+			}
+		}
+	}))
+	require.NoError(t, model.DB.Callback().Delete().After("gorm:delete").Register("test:lose_answer", func(tx *gorm.DB) {
+		if tx.Statement.Table == "logs" && unanswered[deletes] {
+			_ = tx.AddError(errors.New("invalid connection"))
 		}
 	}))
 	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register("test:fail_progress", func(tx *gorm.DB) {
@@ -310,11 +320,13 @@ func TestLogCleanupGoesOnAfterErrors(t *testing.T) {
 	}))
 	t.Cleanup(func() {
 		require.NoError(t, model.DB.Callback().Delete().Remove("test:fail_delete"))
+		require.NoError(t, model.DB.Callback().Delete().Remove("test:lose_answer"))
 		require.NoError(t, model.DB.Callback().Update().Remove("test:fail_progress"))
 	})
-	run := func() *model.SystemTask {
+	run := func(logs int) *model.SystemTask {
 		t.Helper()
-		require.NoError(t, model.LOG_DB.Exec("INSERT INTO logs (user_id, created_at) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 9000) SELECT 1, 1000 FROM n").Error)
+		require.NoError(t, model.LOG_DB.Exec("DELETE FROM logs").Error)
+		require.NoError(t, model.LOG_DB.Exec("INSERT INTO logs (user_id, created_at) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?) SELECT 1, 1000 FROM n", logs).Error)
 		// An older version stored batches of 100 with the task.
 		task, err := model.CreateSystemTask(model.SystemTaskTypeLogCleanup, LogCleanupPayload{TargetTimestamp: 2000, BatchSize: 100}, LogCleanupState{})
 		require.NoError(t, err)
@@ -329,16 +341,30 @@ func TestLogCleanupGoesOnAfterErrors(t *testing.T) {
 	}
 
 	failing = map[int]bool{1: true, 3: true, 4: true, 5: true, 6: true}
-	task := run()
+	task := run(9000)
 	assert.Equal(t, model.SystemTaskStatusSucceeded, task.Status, task.Error)
 	assert.JSONEq(t, `{"deleted_count":9000}`, task.Result)
 	assert.JSONEq(t, `{"total":9000,"processed":9000,"progress":100,"remaining":0}`, task.State)
 	assert.Equal(t, 5+len(failing), deletes)
 	assert.Equal(t, 2, savings, "at the beginning and the end, and not with every batch")
 
+	// The logs are gone although the answer to their only DELETE was lost.
+	failing, unanswered = nil, map[int]bool{1: true}
+	task = run(1500)
+	assert.Equal(t, model.SystemTaskStatusSucceeded, task.Status, task.Error)
+	assert.JSONEq(t, `{"deleted_count":1500}`, task.Result)
+	assert.JSONEq(t, `{"total":1500,"processed":1500,"progress":100,"remaining":0}`, task.State)
+
+	// The task does not go on for ever with logs that stay.
+	unanswered, undeletable = nil, true
+	task = run(1500)
+	assert.Equal(t, model.SystemTaskStatusFailed, task.Status)
+	assert.Equal(t, "no log rows were deleted", task.Error)
+	undeletable = false
+
 	// An error that stays ends the task.
 	failing = map[int]bool{2: true, 3: true, 4: true, 5: true, 6: true}
-	task = run()
+	task = run(9000)
 	assert.Equal(t, model.SystemTaskStatusFailed, task.Status)
 	assert.Equal(t, "invalid connection", task.Error)
 	assert.Equal(t, 6, deletes)

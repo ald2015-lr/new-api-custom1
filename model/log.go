@@ -977,7 +977,8 @@ func CountOldLog(ctx context.Context, targetTimestamp int64) (int64, error) {
 }
 
 // DeleteOldLogBatch deletes up to limit logs from before targetTimestamp in one
-// statement of its own. Repeating it after an unclear error does no harm.
+// statement of its own. Repeating it after an unclear error does no harm, but
+// then nobody has counted what the first one deleted.
 func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = 100
