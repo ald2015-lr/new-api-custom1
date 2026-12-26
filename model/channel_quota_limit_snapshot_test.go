@@ -314,7 +314,7 @@ func exhausted(channelId int) bool {
 
 // Usage that certainly was not written counts with the next flush, usage whose
 // answer was lost does not count again, and a reload of the limits that runs
-// during a flush does not count it twice.
+// during a flush does not forget it.
 func TestChannelQuotaLimitFlushFailures(t *testing.T) {
 	faults := useFaultyDB(t)
 	require.NoError(t, DB.Create(&ChannelQuotaLimit{ChannelId: 1, LimitQuota: 1000}).Error)
@@ -333,20 +333,18 @@ func TestChannelQuotaLimitFlushFailures(t *testing.T) {
 	FlushChannelQuotaLimitUsage()
 	assert.EqualValues(t, 100, channelQuotaLimitRow(t, 1).UsedQuota)
 
+	// A reload reads the row before the usage arrives there.
 	AddChannelQuotaLimitUsage(1, 30, 1)
 	reloaded := false
 	faults.set(func(step string, done bool) error {
-		if done && !reloaded && strings.HasPrefix(step, update) {
+		if !done && !reloaded && strings.HasPrefix(step, update) {
 			reloaded = true
-			go func() {
-				defer channelQuotaLimitReloading.Store(false)
-				reloadChannelQuotaLimits(DB)
-			}()
-			channelQuotaLimitReloading.Store(true)
+			reloadChannelQuotaLimits(DB)
 		}
 		return nil
 	})
 	FlushChannelQuotaLimitUsage()
-	waitForChannelQuotaLimitReload(t)
+	require.True(t, reloaded)
 	assert.EqualValues(t, 130, channelQuotaLimits()[1].UsedQuota)
+	assert.EqualValues(t, 130, channelQuotaLimitRow(t, 1).UsedQuota)
 }

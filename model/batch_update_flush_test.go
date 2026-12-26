@@ -107,14 +107,17 @@ func (f *dbFaults) ran(part string) (statements []string) {
 
 func (f *dbFaults) at(step string, done bool) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.fault != nil {
-		if err := f.fault(step, done); err != nil {
+	fault := f.fault
+	f.mu.Unlock()
+	if fault != nil {
+		if err := fault(step, done); err != nil {
 			return err
 		}
 	}
 	if done {
+		f.mu.Lock()
 		f.steps = append(f.steps, step)
+		f.mu.Unlock()
 	}
 	return nil
 }
