@@ -439,7 +439,7 @@ func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
 		addNewRecord(BatchUpdateTypeTokenQuota, tokenId, quota)
 		return nil
 	}
-	return increaseTokenQuota(tokenId, quota)
+	return RepeatFailedWrite(func() error { return increaseTokenQuota(tokenId, quota) })
 }
 
 func increaseTokenQuota(id int, quota int) (err error) {
@@ -468,7 +468,7 @@ func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
 		return nil
 	}
-	return decreaseTokenQuota(id, quota)
+	return RepeatFailedWrite(func() error { return decreaseTokenQuota(id, quota) })
 }
 
 func decreaseTokenQuota(id int, quota int) (err error) {

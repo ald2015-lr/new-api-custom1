@@ -63,7 +63,7 @@ func (d *mysqlDialer) DialContext(ctx context.Context, address string) (net.Conn
 	}
 	ctx, cancel := context.WithTimeout(ctx, mysqlDialTimeout)
 	defer cancel()
-	return firstSuccess(ctx, func(ctx context.Context, attempt int) (net.Conn, error) {
+	conn, err := firstSuccess(ctx, func(ctx context.Context, attempt int) (net.Conn, error) {
 		// The first attempt may use old addresses; the others ask again, in
 		// case the server has moved.
 		addresses, err := d.resolve(ctx, host, attempt == 0)
@@ -81,6 +81,11 @@ func (d *mysqlDialer) DialContext(ctx context.Context, address string) (net.Conn
 		}
 		return nil, errors.Join(errs...)
 	}, func(conn net.Conn) { _ = conn.Close() })
+	if err != nil {
+		// Whatever it was, no statement was sent (see writeNeverSent).
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: err}
+	}
+	return conn, nil
 }
 
 // resolve returns the addresses of host, with useOld those of an earlier query

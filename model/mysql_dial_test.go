@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -16,8 +17,9 @@ import (
 // dialFixture is a network in which an attempt can hang, as after a lost packet.
 type dialFixture struct {
 	mysqlDialer
-	lookups, dials []string // what was asked, in order
-	hangLookups    int      // the next lookups that never answer
+	network        sync.Mutex // of the fields up to refuse, for attempts side by side
+	lookups, dials []string   // what was asked, in order
+	hangLookups    int        // the next lookups that never answer
 	hangDials      int
 	lateDials      time.Duration // hanging connections open after this long, 0 = never
 	address        string
@@ -40,21 +42,31 @@ func newDialFixture() *dialFixture {
 	f := &dialFixture{address: "192.0.2.1"}
 	f.hosts = map[string]*mysqlHost{}
 	f.lookup = func(ctx context.Context, host string) ([]string, error) {
+		f.network.Lock()
 		f.lookups = append(f.lookups, host)
-		if f.hangLookups > 0 {
+		address, hang := f.address, f.hangLookups > 0
+		if hang {
 			f.hangLookups--
+		}
+		f.network.Unlock()
+		if hang {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
-		return []string{f.address}, nil
+		return []string{address}, nil
 	}
 	f.dial = func(ctx context.Context, _, address string) (net.Conn, error) {
+		f.network.Lock()
 		f.dials = append(f.dials, address)
-		if f.refuse {
+		refuse, hang := f.refuse, !f.refuse && f.hangDials > 0
+		if hang {
+			f.hangDials--
+		}
+		f.network.Unlock()
+		if refuse {
 			return nil, errors.New("connection refused")
 		}
-		if f.hangDials > 0 {
-			f.hangDials--
+		if hang {
 			if f.lateDials == 0 {
 				<-ctx.Done()
 				return nil, ctx.Err()
@@ -65,6 +77,13 @@ func newDialFixture() *dialFixture {
 		return &fixtureConn{fixture: f, address: address}, nil
 	}
 	return f
+}
+
+// change changes the network while attempts may be running.
+func (f *dialFixture) change(change func()) {
+	f.network.Lock()
+	defer f.network.Unlock()
+	change()
 }
 
 func TestMySQLDialerOutlastsLostPackets(t *testing.T) {
@@ -109,7 +128,7 @@ func TestMySQLDialerRemembersAddresses(t *testing.T) {
 		assert.Len(t, f.lookups, 1)
 
 		// Old addresses are used while the query for new ones runs.
-		f.address, f.hangLookups = "192.0.2.2", 1
+		f.change(func() { f.address, f.hangLookups = "192.0.2.2", 1 })
 		time.Sleep(2 * time.Minute)
 		started := time.Now()
 		assert.Equal(t, "192.0.2.1:3306", dial())
@@ -118,10 +137,10 @@ func TestMySQLDialerRemembersAddresses(t *testing.T) {
 		assert.Equal(t, "192.0.2.2:3306", dial())
 
 		// The server moved and the old address does not answer.
-		f.address, f.hangDials = "192.0.2.3", 1
+		f.change(func() { f.address, f.hangDials = "192.0.2.3", 1 })
 		assert.Equal(t, "192.0.2.3:3306", dial())
 
-		f.refuse, f.dials = true, nil
+		f.change(func() { f.refuse, f.dials = true, nil })
 		started = time.Now()
 		_, err := f.DialContext(t.Context(), "db.example.com:3306")
 		assert.ErrorContains(t, err, "connection refused")
@@ -129,7 +148,7 @@ func TestMySQLDialerRemembersAddresses(t *testing.T) {
 		assert.Len(t, f.dials, 2)
 
 		lookups := len(f.lookups)
-		f.refuse = false
+		f.change(func() { f.refuse = false })
 		_, err = f.DialContext(t.Context(), "192.0.2.9:3306")
 		require.NoError(t, err)
 		assert.Len(t, f.lookups, lookups, "an IP address needs no query")
