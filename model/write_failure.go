@@ -51,7 +51,10 @@ func certainlyNotApplied(err error) bool {
 	if notApplied := (*notAppliedError)(nil); errors.As(err, &notApplied) {
 		return true
 	}
-	if errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) || errors.Is(err, mysql.ErrPktTooLarge) || pgconn.SafeToRetry(err) {
+	// Both drivers report ErrBadConn for a statement they never sent; for pgx
+	// postgresConn sees to that.
+	if errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) || errors.Is(err, mysql.ErrPktTooLarge) || pgconn.SafeToRetry(err) ||
+		errors.As(err, new(*pgconn.ConnectError)) {
 		return true
 	}
 	if mysqlErr := (*mysql.MySQLError)(nil); errors.As(err, &mysqlErr) {

@@ -6,11 +6,13 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -35,6 +38,13 @@ var usageTables = []any{
 // TEST_POSTGRES_DSN names. It is dropped after the test.
 func useUsageDB(t *testing.T, dialect string) {
 	t.Helper()
+	useUsageDBVia(t, dialect, func(server string) string { return server })
+}
+
+// useUsageDBVia is useUsageDB, but the connections go to via(address of the
+// server).
+func useUsageDBVia(t *testing.T, dialect string, via func(server string) string) {
+	t.Helper()
 	const envName = "TEST_USAGE_DSN"
 	name := "usage_test_" + strings.ToLower(common.GetRandomString(8))
 	switch dialect {
@@ -51,7 +61,7 @@ func useUsageDB(t *testing.T, dialect string) {
 		runOnServer(t, dsn, "CREATE DATABASE "+name, "DROP DATABASE "+name)
 		config, err := mysql.ParseDSN(dsn)
 		require.NoError(t, err)
-		config.DBName = name
+		config.DBName, config.Addr = name, via(config.Addr)
 		t.Setenv(envName, config.FormatDSN())
 	case "postgres":
 		dsn := os.Getenv("TEST_POSTGRES_DSN")
@@ -63,7 +73,7 @@ func useUsageDB(t *testing.T, dialect string) {
 		require.NoError(t, err)
 		query := address.Query()
 		query.Set("search_path", name)
-		address.RawQuery = query.Encode()
+		address.RawQuery, address.Host = query.Encode(), via(address.Host)
 		t.Setenv(envName, address.String())
 	}
 	db, dbType, err := chooseDB(envName, false)
@@ -256,6 +266,100 @@ func useFaultyDB(t *testing.T) *dbFaults {
 	return faults
 }
 
+// answerProxy stands between the program and a real database server and can
+// lose the answer to one statement: the server has executed it, and the
+// connection ends.
+type answerProxy struct {
+	server string
+	mu     sync.Mutex
+	lose   string // the statement, in lower case and without quotes; "" for none
+	away   bool   // the server cannot be reached
+	leave  bool   // it is away once the answer is lost
+}
+
+// useUsageDBWithProxy is useUsageDB with an answerProxy in between.
+func useUsageDBWithProxy(t *testing.T, dialect string) *answerProxy {
+	t.Helper()
+	proxy := &answerProxy{}
+	useUsageDBVia(t, dialect, func(server string) string {
+		proxy.server = server
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = listener.Close() })
+		go func() {
+			for {
+				client, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				go proxy.serve(client)
+			}
+		}()
+		return listener.Addr().String()
+	})
+	return proxy
+}
+
+// loseAnswerTo loses the answer to the next statement that contains statement.
+// With leave the server cannot be reached after that, until set back.
+func (p *answerProxy) loseAnswerTo(statement string, leave bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lose, p.leave, p.away = statement, leave, false
+}
+
+// lost reports whether the answer was lost.
+func (p *answerProxy) lost() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lose == ""
+}
+
+func (p *answerProxy) serve(client net.Conn) {
+	defer client.Close()
+	p.mu.Lock()
+	away := p.away
+	p.mu.Unlock()
+	if away {
+		return
+	}
+	server, err := net.Dial("tcp", p.server)
+	if err != nil {
+		return
+	}
+	defer server.Close()
+	var losing atomic.Bool
+	go func() {
+		defer server.Close()
+		buffer := make([]byte, 1<<20) // a statement arrives in one piece
+		for {
+			n, err := client.Read(buffer)
+			if err != nil {
+				return
+			}
+			p.mu.Lock()
+			if p.lose != "" && strings.Contains(strings.ToLower(strings.NewReplacer("`", "", `"`, "").Replace(string(buffer[:n]))), p.lose) {
+				p.lose, p.away = "", p.leave
+				losing.Store(true)
+			}
+			p.mu.Unlock()
+			if _, err := server.Write(buffer[:n]); err != nil {
+				return
+			}
+		}
+	}()
+	buffer := make([]byte, 64<<10)
+	for {
+		n, err := server.Read(buffer)
+		if err != nil || losing.Load() {
+			return
+		}
+		if _, err := client.Write(buffer[:n]); err != nil {
+			return
+		}
+	}
+}
+
 // failOnce fails the first step that contains part, before it happens or, with
 // lostAnswer, after it.
 func failOnce(part string, lostAnswer bool, err error) func(string, bool) error {
@@ -434,6 +538,178 @@ func TestFlushBatchUpdatesFailures(t *testing.T) {
 			assert.Equal(t, 3-tc.untouchedTokens, tokens)
 			assert.False(t, usageUnsaved())
 		})
+	}
+}
+
+// A connection to a real server ends after a statement was executed and before
+// its answer arrives. Whatever the driver makes of that, the statement counts
+// once, and the error does not claim that nothing happened.
+func TestLostAnswersDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			previousPauses := unknownPreConsumePauses
+			t.Cleanup(func() { unknownPreConsumePauses = previousPauses })
+			proxy := useUsageDBWithProxy(t, dialect)
+			seedUsageSubscriptions(t, SubscriptionResetNever)
+			losing := func(statement string, run func()) (logs string) {
+				t.Helper()
+				proxy.loseAnswerTo(statement, false)
+				logs = captureSystemLog(t, run)
+				assert.True(t, proxy.lost(), "no answer was lost")
+				return logs
+			}
+
+			// Settlement of a request, up and down.
+			var err error
+			losing("update user_subscriptions", func() { _, err = ConsumeUserSubscriptionUpTo(11, 100) })
+			require.Error(t, err)
+			assert.False(t, certainlyNotApplied(err), "%v", err)
+			assert.EqualValues(t, 100, usedOf(t, 11))
+			losing("update user_subscriptions", func() { err = PostConsumeUserSubscriptionDelta(11, -30) })
+			require.Error(t, err)
+			assert.False(t, certainlyNotApplied(err), "%v", err)
+			assert.EqualValues(t, 70, usedOf(t, 11))
+
+			// The charge before a request finds what the lost COMMIT left.
+			losing("commit", func() { _, err = PreConsumeUserSubscription("found", 1, "m", 0, 100) })
+			require.NoError(t, err)
+			assert.EqualValues(t, 170, usedOf(t, 11))
+			// When it cannot look, the charge is given back later.
+			unknownPreConsumePauses = []time.Duration{100 * time.Millisecond}
+			proxy.loseAnswerTo("commit", true)
+			logs := captureSystemLog(t, func() { _, err = PreConsumeUserSubscription("given-back", 1, "m", 0, 100) })
+			proxy.loseAnswerTo("", false)
+			require.Error(t, err)
+			assert.Contains(t, logs, "the charge will be looked up and given back")
+			assert.Eventually(t, func() bool { return usedOf(t, 11) == 170 }, 10*time.Second, 10*time.Millisecond)
+
+			// The batch flush: one statement, and a refund that crosses a bonus
+			// settlement, which is a transaction.
+			require.NoError(t, DB.Create(&User{Id: 1, Username: "lost-answer", Quota: 1000, AffCode: "lostanswer"}).Error)
+			require.NoError(t, DecreaseUserQuota(1, 100, false))
+			logs = losing("update users", FlushBatchUpdates)
+			assert.Contains(t, logs, "it is not written again, please check: user 1: balance -100")
+			FlushBatchUpdates()
+			assert.Equal(t, 900, usersByID(t)[1].Quota)
+			now := common.GetTimestamp()
+			require.NoError(t, DB.Model(&User{}).Where("id = 1").Updates(map[string]any{"bonus_settled_at": now, "bonus_settled_from": now - 1000, "bonus_settled_paid": 80}).Error)
+			require.NoError(t, RefundUserQuota(1, 50, now-100))
+			logs = losing("commit", FlushBatchUpdates)
+			assert.Contains(t, logs, "it is not written again, please check: user 1: balance +50")
+			FlushBatchUpdates()
+			assert.Equal(t, 950, usersByID(t)[1].Quota)
+
+			// Limited channels.
+			require.NoError(t, DB.Create(&ChannelQuotaLimit{ChannelId: 1, LimitQuota: 1000}).Error)
+			AddChannelQuotaLimitUsage(1, 100, 1)
+			losing("update channel_quota_limits", FlushChannelQuotaLimitUsage)
+			FlushChannelQuotaLimitUsage()
+			assert.EqualValues(t, 100, channelQuotaLimitRow(t, 1).UsedQuota)
+
+			// Dashboard data, a new row and an existing one.
+			for _, statement := range []string{"insert into quota_data", "update quota_data"} {
+				LogQuotaData(QuotaDataLogParams{UserID: 1, Username: "u", ModelName: "m", CreatedAt: now, Quota: 100})
+				losing(statement, SaveQuotaDataCache)
+				SaveQuotaDataCache()
+			}
+			var dashboard []QuotaData
+			require.NoError(t, DB.Find(&dashboard).Error)
+			require.Len(t, dashboard, 1)
+			assert.Equal(t, 200, dashboard[0].Quota)
+		})
+	}
+}
+
+// The same without a PostgreSQL server: a write whose connection ends before
+// the answer is sent once and leaves the result open, while a read is sent
+// again on another connection.
+func TestPostgresSendsAWriteWithoutAnswerOnce(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	received := make(chan string, 100)
+	unanswered := make(chan string, 1) // the statement that ends its connection
+	serve := func(conn net.Conn) {
+		defer conn.Close()
+		backend := pgproto3.NewBackend(conn, conn)
+		if _, err := backend.ReceiveStartupMessage(); err != nil {
+			return
+		}
+		backend.Send(&pgproto3.AuthenticationOk{})
+		backend.Send(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"})
+		backend.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"})
+		for {
+			backend.Send(&pgproto3.ReadyForQuery{TxStatus: 'I'})
+			if backend.Flush() != nil {
+				return
+			}
+			message, err := backend.Receive()
+			query, ok := message.(*pgproto3.Query)
+			if err != nil || !ok {
+				return
+			}
+			received <- query.String
+			select {
+			case statement := <-unanswered:
+				if query.String == statement {
+					return
+				}
+				unanswered <- statement
+			default:
+			}
+			backend.Send(&pgproto3.CommandComplete{CommandTag: []byte("UPDATE 1")})
+		}
+	}
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go serve(conn)
+		}
+	}()
+	pool, err := openPostgres("postgres://u@" + listener.Addr().String() + "/d?sslmode=disable")
+	require.NoError(t, err)
+	defer pool.Close()
+	exec := func(statement string) error { _, err := pool.Exec(statement); return err }
+	query := func(statement string) error {
+		rows, err := pool.Query(statement)
+		if err == nil {
+			err = errors.Join(rows.Close(), rows.Err())
+		}
+		return err
+	}
+	for _, tc := range []struct {
+		statement string
+		run       func(statement string) error
+		sent      int
+	}{
+		{statement: "UPDATE t SET n = n + 1", run: exec, sent: 1},
+		{statement: "INSERT INTO t VALUES (1) RETURNING id", run: query, sent: 1},
+		{statement: "commit", sent: 1, run: func(string) error {
+			tx, err := pool.Begin()
+			require.NoError(t, err)
+			return tx.Commit()
+		}},
+		{statement: "SELECT 1", run: query, sent: 2},
+	} {
+		unanswered <- tc.statement
+		err := tc.run(tc.statement)
+		sent := 0
+		for len(received) > 0 {
+			if <-received == tc.statement {
+				sent++
+			}
+		}
+		assert.Equal(t, tc.sent, sent, tc.statement)
+		if tc.sent > 1 {
+			assert.NoError(t, err)
+			continue
+		}
+		require.Error(t, err)
+		assert.False(t, certainlyNotApplied(err), "%s: %v", tc.statement, err)
+		assert.True(t, databaseConnectionLost(err), "%s: %v", tc.statement, err)
 	}
 }
 
