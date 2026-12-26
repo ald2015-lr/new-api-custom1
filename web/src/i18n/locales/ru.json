@@ -7065,6 +7065,7 @@
     "Remove string prefix": "Удалить префикс строки",
     "Remove string suffix": "Удалить суффикс строки",
     "Remove the access rule for group {{group}}? The change applies after you save.": "Удалить правило доступа для группы {{group}}? Изменение вступит в силу после сохранения.",
+    "Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.": "Удалить адрес почты этого пользователя? Забытый пароль нельзя будет сбросить по почте, пока не добавлен новый адрес. На старый адрес придёт письмо об удалении.",
     "Remove the target field": "Удалить целевое поле",
     "Remove this model’s custom pricing and use the built-in defaults. A model without a default may become unpriced.": "Удалить пользовательские цены и восстановить встроенные значения. Модель без цены по умолчанию может остаться без тарифа.",
     "Remove tier": "Удалить уровень",

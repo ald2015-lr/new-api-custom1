@@ -7065,6 +7065,7 @@
     "Remove string prefix": "文字列のプレフィックスを除去",
     "Remove string suffix": "文字列のサフィックスを除去",
     "Remove the access rule for group {{group}}? The change applies after you save.": "グループ {{group}} のアクセスルールを削除しますか？保存後に反映されます。",
+    "Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.": "このユーザーのメールアドレスを削除しますか？新しいアドレスを追加するまで、忘れたパスワードをメールでリセットできません。古いアドレスには削除を知らせるメールが届きます。",
     "Remove the target field": "ターゲットフィールドを削除",
     "Remove this model’s custom pricing and use the built-in defaults. A model without a default may become unpriced.": "このモデルのカスタム料金を削除し、組み込みの既定値に戻します。既定値がないモデルは料金未設定になる場合があります。",
     "Remove tier": "ティアを削除",

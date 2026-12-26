@@ -7065,6 +7065,7 @@
     "Remove string prefix": "Remove string prefix",
     "Remove string suffix": "Remove string suffix",
     "Remove the access rule for group {{group}}? The change applies after you save.": "Remove the access rule for group {{group}}? The change applies after you save.",
+    "Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.": "Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.",
     "Remove the target field": "Remove the target field",
     "Remove this model’s custom pricing and use the built-in defaults. A model without a default may become unpriced.": "Remove this model’s custom pricing and use the built-in defaults. A model without a default may become unpriced.",
     "Remove tier": "Remove tier",

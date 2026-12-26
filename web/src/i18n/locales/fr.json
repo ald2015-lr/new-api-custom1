@@ -7065,6 +7065,7 @@
     "Remove string prefix": "Supprimer le préfixe de la chaîne",
     "Remove string suffix": "Supprimer le suffixe de la chaîne",
     "Remove the access rule for group {{group}}? The change applies after you save.": "Supprimer la règle d'accès du groupe {{group}} ? La modification s'applique après l'enregistrement.",
+    "Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.": "Supprimer l’adresse e-mail de cet utilisateur ? Un mot de passe oublié ne pourra plus être réinitialisé par e-mail tant qu’une nouvelle adresse n’est pas ajoutée. L’ancienne adresse reçoit un e-mail l’informant de la suppression.",
     "Remove the target field": "Supprimer le champ cible",
     "Remove this model’s custom pricing and use the built-in defaults. A model without a default may become unpriced.": "Supprime les tarifs personnalisés et rétablit les valeurs par défaut. Un modèle sans valeur par défaut peut se retrouver sans tarif.",
     "Remove tier": "Supprimer le palier",

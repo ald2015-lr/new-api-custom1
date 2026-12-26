@@ -162,6 +162,7 @@ email.binding.old_validity: "驗證碼 {{.Minutes}} 分鐘內有效。如果不�
 email.security_notice.subject: "{{.SystemName}}帳戶安全提醒"
 email.security_notice.changed: "您的帳戶安全設定有變動：{{.Event}}。"
 email.security_notice.advice: "如果不是您本人操作，請開啟帳戶安全設定，登出其他工作階段，並聯絡管理員。"
+email.security_notice.advice_admin: "如果您沒有要求更改，請馬上聯絡管理員。"
 email.security_event.password_updated: "密碼已修改"
 email.security_event.email_change_requested: "已申請更換電子郵件地址"
 email.security_event.email_changed: "電子郵件地址已更換"

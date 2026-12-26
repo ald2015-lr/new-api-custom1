@@ -14,9 +14,12 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // setupAdminUserTest promotes the enrolled operator to root and creates a
@@ -612,6 +615,7 @@ func TestAdminUpdateUserEmailReplacesTheOldAddress(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return strings.Contains(mails(oldEmail), "您的账户安全设置有变动：管理员更换了您账户的邮箱地址。")
 	}, 10*time.Second, 10*time.Millisecond)
+	assert.Contains(t, mails(oldEmail), "如果您没有要求更改，请马上联系管理员。")
 	assert.NotContains(t, mails(oldEmail), "200000002")
 	assert.Empty(t, mails(newEmail))
 
@@ -688,4 +692,122 @@ func TestAdminUpdateUserEmailConcurrentClaimsHaveOneOwner(t *testing.T) {
 	var owners int64
 	require.NoError(t, model.DB.Model(&model.User{}).Where("email = ?", email).Count(&owners).Error)
 	assert.EqualValues(t, 1, owners)
+}
+
+// "Manage bindings" can remove an address as well. Followed by a new address,
+// that is the same takeover in two steps: the old mailbox hears of it and the
+// audit log names the old address all the same.
+func TestAdminUnbindingAnEmailLeavesTheTracesOfAChange(t *testing.T) {
+	_, identity, target := setupAdminUserTest(t)
+	mailbox := newSecurityMailbox(t)
+	server := miniredis.RunT(t)
+	previousRDB := common.RDB
+	common.RDB, common.RedisEnabled = redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1}), true
+	t.Cleanup(func() { _ = common.RDB.Close(); common.RDB = previousRDB })
+	const oldEmail, newEmail = "100000001@example.com", "200000002@example.com"
+	require.NoError(t, model.DB.Model(target).Update("email", oldEmail).Error)
+	// Notices such as quota warnings go to the cached address.
+	addresses := func() []string {
+		stored, err := model.GetUserById(target.Id, false)
+		require.NoError(t, err)
+		cached, err := model.GetUserCache(target.Id)
+		require.NoError(t, err)
+		return []string{stored.Email, cached.Email}
+	}
+	require.Equal(t, []string{oldEmail, oldEmail}, addresses())
+
+	unbind := func() {
+		proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAdminUserBindingClear, Context: []byte(fmt.Sprintf(`{"user_id":%d,"binding_type":"email"}`, target.Id))}, service.VerificationMethodPassword)
+		response := adminUserRequest(http.MethodDelete, "/api/user/:id/bindings/:binding_type", "", proof, identity, common.RoleRootUser, gin.Params{{Key: "id", Value: fmt.Sprint(target.Id)}, {Key: "binding_type", Value: "email"}}, AdminClearUserBinding)
+		require.True(t, decodeSecurityEnrollmentResponse(t, response).Success, response.Body.String())
+		assert.Equal(t, []string{"", ""}, addresses())
+	}
+	unbind()
+	unbind() // nothing left to remove, nothing to report
+	response, result := changeUserEmail(t, identity, common.RoleRootUser, target.Id, newEmail)
+	require.True(t, result.Success, response.Body.String())
+	assert.Equal(t, []string{newEmail, newEmail}, addresses())
+
+	var mail string
+	require.Eventually(t, func() bool {
+		mailbox.mutex.Lock()
+		defer mailbox.mutex.Unlock()
+		mail = strings.Join(mailbox.mail[oldEmail], "\n")
+		return mail != ""
+	}, 10*time.Second, 10*time.Millisecond, "the old mailbox hears of the removal")
+	assert.Equal(t, 1, strings.Count(mail, "An administrator removed the email address of your account"))
+	// The reader did not do it, an administrator did.
+	assert.Contains(t, mail, "If you did not ask for this, contact your administrator right away.")
+	assert.NotContains(t, mail, "If you did not make this change")
+
+	var audits []model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action IN ?", []string{"user.email_change", "user.binding_clear"}).Order("id").Find(&audits).Error)
+	require.Len(t, audits, 2)
+	for i, want := range []string{`"from":"10***01@example.com","to":"-"`, `"from":"-","to":"20***02@example.com"`} {
+		params, err := common.Marshal(audits[i].Other.Op.Params)
+		require.NoError(t, err)
+		assert.JSONEq(t, fmt.Sprintf(`{"username":"managed-user","id":%d,"target_user_id":%d,%s,"verification_method":"password"}`, target.Id, target.Id, want), string(params))
+	}
+}
+
+// afterNextRead runs meanwhile right after the next read of table, where the
+// change of another request can get in between.
+func afterNextRead(t *testing.T, table string, meanwhile func()) {
+	t.Helper()
+	done := false
+	require.NoError(t, model.DB.Callback().Query().After("gorm:query").Register("test:meanwhile", func(tx *gorm.DB) {
+		if !done && tx.Statement.Table == table {
+			done = true
+			meanwhile()
+		}
+	}))
+	t.Cleanup(func() { assert.True(t, done, "nothing read %s", table) })
+}
+
+// Requests that read the account before an administrator changed the address
+// and write it afterwards do not bring the old address back.
+func TestAdminUpdateUserEmailOutlivesOverlappingWrites(t *testing.T) {
+	const oldEmail, newEmail = "100000001@example.com", "200000002@example.com"
+	t.Run("another administrator disables the account", func(t *testing.T) {
+		_, identity, target := setupAdminUserTest(t)
+		require.NoError(t, model.DB.AutoMigrate(&model.InviteAbuseBan{}))
+		require.NoError(t, model.DB.Model(target).Update("email", oldEmail).Error)
+		proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":"disable"}`, target.Id))}, service.VerificationMethodPassword)
+		afterNextRead(t, "users", func() {
+			_, err := model.ReplaceUserEmail(target.Id, newEmail)
+			require.NoError(t, err)
+		})
+		response := adminUserRequest(http.MethodPost, "/api/user/manage", fmt.Sprintf(`{"id":%d,"action":"disable"}`, target.Id), proof, identity, common.RoleRootUser, nil, ManageUser)
+		require.True(t, decodeSecurityEnrollmentResponse(t, response).Success, response.Body.String())
+		stored, err := model.GetUserById(target.Id, false)
+		require.NoError(t, err)
+		assert.Equal(t, common.UserStatusDisabled, stored.Status)
+		assert.Equal(t, newEmail, stored.Email)
+	})
+	t.Run("the user finishes an email binding", func(t *testing.T) {
+		_, _, target := setupAdminUserTest(t)
+		mailbox := newSecurityMailbox(t)
+		require.NoError(t, model.DB.Model(target).Update("email", oldEmail).Error)
+		bundle, err := service.CreateLoginSession(target.Id, "password", "127.0.0.1", "managed-user")
+		require.NoError(t, err)
+		identity, err := service.ParseAccessToken(bundle.AccessToken)
+		require.NoError(t, err)
+		flow := startSecurityEmailBinding(t, identity, "300000003@example.com", service.VerificationMethodPassword)
+
+		change := model.DB.Begin()
+		require.NoError(t, change.Error)
+		require.NoError(t, change.Model(&model.User{}).Where("id = ?", target.Id).Update("email", newEmail).Error)
+		commit := func() { require.NoError(t, change.Commit().Error) }
+		if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+			commit() // it lets no second writing transaction begin before
+		} else {
+			// On MySQL this read fixes what plain reads of the transaction see.
+			afterNextRead(t, "auth_flows", commit)
+		}
+		_, err = model.CompleteEmailBinding(identity, flow.FlowToken, "300000003@example.com", mailbox.code(t, "300000003@example.com"), mailbox.code(t, oldEmail))
+		assert.ErrorIs(t, err, model.ErrAccountBindingChanged)
+		stored, err := model.GetUserById(target.Id, false)
+		require.NoError(t, err)
+		assert.Equal(t, newEmail, stored.Email)
+	})
 }

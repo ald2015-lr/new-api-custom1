@@ -762,30 +762,12 @@ func (user *User) prepareForInsert(tx *gorm.DB) error {
 	return err
 }
 
-// BindEmailToUser atomically checks email availability and assigns it to the
-// user, serializing concurrent binds of the same email so two accounts cannot
-// end up sharing one address. The email is normalized before check and store.
-func BindEmailToUser(user *User, email string) error {
-	email = NormalizeEmail(email)
-	if err := DB.Transaction(func(tx *gorm.DB) error {
-		return withNormalizedEmailLock(tx, email, func(tx *gorm.DB) error {
-			if err := ensureEmailAvailableWithTx(tx, email, user.Id); err != nil {
-				return err
-			}
-			user.Email = email
-			return user.UpdateWithTx(tx, false)
-		})
-	}); err != nil {
-		return err
-	}
-	return updateUserCache(*user)
-}
-
 // ReplaceUserEmail stores the address an administrator chose for an account,
 // or none for an empty one, and returns the address it had. It takes the lock
-// of BindEmailToUser and the account's row, and runs again after a deadlock:
-// of two accounts given one address at the same time, one gets
-// ErrEmailAlreadyTaken. The address the account already has changes nothing.
+// of every other way to give an account an address (lockNormalizedEmail) and the
+// account's row, and runs again after a deadlock: of two accounts given one
+// address at the same time, one gets ErrEmailAlreadyTaken. The address the
+// account already has changes nothing.
 //
 // The old address is worth nothing afterwards: a password reset link works
 // only while the account has the address it was sent to, and an email binding
@@ -1057,8 +1039,11 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 			return err
 		}
 	}
+	// Left out is what has writers of its own: user was read before this
+	// transaction, and a value stored since then must not be undone.
 	if err = tx.Model(&current).Omit(
 		"access_token",
+		"email",
 		"quota",
 		"used_quota",
 		"request_count",
@@ -1136,13 +1121,14 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 	return tx.First(user, user.Id).Error
 }
 
+// ClearBinding removes a login account from user. The email address is not one:
+// see ReplaceUserEmail.
 func (user *User) ClearBinding(bindingType string) error {
 	if user.Id == 0 {
 		return errors.New("user id is empty")
 	}
 
 	bindingColumnMap := map[string]string{
-		"email":    "email",
 		"github":   "github_id",
 		"discord":  "discord_id",
 		"oidc":     "oidc_id",

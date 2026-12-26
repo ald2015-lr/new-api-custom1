@@ -970,16 +970,19 @@ func AdminClearUserBinding(c *gin.Context) {
 		return
 	}
 
-	if err := user.ClearBinding(bindingType); err != nil {
+	if bindingType == "email" {
+		err = replaceUserEmail(c, user, "", authorization.Method)
+	} else if err = user.ClearBinding(bindingType); err == nil {
+		recordManageAuditFor(c, user.Id, "user.binding_clear", map[string]any{
+			"bindingType":         bindingType,
+			"username":            user.Username,
+			"verification_method": authorization.Method,
+		})
+	}
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-
-	recordManageAuditFor(c, user.Id, "user.binding_clear", map[string]any{
-		"bindingType":         bindingType,
-		"username":            user.Username,
-		"verification_method": authorization.Method,
-	})
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1037,7 +1040,7 @@ func AdminUpdateUserEmail(c *gin.Context) {
 	if authorization == nil {
 		return
 	}
-	previous, err := model.ReplaceUserEmail(user.Id, email)
+	err = replaceUserEmail(c, user, email, authorization.Method)
 	if errors.Is(err, model.ErrEmailAlreadyTaken) {
 		writeSecurityOperationError(c, err)
 		return
@@ -1046,10 +1049,21 @@ func AdminUpdateUserEmail(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	answer := gin.H{"success": true, "message": "", "data": gin.H{"email": email}}
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"email": email}})
+}
+
+// replaceUserEmail gives user the address an administrator chose, or none for an
+// empty one, tells the old mailbox and records both addresses. Every way for an
+// administrator to touch an address goes through it: AdminUpdateUserEmail and
+// the email binding of AdminClearUserBinding, or else a removal there followed
+// by a new address would be a change nobody hears of.
+func replaceUserEmail(c *gin.Context, user *model.User, email, verificationMethod string) error {
+	previous, err := model.ReplaceUserEmail(user.Id, email)
+	if err != nil {
+		return err
+	}
 	if model.NormalizeEmail(previous) == email {
-		c.JSON(http.StatusOK, answer) // nothing changed: the request itself is recorded
-		return
+		return nil // nothing changed: the request itself is recorded
 	}
 
 	// The change is stored: what fails from here on is only logged.
@@ -1057,7 +1071,7 @@ func AdminUpdateUserEmail(c *gin.Context) {
 		common.SysError(common.LogText("failed to publish the auth cache of user %d: %v", user.Id, err))
 	}
 	auditParams := map[string]any{
-		"username": user.Username, "id": user.Id, "from": "-", "to": "-", "verification_method": authorization.Method,
+		"username": user.Username, "id": user.Id, "from": "-", "to": "-", "verification_method": verificationMethod,
 	}
 	if previous != "" {
 		auditParams["from"] = common.MaskEmailMiddle(previous)
@@ -1080,7 +1094,7 @@ func AdminUpdateUserEmail(c *gin.Context) {
 			common.SysError(common.LogText("email change by an administrator: could not send the notice to the old address of user %d: %s", user.Id, err.Error()))
 		}
 	})
-	c.JSON(http.StatusOK, answer)
+	return nil
 }
 
 func UpdateSelf(c *gin.Context) {
