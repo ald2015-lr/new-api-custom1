@@ -633,8 +633,9 @@ func ListEmptyRefunds(ownerId int, filter EmptyRefundFilter, startIdx int, num i
 			query = query.Where("user_id = ?", filter.UserId)
 		}
 		if filter.Keyword != "" {
+			// By id also when the user is gone.
 			id, _ := strconv.Atoi(filter.Keyword)
-			query = query.Where("user_id IN (?)", DB.Unscoped().Model(&User{}).Select("id").Where("id = ? OR username = ?", id, filter.Keyword))
+			query = query.Where("user_id = ? OR user_id IN (?)", id, DB.Unscoped().Model(&User{}).Select("id").Where("username = ?", filter.Keyword))
 		}
 	}
 	query = query.Session(&gorm.Session{})

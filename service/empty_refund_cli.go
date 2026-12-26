@@ -57,6 +57,9 @@ func RunEmptyRefundCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, common.LogText("new refunds: %d with %d requests, %s in total; imported before: %d, of which taken back on the old site since: %d",
 		result.Refunds, result.Logs, logger.FormatQuota(int(result.Quota)), result.Existing, result.Revoked))
+	if result.Completed > 0 {
+		fmt.Fprintln(stdout, common.LogText("%d refunds imported before lacked requests; these are part of the numbers above", result.Completed))
+	}
 	if result.PaidTwice > 0 {
 		fmt.Fprintln(stdout, common.LogText("%d requests were refunded on both sites and are left out", result.PaidTwice))
 	}

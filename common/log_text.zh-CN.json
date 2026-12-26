@@ -672,6 +672,7 @@
   "checking the refunds of the old site: %d of %d": "正在核对旧系统的退款：%d / %d",
   "importing the refunds of the old site: %d of %d": "正在导入旧系统的退款：%d / %d",
   "new refunds: %d with %d requests, %s in total; imported before: %d, of which taken back on the old site since: %d": "新退款 %d 笔，%d 个请求，共 %s；之前已导入 %d 笔，其中后来在旧系统撤销的 %d 笔",
+  "%d refunds imported before lacked requests; these are part of the numbers above": "之前导入的退款里有 %d 笔缺了一部分请求，缺的这次补上，已经算在上面的数字里",
   "%d requests were refunded on both sites and are left out": "有 %d 个请求两边都退过，没有重复导入",
   "%d requests, %s from the balance": "%d 个请求，从余额收回 %s",
   ", %s in unused codes of the old site": "，作废没兑换过的旧兑换码 %s",
