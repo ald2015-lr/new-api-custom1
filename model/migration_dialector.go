@@ -1,6 +1,7 @@
 package model
 
 import (
+	"database/sql"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/migrator"
 	"gorm.io/gorm/schema"
 )
 
@@ -43,6 +45,20 @@ func (m mysqlSchemaMigrator) CurrentDatabase() string {
 		m.database.Store(&name)
 	}
 	return name
+}
+
+// ColumnTypes reads the columns with two statements. A column that another node
+// adds in between is only in the answer to the second. That says all a migration
+// needs, but GORM asks the first one for the rest and would panic.
+func (m mysqlSchemaMigrator) ColumnTypes(value any) ([]gorm.ColumnType, error) {
+	columns, err := m.Migrator.ColumnTypes(value)
+	for i := range columns {
+		if column, ok := columns[i].(migrator.ColumnType); ok && column.SQLColumnType == nil {
+			column.SQLColumnType = &sql.ColumnType{} // answers "unknown"
+			columns[i] = column
+		}
+	}
+	return columns, err
 }
 
 func (m mysqlSchemaMigrator) MigrateColumn(value any, field *schema.Field, column gorm.ColumnType) error {

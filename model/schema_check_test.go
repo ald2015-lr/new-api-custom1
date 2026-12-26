@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -133,12 +134,160 @@ func TestRestartChecksTheTablesOnlyAfterAChange(t *testing.T) {
 	}
 }
 
+func withoutSchemaMigrationPause(t *testing.T) {
+	previousPause := schemaMigrationPause
+	schemaMigrationPause = 0
+	t.Cleanup(func() { schemaMigrationPause = previousPause })
+}
+
+// Of two nodes that update at the same moment the slower one can meet every
+// single change right after the other one has made it. It starts all the same.
+func TestSlowerNodeOfAnUpdateStarts(t *testing.T) {
+	migrations := map[string]func() error{"main database": migrateDB, "log database": migrateLOGDB}
+	indexes := []string{"idx_logs_request_id", "idx_logs_ip", "idx_logs_token_name", "idx_logs_username", "idx_logs_model_name"}
+	columns := []string{"user_agent", "method", "route", "content"}
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		for name, migrate := range migrations {
+			t.Run(dialect+"/"+name, func(t *testing.T) {
+				useSchemaTestDB(t, dialect)
+				withoutSchemaMigrationPause(t)
+				require.NoError(t, migrateDB())
+				for _, index := range indexes {
+					require.NoError(t, DB.Migrator().DropIndex(&Log{}, index))
+				}
+				for _, column := range columns {
+					require.NoError(t, DB.Migrator().DropColumn(&AuditLog{}, column))
+				}
+				sqlDB, err := DB.DB()
+				require.NoError(t, err)
+				require.NoError(t, DB.Callback().Raw().Before("gorm:raw").Register("test:faster_node", func(tx *gorm.DB) {
+					statement := tx.Statement.SQL.String()
+					if strings.HasPrefix(statement, "CREATE ") || strings.HasPrefix(statement, "ALTER ") {
+						_, err := sqlDB.Exec(statement, tx.Statement.Vars...)
+						assert.NoError(t, err, statement)
+					}
+				}))
+				require.NoError(t, migrate())
+				for _, index := range indexes {
+					assert.True(t, DB.Migrator().HasIndex(&Log{}, index), index)
+				}
+				for _, column := range columns {
+					assert.True(t, DB.Migrator().HasColumn(&AuditLog{}, column), column)
+				}
+			})
+		}
+	}
+}
+
+func TestColumnAddedWhileMySQLIsAskedForTheColumns(t *testing.T) {
+	recorder := useSchemaTestDB(t, "mysql")
+	require.NoError(t, migrateLOGDB())
+	require.NoError(t, DB.Migrator().DropColumn(&AuditLog{}, "route"))
+	added := false
+	require.NoError(t, DB.Callback().Row().Before("gorm:row").Register("test:faster_node", func(tx *gorm.DB) {
+		if !strings.Contains(tx.Statement.SQL.String(), "FROM information_schema.columns") || !slices.Contains(tx.Statement.Vars, any("audit_logs")) || added {
+			return
+		}
+		added = true
+		assert.NoError(t, DB.Migrator().AddColumn(&AuditLog{}, "route"))
+		recorder.reset()
+	}))
+	require.NoError(t, migrateLOGDB())
+	assert.True(t, added)
+	assert.Empty(t, recorder.schemaMutations())
+}
+
+// Without a version of its own a changed program is only known by its models.
+func TestChangedModelIsChecked(t *testing.T) {
+	useSchemaTestDB(t, "sqlite")
+	type owner struct{ ID int }
+	// The variants of the model differ in nothing but what their name says.
+	base := func() any {
+		type item struct {
+			ID, Amount, OwnerID int
+			Note                string
+		}
+		return &item{}
+	}
+	changed := map[string]func() any{
+		"column": func() any {
+			type item struct {
+				ID, Amount, OwnerID int
+				Note                string
+				Added               string
+			}
+			return &item{}
+		},
+		"type": func() any {
+			type item struct {
+				ID, Amount, OwnerID int
+				Note                string `gorm:"type:varchar(32)"`
+			}
+			return &item{}
+		},
+		"index": func() any {
+			type item struct {
+				ID      int
+				Amount  int `gorm:"index:idx_items_amount,sort:desc"`
+				OwnerID int
+				Note    string
+			}
+			return &item{}
+		},
+		"check constraint": func() any {
+			type item struct {
+				ID      int
+				Amount  int `gorm:"check:amount >= 0"`
+				OwnerID int
+				Note    string
+			}
+			return &item{}
+		},
+		"foreign key": func() any {
+			type item struct {
+				ID, Amount, OwnerID int
+				Note                string
+				Owner               *owner
+			}
+			return &item{}
+		},
+		"action of the foreign key": func() any {
+			type item struct {
+				ID, Amount, OwnerID int
+				Note                string
+				Owner               *owner `gorm:"constraint:OnDelete:CASCADE"`
+			}
+			return &item{}
+		},
+		"column that is not migrated": func() any {
+			type item struct {
+				ID, Amount, OwnerID int
+				Note                string `gorm:"-:migration"`
+			}
+			return &item{}
+		},
+	}
+	require.NoError(t, DB.AutoMigrate(&owner{}, base()))
+	t.Cleanup(func() { _ = DB.Migrator().DropTable(base(), &owner{}) })
+	checked := func(model any) bool {
+		t.Helper()
+		ran := false
+		require.NoError(t, checkSchema(DB, []any{model}, func() error { ran = true; return nil }))
+		return ran
+	}
+	require.True(t, checked(base()))
+	for name, model := range changed {
+		assert.False(t, checked(base()), "nothing changed before: %s", name)
+		assert.True(t, checked(model()), "to: %s", name)
+		assert.False(t, checked(model()), "nothing changed after: %s", name)
+		assert.True(t, checked(base()), "from: %s", name)
+	}
+}
+
 func TestSchemaCheckIsRememberedOnlyWhenItProvedTheTables(t *testing.T) {
 	useSchemaTestDB(t, "sqlite")
+	withoutSchemaMigrationPause(t)
 	require.NoError(t, migrateDB())
-	previousPause := schemaCheckRetryPause
-	schemaCheckRetryPause = 0
-	t.Cleanup(func() { schemaCheckRetryPause = previousPause })
 	tables := []any{&Vendor{}}
 	remembered := func() bool {
 		var count int64
@@ -152,19 +301,21 @@ func TestSchemaCheckIsRememberedOnlyWhenItProvedTheTables(t *testing.T) {
 	refused := errors.New("the database refused")
 	attempts := 0
 	require.ErrorIs(t, checkSchema(DB, tables, func() error { attempts++; return refused }), refused)
-	assert.Equal(t, schemaCheckAttempts, attempts)
+	assert.Equal(t, schemaMigrationAttempts, attempts)
 	assert.False(t, remembered())
 
-	// Another node has just added the same column.
+	// Two nodes undo each other's change: that is no progress.
 	attempts = 0
-	require.NoError(t, checkSchema(DB, tables, func() error {
-		if attempts++; attempts == 1 {
-			return errors.New("Duplicate column name")
+	require.ErrorIs(t, checkSchema(DB, tables, func() error {
+		if attempts++; attempts%2 == 1 {
+			require.NoError(t, DB.Migrator().DropIndex(&Vendor{}, "idx_vendors_deleted_at"))
+		} else {
+			require.NoError(t, DB.Migrator().CreateIndex(&Vendor{}, "idx_vendors_deleted_at"))
 		}
-		return nil
-	}))
-	assert.Equal(t, 2, attempts)
-	assert.True(t, remembered())
+		return refused
+	}), refused)
+	assert.Equal(t, 1+schemaMigrationAttempts, attempts)
+	assert.False(t, remembered())
 
 	require.NoError(t, checkSchema(DB, tables, func() error { return errSchemaIncomplete }), "a start goes on without that step")
 	assert.False(t, remembered())

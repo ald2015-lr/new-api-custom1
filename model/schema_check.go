@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -37,12 +36,14 @@ const (
 	mainSchemaCheck = "main"
 	// schemaCheckers is how many tables are checked at the same time. The
 	// tables do not depend on each other.
-	schemaCheckers      = 16
-	schemaCheckAttempts = 3
+	schemaCheckers = 16
+	// schemaMigrationAttempts is how often a migration may fail while nobody
+	// changes the tables.
+	schemaMigrationAttempts = 3
 )
 
-// schemaCheckRetryPause is the pause between the attempts. Tests lower it.
-var schemaCheckRetryPause = 3 * time.Second
+// schemaMigrationPause is the pause between the attempts. Tests lower it.
+var schemaMigrationPause = 3 * time.Second
 
 // errSchemaIncomplete reports that a step of migrateTables failed that a start
 // goes on without. The next start tries again.
@@ -82,14 +83,7 @@ func checkSchema(db *gorm.DB, tables []any, migrate func() error) error {
 		return nil
 	}
 
-	err := migrate()
-	for attempt := 2; err != nil && !errors.Is(err, errSchemaIncomplete) && attempt <= schemaCheckAttempts; attempt++ {
-		// Usually another node that started at the same moment has just added
-		// the same column. Every step looks first, so it may run again.
-		common.SysError(common.LogText("checking the database schema failed, trying again (attempt %d of %d): %v", attempt, schemaCheckAttempts, err))
-		time.Sleep(schemaCheckRetryPause)
-		err = migrate()
-	}
+	err := migrateBesideOtherNodes(db, tables, migrate)
 	incomplete := errors.Is(err, errSchemaIncomplete)
 	if err != nil && !incomplete {
 		return err
@@ -112,6 +106,32 @@ func checkSchema(db *gorm.DB, tables []any, migrate func() error) error {
 	return nil
 }
 
+// migrateBesideOtherNodes runs migrate again when it fails. Usually another node
+// that started at the same moment has just added the same column or index, and
+// the slower node can lose that race once for each change of the update. So only
+// failures without a change of the tables since the last one use up the attempts.
+// Every step of migrate looks first what is missing, so it may run again.
+func migrateBesideOtherNodes(db *gorm.DB, tables []any, migrate func() error) error {
+	// A state that was there before is no progress, or two nodes with different
+	// versions that undo each other's change would never end.
+	seen := map[string]bool{}
+	for failures := 1; ; failures++ {
+		err := migrate()
+		if err == nil || errors.Is(err, errSchemaIncomplete) {
+			return err
+		}
+		if found, foundErr := foundSchema(db, tables); foundErr == nil && !seen[found] {
+			seen[found] = true
+			failures = 1
+		}
+		if failures == schemaMigrationAttempts {
+			return err
+		}
+		common.SysError(common.LogText("changing the database schema failed, trying again (attempt %d of %d since the schema last changed): %v", failures+1, schemaMigrationAttempts, err))
+		time.Sleep(schemaMigrationPause)
+	}
+}
+
 // autoMigrateTables is db.AutoMigrate for tables without relations to each
 // other, several at a time: each takes some round trips even when nothing
 // changed. SQLite has one writer and no way to go.
@@ -132,9 +152,9 @@ func autoMigrateTables(db *gorm.DB, tables ...any) error {
 	return group.Wait()
 }
 
-// wantedSchema identifies what a check makes of tables: the columns and
-// indexes of the models, the code of the migration steps, the database and the
-// version of the program.
+// wantedSchema identifies what a check makes of tables: the fields of the
+// models with everything their tags tell GORM (columns, indexes, constraints),
+// the code of the migration steps, the database and the version of the program.
 func wantedSchema(db *gorm.DB, tables []any) (string, error) {
 	hash := sha256.New()
 	fmt.Fprintln(hash, db.Dialector.Name(), common.Version)
@@ -155,17 +175,14 @@ func wantedSchema(db *gorm.DB, tables []any) (string, error) {
 		if err := stmt.Parse(table); err != nil {
 			return "", err
 		}
-		for _, name := range stmt.Schema.DBNames {
-			field := stmt.Schema.FieldsByDBName[name]
-			fmt.Fprintf(hash, "%q %q %q %t %t %q\n", stmt.Table, name, migrator.FullDataTypeOf(field).SQL, field.PrimaryKey, field.Unique, field.Comment)
-		}
-		indexes := stmt.Schema.ParseIndexes()
-		for _, name := range slices.Sorted(maps.Keys(indexes)) {
-			index := indexes[name]
-			fmt.Fprintf(hash, "%q %q %q %q %q %q %q\n", stmt.Table, index.Name, index.Class, index.Type, index.Where, index.Comment, index.Option)
-			for _, field := range index.Fields {
-				fmt.Fprintf(hash, "%q %q %q %q %d\n", field.DBName, field.Expression, field.Sort, field.Collate, field.Length)
+		for _, field := range stmt.Schema.Fields {
+			column := "" // a relation, which may be a foreign key, has none
+			if field.DBName != "" {
+				column = migrator.FullDataTypeOf(field).SQL
 			}
+			// GORM reads some settings from the tag itself and some from the
+			// parsed one, which also has those of an embedding field.
+			fmt.Fprintf(hash, "%q %q %q %q %q %q %q\n", stmt.Table, field.Name, field.DBName, column, field.FieldType, field.Tag.Get("gorm"), field.TagSettings)
 		}
 	}
 	return fmt.Sprintf("%x", hash.Sum(nil)), nil

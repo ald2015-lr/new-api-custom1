@@ -603,7 +603,8 @@ func addTopUpPromotionColumns() error {
 
 func migrateLOGDB() error {
 	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		return autoMigrateTables(LOG_DB, &AuditLog{}, &Log{}, &LogHour{})
+		tables := []any{&AuditLog{}, &Log{}, &LogHour{}}
+		return migrateBesideOtherNodes(LOG_DB, tables, func() error { return autoMigrateTables(LOG_DB, tables...) })
 	}
 	if err := MigrateAuditLogs(); err != nil {
 		return err

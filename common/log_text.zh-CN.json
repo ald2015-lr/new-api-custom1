@@ -459,7 +459,7 @@
   "database migration started": "开始数据库迁移",
   "database schema unchanged since the last check, not checking %d tables again (FORCE_SCHEMA_CHECK=true checks them)": "数据库表结构和上次检查时一样，不再逐个检查 %d 张表（设置 FORCE_SCHEMA_CHECK=true 可强制检查）",
   "checked the schema of %d tables in %s": "检查 %d 张表的结构用了 %s",
-  "checking the database schema failed, trying again (attempt %d of %d): %v": "检查数据库表结构失败，再试一次（第 %d 次，最多 %d 次）: %v",
+  "changing the database schema failed, trying again (attempt %d of %d since the schema last changed): %v": "修改数据库表结构失败，再试一次（表结构上次变化后的第 %d 次，最多 %d 次）: %v",
   "failed to read the database schema, checking all tables: %v": "读取数据库表结构失败，改为检查全部表: %v",
   "failed to remember the schema check, the next start checks all tables again: %v": "没能记下这次表结构检查的结果，下次启动会重新检查全部表: %v",
   "deleted %d invite abuse ban notices from the user logs": "已从用户日志删除 %d 条邀请滥用封禁提示",
