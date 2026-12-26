@@ -5,20 +5,26 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stripe/stripe-go/v81"
+	"github.com/stripe/stripe-go/v81/webhook"
+	"github.com/waffo-com/waffo-go/config"
+	"github.com/waffo-com/waffo-go/core"
 	"gorm.io/gorm"
 )
 
@@ -514,4 +520,194 @@ func TestSubscriptionPlansShownToBuyers(t *testing.T) {
 		}
 		assert.Equal(t, want, got)
 	}
+}
+
+// A gateway repeats a callback until it is told that it arrived. It has to
+// repeat it when the database did not answer, or a paid order is never
+// credited, and must stop for an order that is finished, does not exist here
+// or belongs to another gateway. However often it comes, an order counts once.
+func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
+	setupTopUpPromotionTest(t, "[]")
+	// Completing a subscription order asks the database for the time beside its
+	// transaction, which an in-memory database with one connection cannot do.
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "callbacks.db")+"?_pragma=busy_timeout(5000)"), &gorm.Config{})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		require.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}, &model.Log{}, &model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.UserSubscription{}, &model.InviteCommission{}, &model.InviteReward{}, &model.BonusGrant{}))
+	require.NoError(t, db.Create(&model.User{Id: topUpPromotionTestUser, Username: "payer", Group: "default", Status: common.UserStatusEnabled}).Error)
+	model.DB, model.LOG_DB = db, db // the setup restores them
+	previousStripe, previousCreemKey, previousCreemProducts, previousCreemSecret := setting.StripeWebhookSecret, setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret
+	t.Cleanup(func() {
+		setting.StripeWebhookSecret, setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret = previousStripe, previousCreemKey, previousCreemProducts, previousCreemSecret
+	})
+	setting.StripeWebhookSecret = "whsec_synthetic"
+	setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret = "synthetic", `[{"productId":"p"}]`, "creem-secret"
+
+	databaseDown := false
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:down", func(tx *gorm.DB) {
+		if databaseDown {
+			_ = tx.AddError(mysqldriver.ErrInvalidConn)
+		}
+	}))
+	call := func(handler gin.HandlerFunc, body string, headers map[string]string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		_, engine := gin.CreateTestContext(recorder)
+		engine.POST("/callback", handler)
+		request := httptest.NewRequest(http.MethodPost, "/callback", strings.NewReader(body))
+		for name, value := range headers {
+			request.Header.Set(name, value)
+		}
+		engine.ServeHTTP(recorder, request)
+		return recorder
+	}
+	stripeEvent := func(eventType string, object string) func(tradeNo string) bool {
+		return func(tradeNo string) bool {
+			body := fmt.Sprintf(`{"id":"evt_1","type":%q,"data":{"object":{"client_reference_id":%q,"customer":"cus_1",%s}}}`, eventType, tradeNo, object)
+			signed := webhook.GenerateTestSignedPayload(&webhook.UnsignedPayload{Payload: []byte(body), Secret: setting.StripeWebhookSecret})
+			return call(StripeWebhook, body, map[string]string{"Stripe-Signature": signed.Header}).Code == http.StatusOK
+		}
+	}
+	waffoEvent := func(status string) func(tradeNo string) bool {
+		return func(tradeNo string) bool {
+			result := &core.PaymentNotificationResult{MerchantOrderID: tradeNo, OrderStatus: status}
+			recorder := call(func(c *gin.Context) {
+				handleWaffoPayment(c, core.NewWebhookHandler(&config.WaffoConfig{}), result)
+			}, "", nil)
+			return strings.Contains(recorder.Body.String(), "success")
+		}
+	}
+	paid := map[string]func(tradeNo string) bool{
+		model.PaymentProviderStripe: stripeEvent("checkout.session.completed", `"status":"complete","payment_status":"paid"`),
+		model.PaymentProviderCreem: func(tradeNo string) bool {
+			body := fmt.Sprintf(`{"eventType":"checkout.completed","object":{"request_id":%q,"order":{"status":"paid","type":"onetime"}}}`, tradeNo)
+			return call(CreemWebhook, body, map[string]string{
+				CreemSignatureHeader: generateCreemSignature(body, setting.CreemWebhookSecret), "Content-Type": "application/json",
+			}).Code == http.StatusOK
+		},
+		model.PaymentProviderWaffo: waffoEvent(core.OrderStatusPaySuccess),
+		model.PaymentProviderWaffoPancake: func(tradeNo string) bool {
+			event := &service.WaffoPancakeWebhookEvent{}
+			event.Data.OrderMerchantExternalID = tradeNo
+			event.Data.MerchantProvidedBuyerIdentity = service.WaffoPancakeBuyerIdentityFromUserID(topUpPromotionTestUser)
+			return call(func(c *gin.Context) { completeWaffoPancakeOrder(c, event, []byte("{}")) }, "", nil).Code == http.StatusOK
+		},
+	}
+	balance := func() int {
+		quota, err := model.GetUserQuota(topUpPromotionTestUser, true)
+		require.NoError(t, err)
+		return quota
+	}
+	addTopUp := func(t *testing.T, provider string, status string) string {
+		tradeNo := "callback-" + common.GetRandomString(12)
+		require.NoError(t, db.Create(&model.TopUp{UserId: topUpPromotionTestUser, Amount: 1, Money: 1, TradeNo: tradeNo, PaymentMethod: provider, PaymentProvider: provider, Status: status}).Error)
+		return tradeNo
+	}
+
+	for provider, callback := range paid {
+		t.Run("top-up by "+provider, func(t *testing.T) {
+			before := balance()
+			tradeNo := addTopUp(t, provider, common.TopUpStatusPending)
+			databaseDown = true
+			assert.False(t, callback(tradeNo), "the gateway has to call again")
+			databaseDown = false
+			assert.Equal(t, before, balance())
+			assert.True(t, callback(tradeNo))
+			credited := balance()
+			assert.Greater(t, credited, before)
+			assert.True(t, callback(tradeNo), "a finished order")
+			assert.Equal(t, credited, balance())
+
+			assert.True(t, callback("callback-of-another-site"))
+			assert.True(t, callback(addTopUp(t, model.PaymentProviderEpay, common.TopUpStatusPending)), "an order of another gateway")
+			assert.True(t, callback(addTopUp(t, provider, common.TopUpStatusExpired)))
+			assert.Equal(t, credited, balance())
+		})
+		if provider == model.PaymentProviderWaffo {
+			continue // sells no subscriptions
+		}
+		t.Run("subscription by "+provider, func(t *testing.T) {
+			plan := &model.SubscriptionPlan{Title: "Plan " + provider, PriceAmount: 1, DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1, Enabled: true, TotalAmount: 1000}
+			require.NoError(t, db.Create(plan).Error)
+			model.InvalidateSubscriptionPlanCache(plan.Id)
+			tradeNo := "WAFFO_PANCAKE_SUB-" + common.GetRandomString(12)
+			require.NoError(t, (&model.SubscriptionOrder{UserId: topUpPromotionTestUser, PlanId: plan.Id, Money: 1, TradeNo: tradeNo, PaymentMethod: provider, PaymentProvider: provider, Status: common.TopUpStatusPending}).Insert())
+			subscriptions := func() (count int64) {
+				require.NoError(t, db.Model(&model.UserSubscription{}).Where("plan_id = ?", plan.Id).Count(&count).Error)
+				return count
+			}
+
+			databaseDown = true
+			assert.False(t, callback(tradeNo), "the gateway has to call again")
+			databaseDown = false
+			assert.Zero(t, subscriptions())
+			assert.True(t, callback(tradeNo))
+			assert.True(t, callback(tradeNo))
+			assert.EqualValues(t, 1, subscriptions())
+			assert.True(t, callback("WAFFO_PANCAKE_SUB-of-another-site"))
+		})
+	}
+
+	for name, closed := range map[string]struct {
+		provider, status string
+		callback         func(tradeNo string) bool
+	}{
+		"stripe expired": {model.PaymentProviderStripe, common.TopUpStatusExpired, stripeEvent("checkout.session.expired", `"status":"expired"`)},
+		"stripe failed":  {model.PaymentProviderStripe, common.TopUpStatusFailed, stripeEvent("checkout.session.async_payment_failed", `"status":"complete"`)},
+		"waffo closed":   {model.PaymentProviderWaffo, common.TopUpStatusFailed, waffoEvent(core.OrderStatusOrderClose)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tradeNo := addTopUp(t, closed.provider, common.TopUpStatusPending)
+			databaseDown = true
+			assert.False(t, closed.callback(tradeNo))
+			databaseDown = false
+			assert.True(t, closed.callback(tradeNo))
+			assert.True(t, closed.callback(tradeNo))
+			order, err := model.GetTopUpByTradeNo(tradeNo)
+			require.NoError(t, err)
+			assert.Equal(t, closed.status, order.Status)
+
+			finished := addTopUp(t, closed.provider, common.TopUpStatusSuccess)
+			assert.True(t, closed.callback(finished))
+			order, err = model.GetTopUpByTradeNo(finished)
+			require.NoError(t, err)
+			assert.Equal(t, common.TopUpStatusSuccess, order.Status)
+		})
+	}
+
+	t.Run("waffo payment still in progress", func(t *testing.T) {
+		before := balance()
+		tradeNo := addTopUp(t, model.PaymentProviderWaffo, common.TopUpStatusPending)
+		assert.True(t, waffoEvent(core.OrderStatusPayInProgress)(tradeNo))
+		assert.True(t, waffoEvent(core.OrderStatusPaySuccess)(tradeNo))
+		assert.Greater(t, balance(), before, "it stayed pending, so the payment is credited")
+	})
+}
+
+// Assigning a plan when the connection is lost: nobody knows whether the plan
+// is there, so the answer must not read like a failure that invites a second
+// assignment.
+func TestMoneyActionWithUnknownResultSaysSo(t *testing.T) {
+	db := setupTopUpPromotionTest(t, "[]")
+	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.UserSubscription{}))
+	plan := &model.SubscriptionPlan{Title: "Plan", DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1, Enabled: true}
+	require.NoError(t, db.Create(plan).Error)
+	model.InvalidateSubscriptionPlanCache(plan.Id)
+	var failure error
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:lost", func(tx *gorm.DB) {
+		if tx.Statement.Table == "users" {
+			_ = tx.AddError(failure)
+		}
+	}))
+	assign := func() string {
+		return topUpPromotionRequest(AdminBindSubscription, http.MethodPost, fmt.Sprintf(`{"user_id":%d,"plan_id":%d}`, topUpPromotionTestUser, plan.Id)).Body.String()
+	}
+
+	failure = mysqldriver.ErrInvalidConn
+	assert.Contains(t, assign(), `"message_key":"The connection to the database was lost, so it is unknown whether this took effect. Check the current state before trying again."`)
+	failure = &mysqldriver.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"}
+	assert.Contains(t, assign(), "Lock wait timeout exceeded", "nothing was changed, so an ordinary error")
 }
