@@ -1690,6 +1690,63 @@ func TestRefundsOfAUserTheDatabaseDoesNotServeWait(t *testing.T) {
 	assert.EqualValues(t, 4, countLogs(t))
 }
 
+// accountPollingAdaptor polls in batches and records whose tasks it asked for.
+type accountPollingAdaptor struct {
+	batchPollingAdaptor
+	accounts []string
+}
+
+func (a *accountPollingAdaptor) FetchBatchTasks(baseURL, key string, tasks []*model.Task, proxy string) (*http.Response, error) {
+	a.accounts = append(a.accounts, tasks[0].PrivateData.CredentialAccount)
+	return a.batchPollingAdaptor.FetchBatchTasks(baseURL, key, tasks, proxy)
+}
+
+// A pass leaves a channel after its time is over. The next one, on whichever
+// server, goes on where it stopped, so every task and every credential account
+// has its turn.
+func TestPassesShareTheTasksOfASlowChannel(t *testing.T) {
+	previousFactory, previousLimit, previousTime := GetTaskAdaptorFunc, constant.TaskQueryLimit, taskPollChannelTime
+	constant.TaskQueryLimit, taskPollChannelTime = 1000, 0 // over after the first query
+	t.Cleanup(func() {
+		GetTaskAdaptorFunc, constant.TaskQueryLimit, taskPollChannelTime = previousFactory, previousLimit, previousTime
+		taskPollResumeAfter.Clear()
+	})
+	for _, mode := range []string{"per_task", "batch"} {
+		t.Run(mode, func(t *testing.T) {
+			truncate(t)
+			taskPollResumeAfter.Clear()
+			const channelID = 891
+			seedTaskPollingChannel(t, channelID, true)
+			// The task ids do not follow the account names.
+			for _, name := range []string{"c", "a", "b"} {
+				task := seedPollingTask(t, channelID, "public_"+name, name)
+				task.PrivateData.CredentialAccount = name
+				require.NoError(t, model.DB.Save(task).Error)
+			}
+			single, batch := &taskPollingFetchAdaptor{}, &accountPollingAdaptor{}
+			GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor {
+				if mode == "batch" {
+					return batch
+				}
+				return single
+			}
+
+			for range 6 {
+				result, err := common.Marshal(RunTaskPollingOnce(context.Background(), nil))
+				require.NoError(t, err)
+				require.NoError(t, model.DB.Create(&model.SystemTask{TaskID: common.GetUUID(), Type: model.SystemTaskTypeAsyncTaskPoll, Status: model.SystemTaskStatusSucceeded, Result: string(result)}).Error)
+				// Another server takes the next pass.
+				taskPollResumeAfter.Clear()
+			}
+			if mode == "batch" {
+				assert.Equal(t, []string{"a", "b", "c", "a", "b", "c"}, batch.accounts)
+			} else {
+				assert.Equal(t, []string{"c", "a", "b", "c", "a", "b"}, single.fetchedTaskIDs())
+			}
+		})
+	}
+}
+
 // usageChargingAdaptor charges 500 for a task that failed after some work.
 type usageChargingAdaptor struct{ scriptedPollingAdaptor }
 

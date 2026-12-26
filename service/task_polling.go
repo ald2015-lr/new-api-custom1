@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -287,21 +288,25 @@ type TaskPollSummary struct {
 	UnfinishedTasks  int `json:"unfinished_tasks"`
 	PlatformsScanned int `json:"platforms_scanned"`
 	NullTasksFailed  int `json:"null_tasks_failed"`
+	// ResumeAfter holds the taskPollResumeAfter of the channels the pass did not
+	// get through. The next pass, on whichever server, reads it from here.
+	ResumeAfter map[string]string `json:"resume_after,omitempty"`
 }
 
-const (
-	// taskPollParallelChannels is how many channels one pass polls at a time.
-	taskPollParallelChannels = 8
-	// taskPollChannelTime is how long a pass stays with one channel; its other
-	// tasks are the first of the next pass (taskPollResumeAfter).
-	taskPollChannelTime = time.Minute
-)
+// taskPollParallelChannels is how many channels one pass polls at a time.
+const taskPollParallelChannels = 8
+
+// taskPollChannelTime is how long a pass stays with one channel; its other
+// tasks are the first of the next pass (taskPollResumeAfter).
+var taskPollChannelTime = time.Minute
 
 // taskPollKey is a channel's part of a polling pass.
 type taskPollKey struct {
 	platform  constant.TaskPlatform
 	channelID int
 }
+
+func (key taskPollKey) String() string { return fmt.Sprintf("%s/%d", key.platform, key.channelID) }
 
 // taskPollRunning holds the taskPollKeys being polled by this process, so that
 // a pass whose lease was lost during a slow request and the one after it do not
@@ -327,6 +332,7 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 	}
 
 	common.SysLog(common.LogText("task progress polling started"))
+	loadTaskPollResume()
 	ended := sweepTimedOutTasks(ctx)
 	allTasks := model.GetAllUnFinishSyncTasks(constant.TaskQueryLimit)
 	summary.UnfinishedTasks = len(allTasks)
@@ -389,6 +395,14 @@ func RunTaskPollingOnce(ctx context.Context, report func(processed, total int)) 
 		})
 	}
 	wg.Wait()
+	for _, key := range channels {
+		if last, stopped := taskPollResumeAfter.Load(key.String()); stopped {
+			if summary.ResumeAfter == nil {
+				summary.ResumeAfter = make(map[string]string)
+			}
+			summary.ResumeAfter[key.String()] = last.(string)
+		}
+	}
 	waitForRefunds()
 	common.SysLog(common.LogText("task progress polling finished"))
 	return summary
@@ -480,6 +494,9 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 			tasks = append(tasks, task)
 		}
 	}
+	if len(tasks) == 0 {
+		return nil
+	}
 	// The channel type tells plugin adaptors whether the upstream is another
 	// New API gateway, the same signal submission derives from the request.
 	info := &relaycommon.RelayInfo{}
@@ -504,17 +521,24 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 		}
 		batches[account] = append(batches[account], task)
 	}
+	// The order of the names stays the same from pass to pass, whichever tasks
+	// end, so every account has its turn.
+	slices.Sort(accounts)
+	pollKey := taskPollKey{tasks[0].Platform, channelId}
+	accounts = resumeTaskPoll(pollKey, accounts, func(account, last string) bool { return account > last })
 	var errs []error
 	started := time.Now()
-	for _, account := range accounts {
+	for i, account := range accounts {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if time.Since(started) >= taskPollChannelTime {
-			break
-		}
 		if err := pollTaskBatch(ctx, adaptor, channelId, baseURL, ch.Key, proxy, batches[account]); err != nil {
 			errs = append(errs, err)
+		}
+		if i < len(accounts)-1 && time.Since(started) >= taskPollChannelTime {
+			taskPollResumeAfter.Store(pollKey.String(), account)
+			logger.LogInfo(ctx, common.LogText("channel #%d: tasks of %d of %d accounts polled, the next pass goes on after them", channelId, i+1, len(accounts)))
+			break
 		}
 	}
 	return errors.Join(errs...)
@@ -693,7 +717,12 @@ func updateVideoTasks(ctx context.Context, platform constant.TaskPlatform, chann
 	started := time.Now()
 	pollKey := taskPollKey{platform, channelId}
 	if len(taskIds) > 1 {
-		taskIds = resumeTaskPoll(pollKey, taskIds, taskM)
+		// The tasks come in the order of their ids.
+		taskIds = resumeTaskPoll(pollKey, taskIds, func(upstreamID, last string) bool {
+			lastID, _ := strconv.ParseInt(last, 10, 64)
+			task := taskM[upstreamID]
+			return task != nil && task.ID > lastID
+		})
 	}
 	for i, taskId := range taskIds {
 		if ctx.Err() != nil {
@@ -710,7 +739,7 @@ func updateVideoTasks(ctx context.Context, platform constant.TaskPlatform, chann
 		// wait as well.
 		if errors.Is(err, ErrTaskPollNoAnswer) || time.Since(started) >= taskPollChannelTime {
 			if task := taskM[taskId]; task != nil {
-				taskPollResumeAfter.Store(pollKey, task.ID)
+				taskPollResumeAfter.Store(pollKey.String(), strconv.FormatInt(task.ID, 10))
 			}
 			logger.LogInfo(ctx, common.LogText("channel #%d: %d of %d tasks polled, the next pass goes on after them", channelId, i+1, len(taskIds)))
 			break
@@ -729,25 +758,41 @@ func updateVideoTasks(ctx context.Context, platform constant.TaskPlatform, chann
 	return nil
 }
 
-// taskPollResumeAfter holds, per taskPollKey, the id of the last task of a pass
-// that did not get to all tasks of the channel.
+// taskPollResumeAfter holds, per taskPollKey, where a pass stopped that did not
+// get through the channel: the id of the last task it polled, or the last
+// credential account of a channel that is polled in batches.
 var taskPollResumeAfter sync.Map
 
-// resumeTaskPoll puts the tasks the last pass did not reach first. The tasks
-// come in the order of their ids.
-func resumeTaskPoll(key taskPollKey, upstreamIDs []string, tasks map[string]*model.Task) []string {
-	last, stopped := taskPollResumeAfter.LoadAndDelete(key)
+// loadTaskPollResume replaces taskPollResumeAfter by what the last pass has
+// stored: each server takes only some of the passes. When that cannot be read,
+// this server goes on from its own last pass.
+func loadTaskPollResume() {
+	last, err := model.GetLatestSucceededSystemTask(model.SystemTaskTypeAsyncTaskPoll)
+	if err != nil || last == nil {
+		return
+	}
+	var summary TaskPollSummary
+	if err := common.UnmarshalJsonStr(last.Result, &summary); err != nil {
+		return
+	}
+	taskPollResumeAfter.Clear()
+	for key, position := range summary.ResumeAfter {
+		taskPollResumeAfter.Store(key, position)
+	}
+}
+
+// resumeTaskPoll puts what the last pass did not reach first. order is what is
+// to be polled, in the order of behind.
+func resumeTaskPoll(key taskPollKey, order []string, behind func(item, last string) bool) []string {
+	last, stopped := taskPollResumeAfter.LoadAndDelete(key.String())
 	if !stopped {
-		return upstreamIDs
+		return order
 	}
-	next := slices.IndexFunc(upstreamIDs, func(upstreamID string) bool {
-		task := tasks[upstreamID]
-		return task != nil && task.ID > last.(int64)
-	})
+	next := slices.IndexFunc(order, func(item string) bool { return behind(item, last.(string)) })
 	if next <= 0 {
-		return upstreamIDs
+		return order
 	}
-	return slices.Concat(upstreamIDs[next:], upstreamIDs[:next])
+	return slices.Concat(order[next:], order[:next])
 }
 
 func updateVideoSingleTask(ctx context.Context, adaptor TaskPollingAdaptor, ch *model.Channel, taskId string, taskM map[string]*model.Task) error {
