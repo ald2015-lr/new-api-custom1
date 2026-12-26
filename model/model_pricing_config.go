@@ -1062,7 +1062,8 @@ func mutateModelPricingOptions(ctx context.Context, mutate func(tx *gorm.DB, sto
 		return addOptionSyncTask(tx, task, &taskID)
 	}, optionSaveStored(task)); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && !errors.As(err, new(*common.Message)) {
-			// ctx ended while the save waited for the ones before it.
+			// ctx ended before the COMMIT: the save waited too long for the ones
+			// before it or for the database.
 			err = nothingSaved(err)
 		}
 		return nil, err
