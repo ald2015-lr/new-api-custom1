@@ -48,22 +48,29 @@ func logUserId(username string) (userId int, err error) {
 // slows everybody down and keeps the table from being altered. Tests lower it.
 var logPageTimeout = 30 * time.Second
 
+// logTimeoutMargin is how much later the context of a query ends than MySQL
+// itself ends it (logPageColumns): a connection whose context ends is lost.
+const logTimeoutMargin = time.Second
+
 // logPageDB is LOG_DB for one page of logs or its statistics.
 func logPageDB() (*gorm.DB, context.CancelFunc) {
-	// A little longer than MySQL's own limit (logPageColumns): a connection
-	// whose context ends is lost.
-	ctx, cancel := context.WithTimeout(context.Background(), logPageTimeout+time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), logPageTimeout+logTimeoutMargin)
 	return LOG_DB.WithContext(ctx), cancel
 }
 
-// logPageColumns selects columns within logPageTimeout, with hint among the
-// optimizer hints of the query. MySQL reads only one comment of hints, right
-// after the first SELECT.
-func logPageColumns(columns string, hint string) string {
+// logPageColumns selects columns within what is left of the time of db, with
+// hint among the optimizer hints of the query. MySQL reads only one comment of
+// hints, right after the first SELECT.
+func logPageColumns(db *gorm.DB, columns string, hint string) string {
 	if !common.UsingLogDatabase(common.DatabaseTypeMySQL) {
 		return columns
 	}
-	return fmt.Sprintf("/*+ MAX_EXECUTION_TIME(%d) %s */ %s", logPageTimeout.Milliseconds(), hint, columns)
+	left := logPageTimeout
+	if deadline, ok := db.Statement.Context.Deadline(); ok {
+		// 0 would be no limit.
+		left = max(time.Until(deadline)-logTimeoutMargin, time.Millisecond)
+	}
+	return fmt.Sprintf("/*+ MAX_EXECUTION_TIME(%d) %s */ %s", left.Milliseconds(), hint, columns)
 }
 
 // ErrLogSearchTooLong reports that a log page or its statistics hit
@@ -80,32 +87,11 @@ func logPageError(err error, fallback error) error {
 	return fallback
 }
 
-// userIndexHint makes MySQL count and sum the logs of a user from
-// idx_logs_user_usage alone (BuildLargeIndexes), which has every column but
-// the request ids. Otherwise it may intersect the indexes of the filters, which
-// reads the user's logs of all time. A server without the index, or without such
-// hints, ignores it.
-func (f LogFilter) userIndexHint(userId int) string {
-	if userId == 0 || f.RequestId != "" || f.UpstreamRequestId != "" || !common.UsingLogDatabase(common.DatabaseTypeMySQL) {
-		return ""
-	}
-	return "INDEX(logs idx_logs_user_usage)"
-}
-
-// pageIndex names the index that answers a search for the ids of a page alone:
-// idx_logs_user_usage (see userIndexHint) for one user, idx_created_at_type for
-// a type. It is empty for the searches that have to open the logs anyway.
+// pageIndex names the indexes that find the ids of a page (searchIndexes),
+// separated by commas. It is empty when the logs are read directly.
 func (f LogFilter) pageIndex(userId int) string {
-	switch {
-	case f.RequestId != "" || f.UpstreamRequestId != "":
-		return ""
-	case userId != 0:
-		return "idx_logs_user_usage"
-	case f.Type != LogTypeUnknown && f.ModelName+f.Username+f.TokenName+f.Group == "" && f.Channel == 0:
-		return "idx_created_at_type"
-	default:
-		return ""
-	}
+	indexes, _ := f.searchIndexes(userId)
+	return strings.Join(indexes, ", ")
 }
 
 func buildLogLikeCondition(column string, value string) (string, string, error) {
@@ -134,24 +120,31 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 	return input, nil
 }
 
+// Log is a usage log. The index of a filter goes on with created_at, id and type,
+// so that it finds the newest logs of a value, also those of one type, without
+// reading the others. On a table that is there already, the migration leaves the
+// index of that name as it is; BuildLargeIndexes builds it again.
+// index_username_model_name had the model and the username before, which nothing
+// asks for together any more. Now it has the logs of a model on a channel; under
+// another name it would be one more.
 type Log struct {
-	Id                int    `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
-	UserId            int    `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
-	CreatedAt         int64  `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type"`
-	Type              int    `json:"type" gorm:"index:idx_created_at_type"`
+	Id                int    `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2;index:idx_created_at_type,priority:3;index:idx_logs_user_id,priority:3;index:idx_logs_username,priority:3;index:idx_logs_token_name,priority:3;index:idx_logs_model_name,priority:3;index:idx_logs_channel_id,priority:3;index:idx_logs_group,priority:3;index:index_username_model_name,priority:4"`
+	UserId            int    `json:"user_id" gorm:"index:idx_logs_user_id,priority:1;index:idx_user_id_id,priority:1"`
+	CreatedAt         int64  `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type,priority:2;index:idx_logs_user_id,priority:2;index:idx_logs_username,priority:2;index:idx_logs_token_name,priority:2;index:idx_logs_model_name,priority:2;index:idx_logs_channel_id,priority:2;index:idx_logs_group,priority:2;index:index_username_model_name,priority:3"`
+	Type              int    `json:"type" gorm:"index:idx_created_at_type,priority:1;index:idx_logs_user_id,priority:4;index:idx_logs_username,priority:4;index:idx_logs_token_name,priority:4;index:idx_logs_model_name,priority:4;index:idx_logs_channel_id,priority:4;index:idx_logs_group,priority:4;index:index_username_model_name,priority:5"`
 	Content           string `json:"content"`
-	Username          string `json:"username" gorm:"index;index:index_username_model_name,priority:2;default:''"`
-	TokenName         string `json:"token_name" gorm:"index;default:''"`
-	ModelName         string `json:"model_name" gorm:"index;index:index_username_model_name,priority:1;default:''"`
+	Username          string `json:"username" gorm:"index:idx_logs_username,priority:1;default:''"`
+	TokenName         string `json:"token_name" gorm:"index:idx_logs_token_name,priority:1;default:''"`
+	ModelName         string `json:"model_name" gorm:"index:idx_logs_model_name,priority:1;index:index_username_model_name,priority:1;default:''"`
 	Quota             int    `json:"quota" gorm:"default:0"`
 	PromptTokens      int    `json:"prompt_tokens" gorm:"default:0"`
 	CompletionTokens  int    `json:"completion_tokens" gorm:"default:0"`
 	UseTime           int    `json:"use_time" gorm:"default:0"`
 	IsStream          bool   `json:"is_stream"`
-	ChannelId         int    `json:"channel" gorm:"index"`
+	ChannelId         int    `json:"channel" gorm:"index:idx_logs_channel_id,priority:1;index:index_username_model_name,priority:2"`
 	ChannelName       string `json:"channel_name" gorm:"->"`
 	TokenId           int    `json:"token_id" gorm:"default:0;index"`
-	Group             string `json:"group" gorm:"index"`
+	Group             string `json:"group" gorm:"index:idx_logs_group,priority:1"`
 	Ip                string `json:"ip" gorm:"index;default:''"`
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
 	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
@@ -622,6 +615,11 @@ type LogFilter struct {
 	Group             string
 	RequestId         string
 	UpstreamRequestId string
+
+	// The names ModelName and Username stand for when they are patterns, once
+	// they are known (logWalk.findNames).
+	modelNames []string
+	usernames  []string
 }
 
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
@@ -632,10 +630,14 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if len(f.ExcludeTypes) > 0 {
 		tx = tx.Where("logs.type NOT IN ?", f.ExcludeTypes)
 	}
-	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", f.ModelName); err != nil {
+	if len(f.modelNames) > 0 {
+		tx = tx.Where("logs.model_name IN ?", f.modelNames)
+	} else if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", f.ModelName); err != nil {
 		return nil, err
 	}
-	if tx, err = applyExplicitLogTextFilter(tx, "logs.username", f.Username); err != nil {
+	if len(f.usernames) > 0 {
+		tx = tx.Where("logs.username IN ?", f.usernames)
+	} else if tx, err = applyExplicitLogTextFilter(tx, "logs.username", f.Username); err != nil {
 		return nil, err
 	}
 	if f.TokenName != "" {
@@ -682,7 +684,17 @@ func selectLogs(tx *gorm.DB, userId int, filter LogFilter) (*gorm.DB, error) {
 // LogCountCap+1 of them. capped reports that more than LogCountCap match; total
 // is then LogCountCap. hint is an optimizer hint for the query of the logs.
 func countUpToCap(tx *gorm.DB, hint string) (total int64, capped bool, err error) {
-	limit := LogCountCap
+	if total, err = countLogs(tx, hint, LogCountCap+1); err != nil {
+		return 0, false, err
+	}
+	if total > int64(LogCountCap) {
+		return int64(LogCountCap), true, nil
+	}
+	return total, false, nil
+}
+
+// countLogs counts at most limit of the logs tx matches.
+func countLogs(tx *gorm.DB, hint string, limit int) (total int64, err error) {
 	// A LIMIT on the count itself applies to its one result row, so the limit
 	// goes on the rows being counted: SELECT count(*) FROM (SELECT 1 FROM logs
 	// WHERE … LIMIT cap+1) AS matching_logs.
@@ -690,14 +702,10 @@ func countUpToCap(tx *gorm.DB, hint string) (total int64, capped bool, err error
 	if hint != "" {
 		column = "/*+ " + hint + " */ 1"
 	}
-	matching := tx.Session(&gorm.Session{}).Select(column).Limit(limit + 1)
-	if err = LOG_DB.WithContext(tx.Statement.Context).Table("(?) AS matching_logs", matching).Select(logPageColumns("count(*)", "")).Scan(&total).Error; err != nil {
-		return 0, false, err
-	}
-	if total > int64(limit) {
-		return int64(limit), true, nil
-	}
-	return total, false, nil
+	matching := tx.Session(&gorm.Session{}).Select(column).Limit(limit)
+	db := LOG_DB.WithContext(tx.Statement.Context)
+	err = db.Table("(?) AS matching_logs", matching).Select(logPageColumns(db, "count(*)", "")).Scan(&total).Error
+	return total, err
 }
 
 // boundLogPage keeps a log page bounded whatever the caller passes: a page
@@ -720,29 +728,27 @@ func newestLogsFirst() string {
 }
 
 // findLogPage returns num of the logs tx matches after the first startIdx, in
-// order. With an index (LogFilter.pageIndex) it finds their ids in it first, and
-// only then reads the rows: a rare type, or a user who paused, would open every
-// row of the period otherwise.
+// order. With indexes (LogFilter.pageIndex) it finds their ids in one of them
+// first, and only then reads the rows.
 //
-// Without one it reads the rows directly, which every such search has to open.
-// Asked for their ids only, MySQL 8.0 walks idx_created_at_id from the newest log
-// of all, not from the end of the period or the last log of an export: it plans
-// for another index that has the ids, and forgets the period when it changes to
-// this one for the order.
+// Without one it reads the rows directly. Asked for their ids only, MySQL 8.0
+// walks idx_created_at_id from the newest log of all, not from the end of the
+// period or the last log of an export: it plans for another index that has the
+// ids, and forgets the period when it changes to this one for the order.
 func findLogPage(tx *gorm.DB, index string, order string, startIdx int, num int) (logs []*Log, err error) {
 	tx = tx.Session(&gorm.Session{})
 	if index == "" || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		err = tx.Select(logPageColumns("logs.*", "")).Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+		err = tx.Select(logPageColumns(tx, "logs.*", "")).Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
 		return logs, err
 	}
 	column := "logs.id"
-	if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+	if hint := logIndexHint(index); hint != "" {
 		// It does not always choose the index by itself.
-		column = "/*+ INDEX(logs " + index + ") */ " + column
+		column = "/*+ " + hint + " */ " + column
 	}
 	found := tx.Model(&Log{}).Select(column).Order(order).Limit(num).Offset(startIdx)
 	err = LOG_DB.WithContext(tx.Statement.Context).Table("(?) AS found", found).
-		Select(logPageColumns("logs.*", "")).
+		Select(logPageColumns(tx, "logs.*", "")).
 		Joins("JOIN logs ON logs.id = found.id").
 		Order(order).Find(&logs).Error
 	return logs, err
@@ -762,7 +768,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	if err != nil {
 		return nil, 0, false, err
 	}
-	total, totalCapped, err = countUpToCap(tx.Model(&Log{}), filter.userIndexHint(userId))
+	total, totalCapped, err = countUpToCap(tx.Model(&Log{}), logIndexHint(filter.pageIndex(userId)))
 	if err != nil {
 		return nil, 0, false, logPageError(err, err)
 	}
@@ -777,6 +783,11 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 		assignDisplayLogIds(logs, startIdx)
 	}
 
+	return logs, total, totalCapped, fillChannelNames(logs)
+}
+
+// fillChannelNames sets the present name of the channel of each log.
+func fillChannelNames(logs []*Log) error {
 	channelIds := types.NewSet[int]()
 	for _, log := range logs {
 		if log.ChannelId != 0 {
@@ -804,8 +815,8 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 			}
 		} else {
 			// Bulk query channels from DB
-			if err = DB.Table("channels").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
-				return logs, total, totalCapped, err
+			if err := DB.Table("channels").Select("id, name").Where("id IN ?", channelIds.Items()).Find(&channels).Error; err != nil {
+				return err
 			}
 		}
 		channelMap := make(map[int]string, len(channels))
@@ -817,7 +828,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 		}
 	}
 
-	return logs, total, totalCapped, err
+	return nil
 }
 
 // GetUserLogs is GetAllLogs for one user's own logs, shaped for that user.
@@ -829,7 +840,7 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 	if err != nil {
 		return nil, 0, false, err
 	}
-	total, totalCapped, err = countUpToCap(tx.Model(&Log{}), filter.userIndexHint(userId))
+	total, totalCapped, err = countUpToCap(tx.Model(&Log{}), logIndexHint(filter.pageIndex(userId)))
 	if err != nil {
 		common.SysError(common.LogText("failed to count user logs: %s", err.Error()))
 		return nil, 0, false, logPageError(err, common.NewMessage("Failed to query logs"))
@@ -983,84 +994,57 @@ type Stat struct {
 // SumUsedQuota sums the consumption the filters match and the requests and
 // tokens of the last minute. userId 0 takes every user.
 func SumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
+	filter := LogFilter{StartTimestamp: startTimestamp, EndTimestamp: endTimestamp, ModelName: modelName, Username: username, TokenName: tokenName, Channel: channel, Group: group}
 	if userId == 0 {
 		if userId, err = logUserId(username); err != nil {
 			return stat, err
 		}
 	}
-	hint := LogFilter{}.userIndexHint(userId)
 	db, cancel := logPageDB()
 	defer cancel()
-	tx := db.Table("logs").Select(logPageColumns("COALESCE(sum(quota), 0) quota", hint))
-
-	// 为rpm和tpm创建单独的查询
-	rpmTpmQuery := db.Table("logs").Select(logPageColumns("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm", hint))
-
-	if userId > 0 {
-		tx = tx.Where("logs.user_id = ?", userId)
-		rpmTpmQuery = rpmTpmQuery.Where("logs.user_id = ?", userId)
-	} else {
-		if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
-			return stat, err
-		}
-		if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "username", username); err != nil {
-			return stat, err
-		}
-	}
-	if tokenName != "" {
-		tx = tx.Where("token_name = ?", tokenName)
-		rpmTpmQuery = rpmTpmQuery.Where("token_name = ?", tokenName)
-	}
-	if startTimestamp != 0 {
-		tx = tx.Where("created_at >= ?", startTimestamp)
-	}
-	if endTimestamp != 0 {
-		tx = tx.Where("created_at <= ?", endTimestamp)
-	}
-	if tx, err = applyExplicitLogTextFilter(tx, "model_name", modelName); err != nil {
-		return stat, err
-	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "model_name", modelName); err != nil {
-		return stat, err
-	}
-	if channel != 0 {
-		tx = tx.Where("channel_id = ?", channel)
-		rpmTpmQuery = rpmTpmQuery.Where("channel_id = ?", channel)
-	}
-	if group != "" {
-		tx = tx.Where(logGroupCol+" = ?", group)
-		rpmTpmQuery = rpmTpmQuery.Where(logGroupCol+" = ?", group)
-	}
-
-	tx = tx.Where("type = ?", LogTypeConsume)
-	rpmTpmQuery = rpmTpmQuery.Where("type = ?", LogTypeConsume)
-
-	// 只统计最近60秒的rpm和tpm
-	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
-
 	// 执行查询
-	if userId == 0 && username == "" && tokenName == "" && modelName == "" && channel == 0 && group == "" && !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		var quota int64
-		quota, err = sumSiteQuota(db, startTimestamp, endTimestamp)
-		stat.Quota = int(quota)
-	} else {
-		err = tx.Scan(&stat).Error
-	}
+	quota, err := sumQuota(db, userId, filter, filter.pageIndex(userId))
 	if err != nil {
 		common.SysError(common.LogText("failed to query log stat: %s", err.Error()))
 		return stat, logPageError(err, common.NewMessage("Failed to query statistics"))
 	}
-	var rateStat struct {
-		Rpm int
-		Tpm int
+	if stat, err = logRates(db, userId, filter); err != nil {
+		return stat, err
 	}
-	if err := rpmTpmQuery.Scan(&rateStat).Error; err != nil {
+	stat.Quota = int(quota)
+	return stat, nil
+}
+
+// SumLogRates returns the requests and tokens of the last minute that the
+// filter matches, without the quota.
+func SumLogRates(ctx context.Context, search LogSearch) (stat Stat, err error) {
+	userId, err := search.owner()
+	if err != nil {
+		return stat, err
+	}
+	walk := newLogWalk(ctx, userId, search.Filter, logPosition{}, time.Time{})
+	db, _, cancel := walk.database(logSearchTime)
+	defer cancel()
+	return logRates(db, userId, search.Filter)
+}
+
+func logRates(db *gorm.DB, userId int, filter LogFilter) (stat Stat, err error) {
+	// 只统计最近60秒的rpm和tpm
+	filter.Type, filter.ExcludeTypes = LogTypeConsume, nil
+	filter.StartTimestamp, filter.EndTimestamp = time.Now().Add(-60*time.Second).Unix(), 0
+	tx, err := selectLogs(db.Table("logs"), userId, filter)
+	if err != nil {
+		return stat, err
+	}
+	hint := ""
+	if userId != 0 {
+		hint = logIndexHint(filter.pageIndex(userId))
+	}
+	err = tx.Select(logPageColumns(db, "count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm", hint)).Scan(&stat).Error
+	if err != nil {
 		common.SysError(common.LogText("failed to query rpm/tpm stat: %s", err.Error()))
 		return stat, logPageError(err, common.NewMessage("Failed to query statistics"))
 	}
-	stat.Rpm = rateStat.Rpm
-	stat.Tpm = rateStat.Tpm
-
 	return stat, nil
 }
 

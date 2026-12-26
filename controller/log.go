@@ -52,14 +52,16 @@ func canViewUpstreamDiagnostics(c *gin.Context) bool {
 
 // limitLogTimeRange returns the start of a log or dashboard search kept within
 // the longest log time range. A missing start reaches back the whole range, and
-// time after now does not count toward it.
+// time after now does not count toward it. A page that stays open goes on asking
+// with the start it began with, which slowly falls out of the range.
 func limitLogTimeRange(startTimestamp int64, endTimestamp int64) (int64, error) {
 	maxRange := operation_setting.GetLogSetting().MaxRangeSeconds()
 	end := common.GetTimestamp()
 	if endTimestamp != 0 {
 		end = min(end, endTimestamp)
 	}
-	if startTimestamp == 0 {
+	const pageOpen = 60 * 60
+	if startTimestamp == 0 || end-startTimestamp > maxRange && end-startTimestamp <= maxRange+pageOpen {
 		return end - maxRange, nil
 	}
 	if end-startTimestamp > maxRange {
@@ -108,9 +110,83 @@ func answerUsageError(c *gin.Context, err error) {
 	common.ApiErrorStatus(c, status, err)
 }
 
-func GetAllLogs(c *gin.Context) {
+// logSearchPage is a page of the usage-log list as the web console asks for it
+// (fast=1): without a total, and after a few seconds with what was found so far.
+// Next, as the parameter cursor, goes on after these logs; it is empty when no
+// older log matches. SearchedTo is set when the time was up before the page was
+// full: no log before it was searched yet.
+type logSearchPage struct {
+	Page        int                                        `json:"page"`
+	PageSize    int                                        `json:"page_size"`
+	Items       []*model.Log                               `json:"items"`
+	Next        string                                     `json:"next"`
+	SearchedTo  int64                                      `json:"searched_to"`
+	RejectTexts map[string]operation_setting.LogRejectText `json:"reject_texts,omitempty"`
+}
+
+// answerLogSearch answers the requests of the web console for a page of the
+// usage-log list (fast=1) and for its total (count=only), of all logs or of the
+// caller's own. It returns false for every other request.
+func answerLogSearch(c *gin.Context, all bool, filter model.LogFilter) bool {
 	pageInfo := logPageQuery(c)
-	logs, total, totalCapped, err := model.GetAllLogs(logFilterFromQuery(c, true), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	search := model.LogSearch{Filter: filter, UserId: c.GetInt("id"), All: all, Viewer: c.GetInt("id"), Position: c.Query("cursor"), Skip: pageInfo.GetStartIdx(), Num: pageInfo.PageSize}
+	if c.Query("count") == "only" {
+		total, atLeast, err := model.CountLogs(c.Request.Context(), search)
+		if err != nil {
+			answerLogSearchError(c, all, err)
+			return true
+		}
+		common.ApiSuccess(c, gin.H{"total": total, "total_capped": atLeast})
+		return true
+	}
+	if c.Query("fast") == "" {
+		return false
+	}
+	// How many logs a page still lacks that was searched in part.
+	if missing, err := strconv.Atoi(c.Query("limit")); err == nil && missing > 0 {
+		search.Num = min(missing, pageInfo.PageSize)
+	}
+	search.FirstNumber = pageInfo.GetStartIdx() + pageInfo.PageSize - search.Num
+	found, err := model.SearchLogs(c.Request.Context(), search)
+	if err != nil {
+		answerLogSearchError(c, all, err)
+		return true
+	}
+	if all {
+		if canViewUpstreamDiagnostics(c) {
+			model.FormatRootLogs(found.Logs)
+		} else {
+			model.FormatAdminLogs(found.Logs)
+		}
+	}
+	common.ApiSuccess(c, logSearchPage{
+		Page: pageInfo.Page, PageSize: pageInfo.PageSize, Items: found.Logs, Next: found.Next, SearchedTo: found.SearchedTo,
+		RejectTexts: operation_setting.GetLogSetting().RejectTexts,
+	})
+	return true
+}
+
+// answerLogSearchError answers a failed search. A user does not see what the
+// database said. A browser that gave up reads no answer.
+func answerLogSearchError(c *gin.Context, all bool, err error) {
+	if c.Request.Context().Err() != nil {
+		return
+	}
+	var message *common.Message
+	if !all && !errors.As(err, &message) {
+		common.SysError(common.LogText("failed to search user logs: %s", err.Error()))
+		err = common.NewMessage("Failed to query logs")
+	}
+	answerUsageError(c, err)
+}
+
+func GetAllLogs(c *gin.Context) {
+	filter := logFilterFromQuery(c, true)
+	if answerLogSearch(c, true, filter) {
+		return
+	}
+	pageInfo := logPageQuery(c)
+	logs, total, totalCapped, err := model.GetAllLogs(filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		answerUsageError(c, err)
 		return
@@ -127,7 +203,6 @@ func GetAllLogs(c *gin.Context) {
 }
 
 func GetUserLogs(c *gin.Context) {
-	pageInfo := logPageQuery(c)
 	filter := logFilterFromQuery(c, false)
 	if c.GetInt("role") < common.RoleAdminUser {
 		startTimestamp, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
@@ -137,6 +212,10 @@ func GetUserLogs(c *gin.Context) {
 		}
 		filter.StartTimestamp = startTimestamp
 	}
+	if answerLogSearch(c, false, filter) {
+		return
+	}
+	pageInfo := logPageQuery(c)
 	logs, total, totalCapped, err := model.GetUserLogs(c.GetInt("id"), filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		answerUsageError(c, err)
@@ -263,7 +342,35 @@ func GetLogByKey(c *gin.Context) {
 	})
 }
 
+// answerLogSum answers a request of the web console for the statistics of the
+// logs (fast=1), and returns false for any other. After a few seconds it answers
+// with the quota of the part it got through, like logSearchPage; the console adds
+// up the parts. The requests and tokens of the last minute come with the first.
+func answerLogSum(c *gin.Context, all bool, filter model.LogFilter) bool {
+	if c.Query("fast") == "" {
+		return false
+	}
+	ctx := c.Request.Context()
+	search := model.LogSearch{Filter: filter, UserId: c.GetInt("id"), All: all, Viewer: c.GetInt("id"), Position: c.Query("cursor")}
+	sum, err := model.SumLogs(ctx, search)
+	var rates model.Stat
+	if err == nil && search.Position == "" {
+		rates, err = model.SumLogRates(ctx, search)
+	}
+	if err != nil {
+		answerLogSearchError(c, all, err)
+		return true
+	}
+	common.ApiSuccess(c, gin.H{"quota": sum.Quota, "rpm": rates.Rpm, "tpm": rates.Tpm, "next": sum.Next, "searched_to": sum.SearchedTo})
+	return true
+}
+
 func GetLogsStat(c *gin.Context) {
+	filter := logFilterFromQuery(c, true)
+	filter.RequestId, filter.UpstreamRequestId = "", "" // as in the statistics below
+	if answerLogSum(c, true, filter) {
+		return
+	}
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
@@ -305,6 +412,10 @@ func GetLogsSelfStat(c *gin.Context) {
 	modelName := c.Query("model_name")
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
+	filter := model.LogFilter{StartTimestamp: startTimestamp, EndTimestamp: endTimestamp, TokenName: tokenName, ModelName: modelName, Channel: channel, Group: group}
+	if answerLogSum(c, false, filter) {
+		return
+	}
 	quotaNum, err := model.SumUsedQuota(c.GetInt("id"), logType, startTimestamp, endTimestamp, modelName, "", tokenName, channel, group)
 	if err != nil {
 		answerUsageError(c, err)

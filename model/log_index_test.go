@@ -82,6 +82,90 @@ func TestBuildLargeIndexes(t *testing.T) {
 	}
 }
 
+// formerLog is Log with the indexes that versions before made.
+type formerLog struct {
+	Id        int    `gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2"`
+	UserId    int    `gorm:"index:idx_logs_user_id;index:idx_user_id_id,priority:1"`
+	CreatedAt int64  `gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type"`
+	Type      int    `gorm:"index:idx_created_at_type"`
+	Username  string `gorm:"index:idx_logs_username;index:index_username_model_name,priority:2;default:''"`
+	TokenName string `gorm:"index:idx_logs_token_name;default:''"`
+	ModelName string `gorm:"index:idx_logs_model_name;index:index_username_model_name,priority:1;default:''"`
+	ChannelId int    `gorm:"index:idx_logs_channel_id"`
+	Group     string `gorm:"index:idx_logs_group"`
+}
+
+func (formerLog) TableName() string { return "logs" }
+
+// The indexes of the filters get more columns under the same names, each beside
+// the one there is, and a start builds none of them: neither of this version
+// before that, nor of an older one after it.
+func TestLogIndexesAreBuiltAgainUnderTheirNames(t *testing.T) {
+	rebuilt := []string{"idx_logs_channel_id", "idx_logs_model_name", "idx_logs_group", "idx_logs_token_name", "idx_logs_username", "index_username_model_name", "idx_created_at_type"}
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useLogPageDatabase(t, dialect, &Log{}, &User{}, &QuotaData{})
+			if dialect != "sqlite" {
+				sqlDB, err := db.DB()
+				require.NoError(t, err)
+				sqlDB.SetMaxOpenConns(4)
+			}
+			indexes := func() map[string]string {
+				found, err := tableIndexes(LOG_DB, common.LogDatabaseType(), "logs")
+				require.NoError(t, err)
+				return found
+			}
+			wanted := indexes()
+			plan, err := PlanLargeIndexes()
+			require.NoError(t, err)
+			assert.Empty(t, plan.Outdated, "a new table has them")
+
+			require.NoError(t, LOG_DB.Migrator().DropTable(&Log{}))
+			require.NoError(t, LOG_DB.AutoMigrate(&formerLog{}))
+			former := indexes()
+			assert.Equal(t, "channel_id", former["idx_logs_channel_id"])
+			require.NoError(t, LOG_DB.AutoMigrate(&Log{}))
+			for name, columns := range former {
+				assert.Equal(t, columns, indexes()[name], "a start leaves it as it is")
+			}
+			assert.False(t, usableLogIndexes()["idx_logs_channel_id"])
+			assert.Empty(t, LogFilter{Channel: 1}.pageIndex(0), "the former index does not know the times")
+			require.NoError(t, LOG_DB.Create(&[]Log{{UserId: 1, ChannelId: 1, CreatedAt: 1}, {UserId: 1, ChannelId: 1, CreatedAt: 2}}).Error)
+
+			plan, err = PlanLargeIndexes()
+			require.NoError(t, err)
+			assert.Equal(t, rebuilt, plan.Outdated)
+			assert.Greater(t, plan.Free, plan.Bytes)
+			if dialect != "sqlite" {
+				// A run that stopped before the change of names, and what another
+				// version left behind.
+				require.NoError(t, LOG_DB.Exec("CREATE INDEX idx_logs_channel_id_new ON logs (channel_id, created_at, id, type)").Error)
+				require.NoError(t, LOG_DB.Exec("CREATE INDEX idx_logs_username_new ON logs (username, id)").Error)
+			}
+			buildLogIndexes(t)
+			built := indexes()
+			for name, columns := range wanted {
+				if name != "idx_logs_user_id" { // idx_logs_user_usage has more
+					assert.Equal(t, columns, built[name], name)
+				}
+			}
+			for name := range built {
+				assert.NotContains(t, name, "_new")
+			}
+			plan, err = PlanLargeIndexes()
+			require.NoError(t, err)
+			assert.Empty(t, append(plan.Missing, plan.Outdated...))
+			assert.True(t, usableLogIndexes()["idx_logs_channel_id"], "the pages notice")
+			assert.Equal(t, "idx_logs_channel_id", LogFilter{Channel: 1}.pageIndex(0))
+
+			for _, version := range []any{&formerLog{}, &Log{}} {
+				require.NoError(t, LOG_DB.AutoMigrate(version))
+				assert.Equal(t, built, indexes(), "nothing is built at a start")
+			}
+		})
+	}
+}
+
 func TestLogPagesEndSearchesThatTakeTooLong(t *testing.T) {
 	db := useInviteTestDatabase(t, "mysql", "", &Log{}, &User{}, &AuditLog{})
 	previousLogDB, previousLogType, previousTimeout := LOG_DB, common.LogDatabaseType(), logPageTimeout

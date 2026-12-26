@@ -12,13 +12,15 @@ import (
 func TestSiteStatisticsUseTheLogHours(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
-			db := useInviteTestDatabase(t, dialect, "", &Log{}, &User{}, &LogHour{})
+			db := useInviteTestDatabase(t, dialect, "", &Log{}, &User{}, &LogHour{}, &LogHourUsage{})
 			previousLogDB, previousLogType := LOG_DB, common.LogDatabaseType()
 			LOG_DB = db
 			common.SetLogDatabaseType(common.MainDatabaseType())
+			initCol()
 			t.Cleanup(func() {
 				LOG_DB = previousLogDB
 				common.SetLogDatabaseType(previousLogType)
+				initCol()
 			})
 			sum := func(start, end int64) int {
 				stat, err := SumUsedQuota(0, 0, start, end, "", "", "", 0, "")
