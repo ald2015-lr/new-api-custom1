@@ -48,11 +48,10 @@ func pluginLoginChannelID(c *gin.Context) (int, bool) {
 	return channelID, true
 }
 
-// finishPluginLogin answers a login call; a done step stored a credential, so
-// the channel cache is reloaded and the change is audited.
+// finishPluginLogin answers a login call; a done step stored a credential, and
+// the change is audited.
 func finishPluginLogin(c *gin.Context, result service.PluginLoginResult, data gin.H) {
 	if credential := result.Step.Credential; credential != nil {
-		model.InitChannelCache()
 		recordManageAudit(c, "channel.update", map[string]any{
 			"id":             result.ChannelID,
 			"name":           result.ChannelName,

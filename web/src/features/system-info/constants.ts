@@ -27,6 +27,7 @@ export const SYSTEM_TASK_TYPE_LABEL: Record<string, string> = {
   async_task_poll: 'Async task polling',
   system_task_cleanup: 'Task history cleanup',
   log_hours: 'Usage log totals',
+  channel_save_withdrawn: 'Withdrawn channel save',
   sync_options: 'Settings sync',
   sync_channels: 'Channel sync',
   sync_authz: 'Permission sync',

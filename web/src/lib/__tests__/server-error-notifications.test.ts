@@ -24,6 +24,7 @@ import {
   CanceledError,
   type AxiosAdapter,
 } from 'axios'
+import i18next from 'i18next'
 import { createElement, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -84,6 +85,38 @@ it('uses an ordinary Error message and reports identical independent failures se
   expect(notify.mock.calls.map(([message]) => message)).toEqual([
     'The expression is invalid',
     'The expression is invalid',
+  ])
+})
+
+it('translates the reasons inside a message of the server too', async () => {
+  const notify = vi.spyOn(toast, 'error').mockReturnValue('error')
+  i18next.addResourceBundle('zhCN', 'translation', {
+    '{{failed}} not saved. {{errors}}': '{{failed}} 个没有保存。{{errors}}',
+    '{{channels}}: {{reason}}': '{{channels}}：{{reason}}',
+    'The database was busy': '数据库太忙',
+  })
+  await i18next.changeLanguage('zhCN')
+  const failed = (channels: string, reason: unknown) => ({
+    key: '{{channels}}: {{reason}}',
+    params: { channels, reason },
+  })
+
+  handleServerError({
+    success: false,
+    message: '2 not saved. #1: The database was busy; #2: disk full',
+    message_key: '{{failed}} not saved. {{errors}}',
+    message_params: {
+      failed: 2,
+      errors: [
+        failed('#1', { key: 'The database was busy' }),
+        failed('#2', 'disk full'),
+      ],
+    },
+  })
+
+  await i18next.changeLanguage('en')
+  expect(notify.mock.calls.map(([message]) => message)).toEqual([
+    '2 个没有保存。#1：数据库太忙; #2：disk full',
   ])
 })
 

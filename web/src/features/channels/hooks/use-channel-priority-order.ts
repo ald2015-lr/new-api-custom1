@@ -24,7 +24,7 @@ import { toast } from 'sonner'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { getChannelPriorityOrder, reorderChannelPriority } from '../api'
-import { channelsQueryKeys } from '../lib'
+import { channelsQueryKeys, reportFailedChange } from '../lib'
 import {
   applyPriorityPreview,
   previewPriorityDrop,
@@ -181,7 +181,7 @@ export function useChannelPriorityOrder(props: {
       if (session.current !== current) return
       await save({ ...current.drop, revision: snapshot.revision })
     } catch (error) {
-      handleServerError(error)
+      reportFailedChange(error)
       await client.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
     } finally {
       busy.current = false
@@ -205,7 +205,7 @@ export function useChannelPriorityOrder(props: {
       })
     } catch (error) {
       setUndo(null)
-      handleServerError(error)
+      reportFailedChange(error)
       await client.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
     } finally {
       busy.current = false

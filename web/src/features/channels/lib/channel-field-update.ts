@@ -29,12 +29,19 @@ const browserTimers: ChannelFieldUpdateTimers = {
   clearTimeout: (id) => window.clearTimeout(id),
 }
 
+/**
+ * Sends the values entered into one cell: once per pause in the input, and
+ * never two at a time, or the first could be stored last. onSettled runs when
+ * the last value entered has been dealt with.
+ */
 export function createChannelFieldUpdateScheduler(
-  onUpdate: (value: number) => void,
-  timers: ChannelFieldUpdateTimers = browserTimers
+  onUpdate: (value: number) => unknown,
+  timers: ChannelFieldUpdateTimers = browserTimers,
+  onSettled?: () => void
 ) {
   let timeoutId: number | undefined
   let pendingValue: number | undefined
+  let updating = false
 
   const clearPendingTimer = () => {
     if (timeoutId === undefined) return
@@ -42,13 +49,23 @@ export function createChannelFieldUpdateScheduler(
     timeoutId = undefined
   }
 
-  const commitPendingValue = () => {
+  const commitPendingValue = async () => {
     clearPendingTimer()
-    if (pendingValue === undefined) return
+    if (updating || pendingValue === undefined) return
 
     const value = pendingValue
     pendingValue = undefined
-    onUpdate(value)
+    updating = true
+    try {
+      await onUpdate(value)
+    } finally {
+      updating = false
+    }
+    if (pendingValue === undefined) {
+      onSettled?.()
+    } else if (timeoutId === undefined) {
+      await commitPendingValue()
+    }
   }
 
   return {
@@ -56,10 +73,10 @@ export function createChannelFieldUpdateScheduler(
       clearPendingTimer()
       pendingValue = value
       timeoutId = timers.setTimeout(
-        commitPendingValue,
+        () => void commitPendingValue(),
         CHANNEL_FIELD_UPDATE_DELAY_MS
       )
     },
-    flush: commitPendingValue,
+    flush: () => void commitPendingValue(),
   }
 }

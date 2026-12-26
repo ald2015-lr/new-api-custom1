@@ -142,7 +142,10 @@ func main() {
 	if common.MemoryCacheEnabled || common.IsMasterNode {
 		service.RegisterSyncTopic(model.SyncTopicChannels, func(ctx context.Context) error {
 			if common.MemoryCacheEnabled {
-				model.InitChannelCache()
+				// A failed read leaves the topic unapplied: the next tick reads again.
+				if err := model.ReloadChannelCache(); err != nil {
+					return err
+				}
 			}
 			return service.ScanScheduledPlugins(ctx)
 		})

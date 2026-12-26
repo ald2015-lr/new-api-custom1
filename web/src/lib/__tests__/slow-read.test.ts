@@ -16,7 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { AxiosResponse, InternalAxiosRequestConfig } from 'axios'
+import {
+  AxiosError,
+  type AxiosResponse,
+  type InternalAxiosRequestConfig,
+} from 'axios'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 import { useAuthStore, type AuthBundle } from '@/stores/auth-store'
@@ -42,7 +46,8 @@ beforeEach(() => {
         config,
         answer: (data) =>
           resolve({ data, status: 200, statusText: 'OK', headers: {}, config }),
-        fail: () => reject(new Error('Network Error')),
+        fail: () =>
+          reject(new AxiosError('Network Error', 'ERR_NETWORK', config)),
       })
     })
 })
@@ -148,3 +153,33 @@ it('sends a public read again when the session was restored meanwhile', async ()
   sent[1].answer('second')
   await expect(read).resolves.toMatchObject({ data: 'second' })
 })
+
+it.each([
+  ['stored', () => sent[1].answer({ success: true })],
+  ['failed', () => sent[1].fail()],
+])(
+  'reads again after a change is %s, although the same read is under way',
+  async (_, settle) => {
+    const before = api.get('/api/channel/')
+    const change = api.put('/api/channel/', { id: 1 }).catch(() => null)
+    await vi.advanceTimersByTimeAsync(0)
+    settle()
+    await change
+
+    const after = api.get('/api/channel/')
+    const joined = api.get('/api/channel/')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(sent).toHaveLength(3)
+
+    // The old answer comes late and must not end the sharing of the new read.
+    sent[0].answer('before')
+    await expect(before).resolves.toMatchObject({ data: 'before' })
+    const joinedLater = api.get('/api/channel/')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(sent).toHaveLength(3)
+    sent[2].answer('after')
+    for (const read of [after, joined, joinedLater]) {
+      await expect(read).resolves.toMatchObject({ data: 'after' })
+    }
+  }
+)

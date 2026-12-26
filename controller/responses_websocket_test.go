@@ -145,6 +145,7 @@ func setupResponsesWSRequestTest(t *testing.T) (*model.User, *model.Token) {
 	}
 	setting.ModelRequestRateLimitEnabled = false
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB = previousDB
 		model.LOG_DB = previousLogDB
 		common.SetDatabaseTypes(previousType, previousLogType)

@@ -238,6 +238,7 @@ func refreshPluginCredentialLine(channelID, keyIndex int, used string) (string, 
 		// The plugin call held no channel lock, so the result replaces the
 		// line only if no login or edit replaced it meanwhile.
 		stored, err := model.UpdateChannelLocked(channelID, func(channel *model.Channel) error {
+			storedElsewhere, needsLogin = false, false // it may run again
 			lines := pluginCredentialKeyLines(channel)
 			index := locatePluginCredentialLine(lines, keyIndex, used, usedCredential)
 			if index < 0 {
@@ -523,8 +524,6 @@ func pluginErrorCategory(err error) string {
 		return "needs_login"
 	case errors.Is(err, ErrPluginCredentialRemoved):
 		return "credential_removed"
-	case errors.Is(err, model.ErrChannelKeyChanged):
-		return "key_changed"
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, model.ErrPluginRefreshLockTimeout):
 		return "timeout"
 	case errors.As(err, &hookErr):

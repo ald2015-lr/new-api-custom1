@@ -34,7 +34,7 @@ const (
 func setupOptionAccessTest(t *testing.T) *gorm.DB {
 	t.Helper()
 	db := setupManageUserTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.SystemTask{}, &model.SystemTaskLock{}))
 	initManageUserAuthz(t, db)
 	assignTestDeputy(t, db, optionTestDeputy)
 	previous, previousHold := common.OptionMap, common.PrivilegedSignInReviewRequired

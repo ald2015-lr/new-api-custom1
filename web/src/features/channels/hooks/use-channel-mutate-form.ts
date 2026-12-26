@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation } from '@tanstack/react-query'
+import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -36,14 +37,39 @@ import {
   transformFormDataToUpdatePayload,
   type ChannelFormValues,
 } from '../lib'
+import { newSaveId } from '../lib/confirm-save'
 import type { Channel } from '../types'
 
 type UseChannelMutateFormParams = {
+  open: boolean
   currentRow?: Channel | null
   isEditing: boolean
   isMultiKeyChannel: boolean
+  /** The form as it was loaded from the channel being edited. */
+  loadedValues?: () => ChannelFormValues | undefined
   onSuccess: () => void
 }
+
+/**
+ * Fields that the list, tag edits, reordering and upstream model updates change
+ * as well, on this page or another. An edit sends them only when the form
+ * changed them: it must not put back what they were when the form was opened.
+ */
+const SHARED_UPDATE_FIELDS = [
+  'name',
+  'priority',
+  'weight',
+  'tag',
+  'models',
+  'group',
+  'model_mapping',
+  'param_override',
+  'header_override',
+  'status_code_mapping',
+  'test_model',
+  'auto_ban',
+  'remark',
+] satisfies (keyof Channel)[]
 
 const SENSITIVE_UPDATE_FIELDS = [
   'type',
@@ -66,6 +92,13 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
 
+  // One new channel keeps its name until it is added, so pressing the button
+  // again after a lost answer never adds it twice.
+  const createName = useRef('')
+  useEffect(() => {
+    if (!props.open) createName.current = ''
+  }, [props.open])
+
   return useMutation({
     mutationFn: async (
       data: ChannelFormValues
@@ -77,6 +110,16 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
         )
         if (!data.key?.trim()) {
           delete payload.key
+        }
+        const loadedValues = props.loadedValues?.()
+        if (loadedValues) {
+          const loaded = transformFormDataToUpdatePayload(
+            loadedValues,
+            props.currentRow.id
+          )
+          for (const field of SHARED_UPDATE_FIELDS) {
+            if (payload[field] === loaded[field]) delete payload[field]
+          }
         }
         if (!canEditSensitive) {
           for (const field of SENSITIVE_UPDATE_FIELDS) {
@@ -107,9 +150,17 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
       }
 
       const payload = transformFormDataToCreatePayload(data)
-      const response = await createChannel(payload)
+      createName.current ||= newSaveId()
+      const response = await createChannel(payload, createName)
       if (!response.success) {
         throw createServerError(response, t(ERROR_MESSAGES.CREATE_FAILED))
+      }
+      createName.current = ''
+      if (response.data?.already_added) {
+        return {
+          messageKey: SUCCESS_MESSAGES.ALREADY_ADDED,
+          channelId: response.data.ids?.[0],
+        }
       }
       // A login plugin opens its login dialog on the new channel.
       return {

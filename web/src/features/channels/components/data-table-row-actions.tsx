@@ -91,6 +91,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((s) => s.auth.user)
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
+  const [isDeleting, setIsDeleting] = useState(false)
   const [isTesting, setIsTesting] = useState(false)
   const [isTogglingStatus, setIsTogglingStatus] = useState(false)
 
@@ -404,10 +405,16 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         )}
         confirmText={t('Delete')}
         destructive
-        handleConfirm={() => {
+        isLoading={isDeleting}
+        handleConfirm={async () => {
           if (!canEditSensitive) return
-          handleDeleteChannel(channel.id, queryClient)
-          setDeleteConfirmOpen(false)
+          setIsDeleting(true)
+          try {
+            await handleDeleteChannel(channel.id, queryClient)
+            setDeleteConfirmOpen(false)
+          } finally {
+            setIsDeleting(false)
+          }
         }}
       />
     </div>

@@ -281,6 +281,16 @@ function messageText(value: unknown): string | undefined {
   return value
 }
 
+/** A parameter can be a message itself, or a list of them, to translate too. */
+function translateMessageParam(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(translateMessageParam).join('; ')
+  if (!isRecord(value) || typeof value.key !== 'string') return value
+  return getServerMessage({
+    message_key: value.key,
+    message_params: value.params,
+  })
+}
+
 /**
  * The backend sends web console messages as English source text in
  * `message_key` (a key of the locale files) plus `message_params`, and keeps
@@ -289,10 +299,15 @@ function messageText(value: unknown): string | undefined {
 export function getServerMessage(value: unknown): string | undefined {
   if (!isRecord(value)) return undefined
   if (typeof value.message_key === 'string' && value.message_key) {
-    return i18next.t(
-      value.message_key,
-      isRecord(value.message_params) ? value.message_params : undefined
-    )
+    const params = isRecord(value.message_params)
+      ? Object.fromEntries(
+          Object.entries(value.message_params).map(([name, param]) => [
+            name,
+            translateMessageParam(param),
+          ])
+        )
+      : undefined
+    return i18next.t(value.message_key, params)
   }
   return messageText(value.message)
 }

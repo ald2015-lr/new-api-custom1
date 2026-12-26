@@ -12,10 +12,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 )
 
-type CodexCredentialRefreshOptions struct {
-	ResetCaches bool
-}
-
 type CodexOAuthKey struct {
 	IDToken      string `json:"id_token,omitempty"`
 	AccessToken  string `json:"access_token,omitempty"`
@@ -39,7 +35,10 @@ func parseCodexOAuthKey(raw string) (*CodexOAuthKey, error) {
 	return &key, nil
 }
 
-func RefreshCodexChannelCredential(ctx context.Context, channelID int, opts CodexCredentialRefreshOptions) (*CodexOAuthKey, *model.Channel, error) {
+// RefreshCodexChannelCredential gets a new credential for the channel's key and
+// stores it, unless the key was replaced meanwhile. The new key also reaches
+// this node's channel cache.
+func RefreshCodexChannelCredential(ctx context.Context, channelID int) (*CodexOAuthKey, *model.Channel, error) {
 	ch, err := model.GetChannelById(channelID, true)
 	if err != nil {
 		return nil, nil, err
@@ -91,13 +90,13 @@ func RefreshCodexChannelCredential(ctx context.Context, channelID int, opts Code
 		return nil, nil, err
 	}
 
-	if err := model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).Update("key", string(encoded)).Error; err != nil {
+	if _, err := model.UpdateChannelLocked(ch.Id, func(stored *model.Channel) error {
+		if stored.Key == ch.Key {
+			stored.Key = string(encoded)
+		}
+		return nil
+	}); err != nil {
 		return nil, nil, err
-	}
-	model.BumpSyncTopic(model.SyncTopicChannels)
-
-	if opts.ResetCaches {
-		model.InitChannelCache()
 	}
 
 	return oauthKey, ch, nil

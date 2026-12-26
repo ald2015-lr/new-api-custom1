@@ -65,7 +65,7 @@ func useProviderPluginDatabase(t *testing.T) *gorm.DB {
 		sqlDB.SetMaxOpenConns(1)
 	}
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	tables := []any{&model.Channel{}, &model.Ability{}, &model.AuthFlow{}, &model.User{}}
+	tables := []any{&model.Channel{}, &model.Ability{}, &model.AuthFlow{}, &model.User{}, &model.SystemTask{}, &model.SystemTaskLock{}}
 	require.NoError(t, database.AutoMigrate(tables...))
 	t.Cleanup(func() { require.NoError(t, database.Migrator().DropTable(tables...)) })
 	var version string
@@ -84,6 +84,7 @@ func useProviderPluginDatabase(t *testing.T) *gorm.DB {
 	common.MemoryCacheEnabled, common.RedisEnabled = false, false
 	InitHttpClient()
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.SetDatabaseTypes(previousMain, previousLog)
 		common.MemoryCacheEnabled, common.RedisEnabled = previousMemory, previousRedis
@@ -444,9 +445,14 @@ func TestRefreshRotatedTokenIsNeverSentAgain(t *testing.T) {
 
 	// A request still holding the old line gets the stored one, with no call,
 	// and a node whose cache still holds the old line learns the stored one.
+	model.WaitForChannelReloads()
 	previousMemoryCache := common.MemoryCacheEnabled
 	common.MemoryCacheEnabled = true
-	t.Cleanup(func() { common.MemoryCacheEnabled = previousMemoryCache; model.InitChannelCache() })
+	t.Cleanup(func() {
+		model.WaitForChannelReloads()
+		common.MemoryCacheEnabled = previousMemoryCache
+		model.InitChannelCache()
+	})
 	model.InitChannelCache()
 	model.CacheUpdateChannelKey(channel.Id, line)
 	stale, err := RefreshPluginCredential(context.Background(), channel.Id, 0, line)
@@ -1178,6 +1184,7 @@ func TestScheduledHookDoesNotBlockKeySelection(t *testing.T) {
 }`)
 			channel := createProviderChannel(t, plugin.Meta.Key, server.URL, "recovering\nother\nhealthy", true)
 			require.True(t, model.UpdateChannelStatus(channel.Id, "recovering", common.ChannelStatusAutoDisabled, "quota"))
+			model.WaitForChannelReloads()
 			common.MemoryCacheEnabled = cacheEnabled
 			model.InitChannelCache()
 			channel, err := model.CacheGetChannel(channel.Id)
@@ -1311,6 +1318,7 @@ func TestScheduledSyncSkipsIdleAndFollowerNodes(t *testing.T) {
 			}
 			plugin := registerScheduledPlugin(t, hooks)
 			createProviderChannel(t, plugin.Meta.Key, "https://vendor.example", "own-key", false)
+			model.InitChannelCache() // the reload the insert asked for is over
 			previous := scheduledPlugins
 			scheduledPlugins = &pluginScheduler{}
 			t.Cleanup(func() { scheduledPlugins.workers.Wait(); scheduledPlugins = previous })
@@ -1335,6 +1343,7 @@ func TestScheduledSyncRetriesFailedQuery(t *testing.T) {
 	database := useNodeSync(t)
 	plugin := registerScheduledPlugin(t, `export function scheduled() { throw new Error("initial jitter must defer JS"); }`)
 	createProviderChannel(t, plugin.Meta.Key, "https://vendor.example", "own-key", false)
+	model.WaitForChannelReloads()
 	previous := scheduledPlugins
 	scheduledPlugins = &pluginScheduler{}
 	t.Cleanup(func() { scheduledPlugins.workers.Wait(); scheduledPlugins = previous })
@@ -1380,15 +1389,16 @@ func TestScheduledOwnDisableSyncDuringCommitDoesNotRecurse(t *testing.T) {
 	releaseCommit := sync.OnceFunc(func() { close(release) })
 	defer releaseCommit()
 	var held atomic.Bool
-	// Hold the hook after its topic bump commits, before run's bookkeeping.
-	require.NoError(t, database.Callback().Create().After("gorm:commit_or_rollback_transaction").Register("scheduled_hold_commit", func(tx *gorm.DB) {
-		row, ok := tx.Statement.Dest.(*model.SystemTask)
-		if ok && row.Type == model.SyncTaskType(model.SyncTopicChannels) && tx.Error == nil && held.CompareAndSwap(false, true) {
+	// Hold the hook after its write and the topic's task commit, before run's
+	// bookkeeping: at the administrators' notice, which reads the users.
+	model.WaitForChannelReloads()
+	require.NoError(t, database.Callback().Query().Before("gorm:query").Register("scheduled_hold_commit", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*[]model.User); ok && held.CompareAndSwap(false, true) {
 			close(committed)
 			<-release
 		}
 	}))
-	t.Cleanup(func() { require.NoError(t, database.Callback().Create().Remove("scheduled_hold_commit")) })
+	t.Cleanup(func() { require.NoError(t, database.Callback().Query().Remove("scheduled_hold_commit")) })
 	key := pluginScheduledKey{channel.Id, 0}
 	scheduledPlugins.scan([]*model.Channel{channel}, scheduledPlugins.entries[key].next)
 	select {
