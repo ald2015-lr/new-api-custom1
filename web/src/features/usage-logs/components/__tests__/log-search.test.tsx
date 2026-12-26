@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClientProvider } from '@tanstack/react-query'
 import {
   createMemoryHistory,
   createRootRoute,
@@ -32,6 +32,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { PageFooterProvider } from '@/components/layout/components/page-footer'
 import { api, type ApiRequestConfig } from '@/lib/api'
 import { formatLogQuota } from '@/lib/format'
+import { createAppQueryClient } from '@/lib/query-client'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
@@ -136,11 +137,8 @@ function renderPage(search: string, component: typeof Page = Page) {
       initialEntries: [`/usage-logs/common?${PERIOD}&${search}`],
     }),
   })
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  })
   render(
-    <QueryClientProvider client={client}>
+    <QueryClientProvider client={createAppQueryClient()}>
       <RouterProvider router={router} />
     </QueryClientProvider>
   )
@@ -161,6 +159,8 @@ function renderPage(search: string, component: typeof Page = Page) {
 const nextButton = () => screen.getByRole('button', { name: 'Go to next page' })
 const previousButton = () =>
   screen.getByRole('button', { name: 'Go to previous page' })
+const wait = (seconds: number) =>
+  act(async () => vi.setSystemTime(Date.now() + seconds * 1000))
 const time = (at: number) => {
   const date = new Date(at * 1000)
   const two = (value: number) => String(value).padStart(2, '0')
@@ -229,7 +229,7 @@ describe('the total of the usage logs', () => {
 })
 
 describe('the pages of the usage logs', () => {
-  it('begin right after the page before, also when it is opened again', async () => {
+  it('begin right after the page before, also when they are read again', async () => {
     const user = userEvent.setup()
     const page = renderPage('pageSize=2')
     await (
@@ -255,12 +255,47 @@ describe('the pages of the usage logs', () => {
     expect(screen.getByText('5', { selector: 'span' })).toBeVisible()
     expect(nextButton()).toBeDisabled()
 
+    await wait(20)
     await user.click(previousButton())
     const again = await page.request(page.list, 3)
     expect([again.params.get('p'), again.params.get('cursor')]).toEqual([
       '2',
       'after-2',
     ])
+  })
+
+  it('leave out no log when newer ones arrive between going back and forth', async () => {
+    const user = userEvent.setup()
+    const page = renderPage('pageSize=2')
+    await (
+      await page.request(page.list, 0)
+    ).answer(step(['model-1', 'model-2'], 'after-2'))
+    await screen.findByText('model-1')
+    await wait(12)
+    await user.click(nextButton())
+    await (
+      await page.request(page.list, 1)
+    ).answer(step(['model-3', 'model-4'], 'after-4'))
+    await screen.findByText('model-3')
+
+    // The first page is old by now and is read again, the second is not.
+    await wait(3)
+    await user.click(previousButton())
+    await (
+      await page.request(page.list, 2)
+    ).answer(step(['new-1', 'new-2'], 'after-new-2'))
+    await screen.findByText('new-1')
+    await wait(3)
+    await user.click(nextButton())
+
+    const second = await page.request(page.list, 3)
+    expect([second.params.get('p'), second.params.get('cursor')]).toEqual([
+      '2',
+      'after-new-2',
+    ])
+    await second.answer(step(['model-1', 'model-2'], 'after-2'))
+    expect(await screen.findByText('model-1')).toBeVisible()
+    expect(screen.queryByText('model-3')).toBeNull()
   })
 
   it('are found by their number when a link opens one', async () => {
@@ -427,6 +462,33 @@ describe('a search that takes longer than one request', () => {
     ])
   })
 
+  it('shows each log once when an older server answers the rest', async () => {
+    const user = userEvent.setup()
+    const page = renderPage('pageSize=4')
+    await (
+      await page.request(page.list, 0)
+    ).answer(step(['model-1'], 'back-1', NOW - DAY))
+    await user.click(
+      await screen.findByRole('button', { name: 'Search further back' })
+    )
+    // It knows no cursor, and sends the page from its beginning.
+    await (
+      await page.request(page.list, 1)
+    ).answer({
+      items: logsNamed('model-1', 'model-2', 'model-3'),
+      total: 3,
+      page: 1,
+      page_size: 4,
+    })
+
+    expect(await screen.findByText('model-3')).toBeVisible()
+    expect(screen.getAllByText('model-1')).toHaveLength(1)
+    expect(screen.getByText('3', { selector: 'span' })).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Search further back' })
+    ).toBeNull()
+  })
+
   it('keeps what it found when going on fails', async () => {
     const user = userEvent.setup()
     const page = renderPage('pageSize=3')
@@ -489,6 +551,28 @@ describe('the statistics of the usage logs', () => {
     expect(await screen.findByText('Adding up…')).toBeVisible()
     expect(screen.getByText('—')).toBeVisible()
     expect(screen.queryByText(`${formatLogQuota(0)}+`)).toBeNull()
+  })
+
+  it('are those of an older server alone when one answers the rest', async () => {
+    const page = renderPage('', StatsPage)
+    await (
+      await page.request(page.stats, 0)
+    ).answer({
+      quota: 5000000,
+      rpm: 1,
+      tpm: 2,
+      next: 'n1',
+      searched_to: NOW - DAY,
+    })
+    // It knows no parts, and sends the sum of all logs.
+    await (
+      await page.request(page.stats, 1)
+    ).answer({ quota: 6000000, rpm: 3, tpm: 4 })
+
+    expect(await screen.findByText(formatLogQuota(6000000))).toBeVisible()
+    expect(screen.getByText('3')).toBeVisible()
+    expect(screen.queryByText(/since|Adding up/)).toBeNull()
+    expect(page.stats()).toHaveLength(2)
   })
 
   it('are complete without a note when nothing is left', async () => {

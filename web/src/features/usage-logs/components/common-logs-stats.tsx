@@ -92,7 +92,11 @@ export function CommonLogsStats() {
     getNextPageParam: (last: LogStatsPart) => last.next || undefined,
     placeholderData: (previousData) => previousData,
   })
-  const parts = query.data?.pages ?? []
+  const answers = query.data?.pages ?? []
+  // An older server beside the new ones knows no parts: it answers with the
+  // whole sum, also when it is asked for the rest.
+  const last = answers.at(-1)
+  const parts = last && last.next === undefined ? [last] : answers
   // The logs are added up from the newest back, a few seconds per request. The
   // list never waits for that, and it does not go on forever.
   const goesOn =
@@ -106,7 +110,7 @@ export function CommonLogsStats() {
   }, [goesOn, isFetching, fetchNextPage])
 
   const quota = parts.reduce((sum, part) => sum + part.quota, 0)
-  const searchedTo = query.hasNextPage ? parts.at(-1)?.searched_to : undefined
+  const searchedTo = query.hasNextPage ? last?.searched_to : undefined
   let quotaLabel = sensitiveVisible ? formatLogQuota(quota) : '••••'
   let quotaNote: string | undefined
   if (searchedTo) {

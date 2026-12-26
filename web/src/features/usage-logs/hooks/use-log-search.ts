@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import {
+  hashKey,
   useInfiniteQuery,
   useIsFetching,
   useQuery,
@@ -55,6 +56,15 @@ interface LogSearchOptions {
   pageSize: number
   /** The URL search: it holds every filter. */
   searchParams: Record<string, unknown>
+}
+
+/**
+ * The answers that make up a page. An older server beside the new ones knows no
+ * steps: it answers with the whole page, also when it is asked for the rest.
+ */
+function answersOfPage(answers: Answer[]): Answer[] {
+  const last = answers.at(-1)
+  return last && !isLogSearchStep(last) ? [last] : answers
 }
 
 function countRows(answers: Answer[]): number {
@@ -120,27 +130,21 @@ export function useLogSearch(options: LogSearchOptions) {
   const isAdmin = viewAccess !== 'self'
   const { page: _page, pageSize: _size, ...filters } = options.searchParams
   const searchKey = [logCategory, viewAccess, hideRechargeTypes, filters]
-  const keyOfPage = (index: number) => [
-    'logs',
-    ...searchKey,
-    pageSize,
-    index,
-    t,
-  ]
-  const queryKey = keyOfPage(pageIndex)
+  // Where the pages of this search begin: each right after the page before as it
+  // was shown, whatever arrived since. A page that was read with another
+  // beginning is another page, or the logs in between would be on neither.
+  const [opened, setOpened] = useState<{
+    search: string
+    starts: Record<number, string | undefined>
+  }>({ search: '', starts: {} })
+  const search = hashKey([...searchKey, pageSize])
+  const start = opened.search === search ? opened.starts[pageIndex] : undefined
+  const queryKey = ['logs', ...searchKey, pageSize, pageIndex, start, t]
 
   const query = useInfiniteQuery({
     queryKey,
     initialPageParam: null as StepStart,
     queryFn: async ({ pageParam, signal }): Promise<Answer> => {
-      let cursor = pageParam?.cursor
-      if (!cursor && pageIndex > 0) {
-        // Right after the page before as it was shown, whatever arrived since.
-        const before = queryClient.getQueryData<Answers>(
-          keyOfPage(pageIndex - 1)
-        )
-        cursor = endOfPage(before?.pages ?? [], pageSize) || undefined
-      }
       const result = await fetchLogsByCategory({
         logCategory,
         isAdmin,
@@ -148,7 +152,7 @@ export function useLogSearch(options: LogSearchOptions) {
         pageSize,
         searchParams: filters,
         hideRechargeTypes,
-        step: { cursor, limit: pageParam?.limit },
+        step: pageParam ?? { cursor: start },
         signal,
       })
       if (!result?.success) {
@@ -172,11 +176,11 @@ export function useLogSearch(options: LogSearchOptions) {
   })
 
   const pages = query.data?.pages
+  const answers = useMemo(() => answersOfPage(pages ?? []), [pages])
   const logs = useMemo(
-    () => (pages ?? []).flatMap((answer): unknown[] => answer.items),
-    [pages]
+    () => answers.flatMap((answer): unknown[] => answer.items),
+    [answers]
   )
-  const answers = pages ?? []
   const last = answers.at(-1)
   const rows = logs.length
   const { isPlaceholderData, isFetching, isFetchingNextPage, hasNextPage } =
@@ -194,6 +198,15 @@ export function useLogSearch(options: LogSearchOptions) {
   }, [goesOn, isFetching, fetchNextPage])
 
   const end = isPlaceholderData ? undefined : endOfPage(answers, pageSize)
+  useEffect(() => {
+    setOpened((before) => {
+      const starts = before.search === search ? before.starts : {}
+      const next = end || undefined
+      return starts[pageIndex + 1] === next && before.search === search
+        ? before
+        : { search, starts: { ...starts, [pageIndex + 1]: next } }
+    })
+  }, [search, pageIndex, end])
   const totalQuery = useQuery({
     queryKey: ['logs-total', ...searchKey],
     enabled: end !== undefined && end !== '',
