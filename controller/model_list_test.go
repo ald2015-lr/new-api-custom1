@@ -547,6 +547,7 @@ func TestGetUserModelsReadsTheMemoryCacheWhenOn(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
 	originalMemoryCacheEnabled := common.MemoryCacheEnabled
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		// Leave an empty channel cache behind for the next tests.
 		common.MemoryCacheEnabled = true
 		db.Exec("DELETE FROM abilities")
@@ -658,6 +659,7 @@ func TestListModelsUsesAdvancedCustomEndpointTypesFromPricingCache(t *testing.T)
 	originalMemoryCacheEnabled := common.MemoryCacheEnabled
 	common.MemoryCacheEnabled = true
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		common.MemoryCacheEnabled = originalMemoryCacheEnabled
 		model.InvalidatePricingCache()
 	})

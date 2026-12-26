@@ -110,6 +110,7 @@ func TestKlingNativeRouteSubmitPollSettleAndQuery(t *testing.T) {
 	previousModelRatios := ratio_setting.ModelRatio2JSONString()
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"kling-v3":1}`))
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB = previousDB
 		model.LOG_DB = previousLogDB
 		common.MemoryCacheEnabled = previousMemoryCache
@@ -308,6 +309,7 @@ func TestDoubaoRelayedImageStreamSettlement(t *testing.T) {
 	// 10,000 quota per image.
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"`+seedream+`":0.02}`))
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB = previousDB
 		model.LOG_DB = previousLogDB
 		common.MemoryCacheEnabled = previousMemoryCache
@@ -454,6 +456,7 @@ func TestKlingNativeRouteHidesTheUpstreamBalanceError(t *testing.T) {
 	previousModelRatios := ratio_setting.ModelRatio2JSONString()
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"kling-v3":1}`))
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.MemoryCacheEnabled, common.RedisEnabled = previousMemoryCache, previousRedisEnabled
 		constant.ErrorLogEnabled, common.RetryTimes = previousErrorLog, previousRetryTimes
@@ -563,6 +566,7 @@ func TestGeminiFreeKeyChannelHidesFreeTierErrorsOfVeo(t *testing.T) {
 	previousModelRatios := ratio_setting.ModelRatio2JSONString()
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"`+veo+`":1}`))
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		if sqlDB, err := database.DB(); err == nil {
 			_ = sqlDB.Close()
 		}
@@ -683,6 +687,7 @@ func TestTaskSubmissionRunsRequestPlugins(t *testing.T) {
 	previousPrices := ratio_setting.ModelPrice2JSONString()
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"rp-video-1":0.01}`))
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled, constant.ErrorLogEnabled = previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis, previousErrorLog
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices))
@@ -830,6 +835,7 @@ func TestNativeRouteDecodesTheIngressBody(t *testing.T) {
 	previousModelRatios := ratio_setting.ModelRatio2JSONString()
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"kling-v3":1}`))
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.RedisEnabled = previousMemoryCache, previousBatchUpdate, previousLogConsume, previousRedis
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousModelRatios))

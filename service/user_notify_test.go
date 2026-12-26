@@ -109,6 +109,7 @@ func TestChannelNoticesFollowEachAdministratorsSwitch(t *testing.T) {
 	fetch := system_setting.GetFetchSetting()
 	previousFetch := *fetch
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB = previousDB
 		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
 		constant.NotifyLimitCount = previousNotifyLimit
@@ -223,6 +224,7 @@ func TestNovelAIAccountNoticesGoToRootOncePerEpisode(t *testing.T) {
 	fetch := system_setting.GetFetchSetting()
 	previousFetch := *fetch
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB = previousDB
 		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
 		constant.NotifyLimitCount = previousNotifyLimit

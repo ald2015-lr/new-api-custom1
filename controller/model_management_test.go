@@ -78,6 +78,7 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 	require.NoError(t, database.Raw(query).Scan(&version).Error)
 	t.Logf("database version: %s", version)
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		for _, value := range restoreRatios {
 			require.NoError(t, value.restore(value.value))
 		}

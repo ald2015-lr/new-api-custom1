@@ -2120,6 +2120,7 @@ func setupChannelRoutingTestDB(t *testing.T, dialect string) *gorm.DB {
 	database.Config.NamingStrategy = schema.NamingStrategy{TablePrefix: "endpoint_route_" + common.GetUUID() + "_"}
 	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Task{}, &model.SystemTask{}, &model.SystemTaskLock{}))
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		for _, table := range []any{&model.Ability{}, &model.Channel{}, &model.Task{}} {
 			require.NoError(t, database.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
 		}

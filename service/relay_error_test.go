@@ -70,6 +70,7 @@ func TestProcessChannelErrorMasksDisableReasonAndNotification(t *testing.T) {
 	fetch := system_setting.GetFetchSetting()
 	previousFetch := *fetch
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB = previousDB
 		common.SetMainDatabaseType(previousType)
 		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis

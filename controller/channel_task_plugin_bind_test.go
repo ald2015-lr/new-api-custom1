@@ -39,6 +39,7 @@ func setupTaskPluginBindChannelTest(t *testing.T) {
 	// permission root turned off.
 	require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{authz.ResourceTaskPlugin: {authz.ActionBind: false}}))
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		common.IsMasterNode = wasMaster
 		common.RedisEnabled = previousRedisEnabled
 		model.DB = originalDB

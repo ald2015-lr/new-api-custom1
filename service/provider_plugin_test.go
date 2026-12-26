@@ -84,6 +84,7 @@ func useProviderPluginDatabase(t *testing.T) *gorm.DB {
 	common.MemoryCacheEnabled, common.RedisEnabled = false, false
 	InitHttpClient()
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 		common.SetDatabaseTypes(previousMain, previousLog)
 		common.MemoryCacheEnabled, common.RedisEnabled = previousMemory, previousRedis
@@ -444,9 +445,14 @@ func TestRefreshRotatedTokenIsNeverSentAgain(t *testing.T) {
 
 	// A request still holding the old line gets the stored one, with no call,
 	// and a node whose cache still holds the old line learns the stored one.
+	model.WaitForChannelReloads()
 	previousMemoryCache := common.MemoryCacheEnabled
 	common.MemoryCacheEnabled = true
-	t.Cleanup(func() { common.MemoryCacheEnabled = previousMemoryCache; model.InitChannelCache() })
+	t.Cleanup(func() {
+		model.WaitForChannelReloads()
+		common.MemoryCacheEnabled = previousMemoryCache
+		model.InitChannelCache()
+	})
 	model.InitChannelCache()
 	model.CacheUpdateChannelKey(channel.Id, line)
 	stale, err := RefreshPluginCredential(context.Background(), channel.Id, 0, line)
@@ -1178,6 +1184,7 @@ func TestScheduledHookDoesNotBlockKeySelection(t *testing.T) {
 }`)
 			channel := createProviderChannel(t, plugin.Meta.Key, server.URL, "recovering\nother\nhealthy", true)
 			require.True(t, model.UpdateChannelStatus(channel.Id, "recovering", common.ChannelStatusAutoDisabled, "quota"))
+			model.WaitForChannelReloads()
 			common.MemoryCacheEnabled = cacheEnabled
 			model.InitChannelCache()
 			channel, err := model.CacheGetChannel(channel.Id)
@@ -1336,6 +1343,7 @@ func TestScheduledSyncRetriesFailedQuery(t *testing.T) {
 	database := useNodeSync(t)
 	plugin := registerScheduledPlugin(t, `export function scheduled() { throw new Error("initial jitter must defer JS"); }`)
 	createProviderChannel(t, plugin.Meta.Key, "https://vendor.example", "own-key", false)
+	model.WaitForChannelReloads()
 	previous := scheduledPlugins
 	scheduledPlugins = &pluginScheduler{}
 	t.Cleanup(func() { scheduledPlugins.workers.Wait(); scheduledPlugins = previous })

@@ -36,9 +36,10 @@ func setupTaskPluginControllerTest(t *testing.T) {
 	originalDB := model.DB
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
+	keepOneInMemoryConnection(t, database)
 	require.NoError(t, database.AutoMigrate(&model.TaskPlugin{}, &model.Channel{}, &model.Ability{}, &model.Task{}, &model.Option{}, &model.SystemTask{}, &model.SystemTaskLock{}))
 	model.DB = database
-	t.Cleanup(func() { model.DB = originalDB })
+	t.Cleanup(func() { model.WaitForChannelReloads(); model.DB = originalDB })
 }
 
 const lifecyclePluginSource = `
@@ -343,7 +344,7 @@ func TestTaskPluginSourceAboveMySQLTextLimitRoundTrips(t *testing.T) {
 	database, _ := openTaskDialectDatabase(t, &model.TaskPlugin{})
 	originalDB := model.DB
 	model.DB = database
-	t.Cleanup(func() { model.DB = originalDB })
+	t.Cleanup(func() { model.WaitForChannelReloads(); model.DB = originalDB })
 
 	source, err := plugins.Source("alibaba")
 	require.NoError(t, err)
