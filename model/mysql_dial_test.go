@@ -135,3 +135,24 @@ func TestMySQLDialerRemembersAddresses(t *testing.T) {
 		assert.Len(t, f.lookups, lookups, "an IP address needs no query")
 	})
 }
+
+func TestCompleteMySQLDSN(t *testing.T) {
+	const server = "user:p@ss?w@tcp(db.example.com:3306)/app"
+	for _, test := range []struct {
+		dsn, want string
+		prepare   bool
+	}{
+		{server, server + "?parseTime=true&interpolateParams=true", false},
+		{server + "?charset=utf8mb4&parseTime=True&loc=Local", server + "?charset=utf8mb4&parseTime=True&loc=Local&interpolateParams=true", false},
+		{server + "?charset=utf8mb4,utf8", server + "?charset=utf8mb4,utf8&parseTime=true&interpolateParams=true", false},
+		{server + "?parseTime=true&interpolateParams=true", server + "?parseTime=true&interpolateParams=true", false},
+		{server + "?parseTime=true&interpolateParams=false", server + "?parseTime=true&interpolateParams=false", true},
+		{server + "?parseTime=true&charset=gbk", server + "?parseTime=true&charset=gbk", true},
+		{server + "?parseTime=true&collation=gbk_chinese_ci", server + "?parseTime=true&collation=gbk_chinese_ci", true},
+		{"no DSN", "no DSN?parseTime=true", true},
+	} {
+		dsn, prepare := completeMySQLDSN(test.dsn)
+		assert.Equal(t, test.want, dsn)
+		assert.Equal(t, test.prepare, prepare, test.dsn)
+	}
+}

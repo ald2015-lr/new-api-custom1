@@ -21,13 +21,21 @@ const (
 	// mysqlHostFreshFor is how long the addresses of a host are used without
 	// asking again. Older ones are used too, while a query for new ones runs.
 	mysqlHostFreshFor = time.Minute
+	// mysqlUnansweredFor is how long an open connection may stay without any
+	// sign of the server before it counts as lost. A query may take longer: the
+	// system of the server answers for it.
+	mysqlUnansweredFor = 15 * time.Second
 )
 
 func init() {
 	mysql.RegisterDialContext("tcp", (&mysqlDialer{
 		lookup: net.DefaultResolver.LookupHost,
-		dial:   (&net.Dialer{}).DialContext,
-		hosts:  map[string]*mysqlHost{},
+		dial: (&net.Dialer{
+			Control: limitUnanswered,
+			// Finds the lost ones among the idle connections of the pool.
+			KeepAliveConfig: net.KeepAliveConfig{Enable: true, Idle: 10 * time.Second, Interval: 5 * time.Second, Count: 2},
+		}).DialContext,
+		hosts: map[string]*mysqlHost{},
 	}).DialContext)
 }
 
