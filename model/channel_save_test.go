@@ -733,6 +733,7 @@ func TestChannelBatchGetsAroundWhatFails(t *testing.T) {
 				fail       func(ids []int) error
 				unsaved    []int
 				statements int
+				reasons    string
 			}{
 				{name: "too many at once for the line", fail: func(ids []int) error {
 					if len(ids) > 5 {
@@ -740,13 +741,14 @@ func TestChannelBatchGetsAroundWhatFails(t *testing.T) {
 					}
 					return nil
 				}},
-				{name: "two rows locked by somebody else", unsaved: []int{82003, 82008}, fail: func(ids []int) error {
+				{name: "two rows locked by somebody else", unsaved: []int{82003, 82008}, reasons: `[{"key":"{{channels}}: {{reason}}","params":{"channels":"#82003, #82008",
+					"reason":{"key":"The database was busy or did not answer. Nothing was saved, please try again"}}}]`, fail: func(ids []int) error {
 					if slices.Contains(ids, 82003) || slices.Contains(ids, 82008) {
 						return errNoAnswer
 					}
 					return nil
 				}},
-				{name: "a row that cannot be written", unsaved: []int{82011}, fail: func(ids []int) error {
+				{name: "a row that cannot be written", unsaved: []int{82011}, reasons: `[{"key":"{{channels}}: {{reason}}","params":{"channels":"#82011","reason":"disk full"}}]`, fail: func(ids []int) error {
 					if slices.Contains(ids, 82011) {
 						return errors.New("disk full")
 					}
@@ -781,8 +783,20 @@ func TestChannelBatchGetsAroundWhatFails(t *testing.T) {
 						require.NoError(t, err)
 					} else {
 						require.Error(t, err)
+						var message *common.Message
+						require.ErrorAs(t, err, &message)
+						if len(tc.unsaved) == channels {
+							assert.Equal(t, "The database was busy or did not answer. Nothing was saved, please try again", message.Key)
+						}
 						for _, id := range ids {
-							assert.Equal(t, slices.Contains(tc.unsaved, id), strings.Contains(err.Error(), fmt.Sprintf("#%d", id)), "%d in: %s", id, err)
+							named := len(tc.unsaved) < channels && slices.Contains(tc.unsaved, id)
+							assert.Equal(t, named, strings.Contains(err.Error(), fmt.Sprintf("#%d", id)), "%d in: %s", id, err)
+						}
+						if tc.reasons != "" {
+							// What the console translates.
+							encoded, err := common.Marshal(message.Params["errors"])
+							require.NoError(t, err)
+							assert.JSONEq(t, tc.reasons, string(encoded))
 						}
 					}
 					if tc.statements > 0 {

@@ -57,6 +57,7 @@
     "{{count}} announcements will be removed from the list.": "{{count}} 件のお知らせがリストから削除されます。",
     "{{count}} API shortcuts will be removed from the list.": "{{count}} 件の API ショートカットがリストから削除されます。",
     "{{count}} available channels": "利用可能なチャネル {{count}} 件",
+    "{{channels}}: {{reason}}": "{{channels}}：{{reason}}",
     "{{count}} channel(s) deleted": "{{count}} 個のチャネルを削除しました",
     "{{count}} channel(s) disabled": "{{count}} 個のチャネルを無効にしました",
     "{{count}} channel(s) enabled": "{{count}} 個のチャネルを有効にしました",

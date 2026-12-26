@@ -551,12 +551,7 @@ func deleteChannelRows(tx *gorm.DB, ids []int) error {
 // their ids, as saveChannelBatches does.
 func deleteChannels(channels []batchChannel, remove func(tx *gorm.DB, ids []int) ([]int, error)) ([]int, error) {
 	deleted, failures := saveChannelBatches(channels, batchChannel.abilities, remove, func(ids []int) { publishChannels(nil, ids) })
-	if len(failures) == 0 || len(channels) == 1 {
-		return deleted, onlyFailure(failures)
-	}
-	return deleted, common.NewMessage("{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}", map[string]any{
-		"failed": len(failures), "total": len(channels), "errors": failedChannels(failures),
-	})
+	return deleted, batchError("{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}", len(channels), failures)
 }
 
 // ChannelSaveFailure is a channel a batch did not change, and why.
@@ -565,48 +560,66 @@ type ChannelSaveFailure struct {
 	Err error
 }
 
-// onlyFailure is the error of a batch of one channel.
-func onlyFailure(failures []ChannelSaveFailure) error {
-	if len(failures) == 0 {
-		return nil
-	}
-	return failures[0].Err
-}
-
 // maxNamedChannelFailures bounds the channels an error message names.
 const maxNamedChannelFailures = 20
 
-// failedChannels names the channels of failures by reason.
-func failedChannels(failures []ChannelSaveFailure) string {
-	var reasons []string
-	named := map[string][]string{}
-	for _, failure := range failures[:min(len(failures), maxNamedChannelFailures)] {
-		reason := failure.Err.Error()
-		if len(named[reason]) == 0 {
-			reasons = append(reasons, reason)
-		}
-		named[reason] = append(named[reason], fmt.Sprintf("#%d", failure.ID))
-	}
+// failureReasons names the channels a batch did not change, by reason. As a
+// parameter of a message it is English for API callers, and messages of its
+// own for the web console, which translates them.
+type failureReasons []*common.Message
+
+func (reasons failureReasons) String() string {
 	parts := make([]string, len(reasons))
 	for i, reason := range reasons {
-		parts[i] = strings.Join(named[reason], ", ") + ": " + reason
+		parts[i] = reason.Error()
 	}
-	names := strings.Join(parts, "; ")
+	return strings.Join(parts, "; ")
+}
+
+func reasonsOf(failures []ChannelSaveFailure) failureReasons {
+	var texts []string
+	named := map[string][]string{}
+	reasons := map[string]any{}
+	for _, failure := range failures[:min(len(failures), maxNamedChannelFailures)] {
+		text := failure.Err.Error()
+		if len(named[text]) == 0 {
+			texts = append(texts, text)
+			reasons[text] = text
+			if message := (*common.Message)(nil); errors.As(failure.Err, &message) {
+				reasons[text] = message
+			}
+		}
+		named[text] = append(named[text], fmt.Sprintf("#%d", failure.ID))
+	}
 	if len(failures) > maxNamedChannelFailures {
-		names += " …"
+		last := texts[len(texts)-1]
+		named[last] = append(named[last], "…")
 	}
-	return names
+	list := make(failureReasons, len(texts))
+	for i, text := range texts {
+		list[i] = common.NewMessage("{{channels}}: {{reason}}", map[string]any{"channels": strings.Join(named[text], ", "), "reason": reasons[text]})
+	}
+	return list
+}
+
+// batchError is the error of a batch of total channels: the reason itself when
+// nothing changed for one reason, as when the database is gone, and otherwise
+// the message key, which names the channels that did not change.
+func batchError(key string, total int, failures []ChannelSaveFailure) error {
+	if len(failures) == 0 {
+		return nil
+	}
+	first := failures[0].Err
+	if len(failures) == total && !slices.ContainsFunc(failures, func(failure ChannelSaveFailure) bool { return failure.Err.Error() != first.Error() }) {
+		return first
+	}
+	return common.NewMessage(key, map[string]any{"failed": len(failures), "total": total, "errors": reasonsOf(failures)})
 }
 
 // channelBatchError names the channels a batch did not change. The others are
 // stored.
 func channelBatchError(total int, failures []ChannelSaveFailure) error {
-	if len(failures) == 0 || total == 1 {
-		return onlyFailure(failures)
-	}
-	return common.NewMessage("{{failed}} of {{total}} channels were not saved, the others were. {{errors}}", map[string]any{
-		"failed": len(failures), "total": total, "errors": failedChannels(failures),
-	})
+	return batchError("{{failed}} of {{total}} channels were not saved, the others were. {{errors}}", total, failures)
 }
 
 // batchChannel is a channel of a batch with the lengths of its model and group

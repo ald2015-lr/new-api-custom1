@@ -57,6 +57,7 @@
     "{{count}} announcements will be removed from the list.": "{{count}} annonces seront retirées de la liste.",
     "{{count}} API shortcuts will be removed from the list.": "{{count}} raccourcis API seront retirés de la liste.",
     "{{count}} available channels": "{{count}} canaux disponibles",
+    "{{channels}}: {{reason}}": "{{channels}} : {{reason}}",
     "{{count}} channel(s) deleted": "{{count}} canal(canaux) supprimé(s)",
     "{{count}} channel(s) disabled": "{{count}} canal(canaux) désactivé(s)",
     "{{count}} channel(s) enabled": "{{count}} canal(canaux) activé(s)",

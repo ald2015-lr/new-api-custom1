@@ -57,6 +57,7 @@
     "{{count}} announcements will be removed from the list.": "{{count}} thông báo sẽ bị xóa khỏi danh sách.",
     "{{count}} API shortcuts will be removed from the list.": "{{count}} lối tắt API sẽ bị xóa khỏi danh sách.",
     "{{count}} available channels": "{{count}} kênh khả dụng",
+    "{{channels}}: {{reason}}": "{{channels}}: {{reason}}",
     "{{count}} channel(s) deleted": "Đã xóa {{count}} kênh",
     "{{count}} channel(s) disabled": "Đã tắt {{count}} kênh",
     "{{count}} channel(s) enabled": "Đã bật {{count}} kênh",

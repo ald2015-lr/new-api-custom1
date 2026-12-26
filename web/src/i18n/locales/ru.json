@@ -57,6 +57,7 @@
     "{{count}} announcements will be removed from the list.": "{{count}} объявлений будут удалены из списка.",
     "{{count}} API shortcuts will be removed from the list.": "{{count}} ярлыков API будут удалены из списка.",
     "{{count}} available channels": "Доступных каналов: {{count}}",
+    "{{channels}}: {{reason}}": "{{channels}}: {{reason}}",
     "{{count}} channel(s) deleted": "Удалено {{count}} каналов",
     "{{count}} channel(s) disabled": "Отключено {{count}} каналов",
     "{{count}} channel(s) enabled": "Включено {{count}} каналов",
