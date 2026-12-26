@@ -511,7 +511,8 @@ type ModelPricingBulkConversion struct {
 	Converted  []ModelPricingBulkConversionItem   `json:"converted"`
 	Skipped    []ModelPricingBulkConversionItem   `json:"skipped"`
 	Suspicious []ModelPricingSuspiciousExpression `json:"suspicious"`
-	// Entries are the saved prices of the converted models.
+	// Entries are the saved prices of the models to convert: before the
+	// conversion in a dry run, else after it.
 	Entries []ModelPricingEntry `json:"entries,omitempty"`
 }
 
@@ -520,8 +521,10 @@ type ModelPricingBulkConversion struct {
 // only, as the editor's per-request mode does. Expressions that are free for
 // every input while legacy prices remain stored are reconverted from those
 // prices. Unless dryRun is set, all conversions are saved in one versioned
-// pricing transaction, so a concurrent edit rejects the whole batch.
-func ConvertAllModelPricing(dryRun bool) (*ModelPricingBulkConversion, error) {
+// pricing transaction, so a concurrent edit rejects the whole batch. With the
+// versions of an earlier dry run in expected, by model, so does an edit since
+// then: the prices that are converted are the ones the dry run returned.
+func ConvertAllModelPricing(dryRun bool, expected map[string]string) (*ModelPricingBulkConversion, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), modelPricingSaveLimit)
 	defer cancel()
 	stored, err := readModelPricing(DB)
@@ -590,7 +593,14 @@ func ConvertAllModelPricing(dryRun bool) (*ModelPricingBulkConversion, error) {
 		pricing := maps.Clone(entry.Configured)
 		pricing["billing_setting.billing_mode"] = billing_setting.BillingModeTieredExpr
 		pricing["billing_setting.billing_expr"] = conversion.Expression
-		changes = append(changes, ModelPricingChange{ModelName: entry.ModelName, ExpectedVersion: entry.Version, Pricing: pricing})
+		version := entry.Version
+		if expected != nil {
+			version = expected[entry.ModelName]
+		}
+		changes = append(changes, ModelPricingChange{ModelName: entry.ModelName, ExpectedVersion: version, Pricing: pricing})
+		if dryRun {
+			result.Entries = append(result.Entries, entry)
+		}
 		if suspicious != nil {
 			suspicious.Replacement = conversion.Expression
 			result.Suspicious = append(result.Suspicious, *suspicious)

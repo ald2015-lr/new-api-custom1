@@ -145,10 +145,12 @@ func writeModelPricingError(c *gin.Context, err error) {
 }
 
 // ConvertAllModelPricing previews (dry_run=true) or saves the conversion of
-// every stored legacy price to a billing expression.
+// every stored legacy price to a billing expression. With expected_versions, the
+// versions of the preview by model, it refuses prices changed since the preview.
 func ConvertAllModelPricing(c *gin.Context) {
 	var request struct {
-		DryRun *bool `json:"dry_run"`
+		DryRun           *bool             `json:"dry_run"`
+		ExpectedVersions map[string]string `json:"expected_versions"`
 	}
 	if err := common.DecodeJson(c.Request.Body, &request); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
@@ -158,7 +160,7 @@ func ConvertAllModelPricing(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "dry_run is required"})
 		return
 	}
-	result, err := model.ConvertAllModelPricing(*request.DryRun)
+	result, err := model.ConvertAllModelPricing(*request.DryRun, request.ExpectedVersions)
 	if err != nil {
 		writeModelPricingError(c, err)
 		return

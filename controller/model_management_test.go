@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -523,10 +524,39 @@ func TestModelPricingConversionDatabaseMatrix(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, before.Entries, after.Entries, "a dry run must not write pricing")
 
+				// The preview has the prices it converts, to go back to and to
+				// refuse a conversion of others.
+				versions := map[string]string{}
+				for _, entry := range before.Entries {
+					if slices.Contains([]string{"bulk-per-call", "bulk-ratio", "claude-sonnet-5"}, entry.ModelName) {
+						versions[entry.ModelName] = entry.Version
+					}
+				}
+				require.Len(t, versions, 3)
+				previewed := map[string]string{}
+				for _, entry := range preview.Data.Entries {
+					previewed[entry.ModelName] = entry.Version
+				}
+				assert.Equal(t, versions, previewed)
+				require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{{ModelName: "bulk-per-call", ExpectedVersion: versions["bulk-per-call"], Pricing: model.PricingValues{"ModelPrice": 0.77}}}))
+				var refused struct {
+					Success bool
+					Data    struct{ Errors []model.ModelPricingRefusal }
+				}
+				recorder = modelManagementRequest(t, ConvertAllModelPricing, http.MethodPost, "/api/option/model_pricing/convert_all", map[string]any{"dry_run": false, "expected_versions": previewed}, &refused)
+				assert.Equal(t, http.StatusConflict, recorder.Code)
+				require.Len(t, refused.Data.Errors, 1)
+				assert.Equal(t, "bulk-per-call", refused.Data.Errors[0].ModelName)
+				unchanged, err := model.GetModelPricingSnapshot([]string{"bulk-per-call", "bulk-ratio"})
+				require.NoError(t, err)
+				assert.Equal(t, model.PricingValues{"ModelPrice": 0.77}, unchanged.Entries[0].Configured)
+				assert.Equal(t, versions["bulk-ratio"], unchanged.Entries[1].Version, "a refused conversion must not write pricing")
+				require.NoError(t, model.UpdateModelPricing([]model.ModelPricingChange{{ModelName: "bulk-per-call", ExpectedVersion: unchanged.Entries[0].Version, Pricing: model.PricingValues{"ModelPrice": 0.35, "ModelRatio": 7.0}}}))
+
 				queries := 0
 				require.NoError(t, db.Callback().Query().After("gorm:query").Register("count_conversion_queries", func(*gorm.DB) { queries++ }))
 				var saved bulkResponse
-				modelManagementRequest(t, ConvertAllModelPricing, http.MethodPost, "/api/option/model_pricing/convert_all", map[string]any{"dry_run": false}, &saved)
+				modelManagementRequest(t, ConvertAllModelPricing, http.MethodPost, "/api/option/model_pricing/convert_all", map[string]any{"dry_run": false, "expected_versions": previewed}, &saved)
 				require.NoError(t, db.Callback().Query().Remove("count_conversion_queries"))
 				require.True(t, saved.Success, saved.Message)
 				assert.LessOrEqual(t, queries, 6, "the reads do not grow with the models: prices, enabled models, channels, metadata, the prices to change, and who did it")
