@@ -47,23 +47,27 @@ export type BatchPriceEdit =
   | { kind: 'multiply'; factor: number }
   | { kind: 'copy'; price: PricingValues }
 
-/** What an administrator should know before a new price enters the draft. */
+/** What an administrator should know first; each text is a translation key. */
 export const BATCH_PRICING_NOTICES = {
-  draftReplaced: 'Already have an unsaved change. It will be replaced.',
+  draftReplaced:
+    '{{count}} models already have an unsaved change. It will be replaced.',
   draftIgnored:
-    'Already have an unsaved change. It will be replaced: the new price is calculated from the saved price.',
-  rulesLost: 'Lose their tiers, time rules or request rules.',
-  toRequest: 'Change from per-token to per-call billing.',
-  toToken: 'Change from per-call to per-token billing.',
+    '{{count}} models already have an unsaved change. It will be replaced, and the new price starts from the saved price.',
+  rulesLost: '{{count}} models lose their tiers, time rules or request rules.',
+  toRequest: '{{count}} models change from per-token to per-call billing.',
+  toToken: '{{count}} models change from per-call to per-token billing.',
   mediaPricesLost:
-    'Lose their own image or audio prices. These tokens then cost the input or output price.',
+    '{{count}} models lose their own image or audio prices. These tokens then cost the input or output price.',
   cachePricesLost:
-    'Lose their cache prices. Cached tokens then cost the input price.',
+    '{{count}} models lose a cache price. Those cached tokens then cost the input price.',
   builtinFixed:
-    'Follow the built-in price now. The new price is fixed and no longer follows updates.',
-  audioKept: 'Have a fixed audio input price that the factor does not change.',
+    '{{count}} models follow the built-in price now. The new price is fixed and no longer follows updates.',
+  outputForced:
+    '{{count}} models are charged an output price fixed by their name, not the one in this list. Use Same price to set your own.',
+  audioKept:
+    '{{count}} models have a fixed audio input price, which the factor does not change.',
   novelAI:
-    'Are priced by the NovelAI price table. Their own price is not used while the table is on.',
+    '{{count}} models are priced by the NovelAI price table. Their own price is not used while the table is on.',
 } as const
 export type BatchPricingNotice = keyof typeof BATCH_PRICING_NOTICES
 
@@ -261,7 +265,15 @@ function multipliedPrice(
       return valid ? price : null
     }
   )
-  if (scaled.error !== undefined) return { reason: scaled.error }
+  if (scaled.error !== undefined) {
+    const outOfRange = 'The adjusted price is outside the supported range.'
+    return {
+      reason:
+        scaled.error === outOfRange
+          ? outOfRange
+          : 'This price uses a formula that a factor cannot change. Edit it in the editor.',
+    }
+  }
   const price = { ...saved }
   if (saved['billing_setting.billing_mode'] === 'tiered_expr') {
     price['billing_setting.billing_expr'] = scaled.values.billing_expr
@@ -309,6 +321,7 @@ function priceNotices(
     if (before.has('audio') && fixedAudioInputPrice(saved, entry)) {
       notices.push('audioKept')
     }
+    if (hasForcedOutputPrice(saved, entry)) notices.push('outputForced')
     return notices
   }
   if (saved['billing_setting.billing_mode'] === 'tiered_expr') {
@@ -335,6 +348,21 @@ function priceNotices(
     notices.push('cachePricesLost')
   }
   return notices
+}
+
+// The billing engine replaces the configured output ratio of some model names;
+// price lists show the configured one.
+function hasForcedOutputPrice(
+  values: PricingValues,
+  entry?: ModelPricingEntry
+): boolean {
+  return (
+    values['billing_setting.billing_mode'] !== 'tiered_expr' &&
+    values.ModelPrice === undefined &&
+    values.CompletionRatio !== undefined &&
+    entry?.effective.CompletionRatio !== undefined &&
+    entry.effective.CompletionRatio !== values.CompletionRatio
+  )
 }
 
 // Gemini audio input has a USD price of its own that no ratio changes while

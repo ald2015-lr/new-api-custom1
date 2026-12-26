@@ -24,7 +24,7 @@ import type {
   VisibilityState,
   SortingState,
 } from '@tanstack/react-table'
-import { Copy, Plus } from 'lucide-react'
+import { BadgePercent, ClipboardPaste, Copy, Plus } from 'lucide-react'
 import {
   useState,
   useMemo,
@@ -49,16 +49,21 @@ import {
 import { Button } from '@/components/ui/button'
 import { useModelPricing } from '@/features/model-pricing/api'
 import {
+  applyModelPrices,
   applyPricingDraft,
   PRICING_KEYS,
   pricingOptions,
   pricingRows,
+  pricingValuesByModel,
+  type PricingValues,
 } from '@/features/model-pricing/pricing'
 import { usePricingData } from '@/features/pricing/hooks/use-pricing-data'
 import { splitPluginBillingExprKey } from '@/features/pricing/lib/plugin-pricing'
 import { useMediaQuery } from '@/hooks'
 
+import { useSettingsPageReadOnly } from '../components/settings-page-context'
 import { safeJsonParse } from '../utils/json-parser'
+import { BatchPricingDialog } from './batch-pricing-dialog'
 import type { PricingMode } from './model-pricing-core'
 import {
   ModelPricingIssueDetails,
@@ -78,9 +83,12 @@ import {
 import {
   buildModelRatioColumns,
   PRICE_ATTENTION_FILTER,
+  PRICE_UNSET_FILTER,
   TASK_PRICING_MODE_FILTER,
+  UNKNOWN_VENDOR_FILTER,
 } from './model-ratio-table-columns'
 import { PriceChangeCard } from './price-change-diff'
+import { PriceTableDialog } from './price-table-dialog'
 import { type ModelPricingIssue, useModelPricingIssues } from './pricing-issues'
 
 type ModelRatioVisualEditorProps = {
@@ -178,6 +186,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
   const [globalFilter, setGlobalFilter] = useState('')
   const [toolbarVersion, setToolbarVersion] = useState(0)
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({})
+  const [batchDialog, setBatchDialog] = useState<'change' | 'paste' | null>(
+    null
+  )
+  const canBatchEdit = !useSettingsPageReadOnly() && filterMode === 'all'
   const editorPanelRef = useRef<ModelPricingEditorPanelHandle>(null)
   // Read through a ref so the table column definitions (and therefore every
   // rendered cell) do not need to be rebuilt each time a row is opened for
@@ -243,6 +255,16 @@ const ModelRatioVisualEditorComponent = forwardRef<
     [pricingModels]
   )
 
+  const vendorByModel = useMemo(
+    () =>
+      new Map(
+        pricingModels.flatMap((model) =>
+          model.vendor_name ? [[model.model_name, model.vendor_name]] : []
+        )
+      ),
+    [pricingModels]
+  )
+
   const pricingIssues = useMemo(() => {
     const byModel = new Map<string, ModelPricingIssue[]>()
     for (const issue of pricingIssuesQuery.data ?? []) {
@@ -253,6 +275,11 @@ const ModelRatioVisualEditorComponent = forwardRef<
     }
     return byModel
   }, [pricingIssuesQuery.data])
+
+  const taskPricedModels = useMemo(
+    () => new Set([...taskModelNames, ...pricingIssues.keys()]),
+    [taskModelNames, pricingIssues]
+  )
 
   const savedOptions = useMemo(
     () =>
@@ -313,7 +340,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     ]
   )
 
-  const models = useMemo(() => {
+  const { allModels, unpricedModels } = useMemo(() => {
     const savedByName = new Map(
       pricingRows(savedOptions).map((row) => [row.name, row])
     )
@@ -329,10 +356,17 @@ const ModelRatioVisualEditorComponent = forwardRef<
             ...savedByName.keys(),
             ...draftByName.keys(),
             ...pricingIssues.keys(),
+            ...(candidateModelNames ?? []),
           ])
+    const unpricedModels = new Set(
+      (candidateModelNames ?? []).filter((name) =>
+        isBasePricingUnset(savedByName.get(name))
+      )
+    )
 
-    return (
-      [...modelNames]
+    return {
+      unpricedModels,
+      allModels: [...modelNames]
         .map((name) =>
           buildModelRow(name, savedByName.get(name), draftByName.get(name))
         )
@@ -342,8 +376,8 @@ const ModelRatioVisualEditorComponent = forwardRef<
             filterMode !== 'unset' ||
             (!row.isDraftDeleted && isBasePricingUnset(row.saved))
         )
-        .sort((a, b) => a.name.localeCompare(b.name))
-    )
+        .sort((a, b) => a.name.localeCompare(b.name)),
+    }
   }, [
     candidateModelNames,
     filterMode,
@@ -351,6 +385,56 @@ const ModelRatioVisualEditorComponent = forwardRef<
     savedOptions,
     draftOptions,
   ])
+  const showsUnpriced =
+    filterMode === 'unset' ||
+    Boolean(
+      columnFiltersOverride?.some(
+        (filter) =>
+          filter.id === 'name' &&
+          Array.isArray(filter.value) &&
+          filter.value.includes(PRICE_UNSET_FILTER)
+      )
+    )
+  // Enabled models nobody priced stay out of the list until asked for.
+  const models = useMemo(
+    () =>
+      showsUnpriced
+        ? allModels
+        : allModels.filter(
+            (model) =>
+              model.saved || model.draft || pricingIssues.has(model.name)
+          ),
+    [allModels, showsUnpriced, pricingIssues]
+  )
+  const knownModels = useMemo(
+    () => new Set(allModels.map((model) => model.name)),
+    [allModels]
+  )
+  // Ticks belong to model names, so a changed search or filter keeps them.
+  const selectedNames = useMemo(
+    () =>
+      Object.keys(rowSelection)
+        .filter((name) => rowSelection[name] && knownModels.has(name))
+        .sort((a, b) => a.localeCompare(b)),
+    [rowSelection, knownModels]
+  )
+  const vendorOptions = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const model of models) {
+      const vendor = vendorByModel.get(model.name) ?? UNKNOWN_VENDOR_FILTER
+      counts.set(vendor, (counts.get(vendor) ?? 0) + 1)
+    }
+    return [...counts]
+      .sort(([a], [b]) => {
+        if (a === UNKNOWN_VENDOR_FILTER) return 1
+        return b === UNKNOWN_VENDOR_FILTER ? -1 : a.localeCompare(b)
+      })
+      .map(([value, count]) => ({
+        value,
+        count,
+        label: value === UNKNOWN_VENDOR_FILTER ? 'Unknown vendor' : value,
+      }))
+  }, [models, vendorByModel])
 
   const modeCounts = useMemo(() => {
     const counts = {
@@ -621,6 +705,8 @@ const ModelRatioVisualEditorComponent = forwardRef<
         deleteDisabled: filterMode === 'unset',
         taskModelNames,
         pricingIssues,
+        unpricedModels,
+        vendorByModel,
         t,
       }),
     [
@@ -631,6 +717,8 @@ const ModelRatioVisualEditorComponent = forwardRef<
       t,
       taskModelNames,
       pricingIssues,
+      unpricedModels,
+      vendorByModel,
     ]
   )
 
@@ -642,6 +730,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
     )
   }, [])
 
+  const visibleColumns = useMemo(
+    () => ({ ...columnVisibility, vendor: false }),
+    [columnVisibility]
+  )
   const { table } = useDataTable({
     data: models,
     columns,
@@ -650,7 +742,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
     sorting,
     columnFilters,
     globalFilter,
-    columnVisibility,
+    columnVisibility: visibleColumns,
     pagination,
     rowSelection,
     enableRowSelection: true,
@@ -689,11 +781,7 @@ const ModelRatioVisualEditorComponent = forwardRef<
       setEditData(committed)
     }
 
-    const targetNames = table
-      .getFilteredSelectedRowModel()
-      .rows.map((row) => row.original.name)
-
-    if (targetNames.length === 0) {
+    if (selectedNames.length === 0) {
       toast.error(t('Select at least one target model'))
       return
     }
@@ -701,22 +789,71 @@ const ModelRatioVisualEditorComponent = forwardRef<
     // Persist to the source model too, so targets never carry pricing the
     // source itself would lose if the editor draft were abandoned.
     persistPricingData(sourceData, [
-      ...new Set([sourceData.name, ...targetNames]),
+      ...new Set([sourceData.name, ...selectedNames]),
     ])
     table.resetRowSelection()
     toast.success(
       t('Applied {{name}} pricing to {{count}} models', {
         name: sourceData.name,
-        count: targetNames.length,
+        count: selectedNames.length,
       })
     )
-  }, [editData, editorOpen, persistPricingData, t, table])
+  }, [editData, editorOpen, persistPricingData, selectedNames, t, table])
+
+  // An open editor writes its fields into the draft when the page is saved.
+  // Its edits join the draft before a batch edit is worked out, and it closes
+  // when one is applied, so it can never overwrite the batch result.
+  const openBatchDialog = async (dialog: 'change' | 'paste') => {
+    try {
+      pricingValuesByModel(draftOptions)
+    } catch {
+      toast.error(t('JSON is invalid. Please check the syntax.'))
+      return
+    }
+    if (editorShown && panelDirty && editorPanelRef.current) {
+      const committed = await editorPanelRef.current.commitDraft()
+      if (!committed) {
+        toast.error(t('Finish the price you are editing first'))
+        return
+      }
+      persistPricingData(committed)
+      setEditData(committed)
+    }
+    setBatchDialog(dialog)
+  }
+
+  const applyBatchPrices = (changes: ReadonlyMap<string, PricingValues>) => {
+    const updated = applyModelPrices(draftOptions, changes)
+    for (const key of PRICING_KEYS) {
+      if (updated[key] !== draftOptions[key]) onChange(key, updated[key])
+    }
+    setBatchDialog(null)
+    closeEditor()
+    table.resetRowSelection()
+    toast.success(
+      t('{{count}} models have a new unsaved price. Check them, then save.', {
+        count: changes.size,
+      })
+    )
+  }
+
+  // The editor starts an unpriced model at 0. Opening one here, on the way to
+  // tick it, must not make it free when other changes are saved.
+  const leavesOpenModelUnpriced =
+    filterMode === 'all' &&
+    !panelDirty &&
+    Boolean(
+      editData &&
+      unpricedModels.has(editData.name) &&
+      !models.find((model) => model.name === editData.name)?.draft
+    )
 
   useImperativeHandle(
     ref,
     () => ({
       commitOpenEditor: async () => {
         if (!editorOpen || !editorPanelRef.current) return true
+        if (leavesOpenModelUnpriced) return true
         const data = await editorPanelRef.current.commitDraft()
         if (!data) return false
         persistPricingData(data)
@@ -725,9 +862,13 @@ const ModelRatioVisualEditorComponent = forwardRef<
       },
       closeEditor,
     }),
-    [editorOpen, persistPricingData, closeEditor]
+    [editorOpen, leavesOpenModelUnpriced, persistPricingData, closeEditor]
   )
 
+  const filteredRows = table.getFilteredRowModel()
+  const hiddenSelectionCount = selectedNames.filter(
+    (name) => !Object.hasOwn(filteredRows.rowsById, name)
+  ).length
   const hasRows = table.getRowModel().rows.length > 0
 
   let emptyStateText = t('No models configured. Use Add model to get started.')
@@ -831,18 +972,56 @@ const ModelRatioVisualEditorComponent = forwardRef<
                     value: PRICE_ATTENTION_FILTER,
                     count: attentionCount,
                   },
+                  ...(filterMode === 'all'
+                    ? [
+                        {
+                          label: 'Unset price',
+                          value: PRICE_UNSET_FILTER,
+                          count: unpricedModels.size,
+                        },
+                      ]
+                    : []),
                 ],
               },
+              {
+                columnId: 'vendor',
+                title: t('Vendor'),
+                options: vendorOptions,
+              },
             ]}
-            preActions={
+            leftActions={
               filterMode === 'unset' ? undefined : (
-                <Button onClick={handleAdd}>
-                  <Plus data-icon='inline-start' />
-                  {t('Add model')}
-                </Button>
+                <>
+                  <Button onClick={handleAdd}>
+                    <Plus data-icon='inline-start' />
+                    {t('Add model')}
+                  </Button>
+                  {canBatchEdit && (
+                    <Button
+                      variant='outline'
+                      onClick={() => void openBatchDialog('paste')}
+                    >
+                      <ClipboardPaste data-icon='inline-start' />
+                      {t('Paste a price table')}
+                    </Button>
+                  )}
+                </>
               )
             }
           />
+
+          {table.getPageCount() > 1 && !table.getIsAllRowsSelected() && (
+            <Button
+              variant='link'
+              size='sm'
+              className='-my-1.5 self-start px-1'
+              onClick={() => table.toggleAllRowsSelected(true)}
+            >
+              {t('Select all {{count}} results', {
+                count: filteredRows.rows.length,
+              })}
+            </Button>
+          )}
 
           {!hasRows ? (
             <div className='text-muted-foreground rounded-lg border border-dashed p-8 text-center'>
@@ -946,14 +1125,57 @@ const ModelRatioVisualEditorComponent = forwardRef<
         </div>
       </div>
 
-      <DataTableBulkActions table={table} entityName={t('model')}>
-        <Button size='sm' disabled={!editData} onClick={handleBatchCopy}>
+      <DataTableBulkActions
+        table={table}
+        entityName={t('model')}
+        selectedCount={selectedNames.length}
+        selectionNote={
+          hiddenSelectionCount > 0
+            ? t('({{count}} hidden by the search or filter)', {
+                count: hiddenSelectionCount,
+              })
+            : undefined
+        }
+      >
+        {canBatchEdit && (
+          <Button size='sm' onClick={() => void openBatchDialog('change')}>
+            <BadgePercent data-icon='inline-start' />
+            {t('Change prices')}
+          </Button>
+        )}
+        <Button
+          size='sm'
+          variant={canBatchEdit ? 'outline' : 'default'}
+          disabled={!editData}
+          onClick={handleBatchCopy}
+        >
           <Copy data-icon='inline-start' />
           {editData
             ? t('Copy {{name}} pricing', { name: editData.name })
             : t('Open a source model first')}
         </Button>
       </DataTableBulkActions>
+
+      {batchDialog === 'change' && (
+        <BatchPricingDialog
+          names={selectedNames}
+          savedOptions={savedOptions}
+          draftOptions={draftOptions}
+          taskModels={taskPricedModels}
+          onApply={applyBatchPrices}
+          onClose={() => setBatchDialog(null)}
+        />
+      )}
+      {batchDialog === 'paste' && (
+        <PriceTableDialog
+          knownModels={knownModels}
+          savedOptions={savedOptions}
+          draftOptions={draftOptions}
+          taskModels={taskPricedModels}
+          onApply={applyBatchPrices}
+          onClose={() => setBatchDialog(null)}
+        />
+      )}
 
       {isMobile && (
         <ModelPricingSheet

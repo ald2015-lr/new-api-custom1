@@ -36,6 +36,13 @@ type DataTableBulkActionsProps<TData> = {
   placement?: 'floating' | 'inline'
   entityName: string
   children: React.ReactNode
+  /**
+   * Counts the ticked rows itself, for a table whose actions also apply to
+   * ticked rows its filters hide. Defaults to the ticked rows that are shown.
+   */
+  selectedCount?: number
+  /** Remark next to the count, e.g. how many ticked rows are hidden. */
+  selectionNote?: React.ReactNode
   /** Extra classes of the toolbar, e.g. another offset of the floating bar. */
   className?: string
 }
@@ -47,6 +54,8 @@ type DataTableBulkActionsProps<TData> = {
  * @param {object} props The component props.
  * @param {Table<TData>} props.table The react-table instance.
  * @param {string} props.entityName The name of the entity being acted upon (e.g., "task", "user").
+ * @param {number} [props.selectedCount] The number of ticked rows, when the actions also apply to hidden ones.
+ * @param {React.ReactNode} [props.selectionNote] A remark next to the count.
  * @param {React.ReactNode} props.children The action buttons to be rendered inside the toolbar.
  * @returns {React.ReactNode | null} The rendered component or null if no rows are selected.
  */
@@ -55,11 +64,13 @@ export function DataTableBulkActions<TData>({
   entityName,
   placement = 'floating',
   children,
+  selectedCount: ownSelectedCount,
+  selectionNote,
   className,
 }: DataTableBulkActionsProps<TData>): React.ReactNode | null {
   const { t } = useTranslation()
-  const selectedRows = table.getFilteredSelectedRowModel().rows
-  const selectedCount = selectedRows.length
+  const selectedCount =
+    ownSelectedCount ?? table.getFilteredSelectedRowModel().rows.length
   const toolbarRef = useRef<HTMLDivElement>(null)
   const buttonsRef = useRef<HTMLButtonElement[]>([])
   const [announcement, setAnnouncement] = useState('')
@@ -241,6 +252,9 @@ export function DataTableBulkActions<TData>({
               {selectedCount > 1 && /^[a-z]+$/i.test(entityName) ? 's' : ''}
             </span>{' '}
             {t('selected')}
+            {selectionNote && (
+              <span className='text-muted-foreground'>{selectionNote}</span>
+            )}
           </div>
 
           <Separator

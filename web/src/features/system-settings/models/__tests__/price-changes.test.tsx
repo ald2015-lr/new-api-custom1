@@ -21,6 +21,7 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { useForm } from 'react-hook-form'
+import { toast } from 'sonner'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
@@ -245,6 +246,22 @@ it('lists every change in the confirmation and saves only after confirming', asy
   })
 })
 
+it('names a price that the change removes', async () => {
+  const user = userEvent.setup()
+  await renderForm({ draft: { CacheRatio: '{}' } })
+
+  await user.click(saveButton())
+
+  const row = within(await screen.findByRole('alertdialog')).getByRole('row', {
+    name: /deepseek-v4/,
+  })
+  const [before, after] = within(row)
+    .getAllByText('Cache Read')
+    .map((label) => label.nextElementSibling)
+  expect(before).toHaveTextContent('$0.027')
+  expect(after).toHaveTextContent('Not set')
+})
+
 it('pages a long confirmation, renders one layout and saves every change', async () => {
   const user = userEvent.setup()
   const names = Array.from(
@@ -381,4 +398,17 @@ it('keeps save in the phone top bar and moves the other actions into a menu', as
       .getAllByRole('menuitem')
       .map((item) => item.textContent)
   ).toEqual(['Reset prices', 'Switch to JSON', 'Discard changes'])
+})
+
+it('refuses a batch edit while the JSON of the draft is invalid', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(toast, 'error').mockReturnValue('')
+  await renderForm({ draft: { ModelRatio: '{' } })
+
+  await user.click(screen.getByRole('button', { name: 'Paste a price table' }))
+
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  expect(toast.error).toHaveBeenCalledWith(
+    'JSON is invalid. Please check the syntax.'
+  )
 })

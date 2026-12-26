@@ -244,17 +244,37 @@ describe('multiplying the saved price', () => {
     expect(result.notices).toEqual({ audioKept: ['m'] })
   })
 
+  it('points out output prices the engine fixes by model name', () => {
+    const saved = { ModelRatio: 1.5, CompletionRatio: 2 }
+    const result = plan(
+      'm',
+      { kind: 'multiply', factor: 2 },
+      context(
+        { m: saved },
+        {
+          entries: new Map([
+            entry('m', {
+              configured: saved,
+              effective: { ...saved, CompletionRatio: 5 },
+            }),
+          ]),
+        }
+      )
+    )
+    expect(result.notices).toEqual({ outputForced: ['m'] })
+  })
+
   it.each([
     ['no saved price', {}, 'There is no saved price to multiply.'],
     [
       'an expression without separate prices',
       expressionPrice('max(p * 2, 100)'),
-      'This expression cannot be adjusted automatically. Keep the source price or edit it manually.',
+      'This price uses a formula that a factor cannot change. Edit it in the editor.',
     ],
     [
       'a task expression',
       expressionPrice('tier("base", u("seconds") * 0.4)'),
-      'This expression cannot be adjusted automatically. Keep the source price or edit it manually.',
+      'This price uses a formula that a factor cannot change. Edit it in the editor.',
     ],
     [
       'provider prices',

@@ -38,6 +38,9 @@ import { PRICING_ISSUE_REASONS, type ModelPricingIssue } from './pricing-issues'
 
 export const TASK_PRICING_MODE_FILTER = 'tiered_expr_task'
 export const PRICE_ATTENTION_FILTER = 'needs-attention'
+/** Enabled models without a price, listed only while this filter is on. */
+export const PRICE_UNSET_FILTER = 'unset'
+export const UNKNOWN_VENDOR_FILTER = '__unknown__'
 
 const filterBySelectedValues = (
   rowValue: unknown,
@@ -56,6 +59,9 @@ type BuildModelRatioColumnsOptions = {
   taskModelNames?: Set<string>
   /** Task model prices the gateway reports a plugin cannot charge, by model. */
   pricingIssues?: Map<string, ModelPricingIssue[]>
+  /** Enabled models without a price. */
+  unpricedModels?: ReadonlySet<string>
+  vendorByModel?: ReadonlyMap<string, string>
   t: (key: string, options?: Record<string, unknown>) => string
 }
 
@@ -66,6 +72,8 @@ export function buildModelRatioColumns({
   deleteDisabled,
   taskModelNames,
   pricingIssues,
+  unpricedModels,
+  vendorByModel,
   t,
 }: BuildModelRatioColumnsOptions): ColumnDef<ModelRow>[] {
   return [
@@ -175,8 +183,11 @@ export function buildModelRatioColumns({
           </div>
         )
       },
-      // The only option is PRICE_ATTENTION_FILTER.
-      filterFn: (row) => Boolean(pricingIssues?.has(row.original.name)),
+      filterFn: (row, _id, value: string[]) =>
+        (value.includes(PRICE_ATTENTION_FILTER) &&
+          Boolean(pricingIssues?.has(row.original.name))) ||
+        (value.includes(PRICE_UNSET_FILTER) &&
+          Boolean(unpricedModels?.has(row.original.name))),
       enableHiding: false,
     },
     {
@@ -204,6 +215,15 @@ export function buildModelRatioColumns({
         )
       },
       meta: { label: t('Mode') },
+    },
+    {
+      // Never shown: it only carries the toolbar's vendor filter.
+      id: 'vendor',
+      accessorFn: (row) =>
+        vendorByModel?.get(row.name) ?? UNKNOWN_VENDOR_FILTER,
+      filterFn: (row, id, value) =>
+        filterBySelectedValues(row.getValue(id), value),
+      enableHiding: false,
     },
     {
       id: 'priceSummary',

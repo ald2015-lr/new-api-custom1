@@ -40,7 +40,10 @@ import {
   type ModelPricingConfig,
 } from '@/features/model-pricing/api'
 import { BulkPricingConversionDialog } from '@/features/model-pricing/bulk-pricing-conversion-dialog'
-import { pricingOptions } from '@/features/model-pricing/pricing'
+import {
+  pricingOptions,
+  type PricingValues,
+} from '@/features/model-pricing/pricing'
 import { useMediaQuery } from '@/hooks'
 import { handleServerError } from '@/lib/handle-server-error'
 
@@ -189,6 +192,25 @@ export function RatioSettingsCard({
     useState<ModelPricingBulkConversion | null>(null)
   const [pricingBaseline, setPricingBaseline] =
     useState<ModelPricingConfig | null>(null)
+  // Kept until the page is left, so a wrong batch change can be taken back.
+  const [previousPrices, setPreviousPrices] = useState<ReadonlyMap<
+    string,
+    PricingValues
+  > | null>(null)
+  const rememberPrices = useCallback(
+    (names: Iterable<string>) => {
+      const configured = new Map(
+        pricingBaseline?.entries.map((entry) => [
+          entry.model_name,
+          entry.configured,
+        ])
+      )
+      setPreviousPrices(
+        new Map([...names].map((name) => [name, configured.get(name) ?? {}]))
+      )
+    },
+    [pricingBaseline]
+  )
   useEffect(() => {
     if (!pricingBaseline && pricingQuery.data) {
       setPricingBaseline(pricingQuery.data)
@@ -222,6 +244,17 @@ export function RatioSettingsCard({
         }))
       )
       const refreshed = await pricingQuery.refetch()
+      const versions = new Map(
+        refreshed.data?.entries.map((entry) => [
+          entry.model_name,
+          entry.version,
+        ])
+      )
+      rememberPrices(
+        pricingBaseline.entries
+          .filter((entry) => versions.get(entry.model_name) !== entry.version)
+          .map((entry) => entry.model_name)
+      )
       setPricingBaseline(refreshed.data ?? null)
     },
     onSuccess: () => {
@@ -240,6 +273,12 @@ export function RatioSettingsCard({
   const bulkConversionSave = useMutation({
     mutationFn: async () => {
       const result = await convertAllModelPricing(false)
+      rememberPrices([
+        ...result.converted.map((item) => item.model),
+        ...result.suspicious
+          .filter((item) => item.reconverted)
+          .map((item) => item.model),
+      ])
       await invalidateModelPricing(queryClient)
       const refreshed = await pricingQuery.refetch()
       setPricingBaseline(refreshed.data ?? null)
@@ -424,6 +463,9 @@ export function RatioSettingsCard({
           return
         }
         await savePricing.mutateAsync(changes)
+        if (changes.length > 0) {
+          rememberPrices(changes.map((change) => change.model_name))
+        }
         if (visibilityChanged) {
           await updateOption.mutateAsync({
             key: 'ExposeRatioEnabled',
@@ -439,7 +481,14 @@ export function RatioSettingsCard({
         handleServerError(error)
       }
     },
-    [t, updateOption, pricingBaseline, savePricing, pricingQuery]
+    [
+      t,
+      updateOption,
+      pricingBaseline,
+      savePricing,
+      pricingQuery,
+      rememberPrices,
+    ]
   )
 
   const saveGroupRatios = useCallback(
@@ -534,6 +583,7 @@ export function RatioSettingsCard({
           <ModelRatioForm
             form={modelForm}
             savedValues={savedModelValues}
+            previousPrices={previousPrices}
             onSave={saveModelRatios}
             onReset={handleResetRatios}
             onConvertAll={() => bulkConversionPreview.mutate()}
