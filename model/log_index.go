@@ -42,8 +42,8 @@ var largeIndexes = []largeIndex{
 	{"logs", "idx_logs_channel_id", "channel_id, created_at, id, type", 65, 35},
 	{"logs", "idx_logs_model_name", "model_name, created_at, id, type", 80, 50},
 	{"logs", "idx_logs_group", "#group, created_at, id, type", 70, 35},
-	{"logs", "idx_logs_token_name", "token_name, created_at, id, type", 70, 35},
-	{"logs", "idx_logs_username", "username, created_at, id, type", 75, 40},
+	{"logs", "idx_logs_token_name", "token_name, created_at, id, type, quota", 80, 35},
+	{"logs", "idx_logs_username", "username, created_at, id, type, quota", 85, 40},
 	{"logs", "index_username_model_name", "model_name, channel_id, created_at, id, type", 90, 65},
 	{"logs", "idx_created_at_type", "type, created_at, id", 50, 50},
 	// The dashboard of all users, the rankings and the order of the model square.
