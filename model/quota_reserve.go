@@ -79,7 +79,7 @@ func quotaResultFromLua(result int, err error) (cacheQuotaResult, error) {
 }
 
 func cacheTryReserveUserQuota(userID int, amount int64) (cacheQuotaResult, error) {
-	result, err := common.RDB.Eval(context.Background(), userQuotaReserveScript,
+	result, err := common.RDB.Eval(common.RedisWithFallback(context.Background()), userQuotaReserveScript,
 		[]string{getUserCacheKey(userID)}, amount, userID, userCacheSchemaVersion).Int()
 	return quotaResultFromLua(result, err)
 }
@@ -91,7 +91,7 @@ func cacheApplyUserQuotaDelta(userID int, delta int64) (cacheQuotaResult, error)
 }
 
 func cacheTryReserveTokenQuota(id int, key string, amount int64) (cacheQuotaResult, error) {
-	result, err := common.RDB.Eval(context.Background(), tokenQuotaReserveScript,
+	result, err := common.RDB.Eval(common.RedisWithFallback(context.Background()), tokenQuotaReserveScript,
 		[]string{getTokenCacheKey(key)}, amount, id, common.GetTimestamp()).Int()
 	return quotaResultFromLua(result, err)
 }
@@ -182,7 +182,7 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 		}
 	}
 	if err != nil || result == cacheQuotaMiss {
-		if err != nil {
+		if err != nil && !errors.Is(err, common.ErrRedisPaused) {
 			common.SysLog(common.LogText("user quota cache reserve unavailable, falling back to database: %s", err.Error()))
 		}
 		return reserveUserQuotaDB(id, quota)
@@ -223,7 +223,7 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 		}
 	}
 	if err != nil || result == cacheQuotaMiss {
-		if err != nil {
+		if err != nil && !errors.Is(err, common.ErrRedisPaused) {
 			common.SysLog(common.LogText("token quota cache reserve unavailable, falling back to database: %s", err.Error()))
 		}
 		return reserveTokenQuotaDB(id, quota)

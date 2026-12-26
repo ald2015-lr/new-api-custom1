@@ -340,7 +340,7 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 	if common.RedisEnabled {
 		// 用数据库快照初始化或修复元数据，Lua 保留正在使用的额度计数。
 		// 初始化失败不影响本次读取。
-		if _, cacheErr := cacheInitToken(*token); cacheErr != nil {
+		if _, cacheErr := cacheInitToken(*token); cacheErr != nil && !errors.Is(cacheErr, common.ErrRedisPaused) {
 			common.SysLog(common.LogText("failed to init token cache: %s", cacheErr.Error()))
 		}
 	}

@@ -125,7 +125,9 @@ func GetUserCache(userId int) (*UserBase, error) {
 			if errors.Is(err, ErrUserAuthCachePending) {
 				return nil, err
 			}
-			common.SysLog(common.LogText("failed to synchronously populate user cache: %s", err.Error()))
+			if !errors.Is(err, common.ErrRedisPaused) {
+				common.SysLog(common.LogText("failed to synchronously populate user cache: %s", err.Error()))
+			}
 		}
 	}
 	return user.ToBaseUser(), nil
