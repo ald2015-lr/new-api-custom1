@@ -234,6 +234,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `model/usedata.go`（读 `quota_data` 的函数、`quotaDataDB`、`quotaDataColumns`、`ErrQuotaDataTooLong`）、`model/usedata_flow.go`、`model/usedata_rankings.go`（`GetRankingQuota` 代替上游的 `GetRankingQuotaTotals` / `GetRankingQuotaBuckets`）、新文件 `service/usage_pages.go`、`controller/usedata.go`、`controller/rankings.go`、`main.go`（`WarmModelSquareOrder`）、`model/log_index.go`（表 `quota_data` 的两个索引）、`model/log.go`（`findLogPage`、`pageIndex`、`streamLogs`）、`model/audit_log.go`（`GetAuditLogs` 多返回一个 `totalCapped`）、`model/{task,midjourney}.go`（列表和计数返回错误，`FillTaskUsernames`）、`controller/{task,midjourney,ratio_sync,perf_metrics}.go`、`pkg/perf_metrics/{metrics,summary_cache}.go`（`QueryDashboardSummary`）、前端 `features/dashboard/{types.ts,lib/{charts,flow}.ts}`（带 `others` 的行）和 `features/usage-logs/audit/`；测试 `model/log_page_test.go`、`model/usedata_flow_test.go`、`service/{rankings_cache,model_square_usage_cache}_test.go`、`controller/{usedata_flow,task_generic,ratio_sync}_test.go` | 见第四十六节。上游改这些查询时：`GROUP BY` 的列要保持索引里的顺序（先 `created_at` 再 `model_name`；先 `user_id` 再 `created_at`），顺序反了结果一样，但慢十倍；读 `quota_data` 一律经过 `quotaDataDB` 和 `quotaDataColumns`，超时用 400 回答；日志列表和导出只在一个索引就能答出编号时（`pageIndex`：一个用户，或只按类型和时间）先查编号再取整行，其他筛选必须直接读整行：只查编号时，MySQL 8.0 会从全站最新的日志翻起，不从时间范围的末尾翻起，导出每一页都重翻一遍；排序都是 `created_at DESC, id DESC` |
 | `model/{redemption,topup,user}.go`（`GetAllRedemptions`、`SearchRedemptions`、`GetUserTopUps`、`GetAllTopUps`、`SearchAllTopUps`、`SearchUserTopUps`、`GetAllUsers`、`SearchUsers`）、`model/main.go`（`configureConnectionPool`） | 只读的列表不再开事务：开始、提交和重新准备语句要多跑 4 到 7 个来回，数据库离得远时每次多等 0.1 秒以上。上游改这几个函数时保留不开事务的写法。连接池见第三十九节 |
 | 新文件 `model/schema_check.go`（`schema_checks` 表、`checkSchema`、`autoMigrateTables`；`migrateBesideOtherNodes`：别的服务器同时在改表时再试，主库和单独的日志库都用），以及 `model/main.go`（`migrateDB` 拆成 `migrateTables`：只在表结构可能变了时跑，和每次都跑的补数据；`mainTables` 是全部的表）、`model/migration_dialector.go`（数据库名只问一次；读列的时候别的服务器正好加了一列，也不会崩溃）、`service/authz/{seed,enforcer,adapter}.go`、`service/system_task.go`（`keepSystemTaskLease`、清理日志；`StopSystemTasks` 由 `main.go` 在停机时调用，让带 `Interruptible` 的任务交还租约）、`service/node_sync.go`、`controller/channel-test.go`（`channelTestTimeout`）、`controller/misc.go`（`statusPayload`）；测试 `model/schema_check_test.go` 等 | 重启和后台任务（见第四十七节）。上游新增的表加进 `mainTables`，**改表结构的步骤放进 `migrateTables`**，每次启动都要跑的才放 `migrateDB`；放改表步骤的新文件名要加进 `schema_check.go` 开头的 `go:embed`，否则改了步骤却不会重新检查。上游改 `migrateDB` 里的 `AutoMigrate` 时，注意不要把两处合成一处 |
+| 新文件 `model/log_search.go`（网页查日志：`SearchLogs`、`CountLogs`、`SumLogs`，`logWalk` 一段一段往前查，`logGate` 限制同时查的个数）、`model/log_index.go`（`largeIndexes` 里 `replaces` 不为 0 的几个是重建的，`usableLogIndexes` 看哪些建好了）、`model/log.go`（`Log` 的索引标签：名字和上游一样，列更多；`pageIndex`、`findLogPage`、`SumUsedQuota`）、`model/log_hours.go`（表 `log_hour_usages`，`model/main.go` 的两处迁移列表）、`model/{task,midjourney}.go`（`countTasks`、`newestTasksFirst`）、`controller/log.go`（`answerLogSearch`、`answerLogSum`、`limitLogTimeRange` 多留一小时）、`controller/{task,midjourney}.go`（`taskPage`），前端 `web/src/features/usage-logs/{hooks/use-log-search.ts,components/log-search-progress.tsx,components/common-logs-stats.tsx,components/usage-logs-table.tsx,lib/utils.ts,api.ts,types.ts}`、`web/src/components/data-table/`（`hasNextPage`、`totalCountPending`）、`web/src/lib/http-client.ts`（调用方取消时两次请求都取消） | 列表先出来、总数后数，查不完时说明查到哪里、接着查。上游改 `Log` 的索引标签时保留定制的列，**不要改索引的名字**：名字变了，更新后第一次启动会在日志很多的表上重新建索引，启动要等很久；上游改列表的查询条件时，`LogFilter.apply` 和 `searchIndexes` 一起改；测试 `model/log_search_test.go`、`web/src/features/usage-logs/components/__tests__/log-search.test.tsx`。见第四十八节 |
 | 新文件 `web/src/features/model-pricing/{batch-pricing,price-table,pricing-reload,use-pricing-currency}.ts`、`web/src/features/system-settings/models/{batch-pricing-dialog,batch-pricing-summary,price-table-dialog}.tsx`、`use-batch-pricing-context.ts`（同一目录），以及 `web/src/features/model-pricing/pricing.ts`（`applyModelPrices`：很多模型一起改时每张价格表只读写一次）、`pricing-amount-input.tsx`、`web/src/features/system-settings/models/`（`model-ratio-visual-editor.tsx` 的勾选、供应商筛选和两个按钮，`model-ratio-form.tsx` 和 `ratio-settings-card.tsx` 的「恢复上次保存前的价格」、保存失败后重新加载时保留未保存的修改（`pricing-reload.ts` 的 `carryPriceDraft`）、离开页面前的提醒，`price-change-diff.tsx` 的分页，`upstream-price-adjustment.ts` 的 `mapSyncPriceAmounts`）、`web/src/components/data-table/toolbar/bulk-actions.tsx`（`selectedCount`、`selectionNote`）、`web/src/features/model-pricing/currency.ts`（换算成站点货币时去掉小数尾巴）。`batch-pricing.ts` 里的 `sharedPriceName` 照抄后端 `FormatMatchingModelName` 的规则，上游改了那个函数时要一起改；测试 `web/src/features/model-pricing/__tests__/{batch-pricing,price-table,pricing-reload,currency}.test.ts`、`web/src/features/system-settings/models/__tests__/batch-pricing.test.tsx`，`pkg/billingexpr/testdata/frontend_simulation.json` 里 `batch:` 开头的样例（前端和 Go 计费引擎共用） | 模型定价的批量改价、粘贴价格表和撤销（见第四十一节）。只写进页面上未保存的修改，保存仍走原来的确认列表和 `PATCH /api/option/model_pricing`；保存后的新价格和「恢复」要用的旧价格都来自这个请求的回答（第四十三节），按钮不等列表；别人改过的价格随后由后台重读的列表带来（`ratio-settings-card.tsx` 的 `adoptPricing`）。只打开看过的模型不会一起保存（`model-ratio-visual-editor.tsx` 的 `isOnlyViewed`） |
 | 新文件 `model/option_save.go`（设置怎么写进数据库、怎么在本机生效；用的 `model/save_retry.go` 和渠道是同一份，见第四十二节那一行），以及 `model/model_pricing_config.go`（`SaveModelPricing`、`CheckModelPricing`、`storedModelPricing`、`applyModelPricingOption`）、`model/pricing.go`（`pricingList` 是从数据库读的部分，`price()` 套上价格）、`model/option.go`（`validateOptions`、`validateOptionShape`、`publishOptions`）、`model/passkey_option.go`（网站地址和 Passkey 域名也用 `runSave` 保存）、`model/{system_sync_task,audit_log}.go`（`BumpSyncTopic` 和 `RecordAuditLog` 最多等 15 秒）、`model/model_pricing_conversion.go`（`conversionRouting`，预览带回现在的价格、保存时核对版本）、`service/node_sync.go`（`RepeatOvertakenSyncTasks`）、`controller/option.go`（`checkOptionUpdate`、`saveOptionUpdates`）、`controller/model_pricing_config.go`、`setting/operation_setting/payment_setting.go`（`ValidateEpaySignOptions`）、`web/src/features/model-pricing/{api.ts,pricing-alerts.tsx}`（`requireStored`、`lookUpSave`：没收到回答时问服务器存了没有；`mergeModelPricing`：用回答更新页面；`FailedSaveAlert`：没保存上时列出每个模型）、`web/src/features/system-settings/models/ratio-settings-card.tsx`（`takeOverSave`：保存、重置、转换之后都走这里；`reloadPricing`：没有回答的保存一直问到有结果为止，中间又保存成功了别的价格也一样）、`web/src/lib/server-error-message.ts`（`isAnswerMissing`）、`web/src/lib/http-client.ts`（合并相同的读取时，`URLSearchParams` 参数不同的不能当成相同）、`web/src/features/system-settings/hooks/use-update-option.ts` 和各设置表单；测试 `model/option_save_test.go`、`controller/{model_management,option_access}_test.go`、`service/node_sync_test.go`、`web/src/features/model-pricing/__tests__/save-errors.test.tsx` | 保存模型价格和系统设置又快又不说谎（第四十三节）。上游改 `mutateModelPricingOptions`、`UpdateOption`、`updatePricing` 时保留：只写改动的行、同步任务在同一个事务里（只改一项时也要用事务，否则放弃了的写入晚到时会盖掉新的值）、先存数据库再改内存、一张表单一个请求。上游在 `updatePricing` 里新增的、来自数据库的内容放进 `pricingList`，和价格有关的放进 `price()`。新的设置项如果检查时要看别的设置，用 `checkOptionUpdate` 里的 `current`，不要直接读内存。网页的 `SAVE_TIMEOUT_MS` 要比服务器的 `modelPricingSaveLimit` 长，否则「没有保存」可能是错的 |
 | 新文件 `model/write_outcome.go`（`transact`、`RepeatFailedWrite`、`IsWriteResultUnknown`）和测试 `model/write_outcome_test.go`，以及 `model/topup.go`（`settleTopUpOrder`、`PaymentOrderRefused`；`GetTopUpByTradeNo` 多返回一个错误）、`controller/topup_{stripe,creem,waffo,waffo_pancake}.go`、`controller/subscription_payment_epay.go`、`service/waffo_pancake.go`（付款回调）、`model/subscription.go`（`RefundSubscriptionPreConsume` 和它用的 `postConsumeUserSubscriptionDeltaTx`）、`service/{billing,billing_session,funding_source,quota,text_quota,violation_fee}.go`（`SettleRequest`）、`model/task.go`（`ReturnQuota`、`RefundAll`、`FinishRefund`、`RefundDue`、`GetTasksWithRefundDue`、`AwaitInsertResult`，去掉了 `TaskBulkUpdateByID`）、测试用的 `internal/dbfault/dbfault.go`、`service/{task_billing,task_polling}.go`、`model/midjourney.go`（`FailWithRefund`：标记失败和退款是一个事务；`UpdateWithStatus` 不写计费的三列）、`service/midjourney.go`（`InsertMidjourneyTask`；`FailMidjourneyTask` 代替 `RefundMidjourneyQuota`）、`relay/mjproxy_handler.go`、`controller/midjourney.go`、`relay/channel/openai/relay_image.go`（写给用户失败时不减少张数）、`relay/channel/task/jsplugin/adaptor.go`（`service.DoTaskPollRequest`）、`controller/relay.go`（任务提交后的结算）、`model/redemption.go`（`CreateRedemptions`）、`common/email.go`、`model/user.go`（`NewAffCode`、`ExplainTakenAccountValue`）、`controller/user_quota.go`（`writeMoneyActionError`）、`relay/channel/openai/relay_realtime.go`（`realtimeMeter`）、`relay/websocket.go`、`service/quota.go`（`PreWssConsumeQuota`、`PostWssConsumeQuota`、`realtimeSessionQuota`）和测试 `controller/realtime_billing_test.go` | 见第四十五节。合并时注意：上游的 `PreWssConsumeQuota` 每个回答另外扣一次、`PostWssConsumeQuota` 再扣整个会话，不要合并回来，前者只能把预扣补到会话到现在的费用；改余额、订阅、任务额度的写入，只有一条语句的也一样，用 `repeatTransaction` 或 `transact`（只有它们分得清提交前后断开；批量更新为了快不开事务，结果不明时只记日志），数据库错误的判断只写在 `model/write_outcome.go` 一处，只有确定没写入的错误才能重试，**不要给它们加普通的重试**；付款回调里读订单出错不能当成「订单不存在」；上游新加的结算路径用 `SettleRequest` 而不是只记一行日志；任务失败要经过 `UpdateWithStatus`（它写退款标记，不写额度），退款要经过 `RefundAll` 或 `ReturnQuota`；轮询上游的请求要经过 `DoTaskPollRequest` |
@@ -1352,13 +1353,13 @@ new-api 启动完成之前端口不响应，前面的 nginx 返回 502。表结�
 **超过 1 万条以后怎么翻页：**
 - 「下一页」照常可用，可以一直翻到 1 万条以后；翻回来的一页不满（例如每页 100 条只回来 37 条）就是最后一页，「下一页」变灰。
 - 总页数不知道，所以这时「最后一页」按钮（»）不可用；页码里最后那个数字只是目前已知的页数（每页 100 条时一开始是 100，翻过去以后会跟着往后加）。
-- 翻到很靠后（几百页以后）每页会比前面慢一些，数据库要跳过前面的行。
+- 点「下一页」翻到第几百页也一样快：从上一页的最后一条接着查（第四十八节）。直接打开很靠后的页码会慢一些，数据库要跳过前面的行。
 - 总条数正好是每页条数的整数倍时，在最后一页点「下一页」会取回一页空白，页面随即回到这最后一页，「下一页」变灰。
 - 打开的页在最后一页之后（例如打开旧链接、在第 2000 页从「全部」切到「仅自己」、日志被清理以后），会回到第 1 页，列表超过 1 万条和不超过 1 万条（显示准确条数）时都一样。升级前遇到这种情况，标签页会卡住（不论列表有多少条），这次一并修好。
 - 每页最多 100 条：链接里的 `pageSize` 超过 100 时按 100 条显示（服务器本来就最多返回 100 条）。
 - 想看准确条数或更早的日志：缩小时间范围，或加上用户名、模型、令牌、类型等筛选条件，让结果不超过 1 万条。
 
-**不变的：** 导出日志（导出全部符合条件的日志，不受 1 万条限制）、统计（额度、RPM、TPM）、任务日志和绘图日志的列表（它们和使用日志共用页面链接，只是链接里的 `pageSize` 同样最多按 100 条）。
+**不变的：** 导出日志（导出全部符合条件的日志，不受 1 万条限制）、统计（额度、RPM、TPM）。任务日志和绘图日志的列表从第四十八节起也最多数到 1 万条。总数现在在列表显示以后才数，见第四十八节。
 
 **接口：** `GET /api/log/` 和 `GET /api/log/self` 的 `data` 里多了 `total_capped`（布尔值）。为 `true` 时 `total` 是 10000，意思是「至少 10000 条」；为 `false` 时 `total` 是准确条数。自己写脚本按 `total` 算总页数的，要先看这个字段（翻页参数 `p` 可以超过按 `total` 算出的页数）。`p` 或 `page_size` 小于 1 时按默认值（第 1 页、每页 10 条）；以前负数的 `page_size` 会让列表查询不带 `LIMIT`，一次返回全部符合条件的日志。
 
@@ -2822,20 +2823,20 @@ GROUP BY r.user_id, u.username ORDER BY total DESC LIMIT 20;
 
 **原因：** 使用日志几百万条以上时，两类查询要读大量日志：右上角的统计（要把时间范围内的日志加起来），和空回检测（要在一个用户的全部日志里找没有输出的）。空回检测超过 30 秒就提示「查询超时」。
 
-**做法：** 给日志表加三个索引，只需要做一次（同一个命令也给看板数据加两个索引，见第四十六节）。所有服务器共用一个数据库时，在任意一台上运行。先看要占多少磁盘：
+**做法：** 给日志表加三个索引，只需要做一次。同一个命令也给看板数据加两个索引（见第四十六节），并把查日志用的七个索引重建成带时间的（见第四十八节）；以前运行过的，更新后再运行一次，只做还没做的。所有服务器共用一个数据库时，在任意一台上运行。先看要占多少磁盘：
 
 ```bash
 docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 ```
 
-它显示日志大约有多少条、索引建好后占多少、建的时候要留出多少空余（排序要用临时文件，按索引的 2.5 倍算），不做任何改动。到云数据库的控制台确认磁盘剩余空间够用，再在最后加 `--apply` 开始建。磁盘写满会让整个数据库停止写入，**空间不够就先扩容**。
+它显示日志大约有多少条、要新建和重建哪些索引、建好后多占多少、建的时候要留出多少空余（排序要用临时文件，重建时新旧两份并存）和大约多久，不做任何改动。到云数据库的控制台确认磁盘剩余空间够用，再在最后加 `--apply` 开始建。磁盘写满会让整个数据库停止写入，**空间不够就先扩容**。
 
 - 建的时候网站照常使用，日志照常写入。300 万条约 20 秒，日志越多越久；数据库的磁盘和 CPU 会忙一阵，最好在人少的时候运行；
 - 索引一个一个建。每个开始和结束时各要锁一下那张表，等锁的时候写入也要跟着排队。所以动手前先看有没有查询已经占着那张表 3 秒以上，有就显示「等它结束」和那条查询，不去抢锁；每次最多等 10 分钟，还在就停下，到数据库控制台的会话管理里结束那条查询，再运行一次。收尾时碰上慢查询，等 10 秒就放弃，这一个要重新建，最多 5 次，已经建好的不受影响。建的时候不要打开管理员的使用日志页面选很长的时间范围，也不要导出日志；
 - 中途断了（窗口关掉、网络断开），再运行一次同样的命令接着建，直到显示「索引都建好了」。数据库里还在建的那个会等它建完，不会重复建；
 - 日志存在 ClickHouse 里的不需要给日志建，命令只建看板数据的两个；
 - 程序升级时不会自动建：日志多的时候要几分钟，启动会一直等着。以后换了新的日志库，要再运行一次；
-- MySQL 上不想要这三个索引时直接删除，不要改成 `INVISIBLE`：查询点名用它们，删掉了 MySQL 会自己另选索引，只是看不见时会读整张表。
+- MySQL 上不想要这三个索引时直接删除，不要改成 `INVISIBLE`：查询点名用它们，删掉了 MySQL 会自己另选索引，只是看不见时会读整张表。第四十八节重建的七个不要删：任何版本启动时发现名字不在，都会在启动过程中重新建，日志多时启动要等很久。
 
 | 300 万条日志，MySQL 8.0 | 建之前 | 建之后 |
 |---|---|---|
@@ -2844,14 +2845,14 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 | 全站 30 天的统计 | 4.8 秒 | 1.1 秒，有小时汇总后 0.01 秒 |
 | 大用户的空回检测（第一页） | 4.9 秒 | 0.1 秒 |
 
-**日志页面最多查 30 秒：** 列表、计数和统计超过 30 秒就停止，提示「查询日志超时，请选择更短的时间范围」。以前没有上限，页面关掉后数据库还会一直查到底，几分钟里拖慢所有人。这个提示用 HTTP 400 返回，网页不会自动再查一次。日志导出每次读 1,000 条，每次最多 30 秒，总时间不限（见第四十六节）。
+**一次最多查 30 秒：** 脚本用接口查列表、计数和统计时，超过 30 秒就停止，返回「查询日志超时，请选择更短的时间范围」（HTTP 400）。以前没有上限，页面关掉后数据库还会一直查到底，几分钟里拖慢所有人。网页从第四十八节起改成一段一段地查，每次约 2 秒，不再出现这个提示。日志导出每次读 1,000 条，每次最多 30 秒，总时间不限（见第四十六节）。
 
 **全站统计用小时汇总：** 不带筛选条件的全站统计要把时间范围内的日志全部加起来，日志很多时即使有索引也可能超过 30 秒。现在每个小时结束 15 分钟后，把这一小时的全站消费加好，在日志库的 `log_hours` 表里存一行；统计时已经存好的小时直接相加，只有还没存的时间（一般是最近一两个小时和首尾的零头）才去加日志，结果和逐条相加一样。
 
 - 由后台任务「使用日志汇总」每 15 分钟做一次，多台服务器同一时间只有一台在做。升级后第一次要从新到旧补齐以前的小时（最多 400 天），一次读一天（30 秒内读不完就减半），读多久就歇多久，不会让数据库一直忙；没补完时，统计里还没补到的部分照旧去加日志，可能仍然超时，过几分钟再看；
 - 清理旧日志后，最早一条日志之前的小时不再计入，和以前一样；
-- 直接在数据库里删改以前的消费日志，汇总不会跟着变。需要重算时，删掉 `log_hours` 里那几个小时的行，下一次任务会重新加；
-- 带筛选条件（用户、模型、渠道、分组、令牌）的统计还是加日志；日志存在 ClickHouse 里的不用汇总。
+- 直接在数据库里删改以前的消费日志，汇总不会跟着变。需要重算时，删掉 `log_hours` 里那几个小时的行，下一次任务会重新加，`log_hour_usages` 里的也一起重算；
+- 按渠道、模型、分组筛选的统计从第四十八节起也用小时汇总（表 `log_hour_usages`）；按用户、令牌筛选的还是加日志。日志存在 ClickHouse 里的不用汇总。
 
 **按用户名查日志：** 现在先找到叫这个名字的账号，再按账号编号查，所以会包括他改名之前的日志；没有账号叫这个名字时，和以前一样按日志里记的名字查。带 `%` 的模糊搜索也和以前一样。账号删除后，别人又注册了同一个名字时，搜这个名字只会查到现在这个账号的日志；要连旧账号的一起查，在名字后面加 `%`。用户自己看的统计同样改成按账号编号算。
 
@@ -3197,9 +3198,9 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index --apply
 - **看板「流向」：** 最多返回额度最高的 2,000 种组合，剩下的合成一行，图上算进「其他用户」「其他模型」等。这时筛选列表里只有这 2,000 种组合里出现过的名称，要找别的，缩短时间范围或用用户名筛选；
 - 「用户」和管理员的「流向」同一个时间范围 1 分钟内直接用内存里的结果；
 - **看板按用户名筛选：** 和日志一样，先找现在叫这个名字的账号，再按账号编号查，包括他改名之前的用量；没有账号叫这个名字时，按当时记下的名字查；
-- **使用日志列表：** 看一个用户、或只按类型查时，先从索引里找出这一页的日志编号，再取这几条的完整内容。查很少见的类型（充值、退款）、看一个很久没用的用户的日志，不再把别人的日志整行整行翻过去。按渠道、分组、模型等查时和以前一样直接读。用户自己的列表也改成按时间排序（以前按编号），只有不同服务器的时钟差几秒时顺序才会不同；
-- **日志导出：** 每次读 1,000 条，接着上一条往后读，第一批马上就有，页面关掉就停。某一次超过 30 秒时，换一种查法再试一次：下一批可能隔得很远（例如一个停用了几周的渠道），不再按时间往回翻，而是先找出全部符合的日志再排序。还是超过 30 秒，导出以失败结束（最后一行写明原因），不会给一个看起来完整、其实只有一半的文件。SQLite 和 ClickHouse 仍然用一条查询读完；
-- **任务日志、绘图日志：** 用户名一次查完（以前一个用户查一次），已删除的用户也显示名字；数据库出错时显示错误和重试按钮，不再显示成「没有记录」；
+- **使用日志列表：** 看一个用户、或只按类型查时，先从索引里找出这一页的日志编号，再取这几条的完整内容。查很少见的类型（充值、退款）、看一个很久没用的用户的日志，不再把别人的日志整行整行翻过去。按渠道、分组、模型等查时，索引重建以前直接读，重建以后也先从索引里找编号（见第四十八节）。用户自己的列表也改成按时间排序（以前按编号），只有不同服务器的时钟差几秒时顺序才会不同；
+- **日志导出：** 每次读 1,000 条，接着上一条往后读，第一批马上就有，页面关掉就停。某一次超过 30 秒时，换一种查法再试一次：下一批可能隔得很远（例如一个停用了几周的渠道），不再按时间往回翻，而是先找出全部符合的日志再排序。第四十八节的索引建好后，隔得再远也是直接找到，用不到这一步。还是超过 30 秒，导出以失败结束（最后一行写明原因），不会给一个看起来完整、其实只有一半的文件。SQLite 和 ClickHouse 仍然用一条查询读完；
+- **任务日志、绘图日志：** 用户名一次查完（以前一个用户查一次），已删除的用户也显示名字；数据库出错时显示错误和重试按钮，不再显示成「没有记录」。总数和查过去的时间见第四十八节；
 - **审计日志：** 和使用日志一样最多数到 1 万条，超过显示「10,000+」，可以继续翻页；一次查询最多 30 秒；
 - **概览页的性能数据：** 数据库按模型加好再返回，结果在内存里用 30 秒以上，不再每打开一次读几万行；
 - **上游价格同步选渠道：** 只读编号、名称、地址、状态和类型，不再把所有渠道的密钥和配置一起读出来。
@@ -3217,6 +3218,8 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index --apply
 | 导出 24 天里的充值，第一行 | 1.0 秒 | — | 0.3 秒 |
 
 全部日志的导出会比以前慢：每 1,000 条多一次来回，28.8 万条从 4 秒变成 19 秒。换来的是数据库不再为它排序整张表，也不会在页面关掉以后继续跑。
+
+日志列表的几行是第四十八节以前测的。
 
 「流向」没有能直接用的索引，几百万行时看一个月仍可能超过 30 秒，请选短一些的时间。
 
@@ -3255,3 +3258,64 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index --apply
 - 渠道被删时还没画完的 Midjourney 任务，以前只标记失败，现在退回额度（见第四十五节）。
 
 **升级与回滚：** 新增一张表 `schema_checks`，启动时自动创建。回滚安全：旧版本不认识这张表，照旧每次都检查；再升级回来时，旧版本改过表就会重新检查。
+
+## 四十八、查使用日志：马上出列表，查很久以前的也不再超时
+
+**以前为什么慢：** 页面要等总数数完才显示列表。按渠道、模型、分组、令牌名或带 `%` 的用户名查时，索引里没有时间，数据库要么把所有人的日志从新到旧一条条翻过去，要么把这个渠道以前的全部日志都读一遍。停用了很久的渠道查 30 秒也查不到，最后提示「查询日志超时」。
+
+**要做的一件事：** 所有服务器都更新以后，再运行一次第四十节的命令。它给七个查日志用的索引各加上时间、编号和类型，重新建一遍（先不带 `--apply`，看要占多少磁盘、大约多久）：
+
+```bash
+docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
+docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index --apply
+```
+
+- 每 100 万条日志，数据库刚建好时约多占 130 MB，用久了约 200 MB（命令按这个数算）；建的时候要留出约 400 MB 空余；约 1 分 10 秒，数据库忙或磁盘慢时更久。按命令显示的数字准备磁盘，**空间不够就先扩容**，磁盘写满会让整个数据库停止写入；
+- 新索引先在旧的旁边建好，再用一条很短的语句换掉旧的，名字不变。网站照常使用，日志照常写入（实测建的时候写一条日志最多等了 0.5 秒）。一次建一个，锁表的注意事项和第四十节一样；中途断了再运行一次，建好的不会重建；
+- 建好后一分钟内，每台服务器的日志页面自己开始用新索引，不用重启；
+- 索引个数不变，写日志不会变慢：在 500 万条的表上逐条写 2 万条，以前每条 3.1 到 3.6 毫秒，建好后 2.8 到 2.9 毫秒；数据库的重做日志多约 5%；
+- 不运行也能用：列表照样先出来，查不到时一段一段往前查，不会报错，只是久（下表中间一列）。以前没建过第四十节那三个索引的，这一次一起建；
+- 只用 SQLite 或 PostgreSQL 的，命令一样；日志存在 ClickHouse 里的不需要。
+
+**页面上的变化：**
+
+- **列表先出来，总数后到。** 「总计」的位置先显示「正在数…」，数完变成准确条数或「10,000+」。只数约 2 秒，没数完就显示「1,234+」，意思是至少这么多。第一页就显示完时不用数。翻页不等总数，也不重新数；
+- **查不完时接着往前查。** 一次请求最多查约 2 秒。还一条都没找到时，页面自动接着往前查，显示已经查到哪一天和进度，可以点「停止」，也可以直接换条件搜索。找到了几条但不满一页时，先显示这几条，写明「这里是某时间之后符合条件的日志，更早的还没有查」，点「继续往前查」接着查。没查完的结果不会显示成「没有记录」；
+- **翻页从上一页的最后一条接着来**，翻到第几百页也一样快；看的时候有新日志进来，后面的页不会错位；往回翻看到的还是刚才那一页。直接打开带页码的链接也可以，刷新后按页码重新定位；
+- **右上角的统计**单独算，列表不等它。不筛选，或按渠道、模型（包括带 `%` 的）、分组筛选时，用提前按小时加好的数，和逐条相加的结果一样。按用户、令牌名筛选时从索引里加，从新到旧一段一段加，最多约 10 秒，没加完就显示「$12.3+　某时间 起」。换了条件、新的还没算出来时，旧的数字变淡；
+- 换条件、关掉页面后，上一次的查询最多再跑一两秒就停。每台服务器同时最多 16 个查日志、6 个数总数和算统计，每个用户最多 3 个和 2 个，多的排队，不会占满数据库连接；
+- 用户自己的日志页也一样，仍然只能看设置里允许的天数。
+
+| 500 万条日志、查 30 天、每页 100 条（MySQL 8.0，内存只有数据的 1/60，读一次磁盘 0.7 毫秒，到数据库来回 40 毫秒，每次都从空的内存开始）：列表出来的时间 | 以前（要先等总数） | 现在，没运行命令 | 运行命令以后 |
+|---|---|---|---|
+| 不筛选 | 0.2 秒 | 0.2 秒 | 0.1 秒 |
+| 常用的渠道 / 模型 | 0.9 / 1.0 秒 | 0.2 / 0.2 秒 | 0.1 / 0.1 秒 |
+| 用得少的渠道 | 13.8 秒 | 1.1 秒 | 0.2 秒 |
+| 停用 35 天的渠道、停用的分组（没有结果） | 超时 | 2 秒查约 8 小时，自动往前查 | 0.05 秒 |
+| 模型名 `%retired%`（没有结果） | 超时 | 同上 | 0.4 秒 |
+| 用户名带 `%`、只有一个人符合 | 超时 | 同上 | 2.7 秒，再查一次不到 1 秒 |
+| 只看退款（很少见的类型） | 8.4 秒 | 1.4 秒 | 0.2 秒 |
+| 一个渠道的错误 | 10.7 秒 | 0.7 秒 | 0.2 秒 |
+| 一个渠道的某个模型 | 5.5 秒 | 12.5 秒，分 6 段 | 0.2 秒 |
+| 直接打开第 50 页，用得少的渠道 | 30.7 秒 | — | 0.3 秒 |
+| 总数：用得少的渠道 / 退款 | 12.7 / 7.3 秒 | 2 秒，「140+」/「177+」 | 0.1 / 0.05 秒 |
+| 统计：一个渠道 / 模型 / 分组 | 25 秒 | 补齐以前的小时后同右 | 0.4 / 0.4 / 0.2 秒 |
+| 统计：很多人都用的令牌名 | 26 秒 | 10 秒加不完，显示从什么时候起 | 3.6 秒 |
+
+日志更多时，「以前」和「没运行命令」两列会跟着变长，最后一列基本不变。同时按两个没有放在一起的条件查（例如渠道加分组），仍然要翻这个渠道的日志，两样都有的很少时会分几段查。
+
+**哪些索引变了：** `idx_logs_channel_id`、`idx_logs_model_name`、`idx_logs_group` 由一列变成「这一列、时间、编号、类型」；`idx_logs_token_name`、`idx_logs_username` 再加一列额度，给统计用；`idx_created_at_type` 由「时间、类型」变成「类型、时间、编号」；`index_username_model_name` 以前是「模型、用户名」，已经没有查询用它，改成「模型、渠道、时间、编号、类型」，查一个渠道的某个模型。没有动的：请求 ID 的两个（一个值只有几条日志）；`idx_logs_token_id`（用密钥查自己最近日志的接口按编号排序，正好用它）；`idx_logs_ip`、`idx_logs_user_id` 现在没有查询用得上，但不能删，任何版本启动时发现名字不在都会重新建。新装的网站直接就是新的样子。
+
+**新表 `log_hour_usages`：** 每小时各渠道、模型、分组的消费，由第四十节的后台任务「使用日志汇总」写；启动时自动建表，`log_hours` 多一列 `detailed`。更新后第一次运行会把以前的小时补齐：从新到旧，一次读一天的日志，读多久就歇多久，实测每 100 万条日志约 1 到 2 分钟；没补到的小时，统计照旧去读日志。表的大小看每小时有多少种渠道、模型、分组的组合，每小时 500 种时一年约 500 MB。想重算某几个小时，还是删掉 `log_hours` 里那几行。
+
+**任务日志、绘图日志：** 查过去一段时间时，不再从最新的任务一条条翻过去；总数最多数到 1 万条，超过显示「10,000+」，约 2 秒没数完就先显示列表；列表最多查 30 秒。
+
+**和旧版本一起运行、回滚：** 旧版本只认索引的名字，启动时不会重建，用新索引也查得更快。更新本身也不会在启动时建这些索引。旧网页连到新服务器、新网页连到旧服务器都能用（连到旧服务器时和以前一样要等总数）。回滚不用动数据库：旧版本不认识新表和新列，不受影响。先在旧版本的服务器还在运行时运行命令也没有问题。
+
+**接口：** `GET /api/log/`、`GET /api/log/self` 不带新参数时和以前一样（带总数，最多查 30 秒）。网页用的新参数：
+
+- `fast=1`：约 2 秒内回答，没有 `total`，多了 `next`（下一页或剩下的日志从哪里开始，原样放进参数 `cursor` 接着查；空的表示后面没有了）和 `searched_to`（不是 0 表示时间到了还没查满一页，这个时间之前的还没有查）；`limit` 是这一页还差几条；
+- `count=only`：只数总数，返回 `total` 和 `total_capped`（`true` 表示至少这么多）；
+- `GET /api/log/stat`、`/api/log/self/stat` 的 `fast=1`：同样带 `next` 和 `searched_to`，`quota` 是这一次加上的那一段。
+
+`GET /api/task`、`/api/task/self`、`/api/mj/`、`/api/mj/self` 多了 `total_capped`，`total` 最多是 10000。
