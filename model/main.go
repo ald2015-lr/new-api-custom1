@@ -178,7 +178,7 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 			return nil, common.DatabaseTypeMySQL, err
 		}
 		pool := sql.OpenDB(mysqlConnector{connector})
-		db, err := gorm.Open(mysqlMigrationDialector{mysql.Dialector{Config: &mysql.Config{DSN: dsn, Conn: pool}}}, newGormConfig(prepare))
+		db, err := gorm.Open(newMySQLMigrationDialector(&mysql.Config{DSN: dsn, Conn: pool}), newGormConfig(prepare))
 		return db, common.DatabaseTypeMySQL, err
 	}
 	// Use SQLite
@@ -251,9 +251,6 @@ func InitDB() (err error) {
 				panic(err)
 			}
 		}
-		if err := ensureUserQuotaColumns(DB, common.MainDatabaseType()); err != nil {
-			return err
-		}
 		sqlDB, err := DB.DB()
 		if err != nil {
 			return err
@@ -261,6 +258,9 @@ func InitDB() (err error) {
 		configureConnectionPool(sqlDB)
 
 		if !common.IsMasterNode {
+			if err := ensureUserQuotaColumns(DB, common.MainDatabaseType()); err != nil {
+				return err
+			}
 			// Only the master node migrates. A node that cannot read the deadline
 			// keeps rejecting legacy access tokens instead of refusing to start.
 			if err := EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()); err != nil {
@@ -285,7 +285,7 @@ func InitLogDB() (err error) {
 		LOG_DB = DB
 		common.SetLogDatabaseType(common.MainDatabaseType())
 		initCol()
-		if common.IsMasterNode {
+		if common.IsMasterNode && migratedDB != DB {
 			return MigrateAuditLogs()
 		}
 		return
@@ -368,7 +368,41 @@ func is64BitIntegerType(dbType common.DatabaseType, dataType string) bool {
 	}
 }
 
+// migratedDB is the database whose tables migrateDB has brought up to date,
+// including those of the usage logs when they are in the same database.
+var migratedDB *gorm.DB
+
+// migrateDB runs on every start of a master node. The tables are only checked
+// when something may have changed (checkSchema). What follows is about rows,
+// which a node with an older version may still write, and always runs.
 func migrateDB() error {
+	tables := mainTables()
+	if err := checkSchema(DB, append(tables, &SubscriptionPlan{}), func() error { return migrateTables(tables) }); err != nil {
+		return err
+	}
+	migratedDB = DB
+	// Quick check is the default audit of every site name: targets older than
+	// the quick_check column join it once (idempotent).
+	if err := BackfillFpAuditTargetQuickCheckTx(DB); err != nil {
+		return err
+	}
+	if err := InitializeUserAuthVersions(); err != nil {
+		return err
+	}
+	if err := EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()); err != nil {
+		return fmt.Errorf("initialize legacy access token deadline: %w", err)
+	}
+	if err := InitializeExternalIdentityClaims(); err != nil {
+		return err
+	}
+	return nil
+}
+
+// migrateTables brings the tables up to date.
+func migrateTables(tables []any) error {
+	if err := ensureUserQuotaColumns(DB, common.MainDatabaseType()); err != nil {
+		return err
+	}
 	if err := migrateTokenKeyUniqueness(DB); err != nil {
 		return err
 	}
@@ -376,13 +410,14 @@ func migrateDB() error {
 		return err
 	}
 	// Migrate price_amount column from float/double to decimal for existing tables
-	migrateSubscriptionPlanPriceAmount()
+	incomplete := !migrateSubscriptionPlanPriceAmount()
 	// Migrate model_limits column from varchar to text for existing tables
 	if err := migrateTokenModelLimitsToText(); err != nil {
 		return err
 	}
 	if err := migrateOptionPrimaryKey(DB); err != nil {
 		common.SysError(common.LogText("failed to migrate options primary key: %s", err.Error()))
+		incomplete = true
 	}
 	if err := addUserBonusColumns(); err != nil {
 		return err
@@ -391,7 +426,29 @@ func migrateDB() error {
 		return err
 	}
 
-	err := DB.AutoMigrate(
+	if err := autoMigrateTables(DB, tables...); err != nil {
+		return err
+	}
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
+			return err
+		}
+	} else {
+		if err := DB.AutoMigrate(&SubscriptionPlan{}); err != nil {
+			return err
+		}
+	}
+	// A start without that setting has to look at the columns itself.
+	if incomplete || common.GetEnvOrDefaultBool("SKIP_64BIT_QUOTA_SCHEMA_CHECK", false) {
+		return errSchemaIncomplete
+	}
+	return nil
+}
+
+// mainTables are the tables of the main database, except SubscriptionPlan, which
+// SQLite creates in its own way.
+func mainTables() []any {
+	tables := []any{
 		&Channel{},
 		&Token{},
 		&User{},
@@ -469,34 +526,12 @@ func migrateDB() error {
 		&FpRegistrationQueue{},
 		&NoticeImage{},
 		&NoticePopupAck{},
-	)
-	if err != nil {
-		return err
+		&SchemaCheck{},
 	}
-	// Quick check is the default audit of every site name: targets older than
-	// the quick_check column join it once (idempotent).
-	if err := BackfillFpAuditTargetQuickCheckTx(DB); err != nil {
-		return err
+	if os.Getenv("LOG_SQL_DSN") == "" {
+		tables = append(tables, &AuditLog{})
 	}
-	if err := InitializeUserAuthVersions(); err != nil {
-		return err
-	}
-	if err := EnsureLegacyAccessTokenRetireAt(common.GetTimestamp()); err != nil {
-		return fmt.Errorf("initialize legacy access token deadline: %w", err)
-	}
-	if err := InitializeExternalIdentityClaims(); err != nil {
-		return err
-	}
-	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		if err := ensureSubscriptionPlanTableSQLite(); err != nil {
-			return err
-		}
-	} else {
-		if err := DB.AutoMigrate(&SubscriptionPlan{}); err != nil {
-			return err
-		}
-	}
-	return nil
+	return tables
 }
 
 // userBonusColumns are the users columns of the expiring bonus ledger.
@@ -573,7 +608,7 @@ func migrateLOGDB() error {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return migrateClickHouseLogDB()
 	}
-	return LOG_DB.AutoMigrate(&Log{}, &LogHour{})
+	return autoMigrateTables(LOG_DB, &Log{}, &LogHour{})
 }
 
 func migrateClickHouseLogDB() error {
@@ -803,12 +838,13 @@ func migrateTokenModelLimitsToText() error {
 }
 
 // migrateSubscriptionPlanPriceAmount migrates price_amount column from float/double to decimal(10,6)
-// This is safe to run multiple times - it checks the column type first
-func migrateSubscriptionPlanPriceAmount() {
+// This is safe to run multiple times - it checks the column type first. It
+// reports false when that failed; the start goes on all the same.
+func migrateSubscriptionPlanPriceAmount() bool {
 	// SQLite doesn't support ALTER COLUMN, and its type affinity handles this automatically
 	// Skip early to avoid GORM parsing the existing table DDL which may cause issues
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		return
+		return true
 	}
 
 	tableName := "subscription_plans"
@@ -816,12 +852,12 @@ func migrateSubscriptionPlanPriceAmount() {
 
 	// Check if table exists first
 	if !DB.Migrator().HasTable(tableName) {
-		return
+		return true
 	}
 
 	// Check if column exists
 	if !DB.Migrator().HasColumn(&SubscriptionPlan{}, columnName) {
-		return
+		return true
 	}
 
 	var alterSQL string
@@ -833,7 +869,7 @@ func migrateSubscriptionPlanPriceAmount() {
 			tableName, columnName).Scan(&dataType).Error; err != nil {
 			common.SysLog(common.LogText("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
 		} else if dataType == "numeric" {
-			return // Already decimal/numeric
+			return true // Already decimal/numeric
 		}
 		alterSQL = fmt.Sprintf(`ALTER TABLE %s ALTER COLUMN %s TYPE decimal(10,6) USING %s::decimal(10,6)`,
 			tableName, columnName, columnName)
@@ -845,21 +881,22 @@ func migrateSubscriptionPlanPriceAmount() {
 			tableName, columnName).Scan(&columnType).Error; err != nil {
 			common.SysLog(common.LogText("Warning: failed to query metadata for %s.%s: %v", tableName, columnName, err))
 		} else if strings.HasPrefix(strings.ToLower(columnType), "decimal") {
-			return // Already decimal
+			return true // Already decimal
 		}
 		alterSQL = fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s decimal(10,6) NOT NULL DEFAULT 0",
 			tableName, columnName)
 	} else {
-		return
+		return true
 	}
 
 	if alterSQL != "" {
 		if err := DB.Exec(alterSQL).Error; err != nil {
 			common.SysLog(common.LogText("Warning: failed to migrate %s.%s to decimal: %v", tableName, columnName, err))
-		} else {
-			common.SysLog(common.LogText("Successfully migrated %s.%s to decimal(10,6)", tableName, columnName))
+			return false
 		}
+		common.SysLog(common.LogText("Successfully migrated %s.%s to decimal(10,6)", tableName, columnName))
 	}
+	return true
 }
 
 func closeDB(db *gorm.DB) error {

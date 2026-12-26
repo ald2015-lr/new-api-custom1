@@ -1113,7 +1113,8 @@ func DisableFpAuditTargets(ids []int64) error {
 // default audit. A stored false (root unchecked it) is kept, and every save
 // writes the column, so a second run changes nothing.
 func BackfillFpAuditTargetQuickCheckTx(tx *gorm.DB) error {
-	return tx.Model(&FpAuditTarget{}).Where("quick_check IS NULL").UpdateColumn("quick_check", true).Error
+	return tx.Session(&gorm.Session{SkipDefaultTransaction: true}).Model(&FpAuditTarget{}).
+		Where("quick_check IS NULL").UpdateColumn("quick_check", true).Error
 }
 
 // CountFpBaselinesByStatus counts the baselines per status (one GROUP BY).
