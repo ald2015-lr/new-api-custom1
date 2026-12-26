@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"net"
 	"sync/atomic"
@@ -155,4 +156,27 @@ func TestCompleteMySQLDSN(t *testing.T) {
 		assert.Equal(t, test.want, dsn)
 		assert.Equal(t, test.prepare, prepare, test.dsn)
 	}
+}
+
+type silentConnector struct{ driver.Connector }
+
+func (silentConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestMySQLLoginDoesNotWaitForASilentServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		connector := mysqlConnector{silentConnector{}}
+		begin := time.Now()
+		_, err := connector.Connect(t.Context())
+		assert.Equal(t, mysqlConnectTimeout, time.Since(begin))
+		assert.EqualError(t, err, "no connection to MySQL after 15s")
+		assert.NotErrorIs(t, err, context.DeadlineExceeded, "the request had no deadline")
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err = connector.Connect(ctx)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	})
 }

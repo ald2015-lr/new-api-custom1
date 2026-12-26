@@ -169,7 +169,16 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 		// Use MySQL
 		common.SysLog(common.LogText("using MySQL as database"))
 		dsn, prepare := completeMySQLDSN(dsn)
-		db, err := gorm.Open(mysqlMigrationDialector{mysql.Dialector{Config: &mysql.Config{DSN: dsn}}}, newGormConfig(prepare))
+		parsed, err := mysqldriver.ParseDSN(dsn)
+		if err != nil {
+			return nil, common.DatabaseTypeMySQL, err
+		}
+		connector, err := mysqldriver.NewConnector(parsed)
+		if err != nil {
+			return nil, common.DatabaseTypeMySQL, err
+		}
+		pool := sql.OpenDB(mysqlConnector{connector})
+		db, err := gorm.Open(mysqlMigrationDialector{mysql.Dialector{Config: &mysql.Config{DSN: dsn, Conn: pool}}}, newGormConfig(prepare))
 		return db, common.DatabaseTypeMySQL, err
 	}
 	// Use SQLite
