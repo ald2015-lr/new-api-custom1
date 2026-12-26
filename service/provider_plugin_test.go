@@ -245,7 +245,7 @@ export function login(ctx, input) {
     if (MODE === "paste") return {type: "paste", url: authorizeURL(ctx), hint: {en: "Paste the address"}, session: {secret: "session-secret"}};
     if (MODE === "fields") return {type: "fields", session: {secret: "session-secret"}, fields: [{name: "api_token", label: "Token", type: "password", required: true}, {name: "note", label: {en: "Note"}}]};
     const device = post(ctx, "/oauth/device", {}).body;
-    return {type: "device", userCode: device.user_code, verificationUri: ctx.baseUrl + "/device", interval: 1, expiresIn: MODE === "shortdevice" ? 1 : device.expires_in, session: {device: device.device_code}};
+    return {type: "device", userCode: device.user_code, verificationUri: ctx.baseUrl + "/device", interval: 300, expiresIn: MODE === "shortdevice" ? 1 : device.expires_in, session: {device: device.device_code}};
   }
   if (input.callback) {
     if (!ctx.login.session || ctx.login.session.secret !== "session-secret") throw new Error("the session is lost");
