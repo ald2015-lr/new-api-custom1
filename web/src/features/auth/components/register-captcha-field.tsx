@@ -64,9 +64,9 @@ export function RegisterCaptchaField(props: RegisterCaptchaFieldProps) {
       <img
         src={challenge.image}
         alt={t('Captcha')}
-        width={160}
-        height={56}
-        className='h-14 w-40 object-contain'
+        width={200}
+        height={70}
+        className='size-full object-contain'
       />
     )
   }
@@ -103,8 +103,9 @@ export function RegisterCaptchaField(props: RegisterCaptchaFieldProps) {
           title={t('Click to refresh')}
           onClick={() => void props.captcha.refresh()}
           disabled={props.disabled}
-          // The image and the border around it.
-          className='h-[58px] w-[162px] shrink-0 overflow-hidden p-0'
+          // The image and the border around it; on the narrowest phones the
+          // image shrinks to leave room for the refresh button.
+          className='h-[72px] w-[202px] max-w-[calc(100%-3rem)] shrink-0 overflow-hidden p-0'
         >
           {preview}
         </Button>

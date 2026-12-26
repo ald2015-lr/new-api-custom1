@@ -25,11 +25,9 @@ import (
 	"golang.org/x/image/font/gofont/gobold"
 	"golang.org/x/image/font/gofont/gobolditalic"
 	"golang.org/x/image/font/gofont/gomonobold"
-	"golang.org/x/image/font/gofont/gosmallcaps"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/f64"
 	"golang.org/x/image/math/fixed"
-	"golang.org/x/image/vector"
 )
 
 // The captcha of the registration, forgot password and password login pages is
@@ -58,8 +56,8 @@ const (
 	captchaLetters = "ACEHMPTWX"
 	captchaDigits  = "235689"
 
-	// The image is twice its 160x56 display size so it stays sharp on HiDPI
-	// screens.
+	// The image is larger than its 200x70 display size so it stays sharp on
+	// HiDPI screens.
 	captchaWidth    = 320
 	captchaHeight   = 112
 	captchaFontSize = 64
@@ -294,45 +292,40 @@ func (store *memoryCaptchaStore) remove(element *list.Element) {
 	delete(store.entries, element.Value.(*memoryCaptchaEntry).id)
 }
 
-// captchaCanvas draws one captcha image.
-type captchaCanvas struct {
-	r          *rand.Rand
-	dst        *image.RGBA
-	rasterizer *vector.Rasterizer
+// captchaPalette is a quiet pair of colours: a light ground and a soft ink.
+type captchaPalette struct{ ground, ink color.NRGBA }
+
+var captchaPalettes = []captchaPalette{
+	{ground: color.NRGBA{R: 0xF3, G: 0xF8, B: 0xFE, A: 255}, ink: color.NRGBA{R: 0x66, G: 0x9C, B: 0xDB, A: 255}}, // blue
+	{ground: color.NRGBA{R: 0xF1, G: 0xFA, B: 0xF8, A: 255}, ink: color.NRGBA{R: 0x4E, G: 0xA9, B: 0x9F, A: 255}}, // teal
+	{ground: color.NRGBA{R: 0xF7, G: 0xF5, B: 0xFE, A: 255}, ink: color.NRGBA{R: 0x93, G: 0x86, B: 0xD4, A: 255}}, // lavender
 }
 
-// renderCaptchaPNG draws the code and encodes it as PNG. People read the code
-// easily; programs trip over the bands across it, inside which the code and
-// its ground swap colours: no single colour or brightness is the code.
+// renderCaptchaPNG draws the code and encodes it as PNG: letters over a calm
+// sea of three waves in soft colours. People read the code easily; programs
+// trip over the waves, at whose edges the code and its ground swap colours: no
+// single colour or brightness is the code.
 func renderCaptchaPNG(r *rand.Rand, code string) ([]byte, error) {
-	canvas := &captchaCanvas{
-		r:          r,
-		dst:        image.NewRGBA(image.Rect(0, 0, captchaWidth, captchaHeight)),
-		rasterizer: vector.NewRasterizer(captchaWidth, captchaHeight),
-	}
-	background := captchaHSV(r.Float64()*360, captchaRange(r, 0.05, 0.15), captchaRange(r, 0.93, 1))
-	xdraw.Draw(canvas.dst, canvas.dst.Bounds(), image.NewUniform(background), image.Point{}, xdraw.Src)
-	canvas.dots(72, 2, 60, 140, 0.8, 2.4)
-	text, err := canvas.text(code)
+	text, err := captchaText(r, code)
 	if err != nil {
 		return nil, err
 	}
-	layer := canvas.swapBands(canvas.bend(text))
-	xdraw.DrawMask(canvas.dst, canvas.dst.Bounds(), image.NewUniform(captchaInk(r)), image.Point{}, layer, image.Point{}, xdraw.Over)
-	canvas.dots(36, 2, 200, 255, 0.8, 2)
+	palette := captchaPalettes[r.IntN(len(captchaPalettes))]
+	picture := image.NewRGBA(text.Bounds())
+	xdraw.Draw(picture, picture.Bounds(), image.NewUniform(palette.ground), image.Point{}, xdraw.Src)
+	xdraw.DrawMask(picture, picture.Bounds(), image.NewUniform(palette.ink), image.Point{}, swapCaptchaWaves(r, bendCaptcha(r, text)), image.Point{}, xdraw.Over)
 
 	var encoded bytes.Buffer
-	if err := captchaPNGEncoder.Encode(&encoded, canvas.dst); err != nil {
+	if err := captchaPNGEncoder.Encode(&encoded, picture); err != nil {
 		return nil, err
 	}
 	return encoded.Bytes(), nil
 }
 
-// text draws the code on a layer of its own, each character in a random font
-// and through its own affine transform.
-func (canvas *captchaCanvas) text(code string) (*image.Alpha, error) {
+// captchaText draws the code on a layer of its own, each character in a random
+// font and through its own affine transform.
+func captchaText(r *rand.Rand, code string) (*image.Alpha, error) {
 	const stretch = 1.25 // tall characters are easier to read
-	r := canvas.r
 	masks := make([]*image.Alpha, len(code))
 	scales := make([]float64, len(code))
 	gaps := make([]float64, len(code))
@@ -344,10 +337,10 @@ func (canvas *captchaCanvas) text(code string) (*image.Alpha, error) {
 		}
 		masks[i] = mask
 		scales[i] = captchaRange(r, 0.92, 1.08)
-		gaps[i] = captchaRange(r, 4, 10)
+		gaps[i] = captchaRange(r, 3, 8)
 		total += float64(mask.Bounds().Dx())*scales[i] + gaps[i]
 	}
-	layer := image.NewAlpha(canvas.dst.Bounds())
+	layer := image.NewAlpha(image.Rect(0, 0, captchaWidth, captchaHeight))
 	fit := math.Min(1, (captchaWidth-24)/total) // shrink a code that would not fit
 	x := (captchaWidth-total*fit)/2 + captchaRange(r, -6, 6)*fit
 	for i, mask := range masks {
@@ -371,11 +364,11 @@ func (canvas *captchaCanvas) text(code string) (*image.Alpha, error) {
 	return layer, nil
 }
 
-// bend shifts the columns of a layer up and down and its rows sideways, along
-// one sine wave each.
-func (canvas *captchaCanvas) bend(layer *image.Alpha) *image.Alpha {
-	columns := captchaWave(canvas.r, captchaWidth, 100, 180)
-	rows := captchaWave(canvas.r, captchaHeight, 60, 120)
+// bendCaptcha shifts the columns of a layer up and down and its rows sideways,
+// along one sine wave each.
+func bendCaptcha(r *rand.Rand, layer *image.Alpha) *image.Alpha {
+	columns := captchaWave(r, captchaWidth, 100, 180)
+	rows := captchaWave(r, captchaHeight, 60, 120)
 	at := func(x, y int) float64 {
 		if x < 0 || y < 0 || x >= captchaWidth || y >= captchaHeight {
 			return 0
@@ -407,64 +400,35 @@ func captchaWave(r *rand.Rand, count int, shortest, longest float64) []float64 {
 	return shifts
 }
 
-// swapBands swaps the code and the ground around it inside slanted wavy bands,
-// each about as wide as half a character.
-func (canvas *captchaCanvas) swapBands(layer *image.Alpha) *image.Alpha {
-	r := canvas.r
-	length := captchaRange(r, 46, 62) // of a pair of bands
-	slant := captchaRange(r, -0.8, 0.8)
-	phase := captchaRange(r, 0, 2*math.Pi)
-	bow, bowPhase := captchaRange(r, 6, 12), captchaRange(r, 0, 2*math.Pi)
-	// One sine per column and per row, put together below for each pixel.
-	var columnSin, columnCos [captchaWidth]float64
-	for x := range columnSin {
-		columnSin[x], columnCos[x] = math.Sincos(2 * math.Pi * float64(x) / length)
+// swapCaptchaWaves swaps the code and the ground around it below each of three
+// waves that run across the picture, one above the other.
+func swapCaptchaWaves(r *rand.Rand, layer *image.Alpha) *image.Alpha {
+	var edges [3][captchaWidth]float64
+	for i := range edges {
+		middle := captchaHeight*(0.27+0.23*float64(i)) + captchaRange(r, -5, 5)
+		amplitude, length, phase := captchaRange(r, 6, 10), captchaRange(r, 90, 144), captchaRange(r, 0, 2*math.Pi)
+		for x := range edges[i] {
+			angle := 2 * math.Pi * float64(x) / length
+			// A smaller, faster wave on top makes it look like water.
+			edges[i][x] = middle + amplitude*math.Sin(angle+phase) + 0.35*amplitude*math.Sin(angle/0.43+2*phase)
+		}
 	}
 	swapped := image.NewAlpha(layer.Bounds())
 	for y := range captchaHeight {
-		shift := slant*float64(y) + bow*math.Sin(2*math.Pi*float64(y)/70+bowPhase)
-		rowSin, rowCos := math.Sincos(2*math.Pi*shift/length + phase)
 		for x := range captchaWidth {
-			// Scaled so the edge of a band is about one pixel wide.
-			inside := (columnSin[x]*rowCos+columnCos[x]*rowSin)*length/(2*math.Pi) + 0.5
-			inside = max(0, min(1, inside))
 			covered := float64(layer.Pix[y*layer.Stride+x])
-			swapped.Pix[y*swapped.Stride+x] = uint8(covered*(1-inside) + (255-covered)*inside)
+			for i := range edges {
+				below := max(0, min(1, float64(y)-edges[i][x]+0.5)) // smooth over one pixel
+				covered = covered*(1-below) + (255-covered)*below
+			}
+			swapped.Pix[y*swapped.Stride+x] = uint8(covered)
 		}
 	}
 	return swapped
 }
 
-// dots scatters count round dots in the given number of colour batches, one
-// rasterizer pass per batch.
-func (canvas *captchaCanvas) dots(count, batches int, alphaLow, alphaHigh, radiusLow, radiusHigh float64) {
-	r := canvas.r
-	const sides = 10
-	for range batches {
-		for range count / batches {
-			centerX, centerY := captchaRange(r, 0, captchaWidth), captchaRange(r, 0, captchaHeight)
-			radius := captchaRange(r, radiusLow, radiusHigh)
-			canvas.rasterizer.MoveTo(float32(centerX+radius), float32(centerY))
-			for i := 1; i <= sides; i++ {
-				angle := 2 * math.Pi * float64(i) / sides
-				canvas.rasterizer.LineTo(float32(centerX+radius*math.Cos(angle)), float32(centerY+radius*math.Sin(angle)))
-			}
-			canvas.rasterizer.ClosePath()
-		}
-		ink := captchaInk(r)
-		ink.A = uint8(captchaRange(r, alphaLow, alphaHigh))
-		canvas.paint(ink)
-	}
-}
-
-// paint fills everything added to the rasterizer with ink and resets it.
-func (canvas *captchaCanvas) paint(ink color.Color) {
-	canvas.rasterizer.Draw(canvas.dst, canvas.dst.Bounds(), image.NewUniform(ink), image.Point{})
-	canvas.rasterizer.Reset(captchaWidth, captchaHeight)
-}
-
 // captchaFonts are the typefaces the characters of a code are drawn in.
-var captchaFonts = [][]byte{gobold.TTF, gobolditalic.TTF, gomonobold.TTF, gosmallcaps.TTF}
+var captchaFonts = [][]byte{gobold.TTF, gobolditalic.TTF, gomonobold.TTF}
 
 type captchaGlyph struct {
 	font int // index in captchaFonts
@@ -519,36 +483,6 @@ func captchaGlyphMask(glyph captchaGlyph) (*image.Alpha, error) {
 	drawer.DrawString(string(rune(glyph.char)))
 	stored, _ := captchaGlyphs.LoadOrStore(glyph, mask)
 	return stored.(*image.Alpha), nil
-}
-
-// captchaInk is a dark, saturated colour of random hue for the code and the
-// dots.
-func captchaInk(r *rand.Rand) color.NRGBA {
-	return captchaHSV(r.Float64()*360, captchaRange(r, 0.55, 0.9), captchaRange(r, 0.22, 0.45))
-}
-
-// captchaHSV converts a hue in degrees, a saturation and a value to an opaque
-// colour.
-func captchaHSV(hue, saturation, value float64) color.NRGBA {
-	chroma := value * saturation
-	x := chroma * (1 - math.Abs(math.Mod(hue/60, 2)-1))
-	m := value - chroma
-	var red, green, blue float64
-	switch {
-	case hue < 60:
-		red, green, blue = chroma, x, 0
-	case hue < 120:
-		red, green, blue = x, chroma, 0
-	case hue < 180:
-		red, green, blue = 0, chroma, x
-	case hue < 240:
-		red, green, blue = 0, x, chroma
-	case hue < 300:
-		red, green, blue = x, 0, chroma
-	default:
-		red, green, blue = chroma, 0, x
-	}
-	return color.NRGBA{R: uint8((red + m) * 255), G: uint8((green + m) * 255), B: uint8((blue + m) * 255), A: 255}
 }
 
 func captchaRange(r *rand.Rand, low, high float64) float64 {
