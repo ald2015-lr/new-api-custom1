@@ -1870,11 +1870,8 @@ type batchedUserDeltas struct {
 // charges all came after the last settlement lower W in the same single
 // UPDATE; otherwise the flush books them under the account lock exactly like
 // a direct refund, with the earliest charge time standing for all of them.
-func updateUserQuotaUsedQuotaAndRequestCount(id int, deltas batchedUserDeltas) {
-	if deltas == (batchedUserDeltas{}) {
-		return
-	}
-
+// certainlyNotApplied tells what its error means for the deltas.
+func updateUserQuotaUsedQuotaAndRequestCount(db *gorm.DB, id int, deltas batchedUserDeltas) error {
 	updates := map[string]any{
 		"quota":         gorm.Expr("quota + ?", deltas.quota),
 		"used_quota":    gorm.Expr("used_quota + ?", deltas.usedQuota),
@@ -1883,7 +1880,7 @@ func updateUserQuotaUsedQuotaAndRequestCount(id int, deltas batchedUserDeltas) {
 	if deltas.walletUses > 0 {
 		updates["wallet_used_at"] = common.GetTimestamp()
 	}
-	query := DB.Model(&User{}).Where("id = ?", id)
+	query := db.Model(&User{}).Where("id = ?", id)
 	if deltas.refund > 0 {
 		query = query.Where("bonus_settled_at < ?", int64(deltas.refundAt)-bonusRefundSkewSeconds)
 	}
@@ -1891,20 +1888,17 @@ func updateUserQuotaUsedQuotaAndRequestCount(id int, deltas batchedUserDeltas) {
 		updates["wallet_spent_quota"] = gorm.Expr("wallet_spent_quota + ?", spent)
 	}
 	result := query.Updates(updates)
-	err := result.Error
-	if err == nil && deltas.refund > 0 && result.RowsAffected == 0 {
-		err = flushUserRefundsLocked(id, deltas)
+	if result.Error == nil && deltas.refund > 0 && result.RowsAffected == 0 {
+		return flushUserRefundsLocked(db, id, deltas)
 	}
-	if err != nil {
-		common.SysLog(common.LogText("failed to batch update user quota, used quota and request count: %s", err.Error()))
-	}
+	return result.Error
 }
 
 // flushUserRefundsLocked applies a flush whose refunds may cross a bonus
 // settlement. A missing or soft-deleted user is skipped, as the plain flush
 // UPDATE would.
-func flushUserRefundsLocked(id int, deltas batchedUserDeltas) error {
-	return DB.Transaction(func(tx *gorm.DB) error {
+func flushUserRefundsLocked(db *gorm.DB, id int, deltas batchedUserDeltas) error {
+	return inTransaction(db, func(tx *gorm.DB) error {
 		acct, err := lockBonusAccount(tx, id)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil

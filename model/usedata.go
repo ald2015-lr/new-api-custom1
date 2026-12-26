@@ -2,7 +2,10 @@ package model
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -60,6 +63,8 @@ var CacheQuotaDataLock = sync.Mutex{}
 // 增量加到这两行上，看板上就多算了。
 var quotaDataSaveLock sync.Mutex
 
+const quotaDataKeepSeconds = 24 * 3600
+
 func logQuotaDataCache(quotaData *QuotaData) {
 	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
 		quotaData.UserID,
@@ -116,9 +121,10 @@ func LogQuotaData(params QuotaDataLogParams) {
 // 只在这里用：LogQuotaData 每次新建一个 *QuotaData，只会合并到当前缓存里的条目。
 //
 // 每个键先执行一次 UPDATE（和原来相同的条件和增量），没有匹配到行才 INSERT，
-// 不再先 SELECT；两条语句都是单条语句，不包 gorm 的默认事务。UPDATE 出错时
-// 记日志并丢弃这个键的增量（和原来一样），不再接着 INSERT，免得行已存在时
-// 插入重复的行；INSERT 出错和原来一样不记日志、丢弃增量。
+// 不再先 SELECT；两条语句都是单条语句，不包 gorm 的默认事务，几个键同时写。
+// 肯定没有执行的语句，增量放回缓存，下次保存再写（一天前的除外，免得数据库始终
+// 不收的行越积越多）；连接在等结果时断掉的，不知道有没有写进去，再写可能多算，
+// 所以记日志并丢弃这个键的增量，也不再接着 INSERT，免得行已存在时插入重复的行。
 func SaveQuotaDataCache() {
 	quotaDataSaveLock.Lock()
 	defer quotaDataSaveLock.Unlock()
@@ -126,16 +132,39 @@ func SaveQuotaDataCache() {
 	cache := CacheQuotaData
 	CacheQuotaData = make(map[string]*QuotaData)
 	CacheQuotaDataLock.Unlock()
-	size := len(cache)
-	db := DB.Session(&gorm.Session{SkipDefaultTransaction: true})
-	for _, quotaData := range cache {
+	var kept, lost atomic.Int64
+	keep := func(quotaData *QuotaData) {
+		kept.Add(1)
+		CacheQuotaDataLock.Lock()
+		defer CacheQuotaDataLock.Unlock()
+		logQuotaDataCache(quotaData)
+	}
+	untried, err := writeEach(slices.Collect(maps.Values(cache)), func(db *gorm.DB, quotaData *QuotaData) error {
 		found, err := increaseQuotaData(db, quotaData)
 		if err != nil || found {
-			continue
+			return err
 		}
-		db.Table("quota_data").Create(quotaData)
+		return db.Table("quota_data").Create(quotaData).Error
+	}, func(quotaData *QuotaData, err error) {
+		if err == nil {
+			return
+		}
+		if certainlyNotApplied(err) && quotaData.CreatedAt > common.GetTimestamp()-quotaDataKeepSeconds {
+			keep(quotaData)
+			return
+		}
+		lost.Add(1)
+	})
+	for _, quotaData := range untried {
+		keep(quotaData)
 	}
-	common.SysLog(common.LogText("saved dashboard data, %d records", size))
+	if err != nil {
+		common.SysError(common.LogText("the database cannot be reached, dashboard data is kept for the next save: %v", err))
+	}
+	if kept.Load() > 0 || lost.Load() > 0 {
+		common.SysError(common.LogText("dashboard data: %d records are kept for the next save, %d were lost", kept.Load(), lost.Load()))
+	}
+	common.SysLog(common.LogText("saved dashboard data, %d records", int64(len(cache))-kept.Load()-lost.Load()))
 }
 
 // increaseQuotaData 把 quotaData 加到同一个键的每一行上（一个键有多行时每行都加，
