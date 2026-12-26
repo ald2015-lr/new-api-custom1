@@ -36,9 +36,8 @@ type TaskQueryParams struct {
 	EndTimestamp   string
 }
 
-func GetAllUserTask(userId int, startIdx int, num int, queryParams TaskQueryParams) []*Midjourney {
+func GetAllUserTask(userId int, startIdx int, num int, queryParams TaskQueryParams) ([]*Midjourney, error) {
 	var tasks []*Midjourney
-	var err error
 
 	// 初始化查询构建器
 	query := DB.Where("user_id = ?", userId)
@@ -55,17 +54,12 @@ func GetAllUserTask(userId int, startIdx int, num int, queryParams TaskQueryPara
 	}
 
 	// 获取数据
-	err = query.Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
-	if err != nil {
-		return nil
-	}
-
-	return tasks
+	err := query.Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
+	return tasks, err
 }
 
-func GetAllTasks(startIdx int, num int, queryParams TaskQueryParams) []*Midjourney {
+func GetAllTasks(startIdx int, num int, queryParams TaskQueryParams) ([]*Midjourney, error) {
 	var tasks []*Midjourney
-	var err error
 
 	// 初始化查询构建器
 	query := DB
@@ -85,12 +79,8 @@ func GetAllTasks(startIdx int, num int, queryParams TaskQueryParams) []*Midjourn
 	}
 
 	// 获取数据
-	err = query.Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
-	if err != nil {
-		return nil
-	}
-
-	return tasks
+	err := query.Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
+	return tasks, err
 }
 
 func GetAllUnFinishTasks() []*Midjourney {
@@ -199,12 +189,6 @@ func (midjourney *Midjourney) UpdateWithStatus(fromStatus string) (bool, error) 
 	return result.RowsAffected > 0, nil
 }
 
-func MjBulkUpdate(mjIds []string, params map[string]any) error {
-	return DB.Model(&Midjourney{}).
-		Where("mj_id in (?)", mjIds).
-		Updates(params).Error
-}
-
 func MjBulkUpdateByTaskIds(taskIDs []int, params map[string]any) error {
 	return DB.Model(&Midjourney{}).
 		Where("id in (?)", taskIDs).
@@ -212,7 +196,7 @@ func MjBulkUpdateByTaskIds(taskIDs []int, params map[string]any) error {
 }
 
 // CountAllTasks returns total midjourney tasks for admin query
-func CountAllTasks(queryParams TaskQueryParams) int64 {
+func CountAllTasks(queryParams TaskQueryParams) (int64, error) {
 	var total int64
 	query := DB.Model(&Midjourney{})
 	if queryParams.ChannelID != "" {
@@ -227,12 +211,12 @@ func CountAllTasks(queryParams TaskQueryParams) int64 {
 	if queryParams.EndTimestamp != "" {
 		query = query.Where("submit_time <= ?", queryParams.EndTimestamp)
 	}
-	_ = query.Count(&total).Error
-	return total
+	err := query.Count(&total).Error
+	return total, err
 }
 
 // CountAllUserTask returns total midjourney tasks for user
-func CountAllUserTask(userId int, queryParams TaskQueryParams) int64 {
+func CountAllUserTask(userId int, queryParams TaskQueryParams) (int64, error) {
 	var total int64
 	query := DB.Model(&Midjourney{}).Where("user_id = ?", userId)
 	if queryParams.MjID != "" {
@@ -244,6 +228,6 @@ func CountAllUserTask(userId int, queryParams TaskQueryParams) int64 {
 	if queryParams.EndTimestamp != "" {
 		query = query.Where("submit_time <= ?", queryParams.EndTimestamp)
 	}
-	_ = query.Count(&total).Error
-	return total
+	err := query.Count(&total).Error
+	return total, err
 }

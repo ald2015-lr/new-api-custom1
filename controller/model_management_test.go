@@ -65,7 +65,7 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 	require.NoError(t, model.InitDB())
 	database = model.DB
 	model.LOG_DB = database
-	require.NoError(t, database.AutoMigrate(&model.Model{}, &model.Vendor{}, &model.Channel{}, &model.Ability{}, &model.Option{}, &model.User{}, &model.AuditLog{}))
+	require.NoError(t, database.AutoMigrate(&model.Model{}, &model.Vendor{}, &model.Channel{}, &model.Ability{}, &model.Option{}, &model.User{}, &model.AuditLog{}, &model.SystemTask{}, &model.SystemTaskLock{}))
 	for _, value := range restoreRatios {
 		require.NoError(t, value.restore("{}"))
 	}
@@ -78,6 +78,7 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 	require.NoError(t, database.Raw(query).Scan(&version).Error)
 	t.Logf("database version: %s", version)
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		for _, value := range restoreRatios {
 			require.NoError(t, value.restore(value.value))
 		}
@@ -842,6 +843,7 @@ export function parseTaskResult() { return {}; }
 				modelManagementRequest(t, SearchModelsMeta, "GET", "/api/models/search?include_channel_models=true&keyword=listing-new", nil, &after)
 				require.Len(t, after.Data.Items, 1)
 				assert.False(t, after.Data.Items[0].HasMetadata)
+				model.WaitForChannelReloads()
 				require.NoError(t, db.Callback().Query().Before("gorm:query").Register("fail_listing_channels", func(tx *gorm.DB) {
 					if tx.Statement.Table == "channels" {
 						tx.AddError(errors.New("channel lookup failed"))
@@ -894,6 +896,7 @@ export function parseTaskResult() { return {}; }
 				assert.Equal(t, int64(1), count)
 			})
 			t.Run("pricing_saves_zero_switches_modes_and_rejects_stale_batches", func(t *testing.T) {
+				model.WaitForChannelReloads()
 				before, err := model.GetModelPricingSnapshot([]string{"matrix-priced", "matrix-other"})
 				require.NoError(t, err)
 				changes := []model.ModelPricingChange{
@@ -1132,6 +1135,7 @@ export function parseTaskResult() { return {}; }
 				require.NoError(t, err)
 				// A failed model insert must also undo the earlier metadata update
 				// and the newly inserted supplier.
+				model.WaitForChannelReloads()
 				require.NoError(t, db.Callback().Create().Before("gorm:create").Register("fail_metadata_matrix", func(tx *gorm.DB) {
 					if tx.Statement.Table == "models" {
 						tx.AddError(errors.New("injected metadata failure"))
@@ -1364,6 +1368,7 @@ func TestVendorManagementDatabaseMatrix(t *testing.T) {
 				preview, err = model.PreviewVendorOperation(merge)
 				require.NoError(t, err)
 				merge.ExpectedVersion = preview.Version
+				model.WaitForChannelReloads()
 				require.NoError(t, db.Callback().Delete().Before("gorm:delete").Register("vendor_delete_failure", func(tx *gorm.DB) {
 					if tx.Statement.Table == "vendors" {
 						tx.AddError(errors.New("injected vendor delete failure"))

@@ -603,6 +603,9 @@ export const ERROR_MESSAGES = {
   REQUIRED_KEY: 'API key is required',
   REQUIRED_MODELS: 'Models are required',
   REQUIRED_GROUP: 'Group is required',
+  GROUPS_TOO_LONG:
+    'The group names are too long: at most 64 characters each and 1024 together',
+  MODEL_NAME_TOO_LONG: 'Each model name can have at most 255 characters',
   INVALID_JSON: 'Invalid JSON format',
   INVALID_MODEL_MAPPING: 'Invalid model mapping format',
   INVALID_PROXY:
@@ -664,6 +667,8 @@ export const ERROR_MESSAGES = {
 
 export const SUCCESS_MESSAGES = {
   CREATED: 'Channel created successfully',
+  ALREADY_ADDED:
+    'Your earlier attempt had already added this channel. Open it to change anything else.',
   UPDATED: 'Channel updated successfully',
   DELETED: 'Channel deleted successfully',
   ENABLED: 'Channel enabled successfully',

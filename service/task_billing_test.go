@@ -55,6 +55,7 @@ func TestMain(m *testing.M) {
 		&model.Token{},
 		&model.Log{},
 		&model.Channel{},
+		&model.Ability{},
 		&model.Midjourney{},
 		&model.TopUp{},
 		&model.UserSubscription{},
@@ -88,6 +89,7 @@ func (fpTestObserver) Observe(relaycommon.UsageObservation) {}
 func truncate(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB.Exec("DELETE FROM tasks")
 		model.DB.Exec("DELETE FROM users")
 		model.DB.Exec("DELETE FROM tokens")

@@ -86,6 +86,7 @@ import {
   getChannelTypeIcon,
   getChannelTypeLabel,
   getResponseTimeConfig,
+  isChannelEnabled,
   isMultiKeyChannel,
   parseModelsList,
   parseGroupsList,
@@ -211,56 +212,88 @@ function UpstreamUpdateTags({ channel }: { channel: Channel }) {
 }
 
 /**
- * Priority cell component with inline editing
+ * Priority or weight of a channel or of all channels with a tag, edited in the
+ * list.
  */
-function PriorityCell({ channel }: { channel: Channel }) {
+function RoutingFieldCell(props: {
+  channel: Channel
+  field: 'priority' | 'weight'
+}) {
+  const { channel, field } = props
+  const min = field === 'priority' ? -999 : 0
   if (isTagAggregateRow(channel)) {
-    return <TagPriorityCell channel={channel} />
+    return <TagFieldCell channel={channel} field={field} min={min} />
   }
 
   return (
     <ChannelFieldCell
       channelId={channel.id}
-      value={channel.priority}
-      field='priority'
-      min={-999}
+      value={channel[field]}
+      field={field}
+      min={min}
     />
   )
 }
 
-function TagPriorityCell({ channel }: { channel: TagRow }) {
+function TagFieldCell(props: {
+  channel: TagRow
+  field: 'priority' | 'weight'
+  min: number
+}) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
-  const priority = channel.priority
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
-  const tag = channel.tag || ''
-  const channelCount = channel.children?.length || 0
+  // The value entered shows until it is stored or given up.
+  const [draft, setDraft] = useState<number | null>(null)
+  const tag = props.channel.tag || ''
+  const descriptionParams = {
+    value: pendingValue,
+    count: props.channel.children?.length || 0,
+    tag,
+  }
 
   return (
     <>
       <NumericSpinnerInput
-        value={priority ?? 0}
+        value={draft ?? props.channel[props.field] ?? 0}
         onChange={(value) => {
           setPendingValue(value)
+          setDraft(value)
           setConfirmOpen(true)
         }}
-        min={-999}
+        min={props.min}
       />
       <ConfirmDialog
         open={confirmOpen}
-        onOpenChange={setConfirmOpen}
+        onOpenChange={(open) => {
+          setConfirmOpen(open)
+          if (!open) setDraft(null)
+        }}
         title={t('Confirm Batch Update')}
-        desc={t(
-          'This will update the priority to {{value}} for all {{count}} channel(s) with tag "{{tag}}". Continue?',
-          { value: pendingValue, count: channelCount, tag }
-        )}
+        desc={
+          props.field === 'priority'
+            ? t(
+                'This will update the priority to {{value}} for all {{count}} channel(s) with tag "{{tag}}". Continue?',
+                descriptionParams
+              )
+            : t(
+                'This will update the weight to {{value}} for all {{count}} channel(s) with tag "{{tag}}". Continue?',
+                descriptionParams
+              )
+        }
         confirmText={t('Update')}
-        handleConfirm={() => {
-          if (pendingValue !== null) {
-            handleUpdateTagField(tag, 'priority', pendingValue, queryClient)
-          }
+        handleConfirm={async () => {
           setConfirmOpen(false)
+          if (pendingValue !== null) {
+            await handleUpdateTagField(
+              tag,
+              props.field,
+              pendingValue,
+              queryClient
+            )
+          }
+          setDraft(null)
         }}
       />
     </>
@@ -279,11 +312,17 @@ function ChannelFieldCell({
   min: number
 }) {
   const queryClient = useQueryClient()
+  // The value entered shows until it is stored; when it cannot be stored, the
+  // stored one comes back.
+  const [draft, setDraft] = useState<number | null>(null)
   const fieldUpdateScheduler = useMemo(
     () =>
-      createChannelFieldUpdateScheduler((nextValue) => {
-        void handleUpdateChannelField(channelId, field, nextValue, queryClient)
-      }),
+      createChannelFieldUpdateScheduler(
+        (nextValue) =>
+          handleUpdateChannelField(channelId, field, nextValue, queryClient),
+        undefined,
+        () => setDraft(null)
+      ),
     [channelId, field, queryClient]
   )
 
@@ -291,68 +330,14 @@ function ChannelFieldCell({
 
   return (
     <NumericSpinnerInput
-      value={value ?? 0}
-      onChange={fieldUpdateScheduler.schedule}
+      value={draft ?? value ?? 0}
+      onChange={(nextValue) => {
+        setDraft(nextValue)
+        fieldUpdateScheduler.schedule(nextValue)
+      }}
       onCommit={fieldUpdateScheduler.flush}
       min={min}
     />
-  )
-}
-
-/**
- * Weight cell component with inline editing
- */
-function WeightCell({ channel }: { channel: Channel }) {
-  if (isTagAggregateRow(channel)) {
-    return <TagWeightCell channel={channel} />
-  }
-
-  return (
-    <ChannelFieldCell
-      channelId={channel.id}
-      value={channel.weight}
-      field='weight'
-      min={0}
-    />
-  )
-}
-
-function TagWeightCell({ channel }: { channel: TagRow }) {
-  const { t } = useTranslation()
-  const queryClient = useQueryClient()
-  const weight = channel.weight
-  const [confirmOpen, setConfirmOpen] = useState(false)
-  const [pendingValue, setPendingValue] = useState<number | null>(null)
-  const tag = channel.tag || ''
-  const channelCount = channel.children?.length || 0
-
-  return (
-    <>
-      <NumericSpinnerInput
-        value={weight ?? 0}
-        onChange={(value) => {
-          setPendingValue(value)
-          setConfirmOpen(true)
-        }}
-        min={0}
-      />
-      <ConfirmDialog
-        open={confirmOpen}
-        onOpenChange={setConfirmOpen}
-        title={t('Confirm Batch Update')}
-        desc={t(
-          'This will update the weight to {{value}} for all {{count}} channel(s) with tag "{{tag}}". Continue?',
-          { value: pendingValue, count: channelCount, tag }
-        )}
-        confirmText={t('Update')}
-        handleConfirm={() => {
-          if (pendingValue !== null) {
-            handleUpdateTagField(tag, 'weight', pendingValue, queryClient)
-          }
-          setConfirmOpen(false)
-        }}
-      />
-    </>
   )
 }
 
@@ -893,9 +878,11 @@ export function useChannelsColumns(
                   )}
                 </Button>
                 <div className='flex items-center gap-1.5'>
-                  <span className='font-semibold'>Tag：{tag}</span>
+                  <span className='font-semibold'>
+                    {t('Tag:')} {tag}
+                  </span>
                   <StatusBadge
-                    label={`${childrenCount} channels`}
+                    label={t('{{count}} channels', { count: childrenCount })}
                     variant='blue'
                     size='sm'
                     copyable={false}
@@ -1130,30 +1117,17 @@ export function useChannelsColumns(
 
           // Tag row: show aggregated status
           if (isTagRow) {
-            const childrenCount = (row.original as TagRow).children?.length || 0
-            const hasEnabled = status === 1
-
-            if (hasEnabled) {
-              return (
-                <StatusBadge
-                  label={`Active (${childrenCount})`}
-                  variant='success'
-                  size='sm'
-                  copyable={false}
-                  className='-ml-1.5'
-                />
-              )
-            } else {
-              return (
-                <StatusBadge
-                  label={`Inactive (${childrenCount})`}
-                  variant='neutral'
-                  size='sm'
-                  copyable={false}
-                  className='-ml-1.5'
-                />
-              )
-            }
+            const tagged = (row.original as TagRow).children ?? []
+            const enabledCount = tagged.filter(isChannelEnabled).length
+            return (
+              <StatusBadge
+                label={`${enabledCount > 0 ? t('Enabled') : t('Disabled')} (${enabledCount}/${tagged.length})`}
+                variant={enabledCount > 0 ? 'success' : 'neutral'}
+                size='sm'
+                copyable={false}
+                className='-ml-1.5'
+              />
+            )
           }
 
           // Regular channel row
@@ -1342,7 +1316,9 @@ export function useChannelsColumns(
         accessorKey: 'priority',
         header: t('Priority'),
         meta: { mobileHidden: true },
-        cell: ({ row }) => <PriorityCell channel={row.original} />,
+        cell: ({ row }) => (
+          <RoutingFieldCell channel={row.original} field='priority' />
+        ),
         size: 100,
       },
 
@@ -1351,7 +1327,9 @@ export function useChannelsColumns(
         accessorKey: 'weight',
         header: t('Weight'),
         meta: { mobileHidden: true },
-        cell: ({ row }) => <WeightCell channel={row.original} />,
+        cell: ({ row }) => (
+          <RoutingFieldCell channel={row.original} field='weight' />
+        ),
         size: 90,
         enableSorting: false,
       },

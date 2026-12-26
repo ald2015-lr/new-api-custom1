@@ -31,7 +31,7 @@ func setupTaskPluginBindChannelTest(t *testing.T) {
 	sqlDB, err := database.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.Log{}, &model.AuditLog{}, &model.User{}))
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.Log{}, &model.AuditLog{}, &model.User{}, &model.SystemTask{}, &model.SystemTaskLock{}))
 	model.DB = database
 	model.LOG_DB = database
 	require.NoError(t, authz.Init(database))
@@ -39,6 +39,7 @@ func setupTaskPluginBindChannelTest(t *testing.T) {
 	// permission root turned off.
 	require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{authz.ResourceTaskPlugin: {authz.ActionBind: false}}))
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		common.IsMasterNode = wasMaster
 		common.RedisEnabled = previousRedisEnabled
 		model.DB = originalDB

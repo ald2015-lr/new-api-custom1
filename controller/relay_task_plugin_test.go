@@ -408,7 +408,8 @@ func TestExecuteTaskSubmissionHonorsRouteRetainResult(t *testing.T) {
 				assert.Equal(t, int64(0), nullCount)
 				assert.JSONEq(t, string(upstream), string(stored.Data))
 			}
-			listed := model.TaskGetAllUserTask(1, 0, 10, model.SyncTaskQueryParams{})
+			listed, err := model.TaskGetAllUserTask(1, 0, 10, model.SyncTaskQueryParams{})
+			require.NoError(t, err)
 			require.Len(t, listed, 1)
 			assert.Empty(t, listed[0].Data, "task lists never select the snapshot column")
 		})

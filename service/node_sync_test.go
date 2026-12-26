@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
@@ -22,7 +24,7 @@ import (
 func useNodeSync(t *testing.T) *gorm.DB {
 	t.Helper()
 	database := useProviderPluginDatabase(t)
-	tables := []any{&model.SystemTask{}, &model.SystemInstance{}, &model.Option{}}
+	tables := []any{&model.SystemTask{}, &model.SystemTaskLock{}, &model.SystemInstance{}, &model.Option{}}
 	require.NoError(t, database.AutoMigrate(tables...))
 	t.Cleanup(func() { require.NoError(t, database.Migrator().DropTable(tables...)) })
 	previousRegistry, previousNodeName := nodeSync, common.NodeName
@@ -70,10 +72,16 @@ func TestNodeSyncReloadsTopicsWhoseRevisionChanged(t *testing.T) {
 	useNodeSync(t)
 	ctx := context.Background()
 	reloads := map[string]int{}
+	var reloadsMu sync.Mutex
+	count := func(topic string) {
+		reloadsMu.Lock()
+		defer reloadsMu.Unlock()
+		reloads[topic]++
+	}
 	var betaErr error
 	bumpDuringAlpha := false
 	RegisterSyncTopic("alpha", func(context.Context) error {
-		reloads["alpha"]++
+		count("alpha")
 		if bumpDuringAlpha {
 			bumpDuringAlpha = false
 			model.BumpSyncTopic("alpha")
@@ -81,7 +89,7 @@ func TestNodeSyncReloadsTopicsWhoseRevisionChanged(t *testing.T) {
 		return nil
 	})
 	RegisterSyncTopic("beta", func(context.Context) error {
-		reloads["beta"]++
+		count("beta")
 		return betaErr
 	})
 
@@ -122,6 +130,51 @@ func TestNodeSyncReloadsTopicsWhoseRevisionChanged(t *testing.T) {
 	require.True(t, syncNodeTopics(ctx))
 	require.False(t, syncNodeTopics(ctx))
 	assert.Equal(t, 4, reloads["alpha"])
+}
+
+// A reload that takes long, such as all channels over a slow line, holds up no
+// other topic, and is not started a second time.
+func TestNodeSyncTopicsDoNotWaitForEachOther(t *testing.T) {
+	useNodeSync(t)
+	started, finish := make(chan struct{}, 2), make(chan struct{})
+	RegisterSyncTopic("channels", func(context.Context) error {
+		started <- struct{}{}
+		<-finish
+		return nil
+	})
+	permissions := make(chan struct{}, 2)
+	RegisterSyncTopic("permissions", func(context.Context) error {
+		permissions <- struct{}{}
+		return nil
+	})
+	firstTick := make(chan bool, 1)
+	go func() { firstTick <- syncNodeTopics(context.Background()) }()
+	<-started
+	select {
+	case <-permissions:
+	case <-time.After(10 * time.Second):
+		t.Fatal("one topic waits for the other")
+	}
+
+	require.Eventually(t, func() bool { return NodeSyncStates()["permissions"].AppliedAt != 0 }, 10*time.Second, time.Millisecond)
+	model.BumpSyncTopic("permissions")
+	model.BumpSyncTopic("channels")
+	nextTick := make(chan bool, 1)
+	go func() { nextTick <- syncNodeTopics(context.Background()) }()
+	select {
+	case ran := <-nextTick:
+		assert.True(t, ran)
+		assert.Len(t, permissions, 1)
+	case <-time.After(10 * time.Second):
+		t.Error("the next tick waits for the slow topic")
+	}
+	assert.Empty(t, started, "a topic runs once at a time")
+
+	close(finish)
+	assert.True(t, <-firstTick)
+	assert.Less(t, NodeSyncStates()["channels"].Revision, storedSyncTopics(t)["channels"])
+	require.True(t, syncNodeTopics(context.Background()), "the write during the reload is applied afterwards")
+	assert.Equal(t, storedSyncTopics(t)["channels"], NodeSyncStates()["channels"].Revision)
 }
 
 func TestNodeSyncAppliesAnOptionAnotherNodeWrote(t *testing.T) {

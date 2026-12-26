@@ -3176,12 +3176,12 @@ func useTestDatabase(t *testing.T) {
 	common.SetMainDatabaseType(kind)
 	// The console caches are per process; a new database starts empty.
 	InvalidateConsoleCaches()
-	resetBaselineDataCache()
+	ResetBaselineDataCache()
 	t.Cleanup(func() {
 		model.DB = previousDB
 		common.SetMainDatabaseType(previousType)
 		InvalidateConsoleCaches()
-		resetBaselineDataCache()
+		ResetBaselineDataCache()
 	})
 	t.Setenv(DataKeyEnv, testDataKey)
 }
@@ -14242,7 +14242,7 @@ func (f *auditStartFixture) setData(t *testing.T, data map[string]any) {
 	require.NoError(t, model.UpdateFpBaseline(f.baseline.Id, map[string]any{"data": testJSON(t, data)}))
 	// Production never rewrites an active baseline's data; the fixture
 	// does, so it drops what the console decoded.
-	resetBaselineDataCache()
+	ResetBaselineDataCache()
 	InvalidateConsoleCaches()
 }
 

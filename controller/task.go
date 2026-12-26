@@ -19,7 +19,6 @@ import (
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
 
@@ -415,24 +414,42 @@ func taskArtifactClientHeaders(headers http.Header) map[string]string {
 */
 
 func GetAllTask(c *gin.Context) {
-	pageInfo := common.GetPageQuery(c)
+	pageInfo := logPageQuery(c)
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
 	queryParams := model.SyncTaskQueryParams{Platform: constant.TaskPlatform(c.Query("platform")), TaskID: c.Query("task_id"), Status: c.Query("status"), Action: c.Query("action"), StartTimestamp: startTimestamp, EndTimestamp: endTimestamp, ChannelID: c.Query("channel_id")}
-	items := model.TaskGetAllTasks(pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
-	pageInfo.SetTotal(int(model.TaskCountAllTasks(queryParams)))
+	items, err := model.TaskGetAllTasks(pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	total, err := model.TaskCountAllTasks(queryParams)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(tasksToDto(items, true, c.GetInt("role"), canViewUpstreamDiagnostics(c)))
 	common.ApiSuccess(c, pageInfo)
 }
 
 func GetUserTask(c *gin.Context) {
-	pageInfo := common.GetPageQuery(c)
+	pageInfo := logPageQuery(c)
 	userID := c.GetInt("id")
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
 	queryParams := model.SyncTaskQueryParams{Platform: constant.TaskPlatform(c.Query("platform")), TaskID: c.Query("task_id"), Status: c.Query("status"), Action: c.Query("action"), StartTimestamp: startTimestamp, EndTimestamp: endTimestamp}
-	items := model.TaskGetAllUserTask(userID, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
-	pageInfo.SetTotal(int(model.TaskCountAllUserTask(userID, queryParams)))
+	items, err := model.TaskGetAllUserTask(userID, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), queryParams)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	total, err := model.TaskCountAllUserTask(userID, queryParams)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(tasksToDto(items, false, common.RoleCommonUser, false))
 	common.ApiSuccess(c, pageInfo)
 }
@@ -440,26 +457,14 @@ func GetUserTask(c *gin.Context) {
 // tasksToDto shapes tasks for a viewer of viewerRole; upstreamDiagnostics
 // adds root_info (root, or an admin holding ops:read).
 func tasksToDto(tasks []*model.Task, fillUser bool, viewerRole int, upstreamDiagnostics bool) []*dto.TaskDto {
-	var userIDMap map[int]*model.UserBase
 	if fillUser {
-		userIDMap = make(map[int]*model.UserBase)
-		userIDs := types.NewSet[int]()
-		for _, task := range tasks {
-			userIDs.Add(task.UserId)
-		}
-		for _, userID := range userIDs.Items() {
-			if cacheUser, err := model.GetUserCache(userID); err == nil {
-				userIDMap[userID] = cacheUser
-			}
+		// The list is of use without the names too.
+		if err := model.FillTaskUsernames(tasks); err != nil {
+			common.SysError(common.LogText("failed to read the user names of the task list: %s", err.Error()))
 		}
 	}
 	result := make([]*dto.TaskDto, len(tasks))
 	for i, task := range tasks {
-		if fillUser {
-			if user, ok := userIDMap[task.UserId]; ok {
-				task.Username = user.Username
-			}
-		}
 		item := relay.TaskModel2Dto(task)
 		item.LegacyVideoAvailable = legacyVideoAvailable(task)
 		item.ResultDiscarded = task.PrivateData.ResultDiscarded

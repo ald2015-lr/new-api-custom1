@@ -3,6 +3,7 @@ package authz
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -17,7 +18,13 @@ var (
 	// policyDB is the database Init loaded the policy from. Deputy assignments
 	// are read from it at decision time (deputy.go), not from the snapshot.
 	policyDB *gorm.DB
+	// policyReloadMu lets one reload run at a time: one that read the policy
+	// earlier must not replace what a later one has loaded.
+	policyReloadMu sync.Mutex
 )
+
+// policyReadTimeout bounds one read of the policy. The next reload tries again.
+const policyReadTimeout = 30 * time.Second
 
 const modelText = `
 [request_definition]
@@ -39,12 +46,15 @@ func Init(db *gorm.DB) error {
 	enforcerMu.Unlock()
 
 	if common.IsMasterNode {
-		if err := seedBuiltInRoles(db); err != nil {
+		rolesChanged, err := seedBuiltInRoles(db)
+		if err != nil {
 			return err
 		}
-		if err := resetBuiltInRolePolicies(db); err != nil {
+		policiesChanged, err := seedBuiltInPolicies(db)
+		if err != nil {
 			return err
 		}
+		builtInRolesChanged.Store(rolesChanged || policiesChanged)
 	}
 
 	m, err := casbinmodel.NewModelFromString(modelText)
@@ -60,11 +70,15 @@ func Init(db *gorm.DB) error {
 	enforcerMu.Lock()
 	enforcer = e
 	enforcerMu.Unlock()
+	return nil
+}
 
-	if !common.IsMasterNode {
-		return nil
-	}
-	return seedDefaultPolicies()
+var builtInRolesChanged atomic.Bool
+
+// BuiltInRolesChanged reports whether Init had to change the stored built-in
+// roles or their permissions, so that the other nodes must load them.
+func BuiltInRolesChanged() bool {
+	return builtInRolesChanged.Load()
 }
 
 func currentEnforcer() *casbin.SyncedEnforcer {
@@ -73,13 +87,17 @@ func currentEnforcer() *casbin.SyncedEnforcer {
 	return enforcer
 }
 
+// ReloadPolicy loads the policy from the database. Permission checks go on with
+// the previous one meanwhile: the enforcer replaces it only when the new one
+// has arrived, and nobody waits for enforcerMu.
 func ReloadPolicy() error {
-	enforcerMu.Lock()
-	defer enforcerMu.Unlock()
-	if enforcer == nil {
+	policyReloadMu.Lock()
+	defer policyReloadMu.Unlock()
+	e := currentEnforcer()
+	if e == nil {
 		return fmt.Errorf("authz enforcer is not initialized")
 	}
-	return enforcer.LoadPolicy()
+	return e.LoadPolicy()
 }
 
 // StartPolicySync periodically reloads the authorization policy from the database.

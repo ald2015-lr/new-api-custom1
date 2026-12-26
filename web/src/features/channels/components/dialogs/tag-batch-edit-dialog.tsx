@@ -39,7 +39,13 @@ import {
   getAllModels,
   getGroups,
 } from '../../api'
-import { channelsQueryKeys } from '../../lib'
+import { ERROR_MESSAGES } from '../../constants'
+import {
+  areGroupsStorable,
+  areModelNamesStorable,
+  channelsQueryKeys,
+  reportFailedChange,
+} from '../../lib'
 import type { TagOperationParams } from '../../types'
 import { useChannels } from '../channels-provider'
 import { ModelMappingEditor } from '../model-mapping-editor'
@@ -91,6 +97,7 @@ export function TagBatchEditDialog({
   const loadTagData = async () => {
     if (!currentTag) return
 
+    setNewTag(currentTag)
     setIsLoading(true)
     try {
       // Fetch current tag models
@@ -105,9 +112,6 @@ export function TagBatchEditDialog({
       if (allModelsResponse.success && allModelsResponse.data) {
         // Available models could be used for autocomplete in the future
       }
-
-      // Initialize new tag with current tag name
-      setNewTag(currentTag)
     } catch (_error: unknown) {
       handleServerError(_error, t('Failed to load tag data'))
     } finally {
@@ -128,14 +132,22 @@ export function TagBatchEditDialog({
       }
     }
 
+    if (!areModelNamesStorable(models)) {
+      toast.error(t(ERROR_MESSAGES.MODEL_NAME_TOO_LONG))
+      return
+    }
+    if (!areGroupsStorable(groups)) {
+      toast.error(t(ERROR_MESSAGES.GROUPS_TOO_LONG))
+      return
+    }
+
     setIsSaving(true)
     try {
-      const params: Record<string, string | undefined> = {
-        tag: currentTag,
-      }
+      const params: TagOperationParams = { tag: currentTag }
 
       if (newTag !== currentTag) {
-        params.new_tag = newTag || undefined
+        // An empty name takes the tag off the channels.
+        params.new_tag = newTag
       }
 
       if (models.trim()) {
@@ -156,18 +168,16 @@ export function TagBatchEditDialog({
         return
       }
 
-      const response = await editTagChannels(
-        params as unknown as TagOperationParams
-      )
+      const response = await editTagChannels(params)
       if (response.success) {
         toast.success(t('Tag updated successfully'))
         queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
         handleClose()
       } else {
-        handleServerError(response, t('Failed to update tag'))
+        reportFailedChange(response, t('Failed to update tag'), queryClient)
       }
     } catch (error: unknown) {
-      handleServerError(error, t('Failed to update tag'))
+      reportFailedChange(error, t('Failed to update tag'), queryClient)
     } finally {
       setIsSaving(false)
     }

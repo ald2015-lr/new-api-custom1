@@ -92,6 +92,7 @@ export function AuditLogViewer(props: {
         : EMPTY_LOGS,
     getRowId: (entry) => entry.event_id,
     totalCount: query.isError ? 0 : (query.data?.total ?? 0),
+    totalCountCapped: !query.isError && query.data?.total_capped === true,
     pagination: { pageIndex: filters.p - 1, pageSize: filters.page_size },
     onPaginationChange: (updater) => {
       if (query.isFetching || query.isError || invalidRange || !canQuery) return

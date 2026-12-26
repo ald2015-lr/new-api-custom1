@@ -1,15 +1,19 @@
 package controller
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 type flowQuotaResponse struct {
@@ -141,4 +145,60 @@ func TestGetUserFlowQuotaDatesRejectsInvalidTimeRange(t *testing.T) {
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &payload))
 	require.False(t, payload.Success)
 	require.Equal(t, "invalid start_timestamp", payload.Message)
+}
+
+// The users and the flow tab of all users are read once for a period, which
+// "the last days" stays for up to an hour. A user's own flow is always read.
+func TestUsagePagesOfAllUsersAreKeptForAWhile(t *testing.T) {
+	setupFlowControllerTestDB(t)
+	const hour = int64(1_800_000_000)
+	add := func(quota int) {
+		require.NoError(t, model.DB.Create(&model.QuotaData{UserID: 1, Username: "alice", TokenID: 11, UseGroup: "default", ChannelID: 1, ModelName: "chat", CreatedAt: hour, Count: 1, Quota: quota}).Error)
+	}
+	quota := func(handler gin.HandlerFunc, start int64, end int64) (total float64) {
+		answer := callLogHandler(t, handler, 1, common.RoleRootUser, fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", start, end))[0]
+		require.Equal(t, true, answer["success"])
+		for _, row := range answer["data"].([]any) {
+			total += row.(map[string]any)["quota"].(float64)
+		}
+		return total
+	}
+	for name, page := range map[string]struct {
+		handler gin.HandlerFunc
+		kept    bool
+	}{"users": {GetQuotaDatesByUser, true}, "flow": {GetAllFlowQuotaDates, true}, "own flow": {GetUserFlowQuotaDates, false}} {
+		require.NoError(t, model.DB.Exec("DELETE FROM quota_data").Error)
+		model.DB = model.DB.Session(&gorm.Session{})
+		add(10)
+		assert.EqualValues(t, 10, quota(page.handler, hour-7200, hour+600), name)
+		add(5)
+		want := 15
+		if page.kept {
+			want = 10
+		}
+		assert.EqualValues(t, want, quota(page.handler, hour-7200-1200, hour+3599), "%s: the same hours", name)
+		assert.EqualValues(t, 15, quota(page.handler, hour-7200, hour+3600), "%s: one hour more", name)
+		assert.EqualValues(t, 0, quota(page.handler, hour+1, hour+3599), "%s: no hour begins then", name)
+	}
+}
+
+func TestRankingsBeingPreparedAreAskedForAgain(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, test := range []struct {
+		err        error
+		status     int
+		retryAfter string
+	}{
+		{service.ErrRankingsBeingPrepared, http.StatusServiceUnavailable, "3"},
+		{model.ErrQuotaDataTooLong, http.StatusBadRequest, ""},
+	} {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		answerRankingsError(ctx, test.err)
+		require.Equal(t, test.status, recorder.Code)
+		require.Equal(t, test.retryAfter, recorder.Header().Get("Retry-After"))
+		var body map[string]any
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
+		require.Equal(t, test.err.Error(), body["message_key"])
+	}
 }

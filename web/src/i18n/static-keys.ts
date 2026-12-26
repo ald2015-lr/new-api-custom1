@@ -657,6 +657,7 @@ export const STATIC_I18N_KEYS = [
   'Plan',
   'Price',
   'Priority',
+  'Weight',
   'Payment Channel',
   'No Upgrade',
   'Downgrade to pre-purchase group',
@@ -2000,6 +2001,8 @@ export const STATIC_I18N_KEYS = [
   'This authorization was not started in this browser. Please start again from this browser.',
   // Usage logs: message of the backend
   'Searching the logs took too long. Choose a shorter period.',
+  'Reading the usage data took too long. Choose a shorter period.',
+  'The rankings are being prepared. Try again in a minute.',
   // Empty response refund: request states, reasons why a request is not
   // refunded, and what became of a refund, shown through constants.
   'Refundable',

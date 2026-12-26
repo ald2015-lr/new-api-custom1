@@ -29,6 +29,9 @@ func MigrateSensitiveWords() error {
 	if DB == nil {
 		return errors.New("database is not initialized")
 	}
+	if stored, err := storedOptions(retiredSensitiveOptionKeys); err != nil || len(stored) == 0 {
+		return err
+	}
 	changed := false
 	name := ""
 	err := DB.Transaction(func(tx *gorm.DB) error {

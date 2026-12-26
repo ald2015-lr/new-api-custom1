@@ -26,6 +26,7 @@ import type { LocalizedTextValue } from '@/lib/localized-text'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type { PriorityMove, PriorityOrder } from './lib/channel-priority-order'
+import { newSaveId, sendConfirmedSave, type SaveName } from './lib/confirm-save'
 import type { InferenceStatus } from './lib/inference-status'
 import type {
   PluginCredentialSummary,
@@ -263,13 +264,24 @@ export async function getChannelDefaultBaseURLs(): Promise<
 
 /**
  * Create new channel(s)
- * Supports single, batch, and multi-key modes
+ * Supports single, batch, and multi-key modes. The server adds them once per
+ * `name`, so a caller that tries again after a lost answer passes the same
+ * one; `already_added` then tells that the first request got through.
  */
 export async function createChannel(
-  data: AddChannelRequest
-): Promise<{ success: boolean; message?: string; data?: { ids?: number[] } }> {
-  const res = await api.post('/api/channel/', data, channelActionConfig())
-  return res.data
+  data: AddChannelRequest,
+  name: SaveName = { current: newSaveId() }
+): Promise<{
+  success: boolean
+  message?: string
+  data?: { ids?: number[]; already_added?: boolean }
+}> {
+  return sendConfirmedSave(
+    name,
+    async (config) =>
+      (await api.post('/api/channel/', data, channelActionConfig(config))).data,
+    (ids) => ({ success: true, data: { ids } })
+  )
 }
 
 /**
@@ -279,12 +291,18 @@ export async function updateChannel(
   id: number,
   data: Partial<Channel>
 ): Promise<{ success: boolean; message?: string; data?: Channel }> {
-  const res = await api.put(
-    '/api/channel/',
-    { id, ...data },
-    channelActionConfig()
+  return sendConfirmedSave(
+    { current: newSaveId() },
+    async (config) =>
+      (
+        await api.put(
+          '/api/channel/',
+          { id, ...data },
+          channelActionConfig(config)
+        )
+      ).data,
+    () => ({ success: true })
   )
-  return res.data
 }
 
 /**
@@ -294,12 +312,18 @@ export async function updateChannelStatus(
   id: number,
   status: number
 ): Promise<{ success: boolean; message?: string; data?: boolean }> {
-  const res = await api.post(
-    `/api/channel/${id}/status`,
-    { status },
-    channelActionConfig()
+  return sendConfirmedSave(
+    { current: newSaveId() },
+    async (config) =>
+      (
+        await api.post(
+          `/api/channel/${id}/status`,
+          { status },
+          channelActionConfig(config)
+        )
+      ).data,
+    () => ({ success: true, data: true })
   )
-  return res.data
 }
 
 /**
@@ -412,18 +436,25 @@ export async function fetchUpstreamModels(
 }
 
 /**
- * Copy/clone a channel
+ * Copy/clone a channel, once per `name` as in `createChannel`
  */
 export async function copyChannel(
   id: number,
-  params: CopyChannelParams = {}
+  params: CopyChannelParams = {},
+  name: SaveName = { current: newSaveId() }
 ): Promise<CopyChannelResponse> {
-  const res = await api.post(
-    `/api/channel/copy/${id}`,
-    null,
-    channelActionConfig({ params })
+  return sendConfirmedSave(
+    name,
+    async (config) =>
+      (
+        await api.post(
+          `/api/channel/copy/${id}`,
+          null,
+          channelActionConfig({ ...config, params })
+        )
+      ).data,
+    (ids) => ({ success: true, data: { id: ids[0] ?? 0 } })
   )
-  return res.data
 }
 
 /**
@@ -690,12 +721,18 @@ export async function getPluginCredentials(
 export async function manageMultiKeys(
   params: MultiKeyManageParams
 ): Promise<MultiKeyStatusResponse | { success: boolean; message?: string }> {
-  const res = await api.post(
-    '/api/channel/multi_key/manage',
-    params,
-    channelActionConfig()
-  )
-  return res.data
+  const send = async (config?: ApiRequestConfig) =>
+    (
+      await api.post(
+        '/api/channel/multi_key/manage',
+        params,
+        channelActionConfig(config)
+      )
+    ).data
+  if (params.action === 'get_key_status') return send()
+  return sendConfirmedSave({ current: newSaveId() }, send, () => ({
+    success: true,
+  }))
 }
 
 /**
@@ -721,12 +758,14 @@ export async function getMultiKeyStatus(
  */
 export async function enableMultiKey(
   channelId: number,
-  keyIndex: number
+  keyIndex: number,
+  keyCount: number
 ): Promise<{ success: boolean; message?: string }> {
   return manageMultiKeys({
     channel_id: channelId,
     action: 'enable_key',
     key_index: keyIndex,
+    key_count: keyCount,
   }) as Promise<{ success: boolean; message?: string }>
 }
 
@@ -735,12 +774,14 @@ export async function enableMultiKey(
  */
 export async function disableMultiKey(
   channelId: number,
-  keyIndex: number
+  keyIndex: number,
+  keyCount: number
 ): Promise<{ success: boolean; message?: string }> {
   return manageMultiKeys({
     channel_id: channelId,
     action: 'disable_key',
     key_index: keyIndex,
+    key_count: keyCount,
   }) as Promise<{ success: boolean; message?: string }>
 }
 
@@ -749,12 +790,14 @@ export async function disableMultiKey(
  */
 export async function deleteMultiKey(
   channelId: number,
-  keyIndex: number
+  keyIndex: number,
+  keyCount: number
 ): Promise<{ success: boolean; message?: string }> {
   return manageMultiKeys({
     channel_id: channelId,
     action: 'delete_key',
     key_index: keyIndex,
+    key_count: keyCount,
   }) as Promise<{ success: boolean; message?: string }>
 }
 

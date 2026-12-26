@@ -119,8 +119,10 @@ func cachedBaselineData(id int64) (BaselineData, bool) {
 	return data, ok
 }
 
-// resetBaselineDataCache drops the decoded baseline data.
-func resetBaselineDataCache() {
+// ResetBaselineDataCache drops the decoded baseline data. The cache is per
+// process and a new database numbers its baselines from 1 again, so a test
+// that switches the database calls it.
+func ResetBaselineDataCache() {
 	baselineDataCache.Lock()
 	baselineDataCache.data, baselineDataCache.order = nil, nil
 	baselineDataCache.Unlock()

@@ -120,6 +120,7 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 		closeEOF          bool
 		eof               bool
 		scannerError      bool
+		upstreamEOF       bool
 		priorError        bool
 		failWrite         int
 		failFlush         bool
@@ -129,6 +130,7 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 		{name: "completed without upstream EOF", event: "response.completed", responseStatus: "completed", wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "done alias without upstream EOF", event: "response.done", responseStatus: "completed", wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "disconnect during terminal flush", event: "response.completed", responseStatus: "completed", cancel: true, wantEnd: relaycommon.StreamEndReasonDone},
+		{name: "upstream EOF before handler returns", event: "response.completed", responseStatus: "completed", upstreamEOF: true, wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "completion then cancellation and cleanup EOF", event: "response.completed", responseStatus: "completed", cancel: true, closeEOF: true, wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "midstream disconnect", event: "response.output_text.delta", cancel: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
 		{name: "midstream disconnect followed by cleanup EOF", event: "response.output_text.delta", cancel: true, closeEOF: true, wantEnd: relaycommon.StreamEndReasonClientGone, wantError: true},
@@ -158,12 +160,15 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 			if tc.scannerError {
 				body.readErr = io.ErrUnexpectedEOF
 			}
+			if tc.upstreamEOF {
+				body.readErr = io.EOF
+			}
 			t.Cleanup(func() { require.NoError(t, body.Close()) })
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
 			writer := &responsesLifecycleWriter{
 				ResponseRecorder: httptest.NewRecorder(), body: body, needle: payload + "\n\n",
-				cancelBeforeFlush: tc.cancelBeforeFlush, waitForCleanup: tc.cancel || tc.scannerError,
+				cancelBeforeFlush: tc.cancelBeforeFlush, waitForCleanup: tc.cancel || tc.scannerError || tc.upstreamEOF,
 				failWrite: tc.failWrite, writeErr: errors.New("downstream write failed"),
 			}
 			if tc.cancel {

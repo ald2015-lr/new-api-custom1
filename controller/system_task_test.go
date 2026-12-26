@@ -165,6 +165,15 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				&model.FpFillerCorpus{}, &model.FpFillerItem{}, &model.Token{},
 				&model.FpVendorKey{}, &model.FpQuickCheck{}, &model.FpRegistrationQueue{}))
 
+			// The fingerprint caches are per process; a new database starts empty.
+			resetCaches := func() {
+				fingerprint.InvalidateConsoleCaches()
+				fingerprint.InvalidatePublicModelSummaries()
+				fingerprint.ResetBaselineDataCache()
+			}
+			resetCaches()
+			t.Cleanup(resetCaches)
+
 			// Every step moves the clock on by two minutes, past the cached
 			// answers of the e2e schedule.
 			const panicValue = "synthetic probe text 7f3a"

@@ -69,6 +69,7 @@ type FlowNodeRank = {
 
 type FlowPathContext = {
   deletedTokenLabel?: (tokenId: number) => string
+  otherNodeLabel?: (kind: FlowNodeKind) => string
 }
 
 type FlowGraphOptions = {
@@ -277,7 +278,11 @@ function flowPathForStages(
   stages: FlowNodeKind[],
   ctx: FlowPathContext = EMPTY_FLOW_PATH_CONTEXT
 ): FlowPathNode[] {
-  return stages.map((stage) => NODE_BUILDERS[stage](row, ctx))
+  return stages.map((stage) =>
+    row.others
+      ? otherFlowNode(stage, ctx.otherNodeLabel)
+      : NODE_BUILDERS[stage](row, ctx)
+  )
 }
 
 function colorAt(index: number, palette?: readonly string[]): string {
@@ -335,7 +340,9 @@ function filterRows(
 ): FlowQuotaDataItem[] {
   const selectedUsers = new Set(options.selectedUsers ?? [])
   if (selectedUsers.size === 0) return rows
-  return rows.filter((row) => selectedUsers.has(userNode(row).id))
+  return rows.filter(
+    (row) => !row.others && selectedUsers.has(userNode(row).id)
+  )
 }
 
 function nodeFilterKey(filter: FlowNodeFilter): string {
@@ -573,6 +580,7 @@ function buildTopNodeSets(
   }
 
   for (const row of rows) {
+    if (row.others) continue
     const metrics = rowMetrics(row)
     const value = metricValue(metrics, metric)
     const path = flowPathForStages(row, stages, ctx)
@@ -982,8 +990,10 @@ export function buildDashboardFlowData(
   const palette = options.colorPalette
   const ctx = {
     deletedTokenLabel: options.deletedTokenLabel,
+    otherNodeLabel: options.otherNodeLabel,
   }
   const stages = resolveVisibleStages(role, options.visibleStages)
+  const namedRows = rows.filter((row) => !row.others)
   const userFilteredRows = filterRows(rows, options)
   const filteredRows = filterRowsByNodes(
     userFilteredRows,
@@ -1011,9 +1021,9 @@ export function buildDashboardFlowData(
       }
     ),
     filterOptions: {
-      users: buildUserFilterOptions(rows, metric, palette),
+      users: buildUserFilterOptions(namedRows, metric, palette),
       nodes: buildNodeFilterOptions(
-        userFilteredRows,
+        filterRows(namedRows, options),
         metric,
         role,
         options.visibleStages,

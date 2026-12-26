@@ -130,8 +130,11 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 		logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): log database unavailable", entry.RequestId))
 		return
 	}
+	db := LOG_DB
 	var row any = &entry
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		db = autocommit(db)
+	} else {
 		encoded, err := common.Marshal(entry.Other)
 		if err != nil {
 			logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): %v", entry.RequestId, err))
@@ -145,7 +148,7 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 			EncodedOther string `gorm:"column:other;type:json"`
 		}{AuditLog: entry, EncodedOther: string(encoded)}
 	}
-	if err := LOG_DB.Table("audit_logs").Create(row).Error; err != nil {
+	if err := db.Table("audit_logs").Create(row).Error; err != nil {
 		logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): %v", entry.RequestId, err))
 	}
 }
@@ -222,7 +225,7 @@ func RecordAuditLogForUsers(c *gin.Context, userIds []int, entry AuditLog) {
 				rows[i] = entry
 				rows[i].UserId, rows[i].Username, rows[i].EventId = userId, names[userId], common.NewRequestId()
 			}
-			err = LOG_DB.Session(&gorm.Session{SkipDefaultTransaction: true}).Table("audit_logs").Create(&rows).Error
+			err = autocommit(LOG_DB).Table("audit_logs").Create(&rows).Error
 		}
 		if err != nil {
 			unwritten := batch
@@ -238,8 +241,13 @@ func RecordAuditLogForUsers(c *gin.Context, userIds []int, entry AuditLog) {
 	}
 }
 
-func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*AuditLog, int64, error) {
-	query := LOG_DB.Model(&AuditLog{})
+// GetAuditLogs returns a page of the audit rows matching filter, newest first,
+// and their count up to LogCountCap; totalCapped reports that more match. Like
+// the log pages it ends with ErrLogSearchTooLong after logPageTimeout.
+func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) (logs []*AuditLog, total int64, totalCapped bool, err error) {
+	db, cancel := logPageDB()
+	defer cancel()
+	query := db.Model(&AuditLog{})
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		// Decode native JSON through database/sql as text for AuditOther.Scan.
 		// Preserve numeric metadata instead of returning quoted Int64 values.
@@ -320,13 +328,17 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 			"user.password_reset", PasswordResetContent+filter.Email,
 			"user.password_reset_failed", PasswordResetFailedContent+escaped+": %")
 	}
-	var total int64
-	if err := query.Count(&total).Error; err != nil {
-		return nil, 0, err
+	total, totalCapped, err = countUpToCap(query, "")
+	if err != nil {
+		return nil, 0, false, logPageError(err, err)
 	}
-	logs := make([]*AuditLog, 0)
-	if err := query.Order("created_at DESC").Order("event_id DESC").Offset(start).Limit(limit).Find(&logs).Error; err != nil {
-		return nil, 0, err
+	logs = make([]*AuditLog, 0)
+	if !totalCapped && int64(start) >= total {
+		return logs, total, false, nil
+	}
+	err = query.Select(logPageColumns("*", "")).Order("created_at DESC").Order("event_id DESC").Offset(start).Limit(limit).Find(&logs).Error
+	if err != nil {
+		return nil, 0, false, logPageError(err, err)
 	}
 	visibility := logOtherVisibilityUser
 	if !filter.SelfView && (viewerRole >= common.RoleRootUser || (viewerRole >= common.RoleAdminUser && filter.UpstreamDiagnostics)) {
@@ -343,7 +355,7 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 			entry.Other.AuditInfo = nil
 		}
 	}
-	return logs, total, nil
+	return logs, total, totalCapped, nil
 }
 
 // UserAccessTokenStatus describes the legacy users.access_token credential.

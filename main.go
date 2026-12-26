@@ -123,6 +123,9 @@ func main() {
 	// Selection from the database reads Gemini channels in free key mode only
 	// while the free key limiter is active; a stored one activates it now.
 	model.InitGeminiFreeKeyLimiter()
+	// Reads the limits of all channels. The first request would do it while it
+	// holds the lock that every selection of a channel needs.
+	model.ChannelQuotaExhaustion(0)
 	wsmanager.StartSubscriber(context.Background())
 
 	// Warm pricing after channel cache initialization so Advanced Custom
@@ -139,7 +142,10 @@ func main() {
 	if common.MemoryCacheEnabled || common.IsMasterNode {
 		service.RegisterSyncTopic(model.SyncTopicChannels, func(ctx context.Context) error {
 			if common.MemoryCacheEnabled {
-				model.InitChannelCache()
+				// A failed read leaves the topic unapplied: the next tick reads again.
+				if err := model.ReloadChannelCache(); err != nil {
+					return err
+				}
 			}
 			return service.ScanScheduledPlugins(ctx)
 		})
@@ -166,6 +172,7 @@ func main() {
 
 	// 数据看板
 	go model.UpdateQuotaData()
+	service.WarmModelSquareOrder()
 
 	// CHANNEL_UPDATE_FREQUENCY schedules the update of all balances, a system
 	// task registered below.
@@ -383,8 +390,7 @@ func InitResources() error {
 		common.FatalLog(common.LogText("failed to initialize authorization: %s", err.Error()))
 		return err
 	}
-	if common.IsMasterNode {
-		// The master rewrote the built-in role policies.
+	if authz.BuiltInRolesChanged() {
 		model.BumpSyncTopic(model.SyncTopicAuthz)
 	}
 	if common.PasswordLoginEncryptionEnabled {

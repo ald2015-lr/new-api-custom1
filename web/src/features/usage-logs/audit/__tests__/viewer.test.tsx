@@ -557,6 +557,28 @@ it('administrator scope uses the admin endpoint and exposes the username filter'
   )
 })
 
+it('goes on past the records that the server counted when it stopped at its cap', async () => {
+  const items = Array.from({ length: 20 }, (_, index) => ({
+    event_id: `event-${index}`,
+    created_at: 0,
+    username: 'alice',
+    action: 'token.delete',
+    content: 'token.delete',
+    other: null,
+  }))
+  const request = vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: { items, total: 20, total_capped: true } },
+  })
+  renderViewer()
+
+  // 20 records of 20 a page would be the only page without the cap.
+  expect((await screen.findAllByText('20+'))[0]).toBeVisible()
+  await userEvent.click(screen.getByRole('button', { name: 'Go to next page' }))
+  await waitFor(() =>
+    expect(request.mock.lastCall?.[1]?.params).toMatchObject({ p: 2 })
+  )
+})
+
 it('changing rows per page resets pagination and sends the selected page size', async () => {
   const get = vi.spyOn(api, 'get').mockResolvedValue({
     data: { success: true, data: { items: [], total: 80 } },

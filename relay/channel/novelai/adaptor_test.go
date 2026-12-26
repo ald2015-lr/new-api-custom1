@@ -2754,7 +2754,7 @@ func TestImagesStreamRelaysNovelAIEvents(t *testing.T) {
 		completed(t, events[3], blue, 101, 2)
 		assert.NotContains(t, recorder.Body.String(), "[DONE]", "OpenAI image streams send no [DONE]")
 		assert.Equal(t, 2.0, info.PriceData.OtherRatios()["n"])
-		assert.Contains(t, []relaycommon.StreamEndReason{relaycommon.StreamEndReasonDone, relaycommon.StreamEndReasonEOF}, info.StreamStatus.EndReason)
+		assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
 		assert.False(t, info.StreamStatus.ResponseFailed())
 	})
 

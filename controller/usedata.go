@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -34,7 +35,7 @@ func GetAllQuotaDates(c *gin.Context) {
 	username := c.Query("username")
 	dates, err := model.GetAllQuotaDates(startTimestamp, endTimestamp, username)
 	if err != nil {
-		common.ApiError(c, err)
+		answerUsageError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -48,9 +49,9 @@ func GetAllQuotaDates(c *gin.Context) {
 func GetQuotaDatesByUser(c *gin.Context) {
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	dates, err := model.GetQuotaDataGroupByUser(startTimestamp, endTimestamp)
+	dates, err := service.GetUsageByUsers(startTimestamp, endTimestamp)
 	if err != nil {
-		common.ApiError(c, err)
+		answerUsageError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -71,7 +72,7 @@ func GetUserQuotaDates(c *gin.Context) {
 	}
 	dates, err := model.GetQuotaDataByUserId(userId, startTimestamp, endTimestamp)
 	if err != nil {
-		common.ApiError(c, err)
+		answerUsageError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -88,9 +89,9 @@ func GetAllFlowQuotaDates(c *gin.Context) {
 		return
 	}
 	username := c.Query("username")
-	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, username, 0, c.GetInt("role"), canViewUpstreamDiagnostics(c))
+	dates, err := service.GetUsageFlow(startTimestamp, endTimestamp, username, c.GetInt("role"), canViewUpstreamDiagnostics(c))
 	if err != nil {
-		common.ApiError(c, err)
+		answerUsageError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
@@ -113,7 +114,7 @@ func GetUserFlowQuotaDates(c *gin.Context) {
 	}
 	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, "", userId, common.RoleCommonUser, false)
 	if err != nil {
-		common.ApiError(c, err)
+		answerUsageError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{

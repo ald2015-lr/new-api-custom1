@@ -46,7 +46,12 @@ var responsesWSTestUserSequence atomic.Int64
 // TestMain runs the package with the passive usage observer registered at
 // sampling rate 1.0 when FP_TEST_OBSERVER=1, so the whole suite proves that
 // observing every reply changes no response, settlement or log.
+//
+// Without dashboard data the price list does not read the usage it is ordered
+// by. That happens in the background, and would go on after a test has put its
+// database away. The tests that need the data turn it on.
 func TestMain(m *testing.M) {
+	common.DataExportEnabled = false
 	if os.Getenv("FP_TEST_OBSERVER") == "1" {
 		service.RegisterRelayUsageObserver(fpTestObserver{})
 		relaycommon.SetUsageObservationEnabled(true)
@@ -140,6 +145,7 @@ func setupResponsesWSRequestTest(t *testing.T) (*model.User, *model.Token) {
 	}
 	setting.ModelRequestRateLimitEnabled = false
 	t.Cleanup(func() {
+		model.WaitForChannelReloads()
 		model.DB = previousDB
 		model.LOG_DB = previousLogDB
 		common.SetDatabaseTypes(previousType, previousLogType)

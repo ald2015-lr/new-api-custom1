@@ -33,8 +33,10 @@ func GetPerfMetricsSummary(c *gin.Context) {
 	getPerfMetricsSummary(c, usablePerfMetricGroups(c), perfmetrics.QuerySummaryAllCached)
 }
 
+// GetDashboardPerfMetricsSummary is the same for the administrator's overview
+// (perfmetrics.QueryDashboardSummary).
 func GetDashboardPerfMetricsSummary(c *gin.Context) {
-	getPerfMetricsSummary(c, append(lo.Keys(ratio_setting.GetGroupRatioCopy()), "auto"), perfmetrics.QuerySummaryAll)
+	getPerfMetricsSummary(c, append(lo.Keys(ratio_setting.GetGroupRatioCopy()), "auto"), perfmetrics.QueryDashboardSummary)
 }
 
 func getPerfMetricsSummary(c *gin.Context, groups []string, querySummary func(hours int, groups []string, recentModels ...string) (perfmetrics.SummaryAllResult, error)) {

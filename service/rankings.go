@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"golang.org/x/sync/singleflight"
 )
@@ -113,7 +115,15 @@ type rankingPeriodConfig struct {
 
 type rankingCacheItem struct {
 	expiresAt time.Time
-	data      *RankingsResponse
+	data      *RankingsResponse // nil until a build succeeded
+	err       error             // why the last build failed, when the next one waits for expiresAt
+}
+
+func (item rankingCacheItem) answer() (*RankingsResponse, error) {
+	if item.data != nil {
+		return item.data, nil
+	}
+	return nil, item.err
 }
 
 type rankingModelMeta struct {
@@ -134,73 +144,87 @@ type vendorAggregate struct {
 var (
 	rankingCacheMu sync.Mutex
 	rankingCache   = map[string]rankingCacheItem{}
-	// rankingBuilds runs one build per period at a time: concurrent requests
-	// for a period without a usable snapshot wait for the same build instead of
-	// each running the heavy quota_data aggregations.
+	// rankingBuilds runs one build per period at a time, however many visitors
+	// ask for it.
 	rankingBuilds singleflight.Group
 	// buildRankings builds a snapshot; tests replace it.
 	buildRankings = buildRankingsSnapshot
+	// rankingFirstWait is how long a visitor waits for the first build of a
+	// period; tests lower it.
+	rankingFirstWait = 3 * time.Second
 )
 
-// GetRankingsSnapshot returns the rankings of a period from the cache. A
-// snapshot that expired less than rankingCacheTTL ago is still returned at
-// once while one background build replaces it; without a snapshot, or with an
-// older one, the caller waits for the shared build.
+// ErrRankingsBeingPrepared reports that the first build of a period is still
+// running. Asking again a few seconds later costs nothing.
+var ErrRankingsBeingPrepared = common.NewMessage("The rankings are being prepared. Try again in a minute.")
+
+// GetRankingsSnapshot returns the last rankings built of a period, whatever
+// their age, and has them built again in the background once they expired. Only
+// while there are none yet does the caller wait for the build, up to
+// rankingFirstWait.
 func GetRankingsSnapshot(period string) (*RankingsResponse, error) {
 	config, err := rankingConfig(period)
 	if err != nil {
 		return nil, err
 	}
 
-	now := time.Now()
 	rankingCacheMu.Lock()
-	item, ok := rankingCache[config.id]
+	item := rankingCache[config.id]
 	rankingCacheMu.Unlock()
-	if ok && now.Before(item.expiresAt) {
+	if time.Now().Before(item.expiresAt) {
+		return item.answer()
+	}
+	// The result channel is buffered, so nobody needs to read it.
+	build := rankingBuilds.DoChan(config.id, func() (any, error) { return buildAndCacheRankings(config) })
+	if item.data != nil {
 		return item.data, nil
 	}
-	if ok && now.Before(item.expiresAt.Add(rankingCacheTTL)) {
-		// The result channel is buffered, so nobody needs to read it.
-		rankingBuilds.DoChan(config.id, func() (any, error) { return buildAndCacheRankings(config) })
-		return item.data, nil
+	select {
+	case result := <-build:
+		if result.Err != nil {
+			return nil, result.Err
+		}
+		return result.Val.(*RankingsResponse), nil
+	case <-time.After(rankingFirstWait):
+		return nil, ErrRankingsBeingPrepared
 	}
-
-	value, err, _ := rankingBuilds.Do(config.id, func() (any, error) { return buildAndCacheRankings(config) })
-	if err != nil {
-		return nil, err
-	}
-	return value.(*RankingsResponse), nil
 }
 
-// buildAndCacheRankings builds the snapshot of a period and caches it. A
-// failed build caches nothing, so the next request tries again. A panic is
-// returned as an error: a background build has no request to recover it.
+// buildAndCacheRankings builds the snapshot of a period and caches it. After a
+// failed build the next request tries again, but after one that took too long
+// only once rankingCacheTTL passed: it would keep the database busy all the
+// time. A panic is returned as an error: the build runs outside any request
+// that would recover it.
 func buildAndCacheRankings(config rankingPeriodConfig) (data *RankingsResponse, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			data, err = nil, fmt.Errorf("building the %s rankings panicked: %v", config.id, r)
+		}
+		if err != nil {
+			common.SysError(common.LogText("failed to build the rankings: %s", err.Error()))
 		}
 	}()
 	now := time.Now()
 	// A build that finished after the caller read the cache has already
 	// replaced the snapshot: use it rather than build again.
 	rankingCacheMu.Lock()
-	item, ok := rankingCache[config.id]
+	item := rankingCache[config.id]
 	rankingCacheMu.Unlock()
-	if ok && now.Before(item.expiresAt) {
-		return item.data, nil
+	if now.Before(item.expiresAt) {
+		return item.answer()
 	}
 	data, err = buildRankings(config, now)
-	if err != nil {
+	if err != nil && !errors.Is(err, model.ErrQuotaDataTooLong) {
 		return nil, err
 	}
-	rankingCacheMu.Lock()
-	rankingCache[config.id] = rankingCacheItem{
-		expiresAt: now.Add(rankingCacheTTL),
-		data:      data,
+	item.expiresAt, item.err = time.Now().Add(rankingCacheTTL), err
+	if err == nil {
+		item.data = data
 	}
-	rankingCacheMu.Unlock()
-	return data, nil
+	rankingCacheMu.Lock()
+	defer rankingCacheMu.Unlock()
+	rankingCache[config.id] = item
+	return data, err
 }
 
 func rankingConfig(period string) (rankingPeriodConfig, error) {
@@ -220,23 +244,15 @@ func rankingConfig(period string) (rankingPeriodConfig, error) {
 
 func buildRankingsSnapshot(config rankingPeriodConfig, now time.Time) (*RankingsResponse, error) {
 	startTime, endTime := rankingTimeRange(config, now)
-	currentTotals, err := model.GetRankingQuotaTotals(startTime, endTime)
-	if err != nil {
-		return nil, err
-	}
-	currentBuckets, err := model.GetRankingQuotaBuckets(startTime, endTime, config.bucketSize)
-	if err != nil {
-		return nil, err
-	}
-
-	var previousTotals []model.RankingQuotaTotal
+	previousStart := startTime
 	if config.hasPrevious {
-		previousStart, previousEnd := previousRankingTimeRange(config, startTime)
-		previousTotals, err = model.GetRankingQuotaTotals(previousStart, previousEnd)
-		if err != nil {
-			return nil, err
-		}
+		previousStart, _ = previousRankingTimeRange(config, startTime)
 	}
+	quota, err := model.GetRankingQuota(previousStart, startTime, endTime, config.bucketSize)
+	if err != nil {
+		return nil, err
+	}
+	currentTotals, previousTotals, currentBuckets := quota.Totals, quota.PreviousTotals, quota.Buckets
 
 	meta := buildRankingModelMeta()
 	totalTokens := sumRankingTokens(currentTotals)

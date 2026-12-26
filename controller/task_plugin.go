@@ -749,9 +749,6 @@ func SetTaskPluginStatus(c *gin.Context) {
 					disabledChannels++
 				}
 			}
-			if unboundChannels > 0 {
-				model.InitChannelCache()
-			}
 		}
 	}
 	active, lookupErr := model.GetTaskPluginVersion(key, "")

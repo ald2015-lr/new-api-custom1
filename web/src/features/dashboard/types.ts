@@ -33,6 +33,8 @@ export interface QuotaDataItem {
   token_used?: number
   count?: number
   quota?: number
+  /** What all users together used in the hour that the users tab leaves out. */
+  others?: boolean
 }
 
 export interface FlowQuotaDataItem {
@@ -48,6 +50,8 @@ export interface FlowQuotaDataItem {
   token_used?: number
   count?: number
   quota?: number
+  /** The sum of all rows that the server left out. It has no names. */
+  others?: boolean
 }
 
 export type FlowMetric = 'quota' | 'tokens' | 'requests'
