@@ -213,3 +213,25 @@ func TestDeepSeekBuiltinBilling(t *testing.T) {
 		assert.Equal(t, 375, result.ActualQuotaAfterGroup, model)
 	}
 }
+
+// Speech is priced per token with and without a usage from the upstream: a stream
+// states its tokens, otherwise the gateway counts 1000 audio tokens per minute.
+func TestSpeechBuiltinBilling(t *testing.T) {
+	expression, ok := billing_setting.GetBuiltinBillingExpr("gpt-4o-mini-tts")
+	require.True(t, ok)
+	for _, tc := range []struct {
+		name  string
+		usage dto.Usage
+		usd   float64
+	}{
+		{"stated", dto.Usage{PromptTokens: 1000, CompletionTokens: 1250}, 0.0006 + 0.015},
+		{"a minute, counted", dto.Usage{PromptTokens: 1000, CompletionTokens: 1000, CompletionTokenDetails: dto.OutputTokenDetails{AudioTokens: 1000}}, 0.0006 + 0.015},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := billingexpr.ComputeTieredQuota(&billingexpr.BillingSnapshot{ExprString: expression, ExprHash: billingexpr.ExprHashString(expression), GroupRatio: 1, QuotaPerUnit: 500000},
+				service.BuildTieredTokenParams(&tc.usage, false, billingexpr.UsedVars(expression)))
+			require.NoError(t, err)
+			assert.InDelta(t, tc.usd*500000, result.ActualQuotaAfterGroup, 1)
+		})
+	}
+}
