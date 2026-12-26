@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
 import { useDeferredValue, useMemo } from 'react'
-import { useForm, useWatch } from 'react-hook-form'
+import { useForm, useWatch, type Resolver } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
 
@@ -150,7 +150,11 @@ export function BatchPricingDialog(props: {
   const { currency, siteCurrency } = usePricingCurrency()
   const { context, error, retry } = useBatchPricingContext(props)
   const form = useForm<BatchPricingInput>({
-    resolver: zodResolver(batchPricingSchema) as never,
+    // The form keeps the fields of every way and is never submitted: the
+    // schema validates, and reads below, only those of the chosen way.
+    resolver: zodResolver(
+      batchPricingSchema
+    ) as unknown as Resolver<BatchPricingInput>,
     mode: 'onChange',
     defaultValues: {
       way: 'token',
