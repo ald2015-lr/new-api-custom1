@@ -536,3 +536,71 @@ func TestFailedSettlementIsNotClaimedByTheUsageLog(t *testing.T) {
 		}
 	}
 }
+
+// A Realtime session pays answer by answer. When the COMMIT of such a charge
+// gets no answer, the session goes on and the settlement does not charge the
+// amount again; a log line names it. A request that was not sent yet is refused
+// instead. A charge that certainly failed is made up for by the settlement.
+func TestRealtimeChargeWithoutAnAnswer(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const quota, reserved, cost = 1_000_000, 500, 800
+	pool := dbfault.Use(t, model.DB)
+	for i, tc := range []struct {
+		name          string
+		lose          func()
+		wantRefused   bool
+		wantCharged   int
+		wantLogged    string
+		beforeSending bool
+	}{
+		{name: "charged", lose: func() { pool.LoseCommit, pool.Applied = true, true }, wantCharged: cost, wantLogged: "300 quota was reserved for request"},
+		{name: "not charged", lose: func() { pool.LoseCommit, pool.Applied = true, false }, wantCharged: reserved, wantLogged: "300 quota was reserved for request"},
+		{name: "no connection", lose: func() { pool.LoseBegins = 3 }, wantRefused: true, wantCharged: cost},
+		{name: "before sending", lose: func() { pool.LoseCommit, pool.Applied = true, true }, wantRefused: true, wantCharged: cost + 300, wantLogged: "300 quota was reserved for request", beforeSending: true},
+	} {
+		for j, source := range []string{BillingSourceWallet, BillingSourceSubscription} {
+			t.Run(tc.name+", "+source, func(t *testing.T) {
+				truncate(t)
+				userId := 980 + 10*i + j
+				seedUser(t, userId, quota)
+				seedActiveSubscription(t, userId, userId, userId)
+				relayInfo := &relaycommon.RelayInfo{
+					UserId: userId, RequestId: fmt.Sprintf("req-realtime-%d", userId), IsPlayground: true, ForcePreConsume: true,
+					OriginModelName: "gpt-test", StartTime: time.Now(), ChannelMeta: &relaycommon.ChannelMeta{}, RelayFormat: types.RelayFormatOpenAIRealtime,
+					UserSetting: dto.UserSetting{BillingPreference: source + "_only"},
+					PriceData:   hosttypes.PriceData{ModelRatio: 1, CompletionRatio: 1, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+				}
+				if tc.beforeSending {
+					relayInfo.RelayFormat = types.RelayFormatOpenAI
+				}
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil)
+				require.Nil(t, PreConsumeBilling(ctx, reserved, relayInfo))
+
+				usage := &dto.RealtimeUsage{InputTokens: cost, TotalTokens: cost, InputTokenDetails: dto.InputTokenDetails{TextTokens: cost}}
+				var logs bytes.Buffer
+				common.LogWriterMu.Lock()
+				previousWriter := gin.DefaultErrorWriter
+				gin.DefaultErrorWriter = &logs
+				common.LogWriterMu.Unlock()
+				tc.lose()
+				_, err := PreWssConsumeQuota(ctx, relayInfo, usage)
+				common.LogWriterMu.Lock()
+				gin.DefaultErrorWriter = previousWriter
+				common.LogWriterMu.Unlock()
+				assert.Equal(t, tc.wantRefused, err != nil, "%v", err)
+				if tc.wantLogged != "" {
+					assert.Contains(t, logs.String(), tc.wantLogged)
+				}
+				PostWssConsumeQuota(ctx, relayInfo, usage, nil)
+
+				if source == BillingSourceWallet {
+					assert.Equal(t, quota-tc.wantCharged, getUserQuota(t, userId))
+				} else {
+					assert.EqualValues(t, tc.wantCharged, getSubscriptionUsed(t, userId))
+				}
+				assert.Equal(t, cost, getLastLog(t).Quota)
+			})
+		}
+	}
+}

@@ -95,10 +95,14 @@ type SubscriptionFunding struct {
 	AmountUsedAfter int64
 	PlanId          int
 	PlanTitle       string
-	// Set by a positive Settle: the parts charged to the subscription and,
-	// once it ran out, to the wallet.
+	// Set by Settle: the parts charged to the subscription and, once it ran
+	// out, to the wallet; negative when given back.
 	settledToSubscription int64
 	settledToWallet       int64
+	// reservedFromWallet is the part of the reservation that the wallet paid
+	// after chargedAt, see reserveWithOverflow.
+	reservedFromWallet int64
+	chargedAt          int64
 }
 
 func (s *SubscriptionFunding) Source() string { return BillingSourceSubscription }
@@ -129,7 +133,13 @@ func (s *SubscriptionFunding) Settle(delta int) error {
 		return nil
 	}
 	if delta < 0 {
-		return returnSubscriptionQuota(s.subscriptionId, int64(-delta))
+		reservedFromWallet := s.reservedFromWallet
+		if err := s.giveBack(int64(-delta)); err != nil {
+			return err
+		}
+		s.settledToWallet = s.reservedFromWallet - reservedFromWallet
+		s.settledToSubscription = int64(delta) - s.settledToWallet
+		return nil
 	}
 	subscriptionCharged, walletCharged, err := chargeSubscriptionOverage(s.requestId, s.userId, s.subscriptionId, int64(delta))
 	if err != nil {
@@ -138,6 +148,59 @@ func (s *SubscriptionFunding) Settle(delta int) error {
 	s.settledToSubscription = subscriptionCharged
 	s.settledToWallet = walletCharged
 	return nil
+}
+
+// reserveWithOverflow reserves delta for answers that are out when the
+// subscription has no room for all of it: what is left of the subscription and,
+// when its plan allows that, the rest from the wallet, which has to cover it.
+func (s *SubscriptionFunding) reserveWithOverflow(delta int) error {
+	allowed, err := model.UserActiveSubscriptionsAllowWalletOverflow(s.userId)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return model.ErrSubscriptionTotalExceeded
+	}
+	var charged int64
+	err = model.RepeatFailedWrite(func() (err error) {
+		charged, err = model.ConsumeUserSubscriptionUpTo(s.subscriptionId, int64(delta))
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	overflow := int64(delta) - charged
+	reserved, err := model.TryReserveUserQuota(s.userId, int(overflow))
+	if err == nil && reserved || model.IsWriteResultUnknown(err) {
+		s.reservedFromWallet += overflow
+		return err
+	}
+	if charged > 0 {
+		if returnErr := returnSubscriptionQuota(s.subscriptionId, charged); returnErr != nil {
+			common.SysError(common.LogText("reserved quota was not given back: user %d, %s, %d quota, subscription %d, request %s, result unknown: %t: %s",
+				s.userId, s.Source(), charged, s.subscriptionId, s.requestId, model.IsWriteResultUnknown(returnErr), returnErr.Error()))
+		}
+	}
+	if err == nil {
+		err = ErrInsufficientWalletQuota
+	}
+	return err
+}
+
+// giveBack returns a part of the reservation: what the wallet paid first, because
+// that was reserved last.
+func (s *SubscriptionFunding) giveBack(amount int64) error {
+	if toWallet := min(amount, s.reservedFromWallet); toWallet > 0 {
+		if err := model.RefundUserQuota(s.userId, int(toWallet), s.chargedAt); err != nil {
+			return err
+		}
+		s.reservedFromWallet -= toWallet
+		amount -= toWallet
+	}
+	if amount == 0 {
+		return nil
+	}
+	return returnSubscriptionQuota(s.subscriptionId, amount)
 }
 
 func returnSubscriptionQuota(subscriptionId int, amount int64) error {

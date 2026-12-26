@@ -110,14 +110,13 @@ func persistUserWalletReserve(id int, quota int) error {
 		addWalletUsageDebitRecord(id, quota)
 		return nil
 	}
-	result := DB.Model(&User{}).Where("id = ?", id).Updates(walletUsageDebitUpdates(quota))
-	if result.Error != nil {
+	return repeatTransaction(func(tx *gorm.DB) error {
+		result := tx.Model(&User{}).Where("id = ?", id).Updates(walletUsageDebitUpdates(quota))
+		if result.Error == nil && result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
 		return result.Error
-	}
-	if result.RowsAffected != 1 {
-		return gorm.ErrRecordNotFound
-	}
-	return nil
+	})
 }
 
 func persistTokenQuotaDelta(id int, delta int) error {
@@ -125,40 +124,47 @@ func persistTokenQuotaDelta(id int, delta int) error {
 		addNewRecord(BatchUpdateTypeTokenQuota, id, delta)
 		return nil
 	}
-	result := DB.Model(&Token{}).Where("id = ?", id).Updates(
-		map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota + ?", delta),
-			"used_quota":    gorm.Expr("used_quota - ?", delta),
-			"accessed_time": common.GetTimestamp(),
-		},
-	)
-	if result.Error != nil {
+	return repeatTransaction(func(tx *gorm.DB) error {
+		result := tx.Model(&Token{}).Where("id = ?", id).Updates(
+			map[string]any{
+				"remain_quota":  gorm.Expr("remain_quota + ?", delta),
+				"used_quota":    gorm.Expr("used_quota - ?", delta),
+				"accessed_time": common.GetTimestamp(),
+			},
+		)
+		if result.Error == nil && result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
 		return result.Error
-	}
-	if result.RowsAffected != 1 {
-		return gorm.ErrRecordNotFound
-	}
-	return nil
+	})
 }
 
 // reserveUserQuotaDB is a conditional wallet USAGE debit: the same statement
 // raises the wallet usage counter and the last-use time (see DecreaseUserQuota).
-func reserveUserQuotaDB(id int, quota int) (bool, error) {
-	result := DB.Model(&User{}).
-		Where("id = ? AND quota >= ?", id, quota).
-		Updates(walletUsageDebitUpdates(quota))
-	return result.RowsAffected == 1, result.Error
+func reserveUserQuotaDB(id int, quota int) (reserved bool, err error) {
+	err = repeatTransaction(func(tx *gorm.DB) error {
+		result := tx.Model(&User{}).
+			Where("id = ? AND quota >= ?", id, quota).
+			Updates(walletUsageDebitUpdates(quota))
+		reserved = result.RowsAffected == 1
+		return result.Error
+	})
+	return reserved && err == nil, err
 }
 
-func reserveTokenQuotaDB(id int, quota int) (bool, error) {
-	result := DB.Model(&Token{}).
-		Where("id = ? AND remain_quota >= ?", id, quota).
-		Updates(map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota - ?", quota),
-			"used_quota":    gorm.Expr("used_quota + ?", quota),
-			"accessed_time": common.GetTimestamp(),
-		})
-	return result.RowsAffected == 1, result.Error
+func reserveTokenQuotaDB(id int, quota int) (reserved bool, err error) {
+	err = repeatTransaction(func(tx *gorm.DB) error {
+		result := tx.Model(&Token{}).
+			Where("id = ? AND remain_quota >= ?", id, quota).
+			Updates(map[string]any{
+				"remain_quota":  gorm.Expr("remain_quota - ?", quota),
+				"used_quota":    gorm.Expr("used_quota + ?", quota),
+				"accessed_time": common.GetTimestamp(),
+			})
+		reserved = result.RowsAffected == 1
+		return result.Error
+	})
+	return reserved && err == nil, err
 }
 
 // TryReserveUserQuota atomically checks and deducts a user's wallet quota.
