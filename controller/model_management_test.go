@@ -896,6 +896,7 @@ export function parseTaskResult() { return {}; }
 				assert.Equal(t, int64(1), count)
 			})
 			t.Run("pricing_saves_zero_switches_modes_and_rejects_stale_batches", func(t *testing.T) {
+				model.WaitForChannelReloads()
 				before, err := model.GetModelPricingSnapshot([]string{"matrix-priced", "matrix-other"})
 				require.NoError(t, err)
 				changes := []model.ModelPricingChange{
@@ -928,7 +929,6 @@ export function parseTaskResult() { return {}; }
 				// A physical failure after earlier option writes must roll back all
 				// rows and leave the previously published runtime price intact.
 				writes := 0
-				model.WaitForChannelReloads()
 				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("fail_pricing_matrix", func(tx *gorm.DB) {
 					if tx.Statement.Table == "options" {
 						writes++
