@@ -9,18 +9,33 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+
+	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // useLogPageDatabase makes dialect's database, with these tables only, the main
-// and the log database.
+// and the log database. With SQLite the logs have a database of their own.
 func useLogPageDatabase(t *testing.T, dialect string, models ...any) *gorm.DB {
 	t.Helper()
 	db := useInviteTestDatabase(t, dialect, "", models...)
 	previousLogDB, previousLogType, previousMemory := LOG_DB, common.LogDatabaseType(), common.MemoryCacheEnabled
 	LOG_DB = db
+	if dialect == "sqlite" {
+		// Every connection to ":memory:" is another database, so there is only
+		// one, and an export looks up channels while it reads the logs.
+		var err error
+		LOG_DB, err = gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		require.NoError(t, err)
+		sqlDB, err := LOG_DB.DB()
+		require.NoError(t, err)
+		sqlDB.SetMaxOpenConns(1)
+		t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+		require.NoError(t, LOG_DB.AutoMigrate(&Log{}))
+	}
 	common.SetLogDatabaseType(common.DatabaseType(dialect))
 	common.MemoryCacheEnabled = false
 	initCol()
@@ -66,7 +81,7 @@ func TestLogPagesKeepTheirResultsDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			db := useLogPageDatabase(t, dialect, &Log{}, &User{}, &Channel{}, &QuotaData{})
-			if dialect != "sqlite" { // every connection to ":memory:" is another database
+			if dialect != "sqlite" {
 				sqlDB, err := db.DB()
 				require.NoError(t, err)
 				sqlDB.SetMaxOpenConns(4)
@@ -90,7 +105,7 @@ func TestLogPagesKeepTheirResultsDatabaseMatrix(t *testing.T) {
 					logs[i].Username = "former"
 				}
 			}
-			require.NoError(t, db.CreateInBatches(&logs, 100).Error)
+			require.NoError(t, LOG_DB.CreateInBatches(&logs, 100).Error)
 			previousPage := logExportPage
 			logExportPage = 7
 			t.Cleanup(func() { logExportPage = previousPage })
@@ -113,7 +128,7 @@ func TestLogPagesKeepTheirResultsDatabaseMatrix(t *testing.T) {
 							require.NoError(t, err)
 						}
 						var want []*Log
-						query, err := selectLogs(db.Model(&Log{}), owner, filter)
+						query, err := selectLogs(LOG_DB.Model(&Log{}), owner, filter)
 						require.NoError(t, err)
 						require.NoError(t, query.Order("logs.created_at desc, logs.id desc").Find(&want).Error)
 
@@ -172,6 +187,16 @@ func TestLogPagesKeepTheirResultsDatabaseMatrix(t *testing.T) {
 			})
 			assert.ErrorIs(t, err, stop)
 			assert.Equal(t, 1, seen)
+
+			if dialect == "sqlite" {
+				// It would sort all logs of the channel again for each page.
+				queries := 0
+				count := func(*gorm.DB) { queries++ }
+				require.NoError(t, LOG_DB.Callback().Query().Register("test:count", count))
+				require.NoError(t, LOG_DB.Callback().Row().Register("test:count", count))
+				require.NoError(t, StreamAllLogs(context.Background(), LogFilter{Channel: 3}, true, func(*Log) error { return nil }))
+				assert.Equal(t, 1, queries)
+			}
 		})
 	}
 }
@@ -223,6 +248,82 @@ func TestLogPagesFindTheirLogsInAnIndex(t *testing.T) {
 	}
 }
 
+// A page of a list does not go through the logs that are newer than its period,
+// nor each page of an export through those before it: with many logs that takes
+// longer than a page may.
+func TestLogPagesSkipNewerLogs(t *testing.T) {
+	const count = 20_000
+	db := useLogPageDatabase(t, "mysql", &Log{}, &User{}, &Channel{}, &QuotaData{})
+	logs := make([]Log, count)
+	for i := range logs {
+		logs[i] = Log{
+			UserId: i%2 + 1, Username: fmt.Sprint("user-", i%2+1), CreatedAt: int64(i + 1), Type: LogTypeConsume, ChannelId: i%5 + 1,
+			Group: []string{"default", "vip"}[i/5%2], ModelName: fmt.Sprint("chat-", i%3), TokenName: fmt.Sprint("token-", i%4),
+			Other: strings.Repeat("x", 300), // the rows are much larger than their entries in an index
+		}
+		if i%50 == 0 {
+			logs[i].Type = LogTypeTopup
+		}
+	}
+	require.NoError(t, db.CreateInBatches(&logs, 2000).Error)
+	previousPage := logExportPage
+	logExportPage = 100
+	t.Cleanup(func() { logExportPage = previousPage })
+	rowsRead := func(read func()) (rows int64) {
+		var status []struct{ Value int64 }
+		require.NoError(t, db.Exec("FLUSH LOCAL STATUS").Error)
+		read()
+		require.NoError(t, db.Raw("SHOW SESSION STATUS LIKE 'Handler_read%'").Scan(&status).Error)
+		for _, counter := range status {
+			rows += counter.Value
+		}
+		return rows
+	}
+	for _, indexed := range []bool{false, true} {
+		if indexed {
+			require.NoError(t, BuildLargeIndexes(func(string) {}, func(time.Duration) {}, func(string, time.Duration) {}))
+		}
+		require.NoError(t, db.Exec("ANALYZE TABLE logs").Error)
+		for name, filter := range map[string]LogFilter{
+			"everything":    {},
+			"without types": {ExcludeTypes: RechargeLogTypes},
+			"type":          {Type: LogTypeTopup},
+			"channel":       {Channel: 1},
+			"group":         {Group: "vip"},
+			"model":         {ModelName: "chat-1"},
+			"model pattern": {ModelName: "chat-%"},
+			"token":         {TokenName: "token-1"},
+			"username":      {Username: "user-1"},
+			"user":          {},
+		} {
+			message := fmt.Sprintf("%s, indexed %t", name, indexed)
+			userId, exported := 0, 0
+			if name == "user" {
+				userId = 1 // as in StreamUserLogs
+			}
+			filter.StartTimestamp = 1
+			rows := rowsRead(func() {
+				require.NoError(t, streamLogs(context.Background(), userId, filter, func(*Log) error {
+					exported++
+					return nil
+				}))
+			})
+			require.NotZero(t, exported, message)
+			assert.Less(t, rows, int64(5*count), message)
+
+			filter.StartTimestamp, filter.EndTimestamp = count/10, count/2
+			rows = rowsRead(func() {
+				tx, err := selectLogs(db, userId, filter)
+				require.NoError(t, err)
+				page, err := findLogPage(tx, filter.pageIndex(userId), newestLogsFirst(), 0, 20)
+				require.NoError(t, err)
+				require.Len(t, page, 20, message)
+			})
+			assert.Less(t, rows, int64(count/4), message)
+		}
+	}
+}
+
 func TestLogExportEndsWhenAPageTakesTooLong(t *testing.T) {
 	db := useLogPageDatabase(t, "mysql", &Log{}, &User{})
 	logs := make([]Log, 20_000)
@@ -245,4 +346,25 @@ func TestLogExportEndsWhenAPageTakesTooLong(t *testing.T) {
 	}
 	assert.ErrorIs(t, export(LogFilter{}), ErrLogSearchTooLong, "an export that ends early says so")
 	assert.Equal(t, 10_000, seen)
+
+	// A page that takes too long in the order of the time index is sorted.
+	logPageTimeout = previousTimeout
+	tooLong := 0
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:too long", func(tx *gorm.DB) {
+		order, _ := tx.Statement.Clauses["ORDER BY"].Expression.(clause.OrderBy)
+		if len(order.Columns) > 0 && order.Columns[0].Column.Name == newestLogsFirst() {
+			tooLong++
+			_ = tx.AddError(context.DeadlineExceeded)
+		}
+	}))
+	var times []int64
+	require.NoError(t, StreamAllLogs(context.Background(), LogFilter{ModelName: "chat-model"}, true, func(log *Log) error {
+		times = append(times, log.CreatedAt)
+		return nil
+	}))
+	assert.Equal(t, 3, tooLong)
+	require.Len(t, times, 20_000)
+	for i, at := range times {
+		require.EqualValues(t, 20_000-i, at)
+	}
 }
