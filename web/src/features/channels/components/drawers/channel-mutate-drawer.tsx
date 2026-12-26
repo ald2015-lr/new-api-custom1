@@ -1783,6 +1783,7 @@ export function ChannelMutateDrawer({
   }, [])
 
   const channelMutation = useChannelMutateForm({
+    open,
     currentRow,
     isEditing,
     isMultiKeyChannel,

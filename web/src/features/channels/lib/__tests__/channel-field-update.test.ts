@@ -16,12 +16,27 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { describe, expect, test } from 'vitest'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { act, renderHook, waitFor } from '@testing-library/react'
+import { AxiosError, AxiosHeaders, type AxiosResponse } from 'axios'
+import { createElement, type ReactNode } from 'react'
+import { toast } from 'sonner'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
+import { api } from '@/lib/api'
+import { useAuthStore } from '@/stores/auth-store'
+
+import { useChannelMutateForm } from '../../hooks/use-channel-mutate-form'
+import {
+  channelsQueryKeys,
+  handleBatchDisable,
+  handleUpdateChannelField,
+} from '../channel-actions'
 import {
   CHANNEL_FIELD_UPDATE_DELAY_MS,
   createChannelFieldUpdateScheduler,
 } from '../channel-field-update'
+import { CHANNEL_FORM_DEFAULT_VALUES, channelFormSchema } from '../channel-form'
 
 function createFakeTimers() {
   const pending = new Map<number, () => void>()
@@ -112,5 +127,203 @@ describe('channel field update scheduler', () => {
     scheduler.schedule(0)
     scheduler.flush()
     expect(updates).toEqual([0])
+  })
+})
+
+function lostAnswer(status?: number): AxiosError {
+  const config = { headers: new AxiosHeaders() }
+  const response = status
+    ? ({ status, data: '<html>gateway</html>', config } as AxiosResponse)
+    : undefined
+  return new AxiosError(
+    'Network Error',
+    'ERR_NETWORK',
+    config,
+    undefined,
+    response
+  )
+}
+
+const SAVE_CHECK_URL = /^\/api\/channel\/save\/(.+)$/
+
+describe('a channel save whose answer gets lost', () => {
+  let queryClient: QueryClient
+
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    queryClient = new QueryClient()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  /** Runs save until its checks are over. */
+  async function settle(save: Promise<void>): Promise<void> {
+    await vi.advanceTimersByTimeAsync(10_000)
+    await save
+  }
+
+  test('counts as saved when the server has it, and asks by the name it was sent under', async () => {
+    const put = vi.spyOn(api, 'put').mockRejectedValue(lostAnswer(504))
+    const get = vi
+      .spyOn(api, 'get')
+      .mockRejectedValueOnce(lostAnswer())
+      .mockResolvedValue({
+        data: { success: true, data: { saved: true, channel_ids: [7] } },
+      })
+    const success = vi.spyOn(toast, 'success')
+    const error = vi.spyOn(toast, 'error')
+
+    await settle(handleUpdateChannelField(7, 'priority', 3, queryClient))
+
+    expect(success).toHaveBeenCalledOnce()
+    expect(error).not.toHaveBeenCalled()
+    expect(put).toHaveBeenCalledOnce()
+    const saveId = put.mock.calls[0][2]?.headers?.['X-Save-Id']
+    expect(saveId).toBeTruthy()
+    expect(SAVE_CHECK_URL.exec(get.mock.calls[0][0])?.[1]).toBe(saveId)
+  })
+
+  test('says that nothing was saved when the server does not have it', async () => {
+    vi.spyOn(api, 'put').mockRejectedValue(lostAnswer())
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: { saved: false, channel_ids: null } },
+    })
+    const error = vi.spyOn(toast, 'error')
+
+    await settle(handleUpdateChannelField(7, 'priority', 3, queryClient))
+
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      'The server did not answer in time. Nothing was saved, please try again.'
+    )
+  })
+
+  test('says that it is not known when the server cannot be asked', async () => {
+    vi.spyOn(api, 'put').mockRejectedValue(lostAnswer())
+    vi.spyOn(api, 'get').mockRejectedValue(lostAnswer())
+    const error = vi.spyOn(toast, 'error')
+
+    await settle(handleUpdateChannelField(7, 'priority', 3, queryClient))
+
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      'The server did not answer, and it could not be checked whether the change was saved. Reload the page and check before you try again.'
+    )
+  })
+
+  test('is not looked up when the server itself refused it', async () => {
+    vi.spyOn(api, 'put').mockResolvedValue({
+      data: { success: false, message: 'Channel does not exist' },
+    })
+    const get = vi.spyOn(api, 'get')
+    const error = vi.spyOn(toast, 'error')
+
+    await settle(handleUpdateChannelField(7, 'priority', 3, queryClient))
+
+    expect(error).toHaveBeenCalledWith('Channel does not exist')
+    expect(get).not.toHaveBeenCalled()
+  })
+
+  test('of a batch reloads the list and asks to check it', async () => {
+    vi.spyOn(api, 'post').mockRejectedValue(lostAnswer(504))
+    const error = vi.spyOn(toast, 'error')
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+
+    await handleBatchDisable([1, 2], queryClient)
+
+    expect(error).toHaveBeenCalledExactlyOnceWith(
+      'The server did not answer in time. The list now shows what is stored; check it before you try again.'
+    )
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: channelsQueryKeys.lists(),
+    })
+  })
+
+  test('does not add the channel twice when the button is pressed again', async () => {
+    useAuthStore.getState().auth.setUser(null)
+    const post = vi
+      .spyOn(api, 'post')
+      .mockRejectedValueOnce(lostAnswer())
+      .mockResolvedValue({
+        data: { success: true, data: { ids: [9], already_added: true } },
+      })
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: { success: true, data: { saved: false, channel_ids: null } },
+    })
+    const success = vi.spyOn(toast, 'success')
+    const onSuccess = vi.fn()
+    const { result } = renderHook(
+      () =>
+        useChannelMutateForm({
+          open: true,
+          isEditing: false,
+          isMultiKeyChannel: false,
+          onSuccess,
+        }),
+      {
+        wrapper: (props: { children: ReactNode }) =>
+          createElement(
+            QueryClientProvider,
+            { client: queryClient },
+            props.children
+          ),
+      }
+    )
+    const values = {
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      name: 'new',
+      type: 1,
+      key: 'sk-new',
+      models: 'gpt-4o',
+    }
+
+    act(() => result.current.mutate(values))
+    await act(() => vi.advanceTimersByTimeAsync(10_000))
+    await waitFor(() => expect(result.current.isError).toBe(true))
+    act(() => result.current.mutate(values))
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce())
+
+    const names = post.mock.calls.map((call) => call[2]?.headers?.['X-Save-Id'])
+    expect(names[0]).toBeTruthy()
+    expect(names[1]).toBe(names[0])
+    expect(success).toHaveBeenCalledWith(
+      'Your earlier attempt had already added this channel. Open it to change anything else.'
+    )
+  })
+})
+
+describe('group and model names in the channel form', () => {
+  const issuesOf = (values: { models?: string; group?: string[] }) => {
+    const result = channelFormSchema.safeParse({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      name: 'lengths',
+      type: 1,
+      key: 'sk-test',
+      models: 'gpt-4o',
+      ...values,
+    })
+    return result.success
+      ? []
+      : result.error.issues.map((issue) => String(issue.path[0]))
+  }
+
+  test('may be as long as the database stores them, counted in characters', () => {
+    const groups = Array.from({ length: 15 }, (_, i) => `${i}`.padEnd(64, '组'))
+    expect(
+      issuesOf({ group: groups, models: `gpt-4o,${'模'.repeat(255)}` })
+    ).toEqual([])
+  })
+
+  test('are refused beyond that', () => {
+    expect(issuesOf({ group: ['g'.repeat(65)] })).toEqual(['group'])
+    expect(
+      issuesOf({
+        group: Array.from({ length: 20 }, (_, i) => `${i}`.padEnd(64, 'g')),
+      })
+    ).toEqual(['group'])
+    expect(issuesOf({ models: `gpt-4o,${'m'.repeat(256)}` })).toEqual([
+      'models',
+    ])
   })
 })

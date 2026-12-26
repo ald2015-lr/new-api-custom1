@@ -39,7 +39,13 @@ import {
   getAllModels,
   getGroups,
 } from '../../api'
-import { channelsQueryKeys } from '../../lib'
+import { ERROR_MESSAGES } from '../../constants'
+import {
+  areGroupsStorable,
+  areModelNamesStorable,
+  channelsQueryKeys,
+  reportFailedChange,
+} from '../../lib'
 import type { TagOperationParams } from '../../types'
 import { useChannels } from '../channels-provider'
 import { ModelMappingEditor } from '../model-mapping-editor'
@@ -128,6 +134,15 @@ export function TagBatchEditDialog({
       }
     }
 
+    if (!areModelNamesStorable(models)) {
+      toast.error(t(ERROR_MESSAGES.MODEL_NAME_TOO_LONG))
+      return
+    }
+    if (!areGroupsStorable(groups)) {
+      toast.error(t(ERROR_MESSAGES.GROUPS_TOO_LONG))
+      return
+    }
+
     setIsSaving(true)
     try {
       const params: Record<string, string | undefined> = {
@@ -164,10 +179,10 @@ export function TagBatchEditDialog({
         queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
         handleClose()
       } else {
-        handleServerError(response, t('Failed to update tag'))
+        reportFailedChange(response, t('Failed to update tag'), queryClient)
       }
     } catch (error: unknown) {
-      handleServerError(error, t('Failed to update tag'))
+      reportFailedChange(error, t('Failed to update tag'), queryClient)
     } finally {
       setIsSaving(false)
     }

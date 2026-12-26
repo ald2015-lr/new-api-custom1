@@ -32,7 +32,6 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Separator } from '@/components/ui/separator'
-import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import {
@@ -41,7 +40,13 @@ import {
   getAllModels,
   getGroups,
 } from '../../api'
-import { channelsQueryKeys } from '../../lib'
+import { ERROR_MESSAGES } from '../../constants'
+import {
+  areGroupsStorable,
+  areModelNamesStorable,
+  channelsQueryKeys,
+  reportFailedChange,
+} from '../../lib'
 import type { TagOperationParams } from '../../types'
 import { useChannels } from '../channels-provider'
 
@@ -149,6 +154,14 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
         return false
       }
     }
+    if (!areModelNamesStorable(selectedModels.join(','))) {
+      toast.error(t(ERROR_MESSAGES.MODEL_NAME_TOO_LONG))
+      return false
+    }
+    if (!areGroupsStorable(selectedGroups)) {
+      toast.error(t(ERROR_MESSAGES.GROUPS_TOO_LONG))
+      return false
+    }
     return true
   }
 
@@ -197,10 +210,10 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
         queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
         onOpenChange(false)
       } else {
-        handleServerError(response, t('Failed to update tag'))
+        reportFailedChange(response, t('Failed to update tag'), queryClient)
       }
     } catch (error: unknown) {
-      handleServerError(error, t('Failed to update tag'))
+      reportFailedChange(error, t('Failed to update tag'), queryClient)
     } finally {
       setIsSubmitting(false)
     }

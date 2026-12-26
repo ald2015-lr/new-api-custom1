@@ -27,6 +27,7 @@ import {
   getServerErrorMessage,
 } from '@/lib/server-error-message'
 
+import { reportFailedChange } from '../lib/channel-actions'
 import { normalizeModelList } from '../lib/upstream-update-utils'
 
 const upstreamUpdateRequestConfig = {
@@ -170,7 +171,7 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
         })
       } catch (error: unknown) {
         setApplyError(getServerErrorMessage(error, t('Operation failed')))
-        handleServerError(error, t('Operation failed'))
+        reportFailedChange(error, t('Operation failed'))
       } finally {
         applyRef.current = false
         setApplyLoading(false)
@@ -220,7 +221,8 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
       )
       await refresh()
     } catch (e: unknown) {
-      handleServerError(e, t('Batch processing failed'))
+      reportFailedChange(e, t('Batch processing failed'))
+      void refresh().catch((error: unknown) => handleServerError(error))
     } finally {
       applyAllRef.current = false
       setApplyAllLoading(false)

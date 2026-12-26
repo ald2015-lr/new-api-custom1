@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation } from '@tanstack/react-query'
+import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -36,9 +37,11 @@ import {
   transformFormDataToUpdatePayload,
   type ChannelFormValues,
 } from '../lib'
+import { newSaveId } from '../lib/confirm-save'
 import type { Channel } from '../types'
 
 type UseChannelMutateFormParams = {
+  open: boolean
   currentRow?: Channel | null
   isEditing: boolean
   isMultiKeyChannel: boolean
@@ -65,6 +68,13 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
+
+  // One new channel keeps its name until it is added, so pressing the button
+  // again after a lost answer never adds it twice.
+  const createSaveId = useRef('')
+  useEffect(() => {
+    if (!props.open) createSaveId.current = ''
+  }, [props.open])
 
   return useMutation({
     mutationFn: async (
@@ -107,9 +117,17 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
       }
 
       const payload = transformFormDataToCreatePayload(data)
-      const response = await createChannel(payload)
+      createSaveId.current ||= newSaveId()
+      const response = await createChannel(payload, createSaveId.current)
       if (!response.success) {
         throw createServerError(response, t(ERROR_MESSAGES.CREATE_FAILED))
+      }
+      createSaveId.current = ''
+      if (response.data?.already_added) {
+        return {
+          messageKey: SUCCESS_MESSAGES.ALREADY_ADDED,
+          channelId: response.data.ids?.[0],
+        }
       }
       // A login plugin opens its login dialog on the new channel.
       return {

@@ -246,6 +246,8 @@ export function MultiKeyManageDialog({
       }
     } catch (error: unknown) {
       handleServerError(error, t('Operation failed'))
+      // The key numbers may have moved.
+      void loadKeyStatus(currentPage, pageSize)
     } finally {
       setIsPerformingAction(false)
       setConfirmAction(null)

@@ -462,6 +462,7 @@ export interface CopyChannelResponse {
   message?: string
   data?: {
     id: number
+    already_added?: boolean
   }
 }
 
