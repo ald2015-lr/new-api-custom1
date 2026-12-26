@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1022,11 +1023,14 @@ func TestManageUserQuotaConcurrentSnapshots(t *testing.T) {
 	db := setupManageUserTestDB(t)
 	user := model.User{Username: "concurrent-quota", Quota: 1000}
 	require.NoError(t, db.Create(&user).Error)
+	// The first read of each adjustment waits for the other one. SQLite then
+	// refuses one of them as locked, which runs again and reads once more.
 	var ready sync.WaitGroup
 	ready.Add(2)
+	var reads atomic.Int32
 	release := make(chan struct{})
 	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:concurrent_quota_start", func(tx *gorm.DB) {
-		if tx.Statement.Table == "users" {
+		if tx.Statement.Table == "users" && reads.Add(1) <= 2 {
 			ready.Done()
 			<-release
 		}
