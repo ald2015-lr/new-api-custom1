@@ -284,7 +284,17 @@ func (r *batchFlushRow) String() string {
 // connection that is already lost. When no connection answers, writeEach stops
 // and returns the rows it did not try, with the error.
 func writeEach[T any](rows []T, write func(db *gorm.DB, row T) error, settled func(row T, err error)) (untried []T, unreachable error) {
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	pool, err := DB.DB()
+	if err != nil {
+		return rows, err
+	}
 	writers := min(parallelWriters, len(rows))
+	if limit := pool.Stats().MaxOpenConnections; limit > 0 {
+		writers = min(writers, max(limit/2, 1)) // the requests need connections too
+	}
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		writers = 1 // it takes one writer at a time
 	}
@@ -305,7 +315,7 @@ func writeEach[T any](rows []T, write func(db *gorm.DB, row T) error, settled fu
 			for !stopped.Load() && next.Load() < int64(len(rows)) {
 				if conn == nil {
 					var err error
-					if conn, err = answeringConnection(); err != nil {
+					if conn, err = answeringConnection(pool); err != nil {
 						failed.Do(func() { unreachable = err })
 						stopped.Store(true)
 						return
@@ -329,11 +339,7 @@ func writeEach[T any](rows []T, write func(db *gorm.DB, row T) error, settled fu
 }
 
 // answeringConnection takes a connection from the pool that answers a ping.
-func answeringConnection() (*sql.Conn, error) {
-	pool, err := DB.DB()
-	if err != nil {
-		return nil, err
-	}
+func answeringConnection(pool *sql.DB) (*sql.Conn, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), connectLimit)
 	defer cancel()
 	for {

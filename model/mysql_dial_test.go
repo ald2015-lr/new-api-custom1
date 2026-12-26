@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -16,8 +17,9 @@ import (
 // dialFixture is a network in which an attempt can hang, as after a lost packet.
 type dialFixture struct {
 	mysqlDialer
-	lookups, dials []string // what was asked, in order
-	hangLookups    int      // the next lookups that never answer
+	asked          sync.Mutex // attempts run side by side
+	lookups, dials []string   // what was asked, in order
+	hangLookups    int        // the next lookups that never answer
 	hangDials      int
 	lateDials      time.Duration // hanging connections open after this long, 0 = never
 	address        string
@@ -36,25 +38,34 @@ func (c *fixtureConn) Close() error {
 	return nil
 }
 
+// ask notes what was asked and reports whether it gets no answer.
+func (f *dialFixture) ask(asked *[]string, what string, hanging *int) bool {
+	f.asked.Lock()
+	defer f.asked.Unlock()
+	*asked = append(*asked, what)
+	if *hanging == 0 {
+		return false
+	}
+	*hanging--
+	return true
+}
+
 func newDialFixture() *dialFixture {
 	f := &dialFixture{address: "192.0.2.1"}
 	f.hosts = map[string]*mysqlHost{}
 	f.lookup = func(ctx context.Context, host string) ([]string, error) {
-		f.lookups = append(f.lookups, host)
-		if f.hangLookups > 0 {
-			f.hangLookups--
+		if f.ask(&f.lookups, host, &f.hangLookups) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
 		return []string{f.address}, nil
 	}
 	f.dial = func(ctx context.Context, _, address string) (net.Conn, error) {
-		f.dials = append(f.dials, address)
+		hang := f.ask(&f.dials, address, &f.hangDials)
 		if f.refuse {
 			return nil, errors.New("connection refused")
 		}
-		if f.hangDials > 0 {
-			f.hangDials--
+		if hang {
 			if f.lateDials == 0 {
 				<-ctx.Done()
 				return nil, ctx.Err()

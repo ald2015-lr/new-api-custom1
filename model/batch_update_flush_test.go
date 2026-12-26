@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,30 +29,63 @@ var usageTables = []any{
 	&ChannelQuotaLimit{}, &BonusGrant{}, &QuotaData{}, &AuditLog{},
 }
 
-// useUsageDB points DB and LOG_DB at a database of dialect with empty
+// useUsageDB points DB and LOG_DB at a new database of dialect with empty
 // usageTables, opened the way the server opens it: SQLite in a temporary file,
-// or the one TEST_MYSQL_DSN or TEST_POSTGRES_DSN names, which must not have
-// these tables because the test drops the ones it creates.
+// a database beside the one TEST_MYSQL_DSN names, or a schema in the one
+// TEST_POSTGRES_DSN names. It is dropped after the test.
 func useUsageDB(t *testing.T, dialect string) {
 	t.Helper()
-	envName := "TEST_" + strings.ToUpper(dialect) + "_DSN"
-	if dialect == "sqlite" {
+	const envName = "TEST_USAGE_DSN"
+	name := "usage_test_" + strings.ToLower(common.GetRandomString(8))
+	switch dialect {
+	case "sqlite":
 		previousPath := common.SQLitePath
 		common.SQLitePath = filepath.Join(t.TempDir(), "usage.db") + "?_pragma=busy_timeout(5000)"
 		t.Cleanup(func() { common.SQLitePath = previousPath })
-		envName = "TEST_USAGE_SQLITE_DSN"
 		t.Setenv(envName, "local")
-	}
-	if os.Getenv(envName) == "" {
-		t.Skipf("%s is not configured", envName)
+	case "mysql":
+		dsn := os.Getenv("TEST_MYSQL_DSN")
+		if dsn == "" {
+			t.Skip("TEST_MYSQL_DSN is not configured")
+		}
+		runOnServer(t, dsn, "CREATE DATABASE "+name, "DROP DATABASE "+name)
+		config, err := mysql.ParseDSN(dsn)
+		require.NoError(t, err)
+		config.DBName = name
+		t.Setenv(envName, config.FormatDSN())
+	case "postgres":
+		dsn := os.Getenv("TEST_POSTGRES_DSN")
+		if dsn == "" {
+			t.Skip("TEST_POSTGRES_DSN is not configured")
+		}
+		runOnServer(t, dsn, "CREATE SCHEMA "+name, "DROP SCHEMA "+name+" CASCADE")
+		address, err := url.Parse(dsn)
+		require.NoError(t, err)
+		query := address.Query()
+		query.Set("search_path", name)
+		address.RawQuery = query.Encode()
+		t.Setenv(envName, address.String())
 	}
 	db, dbType, err := chooseDB(envName, false)
 	require.NoError(t, err)
-	for _, table := range usageTables {
-		require.False(t, db.Migrator().HasTable(table), "%s must name a database without the table of %T", envName, table)
-	}
 	useAsUsageDB(t, db, dbType)
-	t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(usageTables...)) })
+}
+
+// runOnServer runs before on the server of dsn now and after once the test and
+// its later cleanups are done.
+func runOnServer(t *testing.T, dsn string, before string, after string) {
+	t.Helper()
+	t.Setenv("TEST_USAGE_SERVER_DSN", dsn)
+	server, _, err := chooseDB("TEST_USAGE_SERVER_DSN", false)
+	require.NoError(t, err)
+	require.NoError(t, server.Exec(before).Error)
+	t.Cleanup(func() {
+		assert.NoError(t, server.Exec(after).Error)
+		pool, err := server.DB()
+		if assert.NoError(t, err) {
+			assert.NoError(t, pool.Close())
+		}
+	})
 }
 
 func useAsUsageDB(t *testing.T, db *gorm.DB, dbType common.DatabaseType) {
