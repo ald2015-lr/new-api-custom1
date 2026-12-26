@@ -3,20 +3,13 @@ package model
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"fmt"
-	"io"
 	"math/rand"
-	"net"
-	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 
-	sqlitedriver "github.com/glebarez/go-sqlite"
-	"github.com/go-sql-driver/mysql"
-	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 )
 
@@ -81,7 +74,7 @@ func repeatSave(ctx context.Context, save func(tx *gorm.DB) error, stored func(d
 		if err == nil {
 			return nil
 		}
-		dropped := connectionDropped(err)
+		dropped := connectionDropped(err) || committing && IsWriteResultUnknown(err)
 		if unanswered = unanswered || committing && dropped; unanswered {
 			found, lookErr := lookForSave(stored)
 			if found {
@@ -94,7 +87,7 @@ func repeatSave(ctx context.Context, save func(tx *gorm.DB) error, stored func(d
 		if !unanswered && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
 			err = fmt.Errorf("%w: %w", ctx.Err(), err)
 		}
-		if !dropped && !repeatAfterServerError(err) || !unanswered && ctx.Err() != nil {
+		if !dropped && !writeMayBeRepeated(err) || !unanswered && ctx.Err() != nil {
 			return err
 		}
 		if attempt == saveAttempts || divisible && !unanswered && errors.Is(err, errNoAnswer) {
@@ -226,45 +219,11 @@ func autocommit(db *gorm.DB) *gorm.DB {
 	return db.Session(&gorm.Session{SkipDefaultTransaction: true})
 }
 
-// repeatAfterServerError tells a database error after which the same
-// transaction can succeed: a deadlock, a lock or serialization conflict, or a
-// server that is restarting.
-func repeatAfterServerError(err error) bool {
-	var mysqlErr *mysql.MySQLError
-	if errors.As(err, &mysqlErr) {
-		switch mysqlErr.Number {
-		case 1205, 1213, 1053: // lock wait timeout, deadlock, shutdown in progress
-			return true
-		}
-		return false
-	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		switch pgErr.Code {
-		case "40001", "40P01", "55P03", "57P01", "57P02", "57P03":
-			return true
-		}
-		return strings.HasPrefix(pgErr.Code, "08")
-	}
-	var sqliteErr *sqlitedriver.Error
-	if errors.As(err, &sqliteErr) {
-		primary := sqliteErr.Code() & 0xff
-		return primary == 5 || primary == 6 // busy, locked
-	}
-	return false
-}
-
 // connectionDropped tells an error of the connection, not of the database: it
-// closed, or gave no answer within the limit of the attempt.
+// closed, or gave no answer within the limit of the attempt. What an error means
+// is decided in write_outcome.go, for saves as for money. Only what follows
+// differs: money whose COMMIT got no answer is never written again, a save looks
+// whether it is stored.
 func connectionDropped(err error) bool {
-	for _, dropped := range []error{
-		driver.ErrBadConn, mysql.ErrInvalidConn, sql.ErrConnDone, io.EOF, io.ErrUnexpectedEOF, net.ErrClosed,
-		context.DeadlineExceeded, sql.ErrTxDone,
-	} {
-		if errors.Is(err, dropped) {
-			return true
-		}
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr) || pgconn.SafeToRetry(err)
+	return databaseUnreachable(err) || errors.Is(err, sql.ErrTxDone)
 }
