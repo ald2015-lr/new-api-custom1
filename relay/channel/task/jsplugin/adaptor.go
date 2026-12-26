@@ -821,7 +821,7 @@ func (a *TaskAdaptor) doFetchDescriptor(baseURL, key, proxy string, descriptor r
 		return service.ValidateSSRFProtectedFetchURL(next.URL.String())
 	}
 	started := time.Now()
-	resp, err := queryClient.Do(req)
+	resp, err := service.DoTaskPollRequest(&queryClient, req)
 	if err != nil {
 		logger.LogDebug(
 			context.Background(),

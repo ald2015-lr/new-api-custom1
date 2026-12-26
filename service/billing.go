@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
@@ -65,6 +66,40 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 // ---------------------------------------------------------------------------
 // SettleBilling — 后结算辅助函数
 // ---------------------------------------------------------------------------
+
+// SettleRequest settles a request whose answer is out and returns the quota its
+// usage log may claim. That is quota, unless the settlement failed for good:
+// then the request has paid what was reserved for it, no more and no less. The
+// difference is logged with all that is needed to correct it by hand.
+func SettleRequest(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, quota int) int {
+	err := SettleBilling(ctx, relayInfo, quota)
+	if err == nil {
+		return quota
+	}
+	if errors.As(err, new(tokenQuotaError)) {
+		logger.LogError(ctx, common.LogText("user %d was charged %d quota, but the remaining quota of token %d was not changed by the settlement (result unknown: %t): %s",
+			relayInfo.UserId, quota, relayInfo.TokenId, model.IsWriteResultUnknown(err), err.Error()))
+		return quota
+	}
+	reserved := relayInfo.FinalPreConsumedQuota
+	if relayInfo.Billing != nil {
+		reserved = relayInfo.Billing.GetPreConsumedQuota()
+	}
+	failure := &relaycommon.SettlementFailure{Quota: quota, Charged: reserved, ResultUnknown: model.IsWriteResultUnknown(err)}
+	relayInfo.SettlementFailure = failure
+	logger.LogError(ctx, common.LogText("settlement failed: user %d, token %d, billing source %s, subscription %d, cost %d quota, charged so far %d, still to be charged %d (negative: to be given back), result unknown: %t: %s",
+		relayInfo.UserId, relayInfo.TokenId, relayInfo.BillingSource, relayInfo.SubscriptionId, quota, reserved, quota-reserved, failure.ResultUnknown, err.Error()))
+	if failure.ResultUnknown {
+		return quota
+	}
+	return reserved
+}
+
+// tokenQuotaError is a settlement that charged the user and failed to change
+// the remaining quota of the token after that.
+type tokenQuotaError struct{ error }
+
+func (e tokenQuotaError) Unwrap() error { return e.error }
 
 // SettleBilling 执行计费结算。如果 RelayInfo 上有 BillingSession 则通过 session 结算，
 // 否则回退到旧的 PostConsumeQuota 路径（兼容按次计费等场景）。

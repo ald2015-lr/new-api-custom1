@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
+	"slices"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -13,6 +15,8 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	commonRelay "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+
+	"gorm.io/gorm"
 )
 
 type TaskStatus string
@@ -145,6 +149,12 @@ type TaskPrivateData struct {
 	// RequestPlugins is set when a request plugin instance may report the
 	// task: the task reports once, at its final state.
 	RequestPlugins *TaskRequestPlugins `json:"request_plugins,omitempty"`
+	// RefundDue is stored together with the failure of a task that was charged
+	// and stays until its quota is settled, so that a refund that did not go
+	// through is found again (GetTasksWithRefundDue). A failed task without it
+	// keeps its quota for a reason: its usage was charged, or it is older than
+	// this field and may have been refunded.
+	RefundDue bool `json:"refund_due,omitempty"`
 }
 
 // TaskRequestPlugins is what the report of a task needs from its
@@ -249,7 +259,7 @@ func (p TaskPrivateData) Value() (driver.Value, error) {
 		p.Execution == nil && p.BillingSource == "" && p.SubscriptionId == 0 &&
 		p.TokenId == 0 && p.NodeName == "" && p.BillingContext == nil &&
 		!p.ResponsesBackground && len(p.PluginState) == 0 && p.PollFailures == 0 &&
-		!p.ResultDiscarded && p.RequestPlugins == nil {
+		!p.ResultDiscarded && p.RequestPlugins == nil && !p.RefundDue {
 		return nil, nil
 	}
 	// 同 Properties.Value:string 避免 PG simple protocol 的 bytea 编码。
@@ -532,7 +542,17 @@ func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) 
 	if len(omitColumns) > 0 {
 		tx = tx.Omit(omitColumns...)
 	}
-	return tx.Create(Task).Error
+	err := tx.Create(Task).Error
+	if IsWriteResultUnknown(err) {
+		// The caller refunds a submission that was not stored. The id is this
+		// submission's own, so the row tells whether it was.
+		var stored struct{ ID int64 }
+		if readErr := DB.Model(Task).Select("id").Where("task_id = ? AND user_id = ?", Task.TaskID, Task.UserId).Take(&stored).Error; readErr == nil {
+			Task.ID = stored.ID
+			return nil
+		}
+	}
+	return err
 }
 
 type taskSnapshot struct {
@@ -580,7 +600,108 @@ func (Task *Task) Update() error {
 }
 
 func (t *Task) UpdateQuota() error {
-	return DB.Model(t).Update("quota", t.Quota).Error
+	return RepeatFailedWrite(func() error { return DB.Model(t).Update("quota", t.Quota).Error })
+}
+
+// RecordCharge stores what a submitted task was really charged. When it has
+// failed already, that has to be given back.
+func (t *Task) RecordCharge(quota int) error {
+	previous := t.Quota
+	t.Quota = quota
+	t.PrivateData.RefundDue = t.Status == TaskStatusFailure && quota != 0
+	return RepeatFailedWrite(func() error {
+		return DB.Model(t).Where("quota = ?", previous).Select("quota", "private_data").Updates(t).Error
+	})
+}
+
+// ClearRefundDue records that a failed task keeps what it was charged.
+func (t *Task) ClearRefundDue() error {
+	t.PrivateData.RefundDue = false
+	return RepeatFailedWrite(func() error { return DB.Model(t).Update("private_data", t.PrivateData).Error })
+}
+
+// ReturnQuota lowers the quota of the task to remaining and gives the rest back
+// to the wallet or subscription that paid it, in one transaction. Only the call
+// that still finds the stored quota as it knows it pays, so the refund counts
+// once however often it is called: paid is false when another call was first.
+func (t *Task) ReturnQuota(remaining int) (paid bool, err error) {
+	amount := t.Quota - remaining
+	if amount <= 0 {
+		return false, errors.New("the returned quota must be positive")
+	}
+	fromWallet := false
+	err = RepeatFailedWrite(func() error {
+		return transact(func(tx *gorm.DB) error {
+			paid, fromWallet = false, false
+			result := tx.Model(&Task{}).Where("id = ? AND quota = ?", t.ID, t.Quota).UpdateColumn("quota", remaining)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				return nil
+			}
+			paid = true
+			switch {
+			case t.PrivateData.BillingSource == "free_group":
+				return nil
+			case t.PrivateData.BillingSource == "subscription" && t.PrivateData.SubscriptionId > 0:
+				return postConsumeUserSubscriptionDeltaTx(tx, t.PrivateData.SubscriptionId, -int64(amount))
+			default:
+				fromWallet = true
+				return refundUserQuotaDB(tx, t.UserId, amount, t.PrivateData.WalletChargedAt)
+			}
+		})
+	})
+	if IsWriteResultUnknown(err) {
+		// The COMMIT got no answer. The quota changes only together with the
+		// refund, so the stored one tells whether it went through.
+		var stored Task
+		if readErr := DB.Select("quota").Where("id = ?", t.ID).Take(&stored).Error; readErr == nil && stored.Quota == remaining {
+			err = nil
+		}
+	}
+	if err != nil {
+		return false, err
+	}
+	t.Quota = remaining
+	if paid && fromWallet {
+		if cacheErr := cacheIncrUserQuota(t.UserId, int64(amount)); cacheErr != nil {
+			common.SysLog(common.LogText("failed to increase user quota: %s", cacheErr.Error()))
+		}
+	}
+	return paid, nil
+}
+
+const (
+	// taskRefundDueFor is how long the refund of a failed task is tried.
+	taskRefundDueFor = 3 * 24 * time.Hour
+	// taskRefundDueAfter leaves the task to whoever failed it, who settles it
+	// right after; its statements have given up by then.
+	taskRefundDueAfter = 10 * time.Minute
+)
+
+// GetTasksWithRefundDue returns failed tasks whose refund did not go through,
+// the oldest first.
+func GetTasksWithRefundDue(limit int) ([]*Task, error) {
+	now := time.Now()
+	// Only the creation time is both indexed and always this server's own. A
+	// task fails at the latest when it times out.
+	createdAfter := now.Add(-taskRefundDueFor - time.Duration(max(constant.TaskTimeoutMinutes, 3*24*60))*time.Minute)
+	marker := `CAST(private_data AS TEXT) LIKE '%"refund_due":true%'`
+	if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+		marker = `CAST(private_data AS CHAR) LIKE '%"refund_due": true%'`
+	}
+	var tasks []*Task
+	err := DB.Omit("data").
+		Where("created_at >= ? AND status = ? AND quota <> 0", createdAfter.Unix(), TaskStatusFailure).
+		Where("updated_at >= ? AND updated_at <= ?", now.Add(-taskRefundDueFor).Unix(), now.Add(-taskRefundDueAfter).Unix()).
+		Where(marker).
+		Order("id").Limit(limit).Find(&tasks).Error
+	if err != nil {
+		return nil, err
+	}
+	// The text may also come from the request a plugin kept.
+	return slices.DeleteFunc(tasks, func(task *Task) bool { return !task.PrivateData.RefundDue }), nil
 }
 
 // UpdateWithStatus performs a conditional UPDATE guarded by fromStatus (CAS).
@@ -592,26 +713,17 @@ func (t *Task) UpdateQuota() error {
 // Uses Model().Select("*").Updates() instead of Save() because GORM's Save
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
 // zero rows, which silently bypasses the CAS guard.
+//
+// A task that fails here is stored with its refund due, unless it cost nothing.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
+	if t.Status == TaskStatusFailure && fromStatus != TaskStatusFailure {
+		t.PrivateData.RefundDue = t.Quota != 0
+	}
 	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
 	if result.Error != nil {
 		return false, result.Error
 	}
 	return result.RowsAffected > 0, nil
-}
-
-// TaskBulkUpdateByID performs an unconditional bulk UPDATE by primary key IDs.
-// WARNING: This function has NO CAS (Compare-And-Swap) guard — it will overwrite
-// any concurrent status changes. DO NOT use in billing/quota lifecycle flows
-// (e.g., timeout, success, failure transitions that trigger refunds or settlements).
-// For status transitions that involve billing, use Task.UpdateWithStatus() instead.
-func TaskBulkUpdateByID(ids []int64, params map[string]any) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	return DB.Model(&Task{}).
-		Where("id in (?)", ids).
-		Updates(params).Error
 }
 
 type TaskQuotaUsage struct {

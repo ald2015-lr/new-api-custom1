@@ -102,7 +102,7 @@ func RefundMidjourneyQuota(ctx context.Context, task *model.Midjourney, reason s
 	// The charge time of a legacy task is not reliably known, so the refund
 	// stays paid balance (never offsets later bonus usage).
 	if err := model.RefundUserQuota(task.UserId, quota, 0); err != nil {
-		logger.LogWarn(ctx, common.LogText("failed to refund Midjourney user quota, task %s: %s", task.MjId, err.Error()))
+		logger.LogError(ctx, common.LogText("refund of failed Midjourney task %s not made: user %d, %d quota, token %d, result unknown: %t: %s", task.MjId, task.UserId, quota, task.TokenId, model.IsWriteResultUnknown(err), err.Error()))
 		return false
 	}
 

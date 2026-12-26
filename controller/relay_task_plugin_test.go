@@ -187,9 +187,15 @@ func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 	assert.False(t, c.Writer.Written())
 }
 
-func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *testing.T) {
+// The upstream works on the task when its settlement fails: the client gets the
+// task, not an error that makes it submit, and pay for, the task again. The task
+// keeps what was really charged, so that a later refund gives back that.
+func TestExecuteTaskSubmissionSettlementFailureStillDeliversTheTask(t *testing.T) {
 	events := make([]string, 0, 3)
 	database := setupTaskSubmissionDatabase(t, true, &events)
+	previousLogConsumeEnabled := common.LogConsumeEnabled
+	common.LogConsumeEnabled = false
+	t.Cleanup(func() { common.LogConsumeEnabled = previousLogConsumeEnabled })
 	billing := &taskSubmissionTestBilling{events: &events, settleErr: errors.New("settlement failed")}
 	c := taskSubmissionTestContext()
 	info := taskSubmissionRelayInfo(billing)
@@ -198,17 +204,18 @@ func TestExecuteTaskSubmissionSettlementFailureStaysDurableAndWritesNothing(t *t
 		return &relay.TaskSubmitResult{
 			UpstreamTaskID: "upstream_private",
 			Platform:       constant.TaskPlatform("plugin"),
+			Quota:          70,
 		}, nil
 	})
 
-	assert.Nil(t, outcome)
-	require.NotNil(t, taskErr)
-	assert.Equal(t, "task_billing_settlement_failed", taskErr.Code)
+	require.Nil(t, taskErr)
+	require.NotNil(t, outcome)
 	assert.Equal(t, []string{"reserve", "insert", "settle"}, events)
 	assert.Zero(t, billing.refunds)
-	var count int64
-	require.NoError(t, database.Model(&model.Task{}).Where("task_id = ?", "task_public").Count(&count).Error)
-	assert.Equal(t, int64(1), count)
+	var stored model.Task
+	require.NoError(t, database.Where("task_id = ?", "task_public").First(&stored).Error)
+	assert.Zero(t, stored.Quota, "nothing had been reserved")
+	assert.Equal(t, &relaycommon.SettlementFailure{Quota: 70}, info.SettlementFailure)
 	assert.False(t, c.Writer.Written())
 }
 

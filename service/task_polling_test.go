@@ -3,8 +3,10 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -18,8 +20,10 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/bytedance/gopkg/util/gopool"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 type taskPollingFetchAdaptor struct {
@@ -1221,4 +1225,300 @@ func TestTaskReportsOnceAtTheFinalState(t *testing.T) {
 	sweepTimedOutTasks(context.Background())
 	sweepTimedOutTasks(context.Background())
 	assert.Equal(t, []string{"report_once:SUCCESS", "fails:FAILURE", "times_out:FAILURE"}, reported)
+}
+
+// barrierPollingAdaptor answers a poll only once polls of all expected tasks
+// are under way at the same time.
+type barrierPollingAdaptor struct {
+	scriptedPollingAdaptor
+	arrived  *sync.WaitGroup
+	allThere <-chan struct{}
+}
+
+func (a *barrierPollingAdaptor) FetchTask(baseURL string, key string, task *model.Task, proxy string) (*http.Response, error) {
+	a.arrived.Done()
+	select {
+	case <-a.allThere:
+		return a.scriptedPollingAdaptor.FetchTask(baseURL, key, task, proxy)
+	case <-time.After(10 * time.Second):
+		return nil, errors.New("the other channels wait for this one")
+	}
+}
+
+// The platforms and channels of a pass are polled side by side: while one
+// upstream has not answered yet, the tasks of the others are asked for.
+func TestRunTaskPollingOncePollsPlatformsSideBySide(t *testing.T) {
+	truncate(t)
+	var arrived sync.WaitGroup
+	allThere := make(chan struct{})
+	arrived.Add(3)
+	go func() { arrived.Wait(); close(allThere) }()
+	for i, platform := range []constant.TaskPlatform{"kling", "suno", "61"} {
+		channelID := 811 + i
+		seedTaskPollingChannel(t, channelID, true)
+		task := seedPollingTask(t, channelID, "side_by_side_"+string(platform), "upstream_"+string(platform))
+		require.NoError(t, model.DB.Model(task).Update("platform", platform).Error)
+	}
+	previousFactory, previousLimit := GetTaskAdaptorFunc, constant.TaskQueryLimit
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor {
+		return &barrierPollingAdaptor{arrived: &arrived, allThere: allThere}
+	}
+	constant.TaskQueryLimit = 1000
+	t.Cleanup(func() { GetTaskAdaptorFunc, constant.TaskQueryLimit = previousFactory, previousLimit })
+
+	var progress []int
+	summary := RunTaskPollingOnce(context.Background(), func(processed, total int) {
+		assert.Equal(t, 3, total)
+		progress = append(progress, processed)
+	})
+	assert.Equal(t, TaskPollSummary{UnfinishedTasks: 3, PlatformsScanned: 3}, summary)
+	assert.Equal(t, []int{0, 1, 2, 3}, progress)
+	var failures int64
+	require.NoError(t, model.DB.Model(&model.Task{}).Where("private_data LIKE ?", "%poll_failures%").Count(&failures).Error)
+	assert.Zero(t, failures)
+}
+
+// A channel that is still polled by the pass before, whose lease was lost
+// during a slow request, is left out.
+func TestRunTaskPollingOnceSkipsAChannelStillBeingPolled(t *testing.T) {
+	truncate(t)
+	seedTaskPollingChannel(t, 821, true)
+	seedTaskPollingChannel(t, 822, true)
+	busy := seedPollingTask(t, 821, "busy", "upstream_busy")
+	free := seedPollingTask(t, 822, "free", "upstream_free")
+	adaptor := &taskPollingFetchAdaptor{}
+	previousFactory, previousLimit := GetTaskAdaptorFunc, constant.TaskQueryLimit
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return adaptor }
+	constant.TaskQueryLimit = 1000
+	t.Cleanup(func() { GetTaskAdaptorFunc, constant.TaskQueryLimit = previousFactory, previousLimit })
+
+	key := taskPollKey{busy.Platform, busy.ChannelId}
+	taskPollRunning.Store(key, struct{}{})
+	RunTaskPollingOnce(context.Background(), nil)
+	assert.Equal(t, []string{free.GetUpstreamTaskID()}, adaptor.fetchedTaskIDs())
+
+	taskPollRunning.Delete(key)
+	RunTaskPollingOnce(context.Background(), nil)
+	assert.ElementsMatch(t, []string{"upstream_free", "upstream_free", "upstream_busy"}, adaptor.fetchedTaskIDs())
+}
+
+// An upstream that accepts a query and stays silent, before its answer or in
+// the middle of it, ends at the limit instead of never.
+func TestDoTaskPollRequestEndsASilentUpstream(t *testing.T) {
+	previousAnswer, previousTotal := taskPollAnswerTime, taskPollRequestTime
+	t.Cleanup(func() { taskPollAnswerTime, taskPollRequestTime = previousAnswer, previousTotal })
+	hold := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/answers":
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+			return
+		case "/stops":
+			_, _ = io.WriteString(w, `{"status":`)
+			w.(http.Flusher).Flush()
+		}
+		select {
+		case <-hold:
+		case <-r.Context().Done():
+		}
+	}))
+	t.Cleanup(func() { close(hold); upstream.Close() })
+	poll := func(path string) (string, error) {
+		request, err := http.NewRequest(http.MethodGet, upstream.URL+path, nil)
+		require.NoError(t, err)
+		response, err := DoTaskPollRequest(upstream.Client(), request)
+		if err != nil {
+			return "", err
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		return string(body), err
+	}
+
+	body, err := poll("/answers")
+	require.NoError(t, err)
+	assert.Equal(t, `{"status":"ok"}`, body)
+
+	taskPollAnswerTime, taskPollRequestTime = 50*time.Millisecond, time.Minute
+	for _, path := range []string{"/silent", "/stops"} {
+		_, err = poll(path)
+		assert.Equal(t, ErrTaskPollNoAnswer, err, path)
+	}
+	taskPollAnswerTime, taskPollRequestTime = time.Minute, 50*time.Millisecond
+	_, err = poll("/stops")
+	assert.Equal(t, ErrTaskPollNoAnswer, err, "the limit of the whole answer")
+}
+
+// silentTaskAdaptor does not answer for some tasks.
+type silentTaskAdaptor struct {
+	taskPollingFetchAdaptor
+	silent map[string]bool
+}
+
+func (a *silentTaskAdaptor) FetchTask(baseURL string, key string, task *model.Task, proxy string) (*http.Response, error) {
+	response, err := a.taskPollingFetchAdaptor.FetchTask(baseURL, key, task, proxy)
+	if a.silent[task.GetUpstreamTaskID()] {
+		return nil, ErrTaskPollNoAnswer
+	}
+	return response, err
+}
+
+// A query without an answer ends the pass for its channel, and the next pass
+// goes on with the tasks behind it. It says nothing about the task, so it
+// counts towards giving the task up only every ten minutes.
+func TestUpdateVideoTasksGoesOnAfterASilentTask(t *testing.T) {
+	truncate(t)
+	const channelID = 831
+	seedTaskPollingChannel(t, channelID, true)
+	tasks := map[string]*model.Task{}
+	var ids []string
+	for _, id := range []string{"a", "b", "c"} {
+		task := seedPollingTask(t, channelID, "public_"+id, id)
+		tasks[id] = task
+		ids = append(ids, id)
+	}
+	adaptor := &silentTaskAdaptor{silent: map[string]bool{"b": true}}
+	previousFactory := GetTaskAdaptorFunc
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return adaptor }
+	t.Cleanup(func() { GetTaskAdaptorFunc = previousFactory })
+	pass := func() []string {
+		adaptor.taskIDs = nil
+		require.NoError(t, UpdateVideoTasks(context.Background(), "kling", map[int][]string{channelID: ids}, tasks))
+		return adaptor.fetchedTaskIDs()
+	}
+
+	assert.Equal(t, []string{"a", "b"}, pass())
+	assert.Zero(t, tasks["b"].PrivateData.PollFailures)
+	assert.Equal(t, []string{"c", "a", "b"}, pass())
+	tasks["b"].UpdatedAt = time.Now().Add(-11 * time.Minute).Unix()
+	assert.Equal(t, []string{"a", "b"}, pass(), "the pass before got to all tasks")
+	assert.Equal(t, 1, tasks["b"].PrivateData.PollFailures)
+
+	adaptor.silent = nil
+	assert.Equal(t, []string{"c", "a", "b"}, pass())
+	assert.Equal(t, []string{"a", "b", "c"}, pass(), "a complete pass starts over")
+}
+
+// The unfinished tasks of a deleted channel have no way to a result: they fail
+// with a refund. A channel that only this server's cache does not know, and a
+// database that does not answer, end no task.
+func TestTasksOfADeletedChannelAreRefunded(t *testing.T) {
+	previousFactory, previousCache := GetTaskAdaptorFunc, common.MemoryCacheEnabled
+	t.Cleanup(func() { GetTaskAdaptorFunc, common.MemoryCacheEnabled = previousFactory, previousCache })
+	const callback = "test:channels_down"
+	databaseDown := false
+	require.NoError(t, model.DB.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if databaseDown && tx.Statement.Table == "channels" {
+			_ = tx.AddError(errors.New("invalid connection"))
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, model.DB.Callback().Query().Remove(callback)) })
+
+	for _, mode := range []string{"per_task", "batch"} {
+		t.Run(mode, func(t *testing.T) {
+			truncate(t)
+			const userID, channelID, quota = 841, 842, 700
+			seedUser(t, userID, 1000)
+			GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor {
+				if mode == "batch" {
+					return &scriptedBatchPollingAdaptor{results: map[string]*BatchTaskResult{}}
+				}
+				return &scriptedPollingAdaptor{}
+			}
+			poll := func() (status model.TaskStatus) {
+				task := makeTask(userID, channelID, quota, 0, BillingSourceWallet, 0)
+				task.TaskID, task.PrivateData.UpstreamTaskID = model.GenerateTaskID(), "upstream_"+mode
+				require.NoError(t, model.DB.Create(task).Error)
+				DispatchPlatformUpdate(context.Background(), "kling", map[int][]string{channelID: {"upstream_" + mode}}, map[string]*model.Task{"upstream_" + mode: task})
+				var stored model.Task
+				require.NoError(t, model.DB.First(&stored, task.ID).Error)
+				if stored.Status == model.TaskStatusFailure {
+					assert.Zero(t, stored.Quota)
+					assert.NotEmpty(t, stored.FailReason)
+				}
+				return stored.Status
+			}
+
+			databaseDown = true
+			assert.EqualValues(t, model.TaskStatusInProgress, poll(), "no answer is not a deleted channel")
+			databaseDown = false
+			assert.Equal(t, 1000, getUserQuota(t, userID))
+
+			assert.EqualValues(t, model.TaskStatusFailure, poll())
+			assert.Equal(t, 1000+quota, getUserQuota(t, userID))
+			assert.EqualValues(t, 1, countLogs(t))
+
+			seedTaskPollingChannel(t, channelID, true)
+			common.MemoryCacheEnabled = true
+			assert.EqualValues(t, model.TaskStatusInProgress, poll(), "the cache does not know the channel yet")
+			common.MemoryCacheEnabled = false
+			assert.Equal(t, 1000+quota, getUserQuota(t, userID))
+		})
+	}
+}
+
+// A refund that failed together with its task is made by a later pass, once.
+// The failed task that is charged for its usage keeps its charge.
+func TestRunTaskPollingOnceMakesUpForARefund(t *testing.T) {
+	truncate(t)
+	const userID, channelID, quota = 851, 852, 700
+	seedUser(t, userID, 1000)
+	seedTaskPollingChannel(t, channelID, true)
+	adaptor := &scriptedPollingAdaptor{parse: &relaycommon.TaskInfo{Status: model.TaskStatusFailure, Reason: "refused"}}
+	previousFactory, previousLimit := GetTaskAdaptorFunc, constant.TaskQueryLimit
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor { return adaptor }
+	constant.TaskQueryLimit = 1000
+	t.Cleanup(func() { GetTaskAdaptorFunc, constant.TaskQueryLimit = previousFactory, previousLimit })
+	const callback = "test:users_down"
+	databaseDown := true
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if databaseDown && tx.Statement.Table == "users" {
+			_ = tx.AddError(mysqldriver.ErrInvalidConn)
+		}
+	}))
+	t.Cleanup(func() { require.NoError(t, model.DB.Callback().Update().Remove(callback)) })
+	addTask := func(upstreamID string) *model.Task {
+		task := makeTask(userID, channelID, quota, 0, BillingSourceWallet, 0)
+		task.TaskID, task.Platform, task.PrivateData.UpstreamTaskID = model.GenerateTaskID(), "kling", upstreamID
+		require.NoError(t, model.DB.Create(task).Error)
+		return task
+	}
+	hoursLater := func() {
+		require.NoError(t, model.DB.Model(&model.Task{}).Where("1 = 1").UpdateColumn("updated_at", time.Now().Add(-time.Hour).Unix()).Error)
+	}
+
+	refundable := addTask("upstream_refundable")
+	RunTaskPollingOnce(context.Background(), nil)
+	var stored model.Task
+	require.NoError(t, model.DB.First(&stored, refundable.ID).Error)
+	assert.EqualValues(t, model.TaskStatusFailure, stored.Status)
+	assert.Equal(t, quota, stored.Quota, "the refund did not go through")
+	assert.Equal(t, 1000, getUserQuota(t, userID))
+
+	databaseDown = false
+	RunTaskPollingOnce(context.Background(), nil)
+	assert.Equal(t, 1000, getUserQuota(t, userID), "whoever failed the task may still be settling it")
+	hoursLater()
+	RunTaskPollingOnce(context.Background(), nil)
+	hoursLater()
+	RunTaskPollingOnce(context.Background(), nil)
+	assert.Equal(t, 1000+quota, getUserQuota(t, userID))
+	assert.EqualValues(t, 1, countLogs(t))
+
+	charged := addTask("upstream_charged")
+	GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor {
+		return &usageChargingAdaptor{*adaptor}
+	}
+	RunTaskPollingOnce(context.Background(), nil)
+	hoursLater()
+	RunTaskPollingOnce(context.Background(), nil)
+	assert.Equal(t, 500, getTaskQuota(t, charged.ID))
+	assert.Equal(t, 1000+quota+200, getUserQuota(t, userID))
+}
+
+// usageChargingAdaptor charges 500 for a task that failed after some work.
+type usageChargingAdaptor struct{ scriptedPollingAdaptor }
+
+func (*usageChargingAdaptor) AdjustBillingOnComplete(*model.Task, *relaycommon.TaskInfo) int {
+	return 500
 }

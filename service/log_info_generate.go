@@ -47,6 +47,15 @@ func attachQuotaSaturation(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, o
 		clamp.Op, clamp.Kind, clamp.Original, clamp.Clamped, relayInfo.UserId, relayInfo.GetBillingModelName()))
 }
 
+// attachSettlementFailure records in admin_info that the charge of the request
+// could not be settled; the log's quota is what was charged then.
+func attachSettlementFailure(relayInfo *relaycommon.RelayInfo, other *model.LogOther) {
+	if relayInfo == nil || relayInfo.SettlementFailure == nil {
+		return
+	}
+	other.SetAdmin("settlement_failure", relayInfo.SettlementFailure)
+}
+
 func appendRequestPath(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other *model.LogOther) {
 	if other == nil {
 		return

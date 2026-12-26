@@ -1035,10 +1035,7 @@ func executeTaskSubmissionWith(
 		// The client of a relayed event stream already holds the vendor's
 		// work, so it is settled and logged without a task row.
 		if c.Writer.Written() {
-			if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
-				common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
-				return nil, taskErr
-			}
+			relayInfo.PriceData.Quota = service.SettleRequest(c, relayInfo, result.Quota)
 			service.LogTaskConsumption(c, relayInfo, task)
 		}
 		return nil, taskErr
@@ -1053,11 +1050,14 @@ func executeTaskSubmissionWith(
 	diagnostics.durable(task)
 	diagnostics.settleStart(task, result.Quota)
 
-	if settleErr := service.SettleBilling(c, relayInfo, result.Quota); settleErr != nil {
-		common.SysError(common.LogText("settle task billing error: %s", settleErr.Error()))
-		taskErr = service.TaskErrorWrapperLocal(errors.New("failed to settle task billing"), "task_billing_settlement_failed", http.StatusInternalServerError)
-		diagnostics.failed("settle", "billing_error", taskErr, true)
-		return nil, taskErr
+	// The upstream works on the task now. A settlement that fails is logged for
+	// the administrator; an error answer would only make the client submit, and
+	// pay for, the task a second time.
+	if charged := service.SettleRequest(c, relayInfo, result.Quota); charged != result.Quota {
+		relayInfo.PriceData.Quota = charged
+		if err := task.RecordCharge(charged); err != nil {
+			common.SysError(common.LogText("task %s of user %d was charged %d quota, which could not be stored on it: %s", task.TaskID, task.UserId, charged, err.Error()))
+		}
 	}
 	perfmetrics.RecordImmediateTaskResult(relayInfo, result.Immediate)
 	if task.Status != model.TaskStatusFailure {
