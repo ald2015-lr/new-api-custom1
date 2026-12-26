@@ -38,7 +38,7 @@ type RegisterCaptchaFieldProps = {
   loadOnFocus?: boolean
 }
 
-/** Answer input, image and refresh control of the arithmetic captcha. */
+/** Answer input, image and refresh control of the captcha. */
 export function RegisterCaptchaField(props: RegisterCaptchaFieldProps) {
   const { t } = useTranslation()
   const inputId = useId()
@@ -64,9 +64,9 @@ export function RegisterCaptchaField(props: RegisterCaptchaFieldProps) {
       <img
         src={challenge.image}
         alt={t('Captcha')}
-        width={120}
-        height={40}
-        className='h-10 w-[120px] object-contain'
+        width={160}
+        height={56}
+        className='h-14 w-40 object-contain'
       />
     )
   }
@@ -74,14 +74,19 @@ export function RegisterCaptchaField(props: RegisterCaptchaFieldProps) {
   return (
     <div className='grid gap-2'>
       <Label htmlFor={inputId}>{t('Captcha')}</Label>
-      <div className='flex items-center gap-2'>
+      {/* On a phone the image goes below the answer, which needs the width. */}
+      <div className='flex flex-wrap items-center gap-2'>
         <Input
           ref={props.captcha.answerRef}
           id={inputId}
-          inputMode='numeric'
-          maxLength={3}
+          inputMode='text'
+          // As many as the server draws (captchaLength in service/captcha.go).
+          maxLength={6}
           autoComplete='off'
-          placeholder={t('Enter the result')}
+          autoCapitalize='characters'
+          autoCorrect='off'
+          spellCheck={false}
+          placeholder={t('Enter the characters')}
           value={props.captcha.answer}
           onChange={(event) => props.captcha.setAnswer(event.target.value)}
           onFocus={() => {
@@ -90,7 +95,7 @@ export function RegisterCaptchaField(props: RegisterCaptchaFieldProps) {
           }}
           // Nothing typed while a new image loads can belong to it.
           disabled={props.disabled || isLoading}
-          className='h-10 min-w-0 flex-1'
+          className='h-10 min-w-0 basis-full uppercase placeholder:normal-case sm:flex-1 sm:basis-0'
         />
         <Button
           type='button'
@@ -98,7 +103,8 @@ export function RegisterCaptchaField(props: RegisterCaptchaFieldProps) {
           title={t('Click to refresh')}
           onClick={() => void props.captcha.refresh()}
           disabled={props.disabled}
-          className='h-10 w-[120px] shrink-0 overflow-hidden p-0'
+          // The image and the border around it.
+          className='h-[58px] w-[162px] shrink-0 overflow-hidden p-0'
         >
           {preview}
         </Button>

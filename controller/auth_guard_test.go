@@ -128,7 +128,7 @@ func (env *authGuardTest) request(method string, target string, body string) *ht
 
 // solvedCaptcha returns the query of a captcha with a known, correct answer.
 func solvedCaptcha() string {
-	return captchaQuery(service.IssueCaptchaForTest(5), 5)
+	return captchaQuery(service.IssueCaptchaForTest("AC38X9"), "ac38x9")
 }
 
 func (env *authGuardTest) requestReset(email string, captcha string) *httptest.ResponseRecorder {
@@ -255,7 +255,7 @@ func TestPasswordResetRequestOrderOutcomesAndAudit(t *testing.T) {
 	assert.Equal(t, map[string]any{"email": "bob@example.com", "outcome": "captcha_failed", "code": "CAPTCHA_REQUIRED"}, row.Params)
 	assert.Equal(t, bob.Id, row.UserId)
 	assert.False(t, row.Success)
-	response = env.requestReset("bob@example.com", captchaQuery(service.IssueCaptchaForTest(5), 6))
+	response = env.requestReset("bob@example.com", captchaQuery(service.IssueCaptchaForTest("AC38X9"), "AC38X8"))
 	assert.JSONEq(t, `{"success":false,"code":"CAPTCHA_INVALID","message":"Captcha is incorrect or has expired. Please try a new one.","message_key":"Captcha is incorrect or has expired. Please try a new one."}`, response.Body.String())
 	assert.Equal(t, "CAPTCHA_INVALID", lastAuthGuardAudit(t, "user.password_reset_request").Params["code"])
 
@@ -1036,7 +1036,7 @@ func TestLoginCaptchaComesBeforeLockAndPassword(t *testing.T) {
 	assert.Equal(t, "password", rows[0].Other.LoginMethod)
 	assert.Equal(t, "Failed login via password as captcha-dave: captcha_failed", rows[0].Content)
 	assert.JSONEq(t, `{"success":false,"code":"CAPTCHA_INVALID","message":"Captcha is incorrect or has expired. Please try a new one.","message_key":"Captcha is incorrect or has expired. Please try a new one."}`,
-		env.login("captcha-dave", "wrong-password", captchaQuery(service.IssueCaptchaForTest(5), 4)).Body.String())
+		env.login("captcha-dave", "wrong-password", captchaQuery(service.IssueCaptchaForTest("AC38X9"), "AC38X8")).Body.String())
 	assert.Equal(t, "CAPTCHA_INVALID", lastAuthGuardAudit(t, "user.login_failed").Params["code"])
 
 	// The encrypted body needs the captcha too; with it the login succeeds.

@@ -681,7 +681,7 @@ it('loads a new captcha instead of registering with an expired one', async () =>
   await findCaptchaImage(2)
   expect(post).not.toHaveBeenCalled()
   expect(error).toHaveBeenCalledWith(
-    'The captcha has expired. Please enter the result of the new one.'
+    'The captcha has expired. Please enter the characters of the new one.'
   )
   expect(screen.getByRole('textbox', { name: 'Captcha' })).toHaveValue('')
 })
@@ -729,7 +729,7 @@ it.each(captchaButtons)(
     expect(post).not.toHaveBeenCalled()
     expect(emailCodeRequests(get)).toEqual([])
     expect(error).toHaveBeenCalledWith(
-      'The captcha has expired. Please enter the result of the new one.'
+      'The captcha has expired. Please enter the characters of the new one.'
     )
   }
 )
