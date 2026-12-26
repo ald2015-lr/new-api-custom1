@@ -418,6 +418,7 @@ func syncAbilities(tx *gorm.DB, channels []*Channel) (changed bool, err error) {
 	}
 
 	var gone abilityDeletion
+	var emptied []int
 	var missing []Ability
 	outdated := map[abilityColumns][]int{}
 	for _, channel := range channels {
@@ -429,15 +430,23 @@ func syncAbilities(tx *gorm.DB, channels []*Channel) (changed bool, err error) {
 		template := channel.abilityFor(abilityPair{})
 		columns, _ := template.columns()
 		stale := false
+		var unwanted []abilityPair
 		for _, ability := range stored[channel.Id] {
 			pair := abilityPair{group: ability.Group, model: ability.Model}
 			if _, ok := wanted[pair]; !ok {
-				gone.add(channel.Id, pair)
+				unwanted = append(unwanted, pair)
 				continue
 			}
 			wanted[pair] = true
 			current, complete := ability.columns()
 			stale = stale || !complete || current != columns
+		}
+		if len(unwanted) == len(stored[channel.Id]) && len(unwanted) > 0 {
+			emptied = append(emptied, channel.Id)
+		} else {
+			for _, pair := range unwanted {
+				gone.add(channel.Id, pair)
+			}
 		}
 		if stale {
 			outdated[columns] = append(outdated[columns], channel.Id)
@@ -451,6 +460,11 @@ func syncAbilities(tx *gorm.DB, channels []*Channel) (changed bool, err error) {
 
 	// Deleted first: on MySQL a renamed model that differs in letter case only
 	// has the primary key of the old one.
+	if len(emptied) > 0 {
+		if err := tx.Where("channel_id IN ?", emptied).Delete(&Ability{}).Error; err != nil {
+			return false, err
+		}
+	}
 	if err := gone.run(tx); err != nil {
 		return false, err
 	}
@@ -462,7 +476,7 @@ func syncAbilities(tx *gorm.DB, channels []*Channel) (changed bool, err error) {
 	if err := insertAbilities(tx, missing); err != nil {
 		return false, err
 	}
-	return len(gone.keys) > 0 || len(outdated) > 0 || len(missing) > 0, nil
+	return len(emptied) > 0 || len(gone.keys) > 0 || len(outdated) > 0 || len(missing) > 0, nil
 }
 
 // abilityDeletion collects abilities to delete, by channel and group.
@@ -525,9 +539,9 @@ var fixLock = sync.Mutex{}
 // FixAbility makes the abilities of every channel those its row calls for and
 // deletes those of channels that no longer exist, and returns how many
 // channels were done and how many failed. It compares and writes the
-// differences, a hundred channels at a time, so requests served from the
-// abilities table never find it empty; a channel whose abilities are right
-// costs no write.
+// differences, in the parts of a batch, so requests served from the abilities
+// table never find it empty; a channel whose abilities are right costs no
+// write.
 func FixAbility() (int, int, error) {
 	lock := fixLock.TryLock()
 	if !lock {
@@ -535,11 +549,11 @@ func FixAbility() (int, int, error) {
 	}
 	defer fixLock.Unlock()
 
-	var ids []int
-	if err := DB.Model(&Channel{}).Order("id").Pluck("id", &ids).Error; err != nil {
+	all, err := readBatch(DB)
+	if err != nil {
 		return 0, 0, err
 	}
-	saved, failures := saveChannelBatches(ids, func(tx *gorm.DB, ids []int) ([]int, error) {
+	saved, failures := saveChannelBatches(all, batchChannel.abilities, func(tx *gorm.DB, ids []int) ([]int, error) {
 		channels, err := lockChannelsForAbilities(tx, ids)
 		if err != nil {
 			return nil, err
@@ -549,20 +563,22 @@ func FixAbility() (int, int, error) {
 			return nil, err
 		}
 		return ids, nil
-	})
+	}, func([]int) {})
 	for _, failure := range failures {
 		common.SysLog(common.LogText("Add abilities for channel %d failed: %s", failure.ID, failure.Err.Error()))
 	}
 	orphans, err := deleteAbilitiesOfMissingChannels()
 	if err != nil {
 		common.SysLog(common.LogText("Delete abilities failed: %s", err.Error()))
-		return len(ids) - len(failures), len(failures), err
+		return len(all) - len(failures), len(failures), err
 	}
-	if orphans && len(saved) == 0 {
-		BumpSyncTopic(SyncTopicChannels)
+	if len(saved) == 0 {
+		if orphans {
+			BumpSyncTopic(SyncTopicChannels)
+		}
+		ReloadChannelCacheInBackground()
 	}
-	ReloadChannelCacheInBackground()
-	return len(ids) - len(failures), len(failures), nil
+	return len(all) - len(failures), len(failures), nil
 }
 
 // lockChannelsForAbilities reads the columns that decide on abilities and

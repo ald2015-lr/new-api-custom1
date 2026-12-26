@@ -104,12 +104,14 @@ func swapChannelCache(routes channelRoutes, byID map[int]*Channel, configs map[i
 	}
 	group2model2channels, channelsIDM, channel2advancedCustomConfig = routes, byID, configs
 	enabledModelsSnapshot.Store(enabledModels)
-	for id, change := range recentChannelChanges {
-		if change.number <= since {
+	for id, changes := range recentChannelChanges {
+		changes = slices.DeleteFunc(changes, func(change *channelChange) bool { return change.number <= since && !change.unstored })
+		if len(changes) == 0 {
 			delete(recentChannelChanges, id)
 			continue
 		}
-		putCachedChannel(id, change.channel, change.config)
+		recentChannelChanges[id] = changes
+		applyChannelChanges(id, changes)
 	}
 }
 

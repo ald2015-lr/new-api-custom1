@@ -13,8 +13,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 	"gorm.io/gorm/schema"
 )
@@ -34,8 +36,15 @@ const (
 	AbilityGroupMaxLength = 64
 	AbilityModelMaxLength = 255
 
-	// channelsPerSave is how many channels a batch changes in one transaction.
-	channelsPerSave = 100
+	// channelsPerSave and abilitiesPerSave are how many channels, and how many
+	// abilities of them, a batch changes in one transaction. A single channel
+	// can have more. The transaction then ends within seconds on a slow line,
+	// and so does each of its statements.
+	channelsPerSave  = 100
+	abilitiesPerSave = 20_000
+	// batchSetbacks is after how many transactions that failed for what other
+	// transactions or the database do a batch gives up on the rest.
+	batchSetbacks = 10
 	// channelRowsPerInsert keeps one INSERT of channels, whose keys can be
 	// long, below max_allowed_packet.
 	channelRowsPerInsert = 50
@@ -131,6 +140,42 @@ func channelSaveTaskID(saveID string) string {
 	return fmt.Sprintf("save_%x", sha256.Sum256([]byte(saveID)))[:53]
 }
 
+// ErrChannelSaveWithdrawn is the error of a save that the console withdrew
+// before it was stored, see WithdrawChannelSave. Nothing of it is stored.
+var ErrChannelSaveWithdrawn = common.NewMessage("The server did not answer in time. Nothing was saved, please try again.")
+
+// runningSaves counts the named saves this node is storing, by save id.
+var runningSaves struct {
+	sync.Mutex
+	count map[string]int
+}
+
+func beginNamedSave(saveID string) (end func()) {
+	if saveID == "" {
+		return func() {}
+	}
+	change := func(by int) {
+		runningSaves.Lock()
+		defer runningSaves.Unlock()
+		if runningSaves.count == nil {
+			runningSaves.count = map[string]int{}
+		}
+		if runningSaves.count[saveID] += by; runningSaves.count[saveID] == 0 {
+			delete(runningSaves.count, saveID)
+		}
+	}
+	change(1)
+	return func() { change(-1) }
+}
+
+// ChannelSaveRunning tells whether this node is storing the save named saveID.
+// Ask before FindChannelSave: a save that ends in between is then found.
+func ChannelSaveRunning(saveID string) bool {
+	runningSaves.Lock()
+	defer runningSaves.Unlock()
+	return runningSaves.count[saveID] > 0
+}
+
 // NormalizeSaveID returns a request's save id, empty when it is unusable.
 func NormalizeSaveID(saveID string) string {
 	saveID = strings.TrimSpace(saveID)
@@ -153,26 +198,69 @@ func addChannelsTask(tx *gorm.DB, task *SystemTask, ids []int) error {
 func channelsTaskStored(taskID string) func(db *gorm.DB) (bool, error) {
 	return func(db *gorm.DB) (bool, error) {
 		var count int64
-		err := db.Model(&SystemTask{}).Where("task_id = ?", taskID).Count(&count).Error
+		err := db.Model(&SystemTask{}).Where("task_id = ? AND type = ?", taskID, SyncTaskType(SyncTopicChannels)).Count(&count).Error
 		return count > 0, err
 	}
 }
 
-// FindChannelSave tells whether the save a console request named saveID is
-// stored, and the channels it changed.
-func FindChannelSave(saveID string) (found bool, channelIDs []int, err error) {
+// ChannelSaveState is what the database says of a save the console named.
+type ChannelSaveState int
+
+const (
+	ChannelSaveMissing   ChannelSaveState = iota // not stored; it may still be on its way
+	ChannelSaveStored                            // stored
+	ChannelSaveWithdrawn                         // not stored, and never will be
+)
+
+// FindChannelSave looks for the save a console request named saveID, and
+// returns the channels it changed when it is stored.
+func FindChannelSave(saveID string) (state ChannelSaveState, channelIDs []int, err error) {
 	if saveID == "" {
-		return false, nil, nil
+		return ChannelSaveMissing, nil, nil
 	}
 	task, err := GetSystemTaskByTaskID(channelSaveTaskID(saveID))
 	if err != nil || task == nil {
-		return false, nil, err
+		return ChannelSaveMissing, nil, err
+	}
+	if task.Type == SystemTaskTypeChannelSaveWithdrawn {
+		return ChannelSaveWithdrawn, nil, nil
 	}
 	var payload SyncTaskPayload
 	if err := task.DecodePayload(&payload); err != nil {
-		return false, nil, err
+		return ChannelSaveMissing, nil, err
 	}
-	return true, payload.Channels, nil
+	return ChannelSaveStored, payload.Channels, nil
+}
+
+// WithdrawChannelSave settles what became of the save named saveID: it is
+// stored, or it never will be, whatever is still on its way to the database.
+// The save's sync task has a unique id, and a row that takes this id makes a
+// late save fail with all it wrote. A save that waits for its COMMIT holds the
+// id already; the insert then waits for the outcome.
+func WithdrawChannelSave(saveID string) (state ChannelSaveState, channelIDs []int, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), saveAnswerLimit)
+	defer cancel()
+	// Not a sync task: those are inserted in commit order.
+	if err := autocommit(DB.WithContext(ctx)).Clauses(clause.OnConflict{DoNothing: true}).Create(&SystemTask{
+		TaskID: channelSaveTaskID(saveID), Type: SystemTaskTypeChannelSaveWithdrawn, Status: SystemTaskStatusSucceeded,
+	}).Error; err != nil {
+		return ChannelSaveMissing, nil, err
+	}
+	return FindChannelSave(saveID)
+}
+
+// explainNamedSave explains err, with which the save named saveID failed. nil
+// means that the save is stored all the same: the request came twice, and the
+// other copy stored it for the channels channelIDs.
+func explainNamedSave(saveID string, err error) (channelIDs []int, explained error) {
+	state, channelIDs, findErr := FindChannelSave(saveID)
+	switch {
+	case findErr != nil || state == ChannelSaveMissing:
+		return nil, err
+	case state == ChannelSaveWithdrawn:
+		return nil, ErrChannelSaveWithdrawn
+	}
+	return channelIDs, nil
 }
 
 // channelSave changes one stored channel.
@@ -227,6 +315,7 @@ func (save channelSave) run(ctx context.Context) (savedChannel, error) {
 	if err != nil {
 		return saved, err
 	}
+	defer beginNamedSave(save.saveID)()
 	defer lockKeyStatuses(save.id)()
 	defer lockChannelProcess(save.id)()
 	err = runSave(ctx, func(tx *gorm.DB) error {
@@ -251,17 +340,15 @@ func (save channelSave) run(ctx context.Context) (savedChannel, error) {
 		}
 		return addChannelsTask(tx, task, []int{save.id})
 	}, channelsTaskStored(task.TaskID))
-	if err != nil && save.saveID != "" {
-		// The same request came twice, and the other one stored it.
-		if found, _, findErr := FindChannelSave(save.saveID); findErr == nil && found {
-			var stored Channel
-			if readErr := DB.First(&stored, "id = ?", save.id).Error; readErr == nil {
-				saved.after, saved.written, saved.told, err = &stored, true, true, nil
-			}
-		}
-	}
 	if err != nil {
-		return saved, err
+		if _, err = explainNamedSave(save.saveID, err); err != nil {
+			return saved, err
+		}
+		var stored Channel
+		if err := DB.First(&stored, "id = ?", save.id).Error; err != nil {
+			return saved, err
+		}
+		saved.after, saved.written, saved.told = &stored, true, true
 	}
 	noteGeminiFreeKeyChannel(saved.after)
 	return saved, nil
@@ -357,6 +444,7 @@ func AddChannels(channels []Channel, saveID string) (earlier []int, err error) {
 	if err != nil {
 		return nil, err
 	}
+	defer beginNamedSave(saveID)()
 	submitted := slices.Clone(channels)
 	attempts := 0
 	ids := make([]int, len(channels))
@@ -379,10 +467,7 @@ func AddChannels(channels []Channel, saveID string) (earlier []int, err error) {
 	}, channelsTaskStored(task.TaskID))
 	if err != nil {
 		copy(channels, submitted)
-		if found, stored, findErr := FindChannelSave(saveID); findErr == nil && found {
-			return stored, nil
-		}
-		return nil, err
+		return explainNamedSave(saveID, err)
 	}
 	if attempts > 1 {
 		// An attempt whose COMMIT got no answer can be the stored one, not the
@@ -405,57 +490,73 @@ func AddChannels(channels []Channel, saveID string) (earlier []int, err error) {
 	return nil, nil
 }
 
-// BatchDeleteChannels deletes channels and their abilities, all or none, and
-// returns how many channels there were.
-func BatchDeleteChannels(ids []int) (int64, error) {
-	ids = slices.Clone(ids)
-	slices.Sort(ids)
-	deleted, err := deleteChannels(func(*gorm.DB) ([]int, error) { return ids, nil })
-	return int64(len(deleted)), err
+// BatchDeleteChannels deletes channels with their abilities and returns the
+// ids of those it deleted. The error, if any, names the channels still there.
+func BatchDeleteChannels(ids []int) ([]int, error) {
+	return deleteChannels(batchOf(ids), func(tx *gorm.DB, ids []int) ([]int, error) {
+		var found []int
+		if err := lockForUpdate(tx).Model(&Channel{}).Where("id IN ?", ids).Order("id").Pluck("id", &found).Error; err != nil {
+			return nil, err
+		}
+		// Abilities without a channel, left by older versions, go too.
+		return found, deleteChannelRows(tx, ids)
+	})
 }
 
-// deleteChannels deletes the channels choose returns on the transaction, in
-// order of their ids.
-func deleteChannels(choose func(tx *gorm.DB) ([]int, error)) (deleted []int, err error) {
-	task, err := newChannelsTask("")
+// DeleteDisabledChannels deletes every disabled channel and returns those that
+// it deleted: complete the task plugin channels, whose credentials the caller
+// revokes, and with their id only the others. The error, if any, names the
+// channels still there.
+func DeleteDisabledChannels() ([]*Channel, error) {
+	disabled := []int{common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled}
+	channels, err := readBatch(DB.Where("status IN ?", disabled))
 	if err != nil {
 		return nil, err
 	}
-	err = runSave(context.Background(), func(tx *gorm.DB) error {
-		deleted = nil
-		ids, err := choose(tx)
-		if err != nil {
-			return err
+	plugins := map[int]*Channel{}
+	ids, err := deleteChannels(channels, func(tx *gorm.DB, ids []int) ([]int, error) {
+		var found []int
+		if err := lockForUpdate(tx).Model(&Channel{}).Where("id IN ? AND status IN ?", ids, disabled).Order("id").Pluck("id", &found).Error; err != nil {
+			return nil, err
 		}
-		for chunk := range slices.Chunk(ids, 200) {
-			var found []int
-			if err := lockForUpdate(tx).Model(&Channel{}).Where("id IN ?", chunk).Order("id").Pluck("id", &found).Error; err != nil {
-				return err
-			}
-			deleted = append(deleted, found...)
+		if len(found) == 0 {
+			return nil, nil
 		}
-		for chunk := range slices.Chunk(ids, 200) {
-			if err := tx.Where("id IN ?", chunk).Delete(&Channel{}).Error; err != nil {
-				return err
-			}
-			// Abilities without a channel, left by older versions, go too.
-			if err := tx.Where("channel_id IN ?", chunk).Delete(&Ability{}).Error; err != nil {
-				return err
-			}
+		var withCredentials []*Channel
+		if err := tx.Where("id IN ? AND type = ?", found, constant.ChannelTypeTaskPlugin).Find(&withCredentials).Error; err != nil {
+			return nil, err
 		}
-		if len(ids) == 0 {
-			return nil
+		for _, channel := range withCredentials {
+			plugins[channel.Id] = channel
 		}
-		return addChannelsTask(tx, task, deleted)
-	}, channelsTaskStored(task.TaskID))
-	if err != nil {
-		return nil, err
+		return found, deleteChannelRows(tx, found)
+	})
+	deleted := make([]*Channel, len(ids))
+	for i, id := range ids {
+		if deleted[i] = plugins[id]; deleted[i] == nil {
+			deleted[i] = &Channel{Id: id}
+		}
 	}
-	publishChannels(nil, deleted)
-	if len(deleted) > 0 {
-		ReloadChannelCacheInBackground()
+	return deleted, err
+}
+
+func deleteChannelRows(tx *gorm.DB, ids []int) error {
+	if err := tx.Where("id IN ?", ids).Delete(&Channel{}).Error; err != nil {
+		return err
 	}
-	return deleted, nil
+	return tx.Where("channel_id IN ?", ids).Delete(&Ability{}).Error
+}
+
+// deleteChannels runs remove, which locks channels, deletes them and returns
+// their ids, as saveChannelBatches does.
+func deleteChannels(channels []batchChannel, remove func(tx *gorm.DB, ids []int) ([]int, error)) ([]int, error) {
+	deleted, failures := saveChannelBatches(channels, batchChannel.abilities, remove, func(ids []int) { publishChannels(nil, ids) })
+	if len(failures) == 0 || len(channels) == 1 {
+		return deleted, onlyFailure(failures)
+	}
+	return deleted, common.NewMessage("{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}", map[string]any{
+		"failed": len(failures), "total": len(channels), "errors": failedChannels(failures),
+	})
 }
 
 // ChannelSaveFailure is a channel a batch did not change, and why.
@@ -464,15 +565,19 @@ type ChannelSaveFailure struct {
 	Err error
 }
 
-// maxNamedChannelFailures bounds the channels an error message names.
-const maxNamedChannelFailures = 20
-
-// channelBatchError names the channels a batch did not change. The others are
-// stored.
-func channelBatchError(total int, failures []ChannelSaveFailure) error {
+// onlyFailure is the error of a batch of one channel.
+func onlyFailure(failures []ChannelSaveFailure) error {
 	if len(failures) == 0 {
 		return nil
 	}
+	return failures[0].Err
+}
+
+// maxNamedChannelFailures bounds the channels an error message names.
+const maxNamedChannelFailures = 20
+
+// failedChannels names the channels of failures by reason.
+func failedChannels(failures []ChannelSaveFailure) string {
 	var reasons []string
 	named := map[string][]string{}
 	for _, failure := range failures[:min(len(failures), maxNamedChannelFailures)] {
@@ -486,68 +591,151 @@ func channelBatchError(total int, failures []ChannelSaveFailure) error {
 	for i, reason := range reasons {
 		parts[i] = strings.Join(named[reason], ", ") + ": " + reason
 	}
-	errors := strings.Join(parts, "; ")
+	names := strings.Join(parts, "; ")
 	if len(failures) > maxNamedChannelFailures {
-		errors += " …"
+		names += " …"
+	}
+	return names
+}
+
+// channelBatchError names the channels a batch did not change. The others are
+// stored.
+func channelBatchError(total int, failures []ChannelSaveFailure) error {
+	if len(failures) == 0 || total == 1 {
+		return onlyFailure(failures)
 	}
 	return common.NewMessage("{{failed}} of {{total}} channels were not saved, the others were. {{errors}}", map[string]any{
-		"failed": len(failures), "total": total, "errors": errors,
+		"failed": len(failures), "total": total, "errors": failedChannels(failures),
 	})
 }
 
-// saveChannelBatches runs change on up to channelsPerSave channels per
-// transaction. change returns the ids whose rows it changed; with any, the
-// other nodes are told in the same transaction. When a transaction fails for
-// something its data did, its channels are done one by one, so only the ones
-// at fault fail; when the database is unreachable the rest is not tried.
-func saveChannelBatches(ids []int, change func(tx *gorm.DB, ids []int) (changed []int, err error)) (saved []int, failures []ChannelSaveFailure) {
+// batchChannel is a channel of a batch with the lengths of its model and group
+// lists, which tell about how many abilities it has.
+type batchChannel struct{ ID, ModelCount, GroupCount int }
+
+func (channel batchChannel) abilities() int { return channel.ModelCount * channel.GroupCount }
+
+// batchColumns selects a batchChannel; the lists themselves stay in the
+// database.
+func batchColumns() string {
+	length := func(list string) string {
+		list = "COALESCE(" + list + ", '')"
+		return "LENGTH(" + list + ") - LENGTH(REPLACE(" + list + ", ',', '')) + 1"
+	}
+	return "id, " + length("models") + " AS model_count, " + length(commonGroupCol) + " AS group_count"
+}
+
+// readBatch reads the channels of query for a batch, in the order of their ids.
+func readBatch(query *gorm.DB) (channels []batchChannel, err error) {
+	err = query.Model(&Channel{}).Select(batchColumns()).Order("id").Find(&channels).Error
+	return channels, err
+}
+
+// batchOf is the batch of the channels ids, each once and in order. Their
+// sizes only decide how many share a transaction, so the batch goes on without
+// them when they cannot be read: it cuts a transaction that is too big.
+func batchOf(ids []int) []batchChannel {
 	ids = slices.Clone(ids)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
-	save := func(ids []int) error {
-		task, err := newChannelsTask("")
-		if err != nil {
-			return err
-		}
-		var changed []int
-		err = runSave(context.Background(), func(tx *gorm.DB) error {
-			var err error
-			if changed, err = change(tx, ids); err != nil || len(changed) == 0 {
-				return err
+	sizes := map[int]batchChannel{}
+	if len(ids) > 1 {
+		for chunk := range slices.Chunk(ids, 1000) {
+			channels, err := readBatch(DB.Where("id IN ?", chunk))
+			if err != nil {
+				break
 			}
-			return addChannelsTask(tx, task, changed)
-		}, channelsTaskStored(task.TaskID))
-		if err == nil {
-			saved = append(saved, changed...)
+			for _, channel := range channels {
+				sizes[channel.ID] = channel
+			}
 		}
-		return err
 	}
-	fail := func(ids []int, err error) {
-		for _, id := range ids {
+	channels := make([]batchChannel, len(ids))
+	for i, id := range ids {
+		channels[i] = sizes[id]
+		channels[i].ID = id
+	}
+	return channels
+}
+
+// batchParts cuts channels into the ids that share a transaction or a
+// statement: at most channelsPerSave channels with, by abilities, at most
+// abilitiesPerSave abilities, but at least one channel.
+func batchParts(channels []batchChannel, abilities func(batchChannel) int) (parts [][]int) {
+	rows := 0
+	for _, channel := range channels {
+		size := abilities(channel)
+		if last := len(parts) - 1; last < 0 || len(parts[last]) == channelsPerSave || rows+size > abilitiesPerSave {
+			parts, rows = append(parts, nil), 0
+		}
+		parts[len(parts)-1] = append(parts[len(parts)-1], channel.ID)
+		rows += size
+	}
+	return parts
+}
+
+// saveChannelBatches runs change on channels, in the order of their ids, one
+// transaction per part (see batchParts; abilities tells about how many
+// ability rows change reads or writes for a channel). change returns the ids
+// whose rows it changed; with any, the other nodes are told in the same
+// transaction, publish puts them into this node's memory cache and a reload
+// follows in the background.
+//
+// A part that fails is cut in half, down to the single channel at fault: one
+// bad or locked channel does not keep the others from being saved, and a part
+// too big for the line gets smaller. The rest is not tried when the database
+// is unreachable or keeps failing.
+func saveChannelBatches(channels []batchChannel, abilities func(batchChannel) int, change func(tx *gorm.DB, ids []int) (changed []int, err error), publish func(ids []int)) (saved []int, failures []ChannelSaveFailure) {
+	defer func() {
+		if len(saved) > 0 {
+			ReloadChannelCacheInBackground()
+		}
+	}()
+	parts := batchParts(channels, abilities)
+	setbacks := 0
+	for len(parts) > 0 {
+		part := parts[0]
+		parts = parts[1:]
+		changed, err := saveChannelPart(part, change)
+		if err == nil {
+			if len(changed) > 0 {
+				publish(changed)
+			}
+			saved = append(saved, changed...)
+			continue
+		}
+		tooSlow := errors.Is(err, errNoAnswer)
+		if tooSlow || repeatAfterServerError(err) {
+			setbacks++
+		}
+		giveUp := connectionDropped(err) && !tooSlow || setbacks == batchSetbacks
+		if !giveUp && len(part) > 1 {
+			parts = slices.Insert(parts, 0, part[:len(part)/2], part[len(part)/2:])
+			continue
+		}
+		if giveUp {
+			part, parts = slices.Concat(slices.Insert(parts, 0, part)...), nil
+		}
+		for _, id := range part {
 			failures = append(failures, ChannelSaveFailure{ID: id, Err: err})
 		}
 	}
-	for start := 0; start < len(ids); start += channelsPerSave {
-		chunk := ids[start:min(start+channelsPerSave, len(ids))]
-		err := save(chunk)
-		if err == nil {
-			continue
-		}
-		if connectionDropped(err) || repeatAfterServerError(err) {
-			fail(ids[start:], err)
-			break
-		}
-		if len(chunk) == 1 {
-			fail(chunk, err)
-			continue
-		}
-		for _, id := range chunk {
-			if err := save([]int{id}); err != nil {
-				fail([]int{id}, err)
-			}
-		}
-	}
 	return saved, failures
+}
+
+func saveChannelPart(ids []int, change func(tx *gorm.DB, ids []int) ([]int, error)) (changed []int, err error) {
+	task, err := newChannelsTask("")
+	if err != nil {
+		return nil, err
+	}
+	err = runSavePart(context.Background(), func(tx *gorm.DB) error {
+		var err error
+		if changed, err = change(tx, ids); err != nil || len(changed) == 0 {
+			return err
+		}
+		return addChannelsTask(tx, task, changed)
+	}, channelsTaskStored(task.TaskID))
+	return changed, err
 }
 
 // caseByID is an SQL expression that gives each id its own value of column and
@@ -567,8 +755,12 @@ func caseByID[V any](idColumn, column string, ids []int, value func(id int) V) a
 // ChangeChannelStatuses enables or disables channels by hand and returns the
 // ids that changed. The error, if any, names the channels that did not.
 func ChangeChannelStatuses(ids []int, status int, reason string) ([]int, error) {
+	return changeChannelStatuses(batchOf(ids), status, reason)
+}
+
+func changeChannelStatuses(channels []batchChannel, status int, reason string) ([]int, error) {
 	otherInfo := map[int]string{}
-	saved, failures := saveChannelBatches(ids, func(tx *gorm.DB, ids []int) ([]int, error) {
+	saved, failures := saveChannelBatches(channels, batchChannel.abilities, func(tx *gorm.DB, ids []int) ([]int, error) {
 		var channels []*Channel
 		if err := lockForUpdate(tx).Select("id", "status", "other_info", "channel_info").
 			Where("id IN ?", ids).Order("id").Find(&channels).Error; err != nil {
@@ -592,58 +784,54 @@ func ChangeChannelStatuses(ids []int, status int, reason string) ([]int, error) 
 			return nil, err
 		}
 		return changed, tx.Model(&Ability{}).Where("channel_id IN ?", changed).Update("enabled", status == common.ChannelStatusEnabled).Error
+	}, func(ids []int) {
+		// A reload uses the edit while the next part fills otherInfo.
+		otherInfo := maps.Clone(otherInfo)
+		changeCachedChannels(ids, func(channel *Channel) {
+			channel.Status, channel.OtherInfo = status, otherInfo[channel.Id]
+		})
 	})
-	changeCachedChannels(saved, func(channel *Channel) {
-		channel.Status, channel.OtherInfo = status, otherInfo[channel.Id]
-	})
-	if len(saved) > 0 {
-		ReloadChannelCacheInBackground()
-	}
-	return saved, channelBatchError(len(ids), failures)
+	return saved, channelBatchError(len(channels), failures)
 }
 
-// channelIDsByTag are the ids of the channels with tag.
-func channelIDsByTag(tag string) ([]int, error) {
-	var ids []int
-	err := DB.Model(&Channel{}).Where("tag = ?", tag).Order("id").Pluck("id", &ids).Error
-	return ids, err
-}
-
-func EnableChannelByTag(tag string) error {
-	ids, err := channelIDsByTag(tag)
-	if err == nil {
-		_, err = ChangeChannelStatuses(ids, common.ChannelStatusEnabled, "manual tag operation")
+// EnableChannelByTag enables the channels with tag. Like the other changes by
+// tag it returns the ids that changed, also with an error, which names the
+// channels that did not.
+func EnableChannelByTag(tag string) ([]int, error) {
+	channels, err := readBatch(DB.Where("tag = ?", tag))
+	if err != nil {
+		return nil, err
 	}
-	return err
+	return changeChannelStatuses(channels, common.ChannelStatusEnabled, "manual tag operation")
 }
 
 // DisableChannelByTag also cancels the automatic restoration of channels that
 // were disabled because all their keys were unavailable.
-func DisableChannelByTag(tag string) error {
-	ids, err := channelIDsByTag(tag)
-	if err == nil {
-		_, err = ChangeChannelStatuses(ids, common.ChannelStatusManuallyDisabled, "manual tag operation")
+func DisableChannelByTag(tag string) ([]int, error) {
+	channels, err := readBatch(DB.Where("tag = ?", tag))
+	if err != nil {
+		return nil, err
 	}
-	return err
+	return changeChannelStatuses(channels, common.ChannelStatusManuallyDisabled, "manual tag operation")
 }
 
-// BatchSetChannelTag gives channels tag, or none when it is nil.
-func BatchSetChannelTag(ids []int, tag *string) error {
-	saved, failures := saveChannelBatches(ids, func(tx *gorm.DB, ids []int) ([]int, error) {
+// BatchSetChannelTag gives channels tag, or none when it is nil, and returns
+// the ids of those that have it now.
+func BatchSetChannelTag(ids []int, tag *string) ([]int, error) {
+	channels := batchOf(ids)
+	saved, failures := saveChannelBatches(channels, batchChannel.abilities, func(tx *gorm.DB, ids []int) ([]int, error) {
 		if err := tx.Model(&Channel{}).Where("id IN ?", ids).Update("tag", tag).Error; err != nil {
 			return nil, err
 		}
 		return ids, tx.Model(&Ability{}).Where("channel_id IN ?", ids).Update("tag", tag).Error
+	}, func(ids []int) {
+		changeCachedChannels(ids, func(channel *Channel) { channel.Tag = tag })
 	})
-	changeCachedChannels(saved, func(channel *Channel) { channel.Tag = tag })
-	if len(saved) > 0 {
-		ReloadChannelCacheInBackground()
-	}
-	return channelBatchError(len(ids), failures)
+	return saved, channelBatchError(len(channels), failures)
 }
 
 // EditChannelByTag changes the given fields of every channel with tag.
-func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string) error {
+func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string) ([]int, error) {
 	columns, shared := map[string]any{}, map[string]any{}
 	if newTag != nil && *newTag != tag {
 		columns["tag"], shared["tag"] = *newTag, *newTag
@@ -659,33 +847,41 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 			columns[name] = *value
 		}
 	}
-	routing := false
+	// The lists that the channels get instead of their own.
+	var modelList, groupList string
 	if models != nil && *models != "" {
-		columns["models"], routing = *models, true
+		modelList = *models
+		columns["models"] = modelList
 	}
 	if group != nil && *group != "" {
-		columns["group"], routing = *group, true
+		groupList = *group
+		columns["group"] = groupList
 	}
+	routing := modelList != "" || groupList != ""
 	if len(columns) == 0 {
-		return nil
+		return nil, nil
 	}
-	if routing {
-		var groupList, modelList string
-		if group != nil {
-			groupList = *group
-		}
-		if models != nil {
-			modelList = *models
-		}
-		if err := validateChannelRouting(groupList, modelList); err != nil {
-			return err
-		}
+	if err := validateChannelRouting(groupList, modelList); err != nil {
+		return nil, err
 	}
-	ids, err := channelIDsByTag(tag)
+	channels, err := readBatch(DB.Where("tag = ?", tag))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	saved, failures := saveChannelBatches(ids, func(tx *gorm.DB, ids []int) ([]int, error) {
+	abilities := func(channel batchChannel) int {
+		old := channel.abilities()
+		if !routing {
+			return old
+		}
+		if modelList != "" {
+			channel.ModelCount = strings.Count(modelList, ",") + 1
+		}
+		if groupList != "" {
+			channel.GroupCount = strings.Count(groupList, ",") + 1
+		}
+		return old + channel.abilities()
+	}
+	saved, failures := saveChannelBatches(channels, abilities, func(tx *gorm.DB, ids []int) ([]int, error) {
 		if err := tx.Model(&Channel{}).Where("id IN ?", ids).Updates(columns).Error; err != nil {
 			return nil, err
 		}
@@ -700,37 +896,35 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 			return ids, nil
 		}
 		return ids, tx.Model(&Ability{}).Where("channel_id IN ?", ids).Updates(shared).Error
+	}, func(ids []int) {
+		changeCachedChannels(ids, func(channel *Channel) {
+			if newTag != nil {
+				channel.Tag = newTag
+			}
+			if priority != nil {
+				channel.Priority = priority
+			}
+			if weight != nil {
+				channel.Weight = weight
+			}
+			if modelMapping != nil {
+				channel.ModelMapping = modelMapping
+			}
+			if paramOverride != nil {
+				channel.ParamOverride = paramOverride
+			}
+			if headerOverride != nil {
+				channel.HeaderOverride = headerOverride
+			}
+			if modelList != "" {
+				channel.Models = modelList
+			}
+			if groupList != "" {
+				channel.Group = groupList
+			}
+		})
 	})
-	changeCachedChannels(saved, func(channel *Channel) {
-		if newTag != nil {
-			channel.Tag = newTag
-		}
-		if priority != nil {
-			channel.Priority = priority
-		}
-		if weight != nil {
-			channel.Weight = weight
-		}
-		if modelMapping != nil {
-			channel.ModelMapping = modelMapping
-		}
-		if paramOverride != nil {
-			channel.ParamOverride = paramOverride
-		}
-		if headerOverride != nil {
-			channel.HeaderOverride = headerOverride
-		}
-		if models != nil && *models != "" {
-			channel.Models = *models
-		}
-		if group != nil && *group != "" {
-			channel.Group = *group
-		}
-	})
-	if len(saved) > 0 {
-		ReloadChannelCacheInBackground()
-	}
-	return channelBatchError(len(ids), failures)
+	return saved, channelBatchError(len(channels), failures)
 }
 
 // SetChannelStatus changes the status of a channel, or of one key of a
@@ -744,8 +938,18 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 // failure tries again.
 func SetChannelStatus(channelID int, usingKey string, status int, reason, saveID string) (changed bool, err error) {
 	automatic := status == common.ChannelStatusAutoDisabled
-	if automatic && !disableCachedChannel(channelID, usingKey, reason) {
-		return false, nil
+	if automatic {
+		needed, cached := disableCachedChannel(channelID, usingKey, reason)
+		if !needed {
+			return false, nil
+		}
+		defer func() {
+			cached.settle(channelID, changed)
+			if !changed {
+				// Memory and database disagree.
+				ReloadChannelCacheInBackground()
+			}
+		}()
 	}
 	saved, err := channelSave{id: channelID, saveID: saveID, change: func(stored *Channel) (bool, error) {
 		if !automatic && usingKey == "" {
@@ -767,17 +971,11 @@ func SetChannelStatus(channelID int, usingKey string, status int, reason, saveID
 		stored.changeStatusAutomatically(usingKey, status, reason)
 		return tell, nil
 	}}.run(context.Background())
-	if automatic {
-		if err != nil || !saved.written {
-			// Memory and database disagree.
-			ReloadChannelCacheInBackground()
-			return false, err
-		}
-		disableCachedChannel(channelID, usingKey, reason) // the key may be new to this node
-		return true, nil
-	}
 	if err != nil {
 		return false, err
+	}
+	if automatic {
+		return saved.written, nil
 	}
 	// Also when nothing changed: this node may have shown another status.
 	saved.told = saved.told && saved.written

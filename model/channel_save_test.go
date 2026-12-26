@@ -10,8 +10,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -21,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // holdChannelReloads keeps the reloads that saves ask for from running, so a
@@ -196,20 +199,25 @@ func TestSavedChannelsInMemoryMatchAReload(t *testing.T) {
 			}},
 			{"batch tag", func() {
 				tag := some("blue", "red")
-				require.NoError(t, BatchSetChannelTag([]int{anyID(), anyID(), anyID()}, &tag))
+				_, err := BatchSetChannelTag([]int{anyID(), anyID(), anyID()}, &tag)
+				require.NoError(t, err)
 			}},
 			{"tag edit", func() {
 				newTag, mapping, list, groupList := some("blue", "red"), `{"alias-b":"dual-video"}`, models(), groups()
 				priority, weight := int64(random.IntN(4)), uint(random.IntN(3))
-				require.NoError(t, EditChannelByTag("blue", &newTag, &mapping, &list, &groupList, &priority, &weight, nil, nil))
+				_, err := EditChannelByTag("blue", &newTag, &mapping, &list, &groupList, &priority, &weight, nil, nil)
+				require.NoError(t, err)
 			}},
 			{"tag priority", func() {
 				priority := int64(random.IntN(4))
-				require.NoError(t, EditChannelByTag("red", nil, nil, nil, nil, &priority, nil, nil, nil))
+				_, err := EditChannelByTag("red", nil, nil, nil, nil, &priority, nil, nil, nil)
+				require.NoError(t, err)
 			}},
 			{"tag off and on", func() {
-				require.NoError(t, DisableChannelByTag("red"))
-				require.NoError(t, EnableChannelByTag("blue"))
+				_, err := DisableChannelByTag("red")
+				require.NoError(t, err)
+				_, err = EnableChannelByTag("blue")
+				require.NoError(t, err)
 			}},
 			{"reorder", func() {
 				order, err := GetChannelPriorityOrder()
@@ -295,13 +303,19 @@ func channelSaves() map[string]func() error {
 		"add": func() error {
 			return BatchInsertChannels([]Channel{{Name: "a", Models: "m1,m2", Group: "default"}, {Name: "b", Models: "m1", Group: "vip"}})
 		},
-		"copy":          func() error { return (&Channel{Name: "copy", Models: "m1,m2", Group: "default"}).Insert() },
-		"delete":        func() error { return (&Channel{Id: 81001}).Delete() },
-		"delete batch":  func() error { _, err := BatchDeleteChannels([]int{81001, 81002}); return err },
-		"batch status":  func() error { _, err := ChangeChannelStatuses([]int{81001}, 2, "test"); return err },
-		"batch tag":     func() error { return BatchSetChannelTag([]int{81001}, &newTag) },
-		"tag edit":      func() error { return EditChannelByTag("green", &newTag, nil, &models, &groups, nil, nil, nil, nil) },
-		"tag priority":  func() error { return EditChannelByTag("green", nil, nil, nil, nil, &priority, nil, nil, nil) },
+		"copy":         func() error { return (&Channel{Name: "copy", Models: "m1,m2", Group: "default"}).Insert() },
+		"delete":       func() error { return (&Channel{Id: 81001}).Delete() },
+		"delete batch": func() error { _, err := BatchDeleteChannels([]int{81001, 81002}); return err },
+		"batch status": func() error { _, err := ChangeChannelStatuses([]int{81001}, 2, "test"); return err },
+		"batch tag":    func() error { _, err := BatchSetChannelTag([]int{81001}, &newTag); return err },
+		"tag edit": func() error {
+			_, err := EditChannelByTag("green", &newTag, nil, &models, &groups, nil, nil, nil, nil)
+			return err
+		},
+		"tag priority": func() error {
+			_, err := EditChannelByTag("green", nil, nil, nil, nil, &priority, nil, nil, nil)
+			return err
+		},
 		"disable a key": func() error { return disableFirstKey(81002) },
 		"delete a key": func() error {
 			_, err := UpdateChannelLocked(81002, func(stored *Channel) error {
@@ -544,9 +558,14 @@ func TestChannelSaveSurvivesALostCommit(t *testing.T) {
 // name.
 func TestNamedChannelSaveIsStoredOnce(t *testing.T) {
 	forEachChannelCacheDatabase(t, func(t *testing.T, _ string) {
-		found, _, err := FindChannelSave("request-1")
-		require.NoError(t, err)
-		assert.False(t, found)
+		requireState := func(name string, want ChannelSaveState, wantIDs []int) {
+			t.Helper()
+			state, ids, err := FindChannelSave(name)
+			require.NoError(t, err)
+			assert.Equal(t, want, state)
+			assert.Equal(t, wantIDs, ids)
+		}
+		requireState("request-1", ChannelSaveMissing, nil)
 
 		channels := []Channel{{Name: "once", Models: "m1", Group: "default"}, {Name: "once", Models: "m2", Group: "default"}}
 		earlier, err := AddChannels(slices.Clone(channels), "request-1")
@@ -562,19 +581,307 @@ func TestNamedChannelSaveIsStoredOnce(t *testing.T) {
 		var count int64
 		require.NoError(t, DB.Model(&Channel{}).Where("name = ?", "once").Count(&count).Error)
 		assert.EqualValues(t, 2, count)
-		found, stored, err := FindChannelSave("request-1")
-		require.NoError(t, err)
-		assert.True(t, found)
-		assert.Equal(t, ids, stored)
+		requireState("request-1", ChannelSaveStored, ids)
 
 		edit := &Channel{Id: ids[0], Name: "renamed"}
 		_, err = SaveChannelEdit(edit, "request-2", nil)
 		require.NoError(t, err)
 		_, err = SaveChannelEdit(&Channel{Id: ids[0], Name: "renamed"}, "request-2", nil)
 		require.NoError(t, err, "the same edit twice")
-		found, _, err = FindChannelSave("request-2")
-		require.NoError(t, err)
-		assert.True(t, found)
+		requireState("request-2", ChannelSaveStored, ids[:1])
+	})
+}
+
+// The console says that nothing was saved only after it withdrew the save. A
+// save that is stored cannot be withdrawn any more, and one that comes later,
+// or is still trying, is not stored, so trying again never does it twice.
+func TestWithdrawnChannelSaveIsNeverStored(t *testing.T) {
+	pause := saveRetryPause
+	t.Cleanup(func() { saveRetryPause = pause })
+	deleteFirstKey := func(name string) error {
+		_, err := UpdateChannelLockedAs(81002, name, func(stored *Channel) error {
+			keys := stored.GetKeys()
+			stored.Key, stored.ChannelInfo.MultiKeySize = strings.Join(keys[1:], "\n"), len(keys)-1
+			return nil
+		})
+		return err
+	}
+	saves := map[string]func(name string) error{
+		"delete key": deleteFirstKey,
+		"edit": func(name string) error {
+			_, err := SaveChannelEdit(&Channel{Id: 81001, Models: "o3"}, name, nil)
+			return err
+		},
+		"status": func(name string) error {
+			_, err := SetChannelStatus(81001, "", common.ChannelStatusManuallyDisabled, "test", name)
+			return err
+		},
+		"add": func(name string) error {
+			_, err := AddChannels([]Channel{{Name: "added", Models: "m1", Group: "default"}}, name)
+			return err
+		},
+	}
+	forEachChannelCacheDatabase(t, func(t *testing.T, _ string) {
+		holdChannelReloads(t)
+		for kind, save := range saves {
+			t.Run(kind, func(t *testing.T) {
+				t.Cleanup(stopFailing)
+				content := func() (string, map[string]any) {
+					var channels []Channel
+					require.NoError(t, DB.Order("id").Find(&channels).Error)
+					encoded, err := common.Marshal(channels)
+					require.NoError(t, err)
+					return string(encoded), cachedChannels(t)
+				}
+				storeTestChannels(t)
+				before, memory := content()
+
+				// It has not reached the server when the console gives up.
+				state, _, err := WithdrawChannelSave("late")
+				require.NoError(t, err)
+				require.Equal(t, ChannelSaveWithdrawn, state)
+				require.ErrorIs(t, save("late"), ErrChannelSaveWithdrawn)
+				// It is between two attempts.
+				attempts := 0
+				saveRetryPause = func(int) {
+					attempts++
+					assert.True(t, ChannelSaveRunning("busy"))
+					state, _, err := WithdrawChannelSave("busy")
+					require.NoError(t, err)
+					require.Equal(t, ChannelSaveWithdrawn, state)
+				}
+				failStatement(t, 1, 1, &mysql.MySQLError{Number: 1213, Message: "Deadlock found when trying to get lock"})
+				require.ErrorIs(t, save("busy"), ErrChannelSaveWithdrawn)
+				stopFailing()
+				require.Equal(t, 1, attempts)
+				assert.False(t, ChannelSaveRunning("busy"))
+				stored, cached := content()
+				require.Equal(t, before, stored)
+				require.Equal(t, memory, cached)
+				requireAbilitiesMatchChannels(t, kind)
+
+				require.NoError(t, save("in time"))
+				state, ids, err := WithdrawChannelSave("in time")
+				require.NoError(t, err)
+				assert.Equal(t, ChannelSaveStored, state)
+				assert.Len(t, ids, 1)
+				stored, _ = content()
+				require.NotEqual(t, before, stored)
+			})
+		}
+	})
+}
+
+// idsInStatement is how many channels a statement names in its condition, 0
+// when it names none.
+func idsInStatement(tx *gorm.DB) (ids []int) {
+	where, _ := tx.Statement.Clauses["WHERE"].Expression.(clause.Where)
+	for _, expression := range where.Exprs {
+		if condition, ok := expression.(clause.Expr); ok {
+			for _, value := range condition.Vars {
+				if list, ok := value.([]int); ok && len(list) > len(ids) {
+					ids = list
+				}
+			}
+		}
+	}
+	return ids
+}
+
+// A change of many channels does not depend on how many the database can take
+// in time, or on a channel that cannot be changed: a part that fails gets
+// smaller until only the channels at fault are left, and the error names them.
+// A database that is gone is not asked again for every channel.
+func TestChannelBatchGetsAroundWhatFails(t *testing.T) {
+	pause := saveRetryPause
+	saveRetryPause = func(int) {}
+	t.Cleanup(func() { saveRetryPause = pause })
+	const channels = 12
+	models, groups, tag := "gpt-4o,o3", "vip,svip", "red"
+	batches := map[string]struct {
+		run     func(ids []int) ([]int, error)
+		changed func(channel *Channel) bool
+	}{
+		"status": {func(ids []int) ([]int, error) {
+			return ChangeChannelStatuses(ids, common.ChannelStatusManuallyDisabled, "test")
+		}, func(channel *Channel) bool { return channel.Status == common.ChannelStatusManuallyDisabled }},
+		"disable by tag": {func([]int) ([]int, error) { return DisableChannelByTag("blue") },
+			func(channel *Channel) bool { return channel.Status == common.ChannelStatusManuallyDisabled }},
+		"tag": {func(ids []int) ([]int, error) { return BatchSetChannelTag(ids, &tag) },
+			func(channel *Channel) bool { return channel.GetTag() == "red" }},
+		"tag edit": {func([]int) ([]int, error) {
+			return EditChannelByTag("blue", nil, nil, &models, &groups, nil, nil, nil, nil)
+		}, func(channel *Channel) bool { return channel.Models == models }},
+		"delete": {BatchDeleteChannels, func(channel *Channel) bool { return channel == nil }},
+	}
+	forEachChannelCacheDatabase(t, func(t *testing.T, _ string) {
+		holdChannelReloads(t)
+		var statements int
+		var fail func(ids []int) error
+		callback := func(tx *gorm.DB) {
+			statements++
+			if fail != nil {
+				_ = tx.AddError(fail(idsInStatement(tx)))
+			}
+		}
+		require.NoError(t, DB.Callback().Query().Before("gorm:query").Register("test:batch", callback))
+		require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:batch", callback))
+		require.NoError(t, DB.Callback().Delete().Before("gorm:delete").Register("test:batch", callback))
+		for name, batch := range batches {
+			for _, tc := range []struct {
+				name       string
+				fail       func(ids []int) error
+				unsaved    []int
+				statements int
+			}{
+				{name: "too many at once for the line", fail: func(ids []int) error {
+					if len(ids) > 5 {
+						return errNoAnswer
+					}
+					return nil
+				}},
+				{name: "two rows locked by somebody else", unsaved: []int{82003, 82008}, fail: func(ids []int) error {
+					if slices.Contains(ids, 82003) || slices.Contains(ids, 82008) {
+						return errNoAnswer
+					}
+					return nil
+				}},
+				{name: "a row that cannot be written", unsaved: []int{82011}, fail: func(ids []int) error {
+					if slices.Contains(ids, 82011) {
+						return errors.New("disk full")
+					}
+					return nil
+				}},
+				{name: "no connection", statements: 12, fail: func(ids []int) error {
+					if len(ids) > 0 {
+						return driver.ErrBadConn
+					}
+					return nil
+				}, unsaved: []int{82001, 82002, 82003, 82004, 82005, 82006, 82007, 82008, 82009, 82010, 82011, 82012}},
+			} {
+				t.Run(name+"/"+tc.name, func(t *testing.T) {
+					fail = nil
+					for _, table := range []string{"abilities", "channels", "system_tasks"} {
+						require.NoError(t, DB.Exec("DELETE FROM "+table).Error)
+					}
+					rows, ids, blue := make([]Channel, channels), make([]int, channels), "blue"
+					for i := range rows {
+						ids[i] = 82001 + i
+						rows[i] = Channel{Id: ids[i], Name: "batch", Key: "sk", Status: common.ChannelStatusEnabled, Models: "gpt-4o,claude-sonnet-4", Group: "default,vip", Tag: &blue}
+					}
+					rows = append(rows, Channel{Id: 82099, Name: "not in the batch", Key: "sk", Status: common.ChannelStatusEnabled, Models: "gpt-4o", Group: "default"})
+					require.NoError(t, BatchInsertChannels(rows))
+					statements, fail = 0, tc.fail
+					saved, err := batch.run(ids)
+					fail = nil
+
+					want := slices.DeleteFunc(slices.Clone(ids), func(id int) bool { return slices.Contains(tc.unsaved, id) })
+					assert.ElementsMatch(t, want, saved)
+					if len(tc.unsaved) == 0 {
+						require.NoError(t, err)
+					} else {
+						require.Error(t, err)
+						for _, id := range ids {
+							assert.Equal(t, slices.Contains(tc.unsaved, id), strings.Contains(err.Error(), fmt.Sprintf("#%d", id)), "%d in: %s", id, err)
+						}
+					}
+					if tc.statements > 0 {
+						assert.LessOrEqual(t, statements, tc.statements)
+					}
+					for _, id := range ids {
+						var stored *Channel
+						if found, err := GetChannelById(id, true); err == nil {
+							stored = found
+						}
+						assert.Equal(t, !slices.Contains(tc.unsaved, id), batch.changed(stored), "channel %d", id)
+					}
+					requireAbilitiesMatchChannels(t, name)
+					afterSave := cachedChannels(t)
+					require.NoError(t, loadChannelCache())
+					require.Equal(t, cachedChannels(t), afterSave)
+				})
+			}
+		}
+	})
+}
+
+// The channels of a batch share a transaction as long as the database gets
+// through it in time: a hundred of them, or fewer when they have many
+// abilities.
+func TestBatchPartsFollowTheAbilities(t *testing.T) {
+	small, large := batchChannel{ModelCount: 60, GroupCount: 5}, batchChannel{ModelCount: 900, GroupCount: 10}
+	for _, tc := range []struct {
+		name  string
+		sizes []batchChannel
+		want  []int
+	}{
+		{name: "none"},
+		{name: "few abilities", sizes: slices.Repeat([]batchChannel{{ModelCount: 1, GroupCount: 1}}, 250), want: []int{100, 100, 50}},
+		{name: "usual channels", sizes: slices.Repeat([]batchChannel{small}, 100), want: []int{66, 34}},
+		{name: "many models", sizes: slices.Repeat([]batchChannel{large}, 5), want: []int{2, 2, 1}},
+		{name: "one channel is more than a part holds", sizes: []batchChannel{small, {ModelCount: 3000, GroupCount: 10}, small}, want: []int{1, 1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ids, got []int
+			for i := range tc.sizes {
+				tc.sizes[i].ID = i + 1
+				ids = append(ids, i+1)
+			}
+			parts := batchParts(tc.sizes, batchChannel.abilities)
+			for _, part := range parts {
+				got = append(got, len(part))
+			}
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, ids, slices.Concat(parts...))
+		})
+	}
+}
+
+// A save lasts as long as the database answers its statements. One statement
+// without an answer ends the attempt, and a part of a batch at once.
+func TestSaveWaitsForEveryAnswer(t *testing.T) {
+	limit, pause := saveAnswerLimit, saveRetryPause
+	saveAnswerLimit, saveRetryPause = time.Second, func(int) {}
+	t.Cleanup(func() { saveAnswerLimit, saveRetryPause = limit, pause })
+	forEachChannelCacheDatabase(t, func(t *testing.T, dialect string) {
+		if dialect == "sqlite" {
+			t.Skip("SQLite runs in this process")
+		}
+		wait := map[string]string{"mysql": "SELECT SLEEP(?)", "postgres": "SELECT pg_sleep(?)"}[dialect]
+		neverStored := func(*gorm.DB) (bool, error) { return false, nil }
+		storeTestChannels(t)
+		rename := func(tx *gorm.DB, name string) error {
+			return tx.Model(&Channel{}).Where("id = ?", 81001).Update("name", name).Error
+		}
+		require.NoError(t, runSave(context.Background(), func(tx *gorm.DB) error {
+			for range 4 {
+				if err := tx.Exec(wait, 0.3).Error; err != nil {
+					return err
+				}
+			}
+			return rename(tx, "slow but steady")
+		}, neverStored))
+
+		for name, tc := range map[string]struct {
+			run      func(ctx context.Context, save func(tx *gorm.DB) error, stored func(db *gorm.DB) (bool, error)) error
+			attempts int
+		}{"save": {runSave, saveAttempts}, "part of a batch": {runSavePart, 1}} {
+			attempts := 0
+			err := tc.run(context.Background(), func(tx *gorm.DB) error {
+				attempts++
+				if err := rename(tx, "half done"); err != nil {
+					return err
+				}
+				return tx.Exec(wait, 30).Error
+			}, neverStored)
+			require.ErrorIs(t, err, errNoAnswer, name)
+			var message *common.Message
+			require.ErrorAs(t, err, &message)
+			assert.Equal(t, tc.attempts, attempts, name)
+		}
+		var stored Channel
+		require.NoError(t, DB.First(&stored, 81001).Error)
+		assert.Equal(t, "slow but steady", stored.Name)
 	})
 }
 
@@ -626,6 +933,93 @@ func TestAutomaticDisableDoesNotWaitForTheDatabase(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, common.ChannelStatusAutoDisabled, stored.Status)
 	requireAbilitiesMatchChannels(t, "disabled")
+}
+
+// A reload under way has read the row of a channel that another node just
+// edited when this node takes a key, or the channel, out of service. Both
+// survive: the edit, which no other task will bring again, and the disable,
+// whether the database has it before the reload ends or after.
+func TestAutomaticDisableDuringAReloadKeepsTheEditOfAnotherNode(t *testing.T) {
+	useMemoryChannelCache(t)
+	for _, key := range []string{"sk-a", ""} {
+		for _, storedFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("key=%q, stored before the reload ends=%t", key, storedFirst), func(t *testing.T) {
+				storeTestChannels(t)
+				InitChannelCache()
+				var held atomic.Int32
+				entered, release := make(chan struct{}), make(chan struct{})
+				require.NoError(t, DB.Callback().Query().After("gorm:query").Register("test:hold_reload", func(tx *gorm.DB) {
+					if _, all := tx.Statement.Dest.(*[]*Channel); all && len(tx.Statement.Clauses["WHERE"].Name) == 0 && held.Add(1) == 1 {
+						close(entered)
+						<-release
+					}
+				}))
+				writing, write := make(chan struct{}), make(chan struct{})
+				endReload, endWrite := sync.OnceFunc(func() { close(release) }), sync.OnceFunc(func() { close(write) })
+				t.Cleanup(func() {
+					endReload()
+					endWrite()
+					WaitForChannelReloads()
+					_ = DB.Callback().Query().Remove("test:hold_reload")
+					_ = DB.Callback().Update().Remove("test:hold_write")
+				})
+
+				url, priority := "https://new.example.com", int64(1)
+				require.NoError(t, DB.Model(&Channel{}).Where("id = ?", 81002).Updates(map[string]any{"models": "m-new", "priority": priority, "base_url": url}).Error)
+				reload := requestChannelReload()
+				<-entered
+				require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:hold_write", func(tx *gorm.DB) {
+					if tx.Statement.Table == "channels" && !storedFirst {
+						close(writing)
+						<-write
+					}
+				}))
+				disabled := make(chan bool, 1)
+				go func() { disabled <- UpdateChannelStatus(81002, key, common.ChannelStatusAutoDisabled, "failing") }()
+				check := func() {
+					t.Helper()
+					cached, err := CacheGetChannel(81002)
+					require.NoError(t, err)
+					assert.Equal(t, "m-new", cached.Models)
+					assert.Equal(t, priority, cached.GetPriority())
+					assert.Equal(t, url, cached.GetBaseURL())
+					old, err := GetRandomSatisfiedChannel("default", "claude-sonnet-4", 0, nil)
+					require.NoError(t, err)
+					require.NotNil(t, old, "the other channel")
+					assert.Equal(t, 81001, old.Id)
+					selected, err := GetRandomSatisfiedChannel("default", "m-new", 0, nil)
+					require.NoError(t, err)
+					if key == "" {
+						assert.Nil(t, selected)
+						return
+					}
+					require.NotNil(t, selected)
+					assert.Equal(t, common.ChannelStatusAutoDisabled, cached.ChannelInfo.MultiKeyStatusList[0])
+					next, _, keyErr := selected.GetNextEnabledKey()
+					require.Nil(t, keyErr)
+					assert.Equal(t, "sk-b", next)
+				}
+				if storedFirst {
+					require.True(t, <-disabled)
+					endReload()
+					<-reload.done
+					check()
+				} else {
+					<-writing
+					endReload()
+					<-reload.done
+					check()
+					endWrite()
+					require.True(t, <-disabled)
+				}
+				check()
+				WaitForChannelReloads()
+				assert.EqualValues(t, 1, held.Load(), "no other reload was needed")
+				InitChannelCache()
+				check()
+			})
+		}
+	}
 }
 
 // Reloads run one at a time; all requests that come while one runs lead to

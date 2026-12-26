@@ -816,39 +816,6 @@ func updateChannelUsedQuota(id int, quota int) {
 	}
 }
 
-// DeleteDisabledChannels deletes every disabled channel and returns those that
-// it deleted: complete the task plugin channels, whose credentials the caller
-// revokes, and with their id only the others.
-func DeleteDisabledChannels() ([]*Channel, error) {
-	disabled := []int{common.ChannelStatusAutoDisabled, common.ChannelStatusManuallyDisabled}
-	plugins := map[int]*Channel{}
-	ids, err := deleteChannels(func(tx *gorm.DB) ([]int, error) {
-		clear(plugins)
-		var ids []int
-		if err := lockForUpdate(tx).Model(&Channel{}).Where("status IN ?", disabled).Order("id").Pluck("id", &ids).Error; err != nil {
-			return nil, err
-		}
-		if len(ids) == 0 {
-			return nil, nil
-		}
-		var channels []*Channel
-		if err := tx.Where("status IN ? AND type = ?", disabled, constant.ChannelTypeTaskPlugin).Find(&channels).Error; err != nil {
-			return nil, err
-		}
-		for _, channel := range channels {
-			plugins[channel.Id] = channel
-		}
-		return ids, nil
-	})
-	deleted := make([]*Channel, len(ids))
-	for i, id := range ids {
-		if deleted[i] = plugins[id]; deleted[i] == nil {
-			deleted[i] = &Channel{Id: id}
-		}
-	}
-	return deleted, err
-}
-
 func GetPaginatedTags(offset int, limit int) ([]*string, error) {
 	return GetPaginatedChannelTags(DB.Model(&Channel{}), offset, limit)
 }

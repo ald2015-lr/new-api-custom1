@@ -84,25 +84,63 @@ func ReloadChannelCacheInBackground() {
 	requestChannelReload()
 }
 
+// WaitForChannelReloads returns once no reload runs or waits to. A reload that
+// a save asked for outlives the save: tests wait for it before they replace
+// the database it reads.
+func WaitForChannelReloads() {
+	for {
+		channelReloads.Lock()
+		reload := cmp.Or(channelReloads.next, channelReloads.running)
+		channelReloads.Unlock()
+		if reload == nil {
+			return
+		}
+		<-reload.done
+	}
+}
+
 // InitChannelCache is ReloadChannelCache for callers that go on with the
 // previous cache when the database cannot be read; the failure is logged.
 func InitChannelCache() {
 	_ = ReloadChannelCache()
 }
 
-// channelChange is a channel as this node last changed it, nil when it
-// deleted it. A reload keeps the changes made since it began.
+// channelChange is a change this node made to a cached channel: the whole
+// channel as the database then held it, nil when it was deleted, or with edit
+// only some fields of whatever the cache holds. A reload applies the changes
+// made since it began to what it read. The fields that an edit leaves alone are
+// those of the row just read, which another node may have changed: a copy of
+// the cached channel must never replace it.
 type channelChange struct {
 	number  uint64
 	channel *Channel
 	config  *kitdto.AdvancedCustomConfig
+	// edit must replace what a field points to, not write into it.
+	edit func(channel *Channel)
+	// unstored marks an edit that is not in the database yet: every row read
+	// meanwhile needs it.
+	unstored bool
 }
 
 // Both change under channelSyncLock.
 var (
-	recentChannelChanges = map[int]channelChange{}
+	recentChannelChanges = map[int][]*channelChange{}
 	channelChangeCount   uint64
 )
+
+// on returns what change makes of a cached channel, nil when there is none.
+func (change *channelChange) on(channel *Channel, config *kitdto.AdvancedCustomConfig) (*Channel, *kitdto.AdvancedCustomConfig) {
+	if change.edit == nil {
+		return change.channel, change.config
+	}
+	if channel == nil {
+		return nil, nil
+	}
+	edited := channel.editableCopy()
+	change.edit(edited)
+	// No edit changes the type or the settings.
+	return edited, config
+}
 
 // advancedCustomConfigOf is the parsed config of an Advanced Custom channel,
 // nil for any other channel.
@@ -132,17 +170,17 @@ func publishChannels(channels []*Channel, deleted []int) {
 		channelCacheEffect{pricing: true, aliases: true}.follow()
 		return
 	}
-	changes := make(map[int]channelChange, len(channels)+len(deleted))
+	changes := make(map[int]*channelChange, len(channels)+len(deleted))
 	for _, channel := range channels {
 		published := *channel
 		published.Keys = nil
 		if published.ChannelInfo.IsMultiKey {
 			published.Keys = published.GetKeys()
 		}
-		changes[channel.Id] = channelChange{channel: &published, config: advancedCustomConfigOf(&published)}
+		changes[channel.Id] = &channelChange{channel: &published, config: advancedCustomConfigOf(&published)}
 	}
 	for _, id := range deleted {
-		changes[id] = channelChange{}
+		changes[id] = &channelChange{}
 	}
 	channelSyncLock.Lock()
 	effect := putChannelChanges(changes)
@@ -150,64 +188,78 @@ func publishChannels(channels []*Channel, deleted []int) {
 	effect.follow()
 }
 
-// changeCachedChannels runs change on a copy of each cached channel of ids and
-// puts the copies into the cache. change must replace what a field points to,
-// not write into it.
-func changeCachedChannels(ids []int, change func(channel *Channel)) {
+// changeCachedChannels makes edit change some fields of the cached channels
+// ids. edit must replace what a field points to, not write into it.
+func changeCachedChannels(ids []int, edit func(channel *Channel)) {
 	if !common.MemoryCacheEnabled {
 		if len(ids) > 0 {
 			channelCacheEffect{pricing: true, aliases: true}.follow()
 		}
 		return
 	}
-	channelSyncLock.Lock()
-	changes := make(map[int]channelChange, len(ids))
+	changes := make(map[int]*channelChange, len(ids))
 	for _, id := range ids {
-		if cached, ok := channelsIDM[id]; ok {
-			changed := cached.editableCopy()
-			change(changed)
-			// No caller changes the type or the settings.
-			changes[id] = channelChange{channel: changed, config: channel2advancedCustomConfig[id]}
-		}
+		changes[id] = &channelChange{edit: edit}
 	}
+	channelSyncLock.Lock()
 	effect := putChannelChanges(changes)
 	channelSyncLock.Unlock()
 	effect.follow()
 }
 
 // disableCachedChannel takes the channel, or the key usingKey of a multi-key
-// channel, out of the memory cache for an automatic disable, and reports
-// whether the database still has to be asked: not when an administrator
-// disabled the channel, when it or the key is off already (a failing channel
-// fails many requests at once) or when it is gone.
-func disableCachedChannel(id int, usingKey, reason string) bool {
+// channel, out of the memory cache for an automatic disable, before the
+// database has it. needed tells whether the database must be asked: not when an
+// administrator disabled the channel, when it or the key is off already (a
+// failing channel fails many requests at once) or when it is gone. The caller
+// then ends the change with settle.
+func disableCachedChannel(id int, usingKey, reason string) (needed bool, change *channelChange) {
 	if !common.MemoryCacheEnabled {
-		return true
+		return true, nil
 	}
+	change = &channelChange{unstored: true, edit: func(channel *Channel) {
+		if channel.Status == common.ChannelStatusEnabled {
+			channel.changeStatusAutomatically(usingKey, common.ChannelStatusAutoDisabled, reason)
+		}
+	}}
 	channelSyncLock.Lock()
 	cached, ok := channelsIDM[id]
 	if !ok || cached.Status != common.ChannelStatusEnabled {
 		channelSyncLock.Unlock()
-		return false
+		return false, nil
 	}
 	if cached.ChannelInfo.IsMultiKey && usingKey != "" {
-		index := slices.Index(cached.GetKeys(), usingKey)
-		if index < 0 {
-			// The database may hold newer keys than this node.
-			channelSyncLock.Unlock()
-			return true
-		}
-		if status, off := cached.ChannelInfo.MultiKeyStatusList[index]; off && status != common.ChannelStatusEnabled {
-			channelSyncLock.Unlock()
-			return false
+		// A key that is not here can be in the row that a reload reads: the
+		// database may hold newer keys than this node.
+		if index := slices.Index(cached.GetKeys(), usingKey); index >= 0 {
+			if status, off := cached.ChannelInfo.MultiKeyStatusList[index]; off && status != common.ChannelStatusEnabled {
+				channelSyncLock.Unlock()
+				return false, nil
+			}
 		}
 	}
-	changed := cached.editableCopy()
-	changed.changeStatusAutomatically(usingKey, common.ChannelStatusAutoDisabled, reason)
-	effect := putChannelChanges(map[int]channelChange{id: {channel: changed, config: channel2advancedCustomConfig[id]}})
+	effect := putChannelChanges(map[int]*channelChange{id: change})
 	channelSyncLock.Unlock()
 	effect.follow()
-	return true
+	return true, change
+}
+
+// settle ends an unstored change of the cached channel id. When it is stored,
+// a reload that may have read the row before that applies it too; otherwise the
+// next reload brings back what the database holds.
+func (change *channelChange) settle(id int, stored bool) {
+	if change == nil {
+		return
+	}
+	channelSyncLock.Lock()
+	defer channelSyncLock.Unlock()
+	change.unstored = false
+	if stored {
+		channelChangeCount++
+		change.number = channelChangeCount
+		return
+	}
+	recentChannelChanges[id] = slices.DeleteFunc(recentChannelChanges[id], func(other *channelChange) bool { return other == change })
 }
 
 // channelCacheEffect is what else follows from a change of the cache.
@@ -224,7 +276,7 @@ func (effect channelCacheEffect) follow() {
 
 // putChannelChanges applies changes to the loaded cache and remembers them for
 // a reload under way. The caller holds channelSyncLock.
-func putChannelChanges(changes map[int]channelChange) channelCacheEffect {
+func putChannelChanges(changes map[int]*channelChange) channelCacheEffect {
 	var effect channelCacheEffect
 	if channelsIDM == nil {
 		// Never loaded: the first load that succeeds reads the change.
@@ -233,13 +285,33 @@ func putChannelChanges(changes map[int]channelChange) channelCacheEffect {
 	channelChangeCount++
 	for id, change := range changes {
 		change.number = channelChangeCount
-		recentChannelChanges[id] = change
+		pending := []*channelChange{change}
+		if change.edit == nil {
+			// The whole channel makes up for every stored change before it.
+			recentChannelChanges[id] = append(pending, slices.DeleteFunc(recentChannelChanges[id], func(earlier *channelChange) bool { return !earlier.unstored })...)
+			pending = recentChannelChanges[id]
+		} else {
+			recentChannelChanges[id] = append(recentChannelChanges[id], change)
+		}
 		before := channelsIDM[id]
-		putCachedChannel(id, change.channel, change.config)
-		effect.pricing = effect.pricing || !samePricingSource(before, change.channel)
-		effect.aliases = effect.aliases || before.mapsModels() || change.channel.mapsModels()
+		applyChannelChanges(id, pending)
+		after := channelsIDM[id]
+		effect.pricing = effect.pricing || !samePricingSource(before, after)
+		effect.aliases = effect.aliases || before.mapsModels() || after.mapsModels()
 	}
 	return effect
+}
+
+// applyChannelChanges makes changes, in their order, to the cached channel id.
+// The caller holds channelSyncLock.
+func applyChannelChanges(id int, changes []*channelChange) {
+	channel, config := channelsIDM[id], channel2advancedCustomConfig[id]
+	for _, change := range changes {
+		channel, config = change.on(channel, config)
+	}
+	if channel != channelsIDM[id] {
+		putCachedChannel(id, channel, config)
+	}
 }
 
 // samePricingSource tells that the price list says the same of both channels.

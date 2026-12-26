@@ -69,6 +69,8 @@ var channelPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/quota_limits", permission: authz.ChannelRead, handler: controller.GetChannelQuotaLimits},
 	{method: http.MethodGet, path: "/:id", permission: authz.ChannelRead, handler: controller.GetChannel},
 	{method: http.MethodGet, path: "/save/:save_id", permission: authz.ChannelRead, handler: controller.GetChannelSave},
+	// Whoever knows the random name sent the save, with the permission for it.
+	{method: http.MethodDelete, path: "/save/:save_id", permission: authz.ChannelRead, handler: controller.WithdrawChannelSave},
 	{method: http.MethodPut, path: "/:id/quota_limit", permission: authz.ChannelWrite, handler: controller.UpdateChannelQuotaLimit},
 	{method: http.MethodPost, path: "/:id/quota_limit/reset", permission: authz.ChannelOperate, handler: controller.ResetChannelQuotaLimit},
 	{method: http.MethodGet, path: "/test", permission: authz.ChannelOperate, handler: controller.TestAllChannels},

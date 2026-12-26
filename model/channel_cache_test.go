@@ -19,18 +19,26 @@ import (
 	"gorm.io/gorm"
 )
 
+// setMemoryCache switches the memory cache once no reload of an earlier save
+// reads the switch any more.
+func setMemoryCache(enabled bool) {
+	WaitForChannelReloads()
+	common.MemoryCacheEnabled = enabled
+}
+
 func useMemoryChannelCache(t *testing.T) {
 	t.Helper()
 	truncateTables(t)
 	originalMemoryCache := common.MemoryCacheEnabled
-	common.MemoryCacheEnabled = true
+	setMemoryCache(true)
 	// Rebuild from empty tables while the memory cache is still on, so no
 	// test channel stays in the cache for later tests.
 	t.Cleanup(func() {
+		WaitForChannelReloads()
 		DB.Exec("DELETE FROM channels")
 		DB.Exec("DELETE FROM abilities")
 		InitChannelCache()
-		common.MemoryCacheEnabled = originalMemoryCache
+		setMemoryCache(originalMemoryCache)
 	})
 }
 
@@ -101,13 +109,13 @@ func TestSelectionSkipsGeminiFreeKeyChannelsWithoutRoom(t *testing.T) {
 		t.Run(map[bool]string{true: "memory cache", false: "database"}[memoryCache], func(t *testing.T) {
 			truncateTables(t)
 			originalMemoryCache := common.MemoryCacheEnabled
-			common.MemoryCacheEnabled = memoryCache
+			setMemoryCache(memoryCache)
 			t.Cleanup(func() {
 				DB.Exec("DELETE FROM channels")
 				DB.Exec("DELETE FROM abilities")
-				common.MemoryCacheEnabled = true
+				setMemoryCache(true)
 				InitChannelCache()
-				common.MemoryCacheEnabled = originalMemoryCache
+				setMemoryCache(originalMemoryCache)
 			})
 			limiter := geminifreekey.New(nil)
 			previous := geminifreekey.SetDefault(limiter)
@@ -180,13 +188,13 @@ func TestSelectionKeepsTheTiersOfAGeminiFreeKeyRequest(t *testing.T) {
 		t.Run(map[bool]string{true: "memory cache", false: "database"}[memoryCache], func(t *testing.T) {
 			truncateTables(t)
 			originalMemoryCache := common.MemoryCacheEnabled
-			common.MemoryCacheEnabled = memoryCache
+			setMemoryCache(memoryCache)
 			t.Cleanup(func() {
 				DB.Exec("DELETE FROM channels")
 				DB.Exec("DELETE FROM abilities")
-				common.MemoryCacheEnabled = true
+				setMemoryCache(true)
 				InitChannelCache()
-				common.MemoryCacheEnabled = originalMemoryCache
+				setMemoryCache(originalMemoryCache)
 			})
 			limiter := geminifreekey.New(nil)
 			previous := geminifreekey.SetDefault(limiter)
@@ -252,16 +260,16 @@ func useDatabaseSelection(t *testing.T) *geminifreekey.Limiter {
 	t.Helper()
 	truncateTables(t)
 	originalMemoryCache := common.MemoryCacheEnabled
-	common.MemoryCacheEnabled = false
+	setMemoryCache(false)
 	limiter := geminifreekey.New(nil)
 	previous := geminifreekey.SetDefault(limiter)
 	t.Cleanup(func() {
 		geminifreekey.SetDefault(previous)
 		DB.Exec("DELETE FROM channels")
 		DB.Exec("DELETE FROM abilities")
-		common.MemoryCacheEnabled = true
+		setMemoryCache(true)
 		InitChannelCache()
-		common.MemoryCacheEnabled = originalMemoryCache
+		setMemoryCache(originalMemoryCache)
 	})
 	return limiter
 }
@@ -448,15 +456,16 @@ func forEachChannelCacheDatabase(t *testing.T, test func(t *testing.T, dialect s
 			DB = db
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
 			initCol()
-			common.MemoryCacheEnabled = true
+			setMemoryCache(true)
 			t.Cleanup(func() {
+				WaitForChannelReloads()
 				db.Exec("DELETE FROM abilities")
 				db.Exec("DELETE FROM channels")
 				DB = previousDB
 				common.SetMainDatabaseType(previousType)
 				initCol()
 				InitChannelCache()
-				common.MemoryCacheEnabled = previousMemoryCache
+				setMemoryCache(previousMemoryCache)
 				assert.NoError(t, sqlDB.Close())
 			})
 			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}, &SystemTaskLock{}, &Model{}, &Vendor{}))
@@ -546,7 +555,7 @@ func TestEnabledModelsCacheMatchesTheAbilitiesQueries(t *testing.T) {
 		}
 		prices := map[bool]map[string]Pricing{}
 		for _, memoryCache := range []bool{true, false} {
-			common.MemoryCacheEnabled = memoryCache
+			setMemoryCache(memoryCache)
 			InvalidatePricingCache()
 			rebuildTaskAliasView()
 			prices[memoryCache] = map[string]Pricing{}
@@ -556,7 +565,7 @@ func TestEnabledModelsCacheMatchesTheAbilitiesQueries(t *testing.T) {
 				prices[memoryCache][price.ModelName] = price
 			}
 		}
-		common.MemoryCacheEnabled = true
+		setMemoryCache(true)
 		assert.Equal(t, prices[false], prices[true])
 		assert.Contains(t, prices[true], "my-video")
 		assert.NotEmpty(t, prices[true]["my-video"].SupportedEndpointTypes)
@@ -610,7 +619,7 @@ func TestEnabledModelsCacheDropsAnAutomaticallyDisabledChannel(t *testing.T) {
 func TestEnabledModelsCacheServesWithoutAbilityQueries(t *testing.T) {
 	resetPricingEndpointTestTables(t)
 	// Rebuild the cache from the emptied tables when the test ends.
-	t.Cleanup(func() { common.MemoryCacheEnabled = true })
+	t.Cleanup(func() { setMemoryCache(true) })
 	add := func(id int, model string) {
 		t.Helper()
 		require.NoError(t, (&Channel{Id: id, Name: model, Status: common.ChannelStatusEnabled, Models: model, Group: "default"}).Insert())
@@ -632,7 +641,7 @@ func TestEnabledModelsCacheServesWithoutAbilityQueries(t *testing.T) {
 	InitChannelCache()
 	assert.Zero(t, queries.Load(), "no query of the abilities while the memory cache is on")
 
-	common.MemoryCacheEnabled = false
+	setMemoryCache(false)
 	add(3, "o3")
 	assert.ElementsMatch(t, []string{"gpt-4o", "gpt-4.1", "o3"}, GetGroupEnabledModelsCached("default"))
 	assert.ElementsMatch(t, []string{"gpt-4o", "gpt-4.1", "o3"}, GetEnabledModelsCached())

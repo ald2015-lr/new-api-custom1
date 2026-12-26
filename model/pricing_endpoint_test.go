@@ -17,7 +17,7 @@ import (
 func resetPricingEndpointTestTables(t *testing.T) {
 	t.Helper()
 	originalMemoryCacheEnabled := common.MemoryCacheEnabled
-	common.MemoryCacheEnabled = true
+	setMemoryCache(true)
 	require.NoError(t, DB.AutoMigrate(&Channel{}, &Ability{}, &Model{}, &Vendor{}, &SystemTask{}, &SystemTaskLock{}))
 	for _, table := range []string{"abilities", "channels", "models", "vendors"} {
 		require.NoError(t, DB.Exec("DELETE FROM "+table).Error)
@@ -30,7 +30,7 @@ func resetPricingEndpointTestTables(t *testing.T) {
 		}
 		InitChannelCache()
 		InvalidatePricingCache()
-		common.MemoryCacheEnabled = originalMemoryCacheEnabled
+		setMemoryCache(originalMemoryCacheEnabled)
 	})
 }
 

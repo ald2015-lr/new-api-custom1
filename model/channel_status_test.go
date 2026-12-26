@@ -53,6 +53,7 @@ func TestBatchSetChannelTagDatabaseMatrix(t *testing.T) {
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
 			initCol()
 			t.Cleanup(func() {
+				WaitForChannelReloads()
 				DB = previousDB
 				common.SetMainDatabaseType(previousType)
 				initCol()
@@ -91,7 +92,9 @@ func TestBatchSetChannelTagDatabaseMatrix(t *testing.T) {
 				{name: "clear", tag: nil},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					require.NoError(t, BatchSetChannelTag(ids, tc.tag))
+					saved, err := BatchSetChannelTag(ids, tc.tag)
+					require.NoError(t, err)
+					assert.Equal(t, ids, saved)
 					for i, channel := range channels {
 						wantTag := tc.tag
 						if i == 2 {
@@ -132,9 +135,9 @@ func setupChannelStatusTest(t *testing.T) {
 	require.NoError(t, DB.Exec("DELETE FROM channels").Error)
 
 	memoryCacheEnabled := common.MemoryCacheEnabled
-	common.MemoryCacheEnabled = false
+	setMemoryCache(false)
 	t.Cleanup(func() {
-		common.MemoryCacheEnabled = memoryCacheEnabled
+		setMemoryCache(memoryCacheEnabled)
 	})
 }
 
@@ -190,7 +193,7 @@ func writeAfterNextChannelRead(t *testing.T, channelID int, write func(stored *C
 // channel_info another writer stored.
 func TestChannelOtherInfoWritesKeepConcurrentChanges(t *testing.T) {
 	useScheduledChannelDatabase(t)
-	common.MemoryCacheEnabled = false
+	setMemoryCache(false)
 
 	t.Run("a status change and a balance query of another node", func(t *testing.T) {
 		channel := Channel{Name: "status-race", Key: "original-key", Status: common.ChannelStatusEnabled, Models: "original-model", Group: "default", UsedQuota: 100}
@@ -294,7 +297,7 @@ func TestAutoDisableKeepsManualDisable(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("cache=%t/%s", cacheEnabled, tc.name), func(t *testing.T) {
 				setupChannelStatusTest(t)
-				common.MemoryCacheEnabled = cacheEnabled
+				setMemoryCache(cacheEnabled)
 
 				channel := Channel{Name: t.Name(), Key: "key-a", Status: tc.initialStatus, Models: "test-model", Group: "default"}
 				usingKey := "key-a"
@@ -367,6 +370,7 @@ func TestTypeChangeForgetsTheBalanceDatabaseMatrix(t *testing.T) {
 			DB = db
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
 			t.Cleanup(func() {
+				WaitForChannelReloads()
 				require.NoError(t, db.Migrator().DropTable(&Channel{}, &Ability{}, &SystemTask{}, &SystemTaskLock{}))
 				DB = previousDB
 				common.SetMainDatabaseType(previousType)
@@ -416,7 +420,7 @@ func TestUpdateChannelStatusBumpsChannelsOnlyForChangesByHand(t *testing.T) {
 	for _, cacheEnabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cache=%t", cacheEnabled), func(t *testing.T) {
 			setupChannelStatusTest(t)
-			common.MemoryCacheEnabled = cacheEnabled
+			setMemoryCache(cacheEnabled)
 			revision := func() int64 { return channelsRevision(t) }
 			single := Channel{Name: "status-single", Key: "key-a", Status: common.ChannelStatusEnabled, Models: "status-model", Group: "default"}
 			multi := Channel{Name: "status-multi", Key: "key-a\nkey-b", Status: common.ChannelStatusEnabled, Models: "status-model", Group: "default",
@@ -525,12 +529,13 @@ func TestNovelAIAccountReadingsDatabaseMatrix(t *testing.T) {
 			previousDB, previousType, previousCache := DB, common.MainDatabaseType(), common.MemoryCacheEnabled
 			DB = db
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
-			common.MemoryCacheEnabled = false
+			setMemoryCache(false)
 			initCol()
 			t.Cleanup(func() {
+				WaitForChannelReloads()
 				DB = previousDB
 				common.SetMainDatabaseType(previousType)
-				common.MemoryCacheEnabled = previousCache
+				setMemoryCache(previousCache)
 				initCol()
 				assert.NoError(t, db.Migrator().DropTable(&Channel{}, &Ability{}, &SystemTask{}, &SystemTaskLock{}))
 				assert.NoError(t, sqlDB.Close())

@@ -85,6 +85,7 @@ func TestChannelPriorityDatabaseMatrix(t *testing.T) {
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
 			initCol()
 			t.Cleanup(func() {
+				WaitForChannelReloads()
 				require.NoError(t, db.Migrator().DropTable(&Ability{}, &Channel{}, &SystemTask{}, &SystemTaskLock{}))
 				DB = previousDB
 				common.SetMainDatabaseType(previousType)

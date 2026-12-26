@@ -64,14 +64,23 @@ func GetChannelPriorityOrder() (ChannelPriorityOrder, error) {
 }
 
 // ReorderChannelPriority updates only priorities, including the routing copy in
-// abilities, each table in one statement. A snapshot check also protects preview/commit and undo from stale
-// clients; row locks serialize concurrent reorders on MySQL and PostgreSQL.
+// abilities, all in one transaction. A snapshot check also protects
+// preview/commit and undo from stale clients; row locks serialize concurrent
+// reorders on MySQL and PostgreSQL.
 func ReorderChannelPriority(move ChannelPriorityMove) (ChannelPriorityOrder, error) {
 	var result ChannelPriorityOrder
+	var channels []struct {
+		Channel  batchChannel `gorm:"embedded"`
+		Priority *int64
+	}
 	plan := func(query *gorm.DB) error {
-		result = ChannelPriorityOrder{Items: []ChannelPriority{}, Changes: []ChannelPriorityChange{}}
-		if err := query.Model(&Channel{}).Select("id", "priority").Order("id").Find(&result.Items).Error; err != nil {
+		channels = nil
+		if err := query.Model(&Channel{}).Select("priority, " + batchColumns()).Order("id").Find(&channels).Error; err != nil {
 			return err
+		}
+		result = ChannelPriorityOrder{Items: make([]ChannelPriority, len(channels)), Changes: []ChannelPriorityChange{}}
+		for i, channel := range channels {
+			result.Items[i] = ChannelPriority{ID: channel.Channel.ID, Priority: channel.Priority}
 		}
 		if move.Revision == "" || move.Revision != channelPriorityRevision(result.Items) {
 			return ErrChannelPriorityConflict
@@ -106,21 +115,31 @@ func ReorderChannelPriority(move ChannelPriorityMove) (ChannelPriorityOrder, err
 			return err
 		}
 		clear(priorities)
-		changed = make([]int, len(result.Changes))
-		for i, change := range result.Changes {
-			changed[i], priorities[change.ID] = change.ID, change.Priority
+		for _, change := range result.Changes {
+			priorities[change.ID] = change.Priority
 		}
-		for ids := range slices.Chunk(changed, 1000) {
-			priorityOf := func(id int) *int64 { return priorities[id] }
-			if err := tx.Model(&Channel{}).Where("id IN ?", ids).Update("priority", caseByID("id", "priority", ids, priorityOf)).Error; err != nil {
-				return err
-			}
-			if err := tx.Model(&Ability{}).Where("channel_id IN ?", ids).Update("priority", caseByID("channel_id", "priority", ids, priorityOf)).Error; err != nil {
-				return err
+		changed = nil
+		var batch []batchChannel
+		for _, channel := range channels {
+			if _, ok := priorities[channel.Channel.ID]; ok {
+				changed, batch = append(changed, channel.Channel.ID), append(batch, channel.Channel)
 			}
 		}
 		if len(changed) == 0 {
 			return nil
+		}
+		priorityOf := func(id int) *int64 { return priorities[id] }
+		for ids := range slices.Chunk(changed, 1000) {
+			if err := tx.Model(&Channel{}).Where("id IN ?", ids).Update("priority", caseByID("id", "priority", ids, priorityOf)).Error; err != nil {
+				return err
+			}
+		}
+		// Hundreds of channels can have more abilities than one statement
+		// changes in time.
+		for _, ids := range batchParts(batch, batchChannel.abilities) {
+			if err := tx.Model(&Ability{}).Where("channel_id IN ?", ids).Update("priority", caseByID("channel_id", "priority", ids, priorityOf)).Error; err != nil {
+				return err
+			}
 		}
 		return addChannelsTask(tx, task, changed)
 	}, channelsTaskStored(task.TaskID))
