@@ -45,9 +45,9 @@ type nodeSyncRegistry struct {
 	startup map[string]int64
 	// listFailed logs a failing topic read once, not on every tick.
 	listFailed bool
-	// listing is set while the revisions are read, running holds the topics
+	// listing is held while the revisions are read, running holds the topics
 	// whose reload has not ended.
-	listing bool
+	listing sync.Mutex
 	running map[string]bool
 }
 
@@ -166,21 +166,21 @@ func applyStartupSyncRevisions() {
 // A success records the task read before the reload, so a write made during
 // the reload runs it again on the next tick; a failure keeps the old one.
 func syncNodeTopics(ctx context.Context) bool {
-	nodeSync.mu.Lock()
-	if nodeSync.listing {
-		nodeSync.mu.Unlock()
+	if !nodeSync.listing.TryLock() {
 		return false
 	}
-	nodeSync.listing = true
+	nodeSync.mu.Lock()
 	topics := slices.Sorted(maps.Keys(nodeSync.reloads))
 	nodeSync.mu.Unlock()
 	taskTypes := make([]string, len(topics))
 	for i, topic := range topics {
 		taskTypes[i] = model.SyncTaskType(topic)
 	}
-	revisions, err := model.GetLatestSystemTaskIDs(taskTypes)
+	revisions, err := func() (map[string]int64, error) {
+		defer nodeSync.listing.Unlock()
+		return model.GetLatestSystemTaskIDs(taskTypes)
+	}()
 	nodeSync.mu.Lock()
-	nodeSync.listing = false
 	failedBefore := nodeSync.listFailed
 	nodeSync.listFailed = err != nil
 	nodeSync.mu.Unlock()

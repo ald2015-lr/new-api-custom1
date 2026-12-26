@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
@@ -601,13 +602,13 @@ func addTopUpPromotionColumns() error {
 }
 
 func migrateLOGDB() error {
+	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return autoMigrateTables(LOG_DB, &AuditLog{}, &Log{}, &LogHour{})
+	}
 	if err := MigrateAuditLogs(); err != nil {
 		return err
 	}
-	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
-		return migrateClickHouseLogDB()
-	}
-	return autoMigrateTables(LOG_DB, &Log{}, &LogHour{})
+	return migrateClickHouseLogDB()
 }
 
 func migrateClickHouseLogDB() error {
@@ -1028,7 +1029,10 @@ func PingDB() error {
 		return err
 	}
 
-	err = sqlDB.Ping()
+	// Others wait for this answer.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = sqlDB.PingContext(ctx)
 	if err != nil {
 		log.Print(common.LogText("Error pinging DB: %v", err))
 		return err
