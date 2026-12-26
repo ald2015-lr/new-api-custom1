@@ -31,6 +31,7 @@ import { api } from '@/lib/http-client'
 import { createAppQueryClient } from '@/lib/query-client'
 import { AUTH_RESPONSE_USER_MISMATCH } from '@/lib/response-identity'
 import { AuthOperationError } from '@/lib/secure-verification'
+import { getServerErrorMessage } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 import { usePricingPreferencesStore } from '@/stores/pricing-preferences-store'
 
@@ -321,6 +322,17 @@ describe('a save whose answer does not arrive', () => {
     else patch.mockResolvedValue({ data: '<html>Please sign in</html>' })
     vi.spyOn(api, 'post').mockResolvedValue(checked([]))
     await expect(saveModelPricing(changes)).resolves.toEqual([entry])
+  })
+
+  it('says that saving again is safe when neither the server nor the look can tell', async () => {
+    vi.spyOn(api, 'patch').mockRejectedValue(databaseGone())
+    vi.spyOn(api, 'post').mockImplementation(failsAtOnce)
+
+    const failure = saveModelPricing(changes).catch(getServerErrorMessage)
+    await vi.runAllTimersAsync()
+    expect(await failure).toContain(
+      'You can safely save the same prices again.'
+    )
   })
 
   it('stays open when a model of the save has another price since', async () => {

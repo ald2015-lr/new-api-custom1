@@ -45,6 +45,7 @@ import {
   getServerErrorSources,
   isAnswerMissing,
   isServerErrorCancelled,
+  safeServerErrorMessage,
 } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -369,6 +370,8 @@ export type UnansweredSave = {
 
 export class UnansweredSaveError extends Error {
   readonly save: UnansweredSave
+  /** Shown instead of the cause, which may be that the server cannot tell. */
+  readonly [safeServerErrorMessage] = true
 
   constructor(save: UnansweredSave, cause: unknown) {
     super(
