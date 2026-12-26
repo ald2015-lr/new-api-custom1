@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
 	"net"
 	"sync/atomic"
@@ -133,5 +134,49 @@ func TestMySQLDialerRemembersAddresses(t *testing.T) {
 		_, err = f.DialContext(t.Context(), "192.0.2.9:3306")
 		require.NoError(t, err)
 		assert.Len(t, f.lookups, lookups, "an IP address needs no query")
+	})
+}
+
+func TestCompleteMySQLDSN(t *testing.T) {
+	const server = "user:p@ss?w@tcp(db.example.com:3306)/app"
+	for _, test := range []struct {
+		dsn, want string
+		prepare   bool
+	}{
+		{server, server + "?parseTime=true&interpolateParams=true", false},
+		{server + "?charset=utf8mb4&parseTime=True&loc=Local", server + "?charset=utf8mb4&parseTime=True&loc=Local&interpolateParams=true", false},
+		{server + "?charset=utf8mb4,utf8", server + "?charset=utf8mb4,utf8&parseTime=true&interpolateParams=true", false},
+		{server + "?parseTime=true&interpolateParams=true", server + "?parseTime=true&interpolateParams=true", false},
+		{server + "?parseTime=true&interpolateParams=false", server + "?parseTime=true&interpolateParams=false", true},
+		{server + "?parseTime=true&charset=gbk", server + "?parseTime=true&charset=gbk", true},
+		{server + "?parseTime=true&collation=gbk_chinese_ci", server + "?parseTime=true&collation=gbk_chinese_ci", true},
+		{"no DSN", "no DSN?parseTime=true", true},
+	} {
+		dsn, prepare := completeMySQLDSN(test.dsn)
+		assert.Equal(t, test.want, dsn)
+		assert.Equal(t, test.prepare, prepare, test.dsn)
+	}
+}
+
+type silentConnector struct{ driver.Connector }
+
+func (silentConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestMySQLLoginDoesNotWaitForASilentServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		connector := mysqlConnector{silentConnector{}}
+		begin := time.Now()
+		_, err := connector.Connect(t.Context())
+		assert.Equal(t, mysqlConnectTimeout, time.Since(begin))
+		assert.EqualError(t, err, "no connection to MySQL after 15s")
+		assert.NotErrorIs(t, err, context.DeadlineExceeded, "the request had no deadline")
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err = connector.Connect(ctx)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
 	})
 }
