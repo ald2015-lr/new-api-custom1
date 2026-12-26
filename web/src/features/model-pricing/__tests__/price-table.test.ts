@@ -71,6 +71,85 @@ describe('reading a price table', () => {
   })
 })
 
+describe('titles', () => {
+  it.each([
+    ['Model\tInput\tOutput\tCached input\tCache write'],
+    ['Model\tInput (USD/1M)\t$/1M output tokens'],
+    ['模型\t输入价格（美元/百万token）\t输出价格\t缓存命中\t缓存创建'],
+    ['通义千问\t提示\t补全'],
+    ['Modèle;Entrée;Sortie;Lecture du cache;Écriture du cache'],
+    ['A\tB\tC'],
+  ])('reads a table whose titles agree with it: %s', (titles) => {
+    const table = parse(`${titles}\na\t1\t2`)
+    expect(table.refusal).toBeUndefined()
+    expect(table.headerLine).toBe(1)
+    expect(table.rows).toHaveLength(1)
+  })
+
+  const ORDER =
+    'The column "{{title}}" is not expected there. The columns must stand in this order: model, input, output, cache read, cache write.'
+  const UNIT =
+    'The title "{{title}}" names {{sign}}, but the chosen unit is {{unit}}.'
+  it.each<[string, string, string, Record<string, string>]>([
+    [
+      'cached input before output',
+      'Model\tInput\tCached input\tOutput',
+      ORDER,
+      { title: 'Cached input' },
+    ],
+    ['output before input', '模型\t输出\t输入', ORDER, { title: '输出' }],
+    [
+      'input split by cache hit',
+      '模型\t输入（缓存命中）\t输入（缓存未命中）\t输出',
+      ORDER,
+      { title: '输入（缓存命中）' },
+    ],
+    [
+      'a column this table does not have',
+      'Model\tInput\tOutput\tDiscount',
+      ORDER,
+      { title: 'Discount' },
+    ],
+    [
+      'a unit before the name of the column',
+      'Model\t$/1M output\t$/1M input',
+      ORDER,
+      { title: '$/1M output' },
+    ],
+    [
+      'the code of another currency',
+      'Model\tInput (CNY)\tOutput (CNY)',
+      UNIT,
+      { title: 'Input (CNY)', sign: 'CNY', unit: 'USD' },
+    ],
+    [
+      'another currency in a line above',
+      '价格（元/百万tokens）\n模型\t输入\t输出',
+      UNIT,
+      { title: '价格（元/百万tokens）', sign: '元', unit: 'USD' },
+    ],
+    [
+      'prices per thousand tokens',
+      'Model\tInput / 1K tokens\tOutput / 1K tokens',
+      'The title "{{title}}" names prices per 1K tokens. Prices are read per 1M tokens.',
+      { title: 'Input / 1K tokens' },
+    ],
+  ])('refuses the whole table for %s', (_case, titles, reason, values) => {
+    const table = parse(`${titles}\na\t1.25\t0.125\t10`)
+    expect(table.refusal).toEqual(expect.objectContaining({ reason, values }))
+    expect(table.rows).toEqual([])
+  })
+
+  it('accepts the site currency in the titles and refuses USD there', () => {
+    expect(
+      parse('模型\t输入（元）\t输出（元）\na\t1\t2', CNY).rows
+    ).toHaveLength(1)
+    expect(
+      parse('模型\t输入（美元）\t输出\na\t1\t2', CNY).refusal?.values
+    ).toEqual({ title: '输入（美元）', sign: '美元', unit: 'CNY' })
+  })
+})
+
 describe('refusing what it would have to guess', () => {
   it.each([
     ['an unknown model', 'x\t1\t2', 'No model has this name.'],
@@ -119,6 +198,26 @@ describe('refusing what it would have to guess', () => {
       'The commas can be read as decimal commas. Separate the columns with tabs or semicolons.',
     ],
     [
+      'one price with a decimal comma',
+      'a,0,13',
+      'The commas can be read as decimal commas. Separate the columns with tabs or semicolons.',
+    ],
+    [
+      'one price with a zero behind the comma',
+      'a,2,05',
+      'The commas can be read as decimal commas. Separate the columns with tabs or semicolons.',
+    ],
+    [
+      'one price with a thousands separator',
+      'a,1,250.00',
+      'The commas can be read as decimal commas. Separate the columns with tabs or semicolons.',
+    ],
+    [
+      'columns separated by spaces',
+      'a 3 15',
+      'The columns are not separated. Put a comma, a semicolon or a tab between them.',
+    ],
+    [
       'too many columns',
       'a\t1\t2\t3\t4\t5',
       'Too many columns. Expected: model, input, output, cache read, cache write.',
@@ -134,6 +233,16 @@ describe('refusing what it would have to guess', () => {
     expect(table.problems).toEqual([
       expect.objectContaining({ line: 2, reason }),
     ])
+  })
+
+  it('reads two whole numbers as input and output, unless another line has decimal commas', () => {
+    expect(parse('a,3,15\nb,0,0').rows.map((row) => row.prices)).toEqual([
+      { input: 3, output: 15 },
+      { input: 0, output: 0 },
+    ])
+    const table = parse('a,3,15\nb,0,13\nc,1.25,10')
+    expect(table.rows.map((row) => row.name)).toEqual(['c'])
+    expect(table.problems.map((problem) => problem.name)).toEqual(['a', 'b'])
   })
 
   it('leaves out every line of a model that is listed twice', () => {

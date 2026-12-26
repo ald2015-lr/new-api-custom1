@@ -71,13 +71,16 @@ export const BATCH_PRICING_NOTICES = {
 } as const
 export type BatchPricingNotice = keyof typeof BATCH_PRICING_NOTICES
 
+type SkipReason = { reason: string; values?: Record<string, string> }
+type SkippedModel = { name: string } & SkipReason
+
 export type BatchPricingPlan = {
   /** The complete new price of every model that changes. */
   changes: Map<string, PricingValues>
   /** Models whose draft already has the new price. */
   unchanged: string[]
   /** Reasons are translation keys. */
-  skipped: { name: string; reason: string }[]
+  skipped: SkippedModel[]
   notices: Partial<Record<BatchPricingNotice, string[]>>
 }
 
@@ -126,6 +129,16 @@ export function tokenPriceExpression(prices: BatchTokenPrices): string | null {
 export function copiedModelPrice(values: PricingValues): PricingValues | null {
   const expression = values['billing_setting.billing_expr']
   if (values['billing_setting.billing_mode'] === 'tiered_expr' && expression) {
+    // A plain per-call expression charges an image request once, however many
+    // images it makes. The per-call price it stands for charges every image.
+    const document = parseVisualBillingDocument(String(expression))
+    if (
+      document?.root.kind === 'tier' &&
+      document.root.billingUnit === 'request' &&
+      !document.imageCount
+    ) {
+      return requestPrice(Number(document.root.fixedPrice))
+    }
     return expressionPrice(String(expression))
   }
   if (values.ModelPrice !== undefined) {
@@ -152,6 +165,51 @@ export function hasModelPrice(values?: PricingValues): boolean {
     return Boolean(values['billing_setting.billing_expr'])
   }
   return values.ModelPrice !== undefined || values.ModelRatio !== undefined
+}
+
+/**
+ * The name whose old ratios and per-call price the billing engine charges for
+ * a model. Mirrors FormatMatchingModelName in setting/ratio_setting: a few
+ * families share one "-*" row. Expressions are never shared; the engine looks
+ * them up under the exact model name.
+ */
+function sharedPriceName(name: string): string {
+  const gizmo = /^gpt-4o?-gizmo/.exec(name)?.[0]
+  if (gizmo) return `${gizmo}-*`
+  const gemini = /^gemini-2\.5-(?:flash-lite|flash|pro)/.exec(name)?.[0]
+  return gemini && name.includes('-thinking-') ? `${gemini}-thinking-*` : name
+}
+
+/**
+ * Why the billing engine would never charge this price of a model, or null. It
+ * would be shown and saved while requests cost something else or are refused.
+ */
+function ignoredPriceReason(
+  name: string,
+  price: PricingValues
+): SkipReason | null {
+  const expression = price['billing_setting.billing_mode'] === 'tiered_expr'
+  if (name.startsWith('mj_') || name === 'swap_face') {
+    return expression || price.ModelPrice === undefined
+      ? { reason: 'Midjourney models are charged only by a price per call.' }
+      : null
+  }
+  if (expression) {
+    return name.endsWith('-*')
+      ? {
+          reason:
+            'This row stands for several models. The server reads only a price per call or old ratios from it, so a price per token or an expression would not count.',
+        }
+      : null
+  }
+  const shared = sharedPriceName(name)
+  return shared === name
+    ? null
+    : {
+        reason:
+          'The server charges this model the price of the row {{name}}. Change that row, or set a price per token here.',
+        values: { name: shared },
+      }
 }
 
 /** Task models charge usage a plugin reports, such as seconds or images. */
@@ -189,9 +247,12 @@ export function planBatchPricing(
     notices: {},
   }
   for (const [name, edit] of edits) {
-    const next = editedPrice(name, edit, context)
+    let next = editedPrice(name, edit, context)
+    if ('price' in next) {
+      next = ignoredPriceReason(name, next.price) ?? next
+    }
     if ('reason' in next) {
-      plan.skipped.push({ name, reason: next.reason })
+      plan.skipped.push({ name, ...next })
       continue
     }
     const draft = context.draft.get(name)
@@ -218,7 +279,7 @@ function editedPrice(
   name: string,
   edit: BatchPriceEdit,
   context: BatchPricingContext
-): { price: PricingValues } | { reason: string } {
+): { price: PricingValues } | SkipReason {
   if (edit.kind === 'multiply') {
     return multipliedPrice(context.saved.get(name), edit.factor)
   }
@@ -241,7 +302,7 @@ function editedPrice(
 function multipliedPrice(
   saved: PricingValues | undefined,
   factor: number
-): { price: PricingValues } | { reason: string } {
+): { price: PricingValues } | SkipReason {
   const providerPrices = saved?.['billing_setting.plugin_billing_expr']
   if (Object.keys(providerPrices ?? {}).length > 0) {
     return {

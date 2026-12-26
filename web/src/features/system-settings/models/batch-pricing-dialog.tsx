@@ -466,6 +466,12 @@ export function BatchPricingDialog(props: {
                     {t(
                       'All models with a saved price are listed, except task models. The saved price is copied.'
                     )}
+                    {copied?.ModelPrice !== undefined && (
+                      <>
+                        {' '}
+                        {t('Image models charge this price for every image.')}
+                      </>
+                    )}
                   </FormDescription>
                 </FormItem>
               )}
@@ -512,7 +518,7 @@ export function BatchPricingDialog(props: {
               title={t('Skipped models')}
               items={plan.skipped.map((item) => ({
                 name: item.name,
-                reason: t(item.reason),
+                reason: t(item.reason, item.values),
               }))}
             />
             <BatchPricingSummary

@@ -16,12 +16,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useDeferredValue, useId, useMemo, useState } from 'react'
+import { useDeferredValue, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Field, FieldDescription, FieldLabel } from '@/components/ui/field'
 import { Textarea } from '@/components/ui/textarea'
@@ -56,6 +57,7 @@ export function PriceTableDialog(props: {
 }) {
   const { t } = useTranslation()
   const textId = useId()
+  const textRef = useRef<HTMLTextAreaElement>(null)
   const [text, setText] = useState('')
   const deferredText = useDeferredValue(text)
   const { currency, siteCurrency } = usePricingCurrency()
@@ -101,6 +103,7 @@ export function PriceTableDialog(props: {
         'Nothing is saved yet. The new prices join the unsaved changes, which you check and save as usual.'
       )}
       contentClassName='sm:max-w-3xl'
+      initialFocus={textRef}
       footer={
         <>
           <Button type='button' variant='outline' onClick={props.onClose}>
@@ -125,13 +128,14 @@ export function PriceTableDialog(props: {
       <Field className='gap-2'>
         <FieldLabel htmlFor={textId}>{t('Price table')}</FieldLabel>
         <Textarea
+          ref={textRef}
           id={textId}
           aria-describedby={`${textId}-help`}
           value={text}
           rows={8}
           spellCheck={false}
           className='max-h-72 font-mono text-sm'
-          placeholder={'model-a\t3\t15\t0.3\t3.75\nmodel-b\t0.5\t1.5'}
+          placeholder={'model-a, 3, 15, 0.3, 3.75\nmodel-b, 0.5, 1.5'}
           onChange={(event) => setText(event.target.value)}
         />
         <FieldDescription id={`${textId}-help`}>
@@ -150,7 +154,19 @@ export function PriceTableDialog(props: {
           />
         )}
         {!context && !error && <LoadingState className='min-h-0' />}
-        {!empty && plan && context && (
+        {table.refusal && (
+          <Alert variant='destructive'>
+            <AlertDescription>
+              <p>
+                {t('Nothing is taken over because of line {{line}}.', {
+                  line: table.refusal.line,
+                })}
+              </p>
+              <p>{t(table.refusal.reason, table.refusal.values)}</p>
+            </AlertDescription>
+          </Alert>
+        )}
+        {!empty && !table.refusal && plan && context && (
           <>
             <div role='status'>
               <p className='text-base font-semibold'>

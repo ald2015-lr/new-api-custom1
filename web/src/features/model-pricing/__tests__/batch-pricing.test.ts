@@ -296,6 +296,98 @@ describe('multiplying the saved price', () => {
   })
 })
 
+// The billing engine reads some prices under another name, or not at all. Such
+// a price would be shown and saved while requests cost something else.
+describe('prices the billing engine would not charge', () => {
+  const copied: BatchPriceEdit = {
+    kind: 'copy',
+    price: expressionPrice(TIERED),
+  }
+  const perCall: BatchPriceEdit = { kind: 'request', price: 0.2 }
+  const outcome = (
+    name: string,
+    saved: PricingValues,
+    edit: BatchPriceEdit
+  ) => {
+    const result = plan(name, edit, context({ [name]: saved }))
+    return result.changes.get(name) ?? result.skipped[0]
+  }
+
+  it.each([
+    'gemini-2.5-pro-thinking-*',
+    'gemini-2.5-flash-thinking-*',
+    'gpt-4-gizmo-*',
+    'gpt-4o-gizmo-*',
+  ])('never writes an expression to the shared row %s', (name) => {
+    const skipped = {
+      name,
+      reason:
+        'This row stands for several models. The server reads only a price per call or old ratios from it, so a price per token or an expression would not count.',
+    }
+    expect(outcome(name, { ModelRatio: 1 }, TOKEN_EDIT)).toEqual(skipped)
+    expect(outcome(name, { ModelRatio: 1 }, copied)).toEqual(skipped)
+    expect(
+      outcome(
+        name,
+        { ...expressionPrice(TIERED), ModelRatio: 1 },
+        { kind: 'multiply', factor: 2 }
+      )
+    ).toEqual(skipped)
+
+    expect(outcome(name, { ModelRatio: 1 }, perCall)).toEqual({
+      'billing_setting.billing_mode': 'ratio',
+      ModelPrice: 0.2,
+    })
+    expect(
+      outcome(name, { ModelRatio: 1 }, { kind: 'multiply', factor: 2 })
+    ).toEqual({ ModelRatio: 2 })
+  })
+
+  it.each([
+    ['gemini-2.5-pro-thinking-1024', 'gemini-2.5-pro-thinking-*'],
+    [
+      'gemini-2.5-flash-lite-preview-thinking-99',
+      'gemini-2.5-flash-lite-thinking-*',
+    ],
+    ['gpt-4o-gizmo-abc', 'gpt-4o-gizmo-*'],
+  ])('gives %s only a price that does not come from %s', (name, row) => {
+    const skipped = {
+      name,
+      reason:
+        'The server charges this model the price of the row {{name}}. Change that row, or set a price per token here.',
+      values: { name: row },
+    }
+    expect(outcome(name, {}, perCall)).toEqual(skipped)
+    expect(
+      outcome(name, { ModelRatio: 1 }, { kind: 'multiply', factor: 2 })
+    ).toEqual(skipped)
+    expect(outcome(name, {}, copied)).toEqual(expressionPrice(TIERED))
+  })
+
+  it.each(['mj_imagine', 'swap_face'])(
+    'changes %s only by a price per call',
+    (name) => {
+      const skipped = {
+        name,
+        reason: 'Midjourney models are charged only by a price per call.',
+      }
+      expect(outcome(name, { ModelPrice: 0.02 }, TOKEN_EDIT)).toEqual(skipped)
+      expect(outcome(name, { ModelPrice: 0.02 }, copied)).toEqual(skipped)
+      expect(
+        outcome(name, { ModelRatio: 1 }, { kind: 'multiply', factor: 2 })
+      ).toEqual(skipped)
+
+      expect(outcome(name, { ModelPrice: 0.02 }, perCall)).toEqual({
+        'billing_setting.billing_mode': 'ratio',
+        ModelPrice: 0.2,
+      })
+      expect(
+        outcome(name, { ModelPrice: 0.02 }, { kind: 'multiply', factor: 2 })
+      ).toEqual({ ModelPrice: 0.04 })
+    }
+  )
+})
+
 describe('copying a model', () => {
   it('copies an expression or a per-call price without its old ratios', () => {
     const expression = expressionPrice(TIERED)
@@ -306,6 +398,21 @@ describe('copying a model', () => {
       'billing_setting.billing_mode': 'ratio',
       ModelPrice: 0.04,
     })
+  })
+
+  it('copies a plain per-call expression as the price that counts every image', () => {
+    expect(
+      copiedModelPrice(expressionPrice('tier("request", fixed(0.05))'))
+    ).toEqual({ 'billing_setting.billing_mode': 'ratio', ModelPrice: 0.05 })
+    for (const expression of [
+      'tier("image", fixed(0.05)) * image_count',
+      'len <= 1000 ? tier("short", fixed(0.01)) : tier("long", fixed(0.05))',
+      '(tier("request", fixed(0.05))) * (param("size") == "2k" ? 2 : 1)',
+    ]) {
+      expect(copiedModelPrice(expressionPrice(expression))).toEqual(
+        expressionPrice(expression)
+      )
+    }
   })
 
   it('asks for a conversion of old token ratios', () => {
