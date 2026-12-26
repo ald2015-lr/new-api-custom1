@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/smtp"
 	"slices"
 	"strings"
@@ -41,26 +42,35 @@ func smtpTLSConfig() *tls.Config {
 	}
 }
 
-func newSMTPClient(addr string) (*smtp.Client, error) {
-	if SMTPSSLEnabled || (SMTPPort == 465 && !SMTPStartTLSEnabled) {
-		conn, err := tls.Dial("tcp", addr, smtpTLSConfig())
-		if err != nil {
-			return nil, err
-		}
-		client, err := smtp.NewClient(conn, SMTPServer)
-		if err != nil {
-			_ = conn.Close()
-			return nil, err
-		}
-		return client, nil
-	}
+// The sign-up and binding requests wait for the mail, and binding sends two in
+// a row, so two of them have to fit into the 60 seconds a web server in front
+// of this one usually gives a request.
+var (
+	smtpConnectTimeout = 10 * time.Second
+	smtpTimeout        = 25 * time.Second // for connecting and the whole conversation
+)
 
-	client, err := smtp.Dial(addr)
+func newSMTPClient(addr string) (*smtp.Client, error) {
+	deadline := time.Now().Add(smtpTimeout)
+	conn, err := net.DialTimeout("tcp", addr, smtpConnectTimeout)
 	if err != nil {
 		return nil, err
 	}
+	// It holds for all that is sent and read on the connection, TLS included.
+	if err := conn.SetDeadline(deadline); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if SMTPSSLEnabled || (SMTPPort == 465 && !SMTPStartTLSEnabled) {
+		conn = tls.Client(conn, smtpTLSConfig())
+	}
+	client, err := smtp.NewClient(conn, SMTPServer)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 
-	if SMTPStartTLSEnabled {
+	if SMTPStartTLSEnabled && !SMTPSSLEnabled {
 		startTLSSupported, _ := client.Extension("STARTTLS")
 		if !startTLSSupported {
 			_ = client.Close()
@@ -143,9 +153,11 @@ func SendEmail(subject string, receiver string, content string) error {
 	if err != nil {
 		return err
 	}
-	err = client.Quit()
-	if err != nil {
-		SysError(LogText("failed to send email to %s: %v", receiver, err))
+	// The server has accepted the mail; a failed goodbye does not undo that. An
+	// error before it is returned and the mail never sent again from here: the
+	// server may have it although its answer got lost.
+	if err := client.Quit(); err != nil {
+		SysLog(LogText("the SMTP server took the email to %s but did not end the conversation: %v", receiver, err))
 	}
-	return err
+	return nil
 }
