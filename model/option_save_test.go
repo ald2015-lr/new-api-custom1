@@ -135,7 +135,10 @@ func (tx *lateCommitTx) Commit() error {
 // useSavePool makes the saves of run go through pool.
 func useSavePool(pool gorm.ConnPool, run func()) {
 	previous := DB
-	defer func() { DB = previous }()
+	defer func() {
+		WaitForChannelReloads()
+		DB = previous
+	}()
 	DB = DB.Session(&gorm.Session{Context: context.Background()}) // has its own Statement
 	DB.Statement.ConnPool = pool
 	run()
@@ -310,7 +313,6 @@ func TestModelDeletionFromChannelsIsNotCutOff(t *testing.T) {
 				}
 				var result ModelDeleteResult
 				useSavePool(tc.pool, func() { result, err = DeleteModelMetadata([]int{metadata.Id}, true, true) })
-				WaitForChannelReloads()
 				require.NoError(t, err)
 				assert.Equal(t, ModelDeleteResult{DeletedCount: 1, UpdatedChannels: 1}, result)
 				assert.Equal(t, tc.attempts, attempts)
