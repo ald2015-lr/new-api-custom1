@@ -282,7 +282,14 @@ export function ChannelsTable() {
 
   // Fetch channels data
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
-  const { data, dataUpdatedAt, isLoading, isFetching, refetch } = useQuery({
+  const {
+    data,
+    dataUpdatedAt,
+    isLoading,
+    isFetching,
+    isPlaceholderData,
+    refetch,
+  } = useQuery({
     queryKey: channelsQueryKeys.list({
       keyword: globalFilter,
       model: modelFilter,
@@ -604,7 +611,9 @@ export function ChannelsTable() {
           table={table}
           columns={columns}
           isLoading={isLoading}
-          isFetching={isFetching}
+          // Rows of another page or filter take no clicks. The reload after
+          // each save leaves its rows usable: the next change can follow.
+          isFetching={isPlaceholderData}
           emptyTitle={t('No Channels Found')}
           emptyDescription={t(
             'No channels available. Create your first channel to get started.'

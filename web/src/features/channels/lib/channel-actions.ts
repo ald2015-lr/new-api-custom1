@@ -43,7 +43,12 @@ import {
   type ChannelBalanceTask,
 } from '../api'
 import { CHANNEL_STATUS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
-import type { ChannelTestResponse, CopyChannelParams } from '../types'
+import type {
+  Channel,
+  ChannelTestResponse,
+  CopyChannelParams,
+  GetChannelsResponse,
+} from '../types'
 import { isAnswerLost, type SaveName } from './confirm-save'
 
 // ============================================================================
@@ -143,6 +148,39 @@ export function reportFailedChange(
   handleServerError(error, fallbackMessage)
 }
 
+/**
+ * Shows a stored change in the lists at once and reloads them, which can take
+ * a while or fail.
+ */
+function showStoredChange(
+  queryClient: QueryClient | undefined,
+  isChanged: (channel: Channel) => boolean,
+  change: Partial<Channel>
+): void {
+  if (!queryClient) return
+  const lists = queryClient
+    .getQueryCache()
+    .findAll({ queryKey: channelsQueryKeys.lists() })
+  for (const { queryKey, state } of lists) {
+    queryClient.setQueryData<GetChannelsResponse>(
+      queryKey,
+      (list) =>
+        list?.data?.items && {
+          ...list,
+          data: {
+            ...list.data,
+            items: list.data.items.map((channel) =>
+              isChanged(channel) ? { ...channel, ...change } : channel
+            ),
+          },
+        },
+      // The table reads more after each reload, which this is not.
+      { updatedAt: state.dataUpdatedAt }
+    )
+  }
+  void queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+}
+
 // ============================================================================
 // Single Channel Actions
 // ============================================================================
@@ -159,7 +197,9 @@ export async function handleEnableChannel(
     const response = await updateChannelStatus(id, CHANNEL_STATUS.ENABLED)
     if (response.success) {
       toast.success(i18next.t(SUCCESS_MESSAGES.ENABLED))
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      showStoredChange(queryClient, (channel) => channel.id === id, {
+        status: CHANNEL_STATUS.ENABLED,
+      })
       onSuccess?.()
     } else {
       reportFailedChange(
@@ -192,7 +232,9 @@ export async function handleDisableChannel(
     )
     if (response.success) {
       toast.success(i18next.t(SUCCESS_MESSAGES.DISABLED))
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      showStoredChange(queryClient, (channel) => channel.id === id, {
+        status: CHANNEL_STATUS.MANUAL_DISABLED,
+      })
       onSuccess?.()
     } else {
       reportFailedChange(
@@ -274,11 +316,13 @@ export async function handleUpdateChannelField(
         fieldName.charAt(0).toUpperCase() + fieldName.slice(1).toLowerCase()
       toast.success(
         i18next.t('{{field}} updated to {{value}}', {
-          field: fieldLabel,
+          field: i18next.t(fieldLabel),
           value,
         })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      showStoredChange(queryClient, (channel) => channel.id === id, {
+        [fieldName]: value,
+      })
       onSuccess?.()
     } else {
       reportFailedChange(
@@ -315,12 +359,14 @@ export async function handleUpdateTagField(
         fieldName.charAt(0).toUpperCase() + fieldName.slice(1).toLowerCase()
       toast.success(
         i18next.t('{{field}} updated to {{value}} for tag: {{tag}}', {
-          field: fieldLabel,
+          field: i18next.t(fieldLabel),
           value,
           tag,
         })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      showStoredChange(queryClient, (channel) => channel.tag === tag, {
+        [fieldName]: value,
+      })
       onSuccess?.()
     } else {
       reportFailedChange(
@@ -507,7 +553,9 @@ export async function handleBatchEnable(
       toast.success(
         i18next.t('{{count}} channel(s) enabled', { count: ids.length })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      showStoredChange(queryClient, (channel) => ids.includes(channel.id), {
+        status: CHANNEL_STATUS.ENABLED,
+      })
       onSuccess?.()
       return
     }
@@ -549,7 +597,9 @@ export async function handleBatchDisable(
       toast.success(
         i18next.t('{{count}} channel(s) disabled', { count: ids.length })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      showStoredChange(queryClient, (channel) => ids.includes(channel.id), {
+        status: CHANNEL_STATUS.MANUAL_DISABLED,
+      })
       onSuccess?.()
       return
     }
@@ -586,7 +636,9 @@ export async function handleBatchSetTag(
     const response = await batchSetChannelTag({ ids, tag })
     if (response.success) {
       toast.success(i18next.t(SUCCESS_MESSAGES.TAG_SET))
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      showStoredChange(queryClient, (channel) => ids.includes(channel.id), {
+        tag,
+      })
       onSuccess?.()
     } else {
       reportFailedChange(response, i18next.t('Failed to set tag'), queryClient)
@@ -614,7 +666,9 @@ export async function handleEnableTagChannels(
       toast.success(
         i18next.t('Enabled all channels with tag: {{tag}}', { tag })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      showStoredChange(queryClient, (channel) => channel.tag === tag, {
+        status: CHANNEL_STATUS.ENABLED,
+      })
       onSuccess?.()
     } else {
       reportFailedChange(
@@ -646,7 +700,9 @@ export async function handleDisableTagChannels(
       toast.success(
         i18next.t('Disabled all channels with tag: {{tag}}', { tag })
       )
-      queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
+      showStoredChange(queryClient, (channel) => channel.tag === tag, {
+        status: CHANNEL_STATUS.MANUAL_DISABLED,
+      })
       onSuccess?.()
     } else {
       reportFailedChange(

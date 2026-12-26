@@ -17,8 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
-import { type Table } from '@tanstack/react-table'
-import { Power, PowerOff, Tag, Trash2 } from 'lucide-react'
+import type { Table } from '@tanstack/react-table'
+import { Loader2, Power, PowerOff, Tag, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -48,6 +48,8 @@ import {
 } from '../lib'
 import type { Channel } from '../types'
 
+type BatchAction = 'enable' | 'disable' | 'tag' | 'delete'
+
 interface DataTableBulkActionsProps<TData> {
   table: Table<TData>
 }
@@ -60,6 +62,8 @@ export function DataTableBulkActions<TData>({
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [tagValue, setTagValue] = useState('')
+  const [runningAction, setRunningAction] = useState<BatchAction | null>(null)
+  const isRunning = runningAction !== null
   const currentUser = useAuthStore((s) => s.auth.user)
   const canEditSensitive = hasPermission(
     currentUser,
@@ -82,33 +86,48 @@ export function DataTableBulkActions<TData>({
     table.resetRowSelection()
   }
 
-  const handleEnableAll = () => {
-    handleBatchEnable(selectedIds, queryClient, handleClearSelection)
+  // Many channels take a while to save; no other batch starts meanwhile.
+  const run = async (action: BatchAction, save: () => Promise<void>) => {
+    setRunningAction(action)
+    try {
+      await save()
+    } finally {
+      setRunningAction(null)
+    }
   }
 
-  const handleDisableAll = () => {
-    handleBatchDisable(selectedIds, queryClient, handleClearSelection)
-  }
+  const handleEnableAll = () =>
+    run('enable', () =>
+      handleBatchEnable(selectedIds, queryClient, handleClearSelection)
+    )
+
+  const handleDisableAll = () =>
+    run('disable', () =>
+      handleBatchDisable(selectedIds, queryClient, handleClearSelection)
+    )
 
   const handleDeleteAll = () => {
     if (!canEditSensitive) return
-    handleBatchDelete(selectedIds, queryClient, () => {
-      setShowDeleteConfirm(false)
-      handleClearSelection()
-    })
+    void run('delete', () =>
+      handleBatchDelete(selectedIds, queryClient, () => {
+        setShowDeleteConfirm(false)
+        handleClearSelection()
+      })
+    )
   }
 
-  const handleSetTag = () => {
-    handleBatchSetTag(selectedIds, tagValue || null, queryClient, () => {
-      setShowTagDialog(false)
-      setTagValue('')
-      handleClearSelection()
-    })
-  }
+  const handleSetTag = () =>
+    run('tag', () =>
+      handleBatchSetTag(selectedIds, tagValue || null, queryClient, () => {
+        setShowTagDialog(false)
+        setTagValue('')
+        handleClearSelection()
+      })
+    )
 
   return (
     <>
-      <BulkActionsToolbar table={table} entityName='channel'>
+      <BulkActionsToolbar table={table} entityName={t('channel')}>
         <Tooltip>
           <TooltipTrigger
             render={
@@ -116,13 +135,18 @@ export function DataTableBulkActions<TData>({
                 variant='outline'
                 size='icon'
                 onClick={handleEnableAll}
+                disabled={isRunning}
                 className='size-8'
                 aria-label={t('Enable selected channels')}
                 title={t('Enable selected channels')}
               />
             }
           >
-            <Power />
+            {runningAction === 'enable' ? (
+              <Loader2 className='animate-spin' />
+            ) : (
+              <Power />
+            )}
             <span className='sr-only'>{t('Enable selected channels')}</span>
           </TooltipTrigger>
           <TooltipContent>
@@ -137,13 +161,18 @@ export function DataTableBulkActions<TData>({
                 variant='outline'
                 size='icon'
                 onClick={handleDisableAll}
+                disabled={isRunning}
                 className='size-8'
                 aria-label={t('Disable selected channels')}
                 title={t('Disable selected channels')}
               />
             }
           >
-            <PowerOff />
+            {runningAction === 'disable' ? (
+              <Loader2 className='animate-spin' />
+            ) : (
+              <PowerOff />
+            )}
             <span className='sr-only'>{t('Disable selected channels')}</span>
           </TooltipTrigger>
           <TooltipContent>
@@ -158,6 +187,7 @@ export function DataTableBulkActions<TData>({
                 variant='outline'
                 size='icon'
                 onClick={() => setShowTagDialog(true)}
+                disabled={isRunning}
                 className='size-8'
                 aria-label={t('Set tag for selected channels')}
                 title={t('Set tag for selected channels')}
@@ -184,6 +214,7 @@ export function DataTableBulkActions<TData>({
                   if (!canEditSensitive) return
                   setShowDeleteConfirm(true)
                 }}
+                disabled={isRunning}
                 aria-disabled={!canEditSensitive}
                 className={cn(
                   'size-8',
@@ -216,13 +247,10 @@ export function DataTableBulkActions<TData>({
         open={showTagDialog}
         onOpenChange={setShowTagDialog}
         title={t('Set Tag')}
-        description={
-          <>
-            {t('Set a tag for')}
-            {selectedIds.length}{' '}
-            {t('selected channel(s). Leave empty to remove tag.')}
-          </>
-        }
+        description={t(
+          'Set a tag for {{count}} selected channel(s). Leave empty to remove tag.',
+          { count: selectedIds.length }
+        )}
         contentHeight='auto'
         bodyClassName='space-y-4'
         footer={
@@ -236,7 +264,10 @@ export function DataTableBulkActions<TData>({
             >
               {t('Cancel')}
             </Button>
-            <Button onClick={handleSetTag}>{t('Set Tag')}</Button>
+            <Button onClick={handleSetTag} disabled={isRunning}>
+              {runningAction === 'tag' && <Loader2 className='animate-spin' />}
+              {t('Set Tag')}
+            </Button>
           </>
         }
       >
@@ -258,13 +289,10 @@ export function DataTableBulkActions<TData>({
         open={showDeleteConfirm}
         onOpenChange={setShowDeleteConfirm}
         title={t('Delete Channels?')}
-        description={
-          <>
-            {t('Are you sure you want to delete')}
-            {selectedIds.length}{' '}
-            {t('channel(s)? This action cannot be undone.')}
-          </>
-        }
+        description={t(
+          'Are you sure you want to delete {{count}} channel(s)? This action cannot be undone.',
+          { count: selectedIds.length }
+        )}
         contentHeight='auto'
         footer={
           <>
@@ -277,8 +305,11 @@ export function DataTableBulkActions<TData>({
             <Button
               variant='destructive'
               onClick={handleDeleteAll}
-              disabled={!canEditSensitive}
+              disabled={!canEditSensitive || isRunning}
             >
+              {runningAction === 'delete' && (
+                <Loader2 className='animate-spin' />
+              )}
               {t('Delete')}
             </Button>
           </>

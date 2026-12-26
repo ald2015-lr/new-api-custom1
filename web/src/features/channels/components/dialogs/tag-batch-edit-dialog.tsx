@@ -97,6 +97,7 @@ export function TagBatchEditDialog({
   const loadTagData = async () => {
     if (!currentTag) return
 
+    setNewTag(currentTag)
     setIsLoading(true)
     try {
       // Fetch current tag models
@@ -111,9 +112,6 @@ export function TagBatchEditDialog({
       if (allModelsResponse.success && allModelsResponse.data) {
         // Available models could be used for autocomplete in the future
       }
-
-      // Initialize new tag with current tag name
-      setNewTag(currentTag)
     } catch (_error: unknown) {
       handleServerError(_error, t('Failed to load tag data'))
     } finally {
@@ -145,12 +143,11 @@ export function TagBatchEditDialog({
 
     setIsSaving(true)
     try {
-      const params: Record<string, string | undefined> = {
-        tag: currentTag,
-      }
+      const params: TagOperationParams = { tag: currentTag }
 
       if (newTag !== currentTag) {
-        params.new_tag = newTag || undefined
+        // An empty name takes the tag off the channels.
+        params.new_tag = newTag
       }
 
       if (models.trim()) {
@@ -171,9 +168,7 @@ export function TagBatchEditDialog({
         return
       }
 
-      const response = await editTagChannels(
-        params as unknown as TagOperationParams
-      )
+      const response = await editTagChannels(params)
       if (response.success) {
         toast.success(t('Tag updated successfully'))
         queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })

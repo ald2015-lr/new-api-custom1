@@ -129,6 +129,24 @@ test('translates the disabled reasons the server writes and shows upstream text 
   expect(screen.getByText(upstream)).toBeInTheDocument()
 })
 
+test('is as wide as the key table, whose last column has the actions', async () => {
+  vi.spyOn(api, 'post').mockResolvedValue(
+    keyStatusResponse([{ index: 0, status: 1 }])
+  )
+
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channelSchema.parse(multiKeyChannel)} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  // The table needs 800 px: 4xl is 896 px, the default of a dialog 672 px.
+  expect(await screen.findByRole('table')).toHaveClass('min-w-[800px]')
+  expect(screen.getByRole('dialog')).toHaveClass('sm:max-w-4xl')
+})
+
 /** Opens Manage Keys from inside another dialog, as the channel drawer does. */
 function ManageKeysInsideDialog(props: { channel: Channel }) {
   const { setCurrentRow } = useChannels()
