@@ -230,7 +230,7 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | `service/group.go`（`SelectableGroups`）、`controller/group.go`（`GetGroups` 的 `?selectable=true`）、`web/src/features/users/api.ts`（`getSelectableGroups`）、`web/src/features/usage-logs/components/common-logs-filter-bar.tsx`；测试 `service/group_auto_groups_test.go`、`web/src/features/usage-logs/components/__tests__/group-filter.test.tsx` | 管理员看使用日志时，分组筛选只列用户能选的分组（包括只给某些用户分组开放的），下架的不列出来；要查下架分组的旧日志，直接输入分组名。渠道、用户等页面仍然列出全部分组 |
 | 新文件 `model/mysql_dial.go`（在 `init` 里用 `mysql.RegisterDialContext("tcp", …)` 接管 MySQL 的连接）、`model/mysql_dial_linux.go`、`model/mysql_dial_other.go`、`model/main.go`（`completeMySQLDSN`：给 MySQL 加 `interpolateParams=true` 并关掉 `PrepareStmt`，改回去会让一条断掉的连接卡住所有相同的查询）、`model/log_index.go`、`service/log_index_cli.go`（`main.go` 里的 `log-index` 命令）、`model/log_hours.go`（表 `log_hours`，`model/main.go` 的两处迁移列表；任务 `log_hours` 在 `model/system_task.go`、`controller/system_task_handlers.go`、`web/src/features/system-info/constants.ts`），以及 `model/log.go`（`logUserId`、`selectLogs`、`LogFilter.userIndexHint`：让 MySQL 只用 `idx_logs_user_usage`，丢了没有测试会发现，只是按密钥等筛选的统计又变慢；`logPageColumns`、`logPageDB`、`logPageError`、`ErrLogSearchTooLong`：日志页面的查询最多 30 秒；`SumUsedQuota` 没有筛选条件时调用 `sumSiteQuota`；`countLogsUpToCap` 多一个 `hint` 参数，`SumUsedQuota` 多一个 `userId` 参数）、`controller/log.go`（`GetLogsSelfStat`）、`common/log_text.zh-CN.json`；测试 `model/mysql_dial_test.go`、`model/log_index_test.go`、`model/log_hours_test.go`、`controller/log_export_test.go` | 数据库连接丢包时不再干等（第三十九节），日志很多时的三个索引和按账号编号查日志（第四十节） |
 | `model/{redemption,topup,user}.go`（`GetAllRedemptions`、`SearchRedemptions`、`GetUserTopUps`、`GetAllTopUps`、`SearchAllTopUps`、`SearchUserTopUps`、`GetAllUsers`、`SearchUsers`）、`model/main.go`（`configureConnectionPool`） | 只读的列表不再开事务：开始、提交和重新准备语句要多跑 4 到 7 个来回，数据库离得远时每次多等 0.1 秒以上。上游改这几个函数时保留不开事务的写法。连接池见第三十九节 |
-| 新文件 `model/write_outcome.go`（`transact`、`RepeatFailedWrite`、`IsWriteResultUnknown`）和测试 `model/write_outcome_test.go`，以及 `model/topup.go`（`settleTopUpOrder`、`PaymentOrderRefused`、`ConfirmSubscriptionOrderMissing`；`GetTopUpByTradeNo` 多返回一个错误）、`controller/topup_{stripe,creem,waffo,waffo_pancake}.go`、`controller/subscription_payment_epay.go`、`service/waffo_pancake.go`（付款回调）、`model/subscription.go`（`RefundSubscriptionPreConsume` 和它用的 `postConsumeUserSubscriptionDeltaTx`）、`service/{billing,billing_session,funding_source,quota,text_quota,violation_fee}.go`（`SettleRequest`）、`model/task.go`（`ReturnQuota`、`RefundDue`、`GetTasksWithRefundDue`，去掉了 `TaskBulkUpdateByID`）、`service/{task_billing,task_polling}.go`、`relay/channel/task/jsplugin/adaptor.go`（`service.DoTaskPollRequest`）、`controller/relay.go`（任务提交后的结算）、`model/redemption.go`（`CreateRedemptions`）、`common/email.go`、`model/user.go`（`NewAffCode`、`ExplainTakenAccountValue`）、`controller/user_quota.go`（`writeMoneyActionError`） | 见第四十五节。合并时注意：改余额、订阅、任务额度的事务用 `transact`，只有确定没写入的错误才能重试，**不要给它们加普通的重试**；付款回调里读订单出错不能当成「订单不存在」；上游新加的结算路径用 `SettleRequest` 而不是只记一行日志；任务失败要经过 `UpdateWithStatus`（它写退款标记），退款要经过 `ReturnQuota`；轮询上游的请求要经过 `DoTaskPollRequest` |
+| 新文件 `model/write_outcome.go`（`transact`、`RepeatFailedWrite`、`IsWriteResultUnknown`）和测试 `model/write_outcome_test.go`，以及 `model/topup.go`（`settleTopUpOrder`、`PaymentOrderRefused`、`ConfirmSubscriptionOrderMissing`；`GetTopUpByTradeNo` 多返回一个错误）、`controller/topup_{stripe,creem,waffo,waffo_pancake}.go`、`controller/subscription_payment_epay.go`、`service/waffo_pancake.go`（付款回调）、`model/subscription.go`（`RefundSubscriptionPreConsume` 和它用的 `postConsumeUserSubscriptionDeltaTx`）、`service/{billing,billing_session,funding_source,quota,text_quota,violation_fee}.go`（`SettleRequest`）、`model/task.go`（`ReturnQuota`、`RefundAll`、`FinishRefund`、`RefundDue`、`GetTasksWithRefundDue`、`AwaitInsertResult`，去掉了 `TaskBulkUpdateByID`）、测试用的 `internal/dbfault/dbfault.go`、`service/{task_billing,task_polling}.go`、`relay/channel/task/jsplugin/adaptor.go`（`service.DoTaskPollRequest`）、`controller/relay.go`（任务提交后的结算）、`model/redemption.go`（`CreateRedemptions`）、`common/email.go`、`model/user.go`（`NewAffCode`、`ExplainTakenAccountValue`）、`controller/user_quota.go`（`writeMoneyActionError`） | 见第四十五节。合并时注意：改余额、订阅、任务额度的写入，只有一条语句的也一样，用 `repeatTransaction` 或 `transact`（只有它们分得清提交前后断开），只有确定没写入的错误才能重试，**不要给它们加普通的重试**；付款回调里读订单出错不能当成「订单不存在」；上游新加的结算路径用 `SettleRequest` 而不是只记一行日志；任务失败要经过 `UpdateWithStatus`（它写退款标记，不写额度），退款要经过 `RefundAll` 或 `ReturnQuota`；轮询上游的请求要经过 `DoTaskPollRequest` |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
@@ -2858,29 +2858,35 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 - 付了款但不能入账的订单（订单已过期、套餐或用户被删、超过限购次数）也返回成功，因为再发也一样。服务器日志里有一行错误，写着订单号和原因，需要手动补单；
 - Waffo 的「付款进行中」「等待授权」通知不再把订单标成失败，以前这样的订单后来付成功了也不入账。
 
-**扣费和退款：** 确定没写进数据库的错误（死锁、等锁超时、连不上）最多自动试 3 次。连接在等结果时断掉的，不知道有没有生效，不会再试，免得算两次。最后还是没成功的写进服务器日志，搜下面这些字（没有设 `DEFAULT_LANGUAGE=zh-CN` 时日志是英文，搜 `settlement` 和 `not made`），每行都有用户、额度、请求或任务编号：
+**扣费和退款：** 确定没写进数据库的错误（死锁、等锁超时、连不上、还没提交连接就断了）最多自动试 3 次。提交以后等结果时断掉的，不知道有没有生效，不会再试，免得算两次。最后还是没成功的写进服务器日志，搜下面这些字（没有设 `DEFAULT_LANGUAGE=zh-CN` 时日志是英文，搜 `settlement` 和 `not made`），每行都有用户、额度、请求或任务编号：
 
 | 日志里的字 | 意思和处理 |
 |---|---|
 | `结算失败` | 请求已经回答，差额没扣或没退。「还差」是正数就从用户余额里减，负数就加；「结果不明: true」先核对用户余额的变化再决定 |
 | `没有退还预扣` | 请求失败了，预扣的额度没退。写着 `wallet` 的给用户余额加回去，`subscription` 的是订阅用量，`token` 只影响令牌自己的剩余额度 |
-| `任务 … 结算失败` | 视频、图片等异步任务没退款或没补扣差额。失败任务的退款会自动再试（见下），不用急着手动补 |
+| `任务 … 结算失败` | 视频、图片等异步任务没退款或没补扣差额。失败任务的退款会自动再试（见下），包括「结果不明: true」的，不用手动补 |
+| `数据库没有确认任务` | 提交任务时数据库断开，不知道任务存进去没有。预扣先不退，后台一直查，最多 15 分钟：存进去了就照常结算，没有就退还。后面又出现 `一直查不到任务` 的才要处理：按任务编号在 `tasks` 表里找，没有这个任务就把预扣加回用户余额。查的过程中程序重启的，也这样处理 |
 | `改动余额或订阅的操作结果不明` | 见下面「结果不明」 |
 
 结算确定失败时，使用日志记的是实际扣了多少（预扣的额度），日志的管理员信息里有 `settlement_failure`，写着本来应该扣多少。
 
 **异步任务：**
 
-- 任务失败但退款没成功的，轮询时会自动补退，10 分钟后开始，最多试 3 天；退款和清掉任务上的额度是同一个事务，不会退两次；
-- 更新之前就失败、没退款的任务不会自动补，因为分不清哪些已经退过。可以这样找，再看使用日志里有没有同一个任务编号的退款记录，没有的手动加回余额：
+- 任务失败但退款没成功的，轮询时会自动补退，10 分钟后开始，最多试 3 天；退给用户、退给令牌和任务上的额度变化是同一个事务，不会退两次。退款日志没来得及写的也会补上，这期间任务上的额度显示为负数，是正常的；
+- 退款和查询任务状态同时进行，每轮最多等退款 1 分钟。给某个用户退款时数据库一直没做成（比如他的余额被别的连接锁住），这个用户的退款停 10 分钟再试，不影响别人；
+- 更新之前就失败、没退款的任务不会自动补，因为分不清哪些已经退过。所有服务器都更新完以后，可以这样找。把时间改成最后一台更新完的时间，按数据库的时区写（`SELECT NOW()` 可以看到）：
 
   ```sql
   SELECT task_id, user_id, quota, fail_reason FROM tasks
-  WHERE status = 'FAILURE' AND quota <> 0 AND created_at > UNIX_TIMESTAMP() - 30 * 86400;
+  WHERE status = 'FAILURE' AND quota > 0 AND created_at > UNIX_TIMESTAMP() - 30 * 86400
+    AND updated_at < UNIX_TIMESTAMP('2026-01-01 12:00:00')
+    AND COALESCE(CAST(private_data AS CHAR), '') NOT LIKE '%"refund_due": true%';
   ```
 
+  **更新之后失败的任务不要手动补**，它们会自动退，手动加了就退两次，上面的条件已经排除。查出来的每一条，在使用日志里搜任务编号：除了提交时那条扣费，还有退款或差额记录的，已经退过或者按实际用量收过费，不用管；只有提交时那条扣费的，手动加回余额。有的渠道任务失败也按用量收费，用量正好等于预扣时没有差额记录，这样的渠道先核对再加；
+
 - 渠道删掉后，它没完成的任务标记为失败并退款（以前不退）。只是停用渠道不受影响；
-- 一家上游不回应，不再拖住其他任务：同时查询最多 8 个渠道；一次查询 40 秒没有动静就放弃，最多 2 分钟；一个渠道每轮最多查 1 分钟，没查到的任务下一轮先查。上游一直不回应时，每 10 分钟才算一次查询失败，按 `TASK_POLL_MAX_FAILURES` 的默认值 20，约 3 个多小时后任务失败并退款，上游恢复后重新计数。
+- 一家上游不回应，不再拖住其他任务：同时查询最多 8 个渠道；一次查询 40 秒没有动静就放弃，最多 2 分钟；一个渠道每轮最多查 1 分钟，没查到的任务下一轮先查，下一轮由哪台服务器做都一样（位置记在后台任务的结果 `resume_after` 里）；一个渠道有多个凭证账号、按批查询的，按账号轮流。上游一直不回应时，每 10 分钟才算一次查询失败，按 `TASK_POLL_MAX_FAILURES` 的默认值 20，约 3 个多小时后任务失败并退款，上游恢复后重新计数。
 
 **结果不明：** 调整用户余额、分配套餐、用余额买套餐、生成兑换码时，如果数据库连接中断，页面会提示「不确定这次操作是否已生效」。**先看用户余额、订阅或兑换码列表，确认没生效再重做**，直接重做可能加两次。
 
