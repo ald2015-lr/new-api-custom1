@@ -142,11 +142,11 @@ func (u channelQuotaUsage) add(other channelQuotaUsage) channelQuotaUsage {
 var (
 	// channelQuotaPending is the usage of this node that is not yet on its way
 	// to the database, per channel and per start of the day it was made on,
-	// and channelQuotaWriting the channels a flush is writing. The snapshot
+	// and channelQuotaWriting that which a flush is writing. The snapshot
 	// already contains both. They and the timer of the next flush are guarded
 	// by channelQuotaLimitMu.
 	channelQuotaPending    = map[int]map[int64]channelQuotaUsage{}
-	channelQuotaWriting    = map[int]struct{}{}
+	channelQuotaWriting    = map[int]channelQuotaUsage{}
 	channelQuotaFlushTimer *time.Timer
 	// channelQuotaFlushMu keeps a flush apart from other flushes and from an
 	// administrator's change of the same rows. It is taken before
@@ -239,7 +239,7 @@ func FlushChannelQuotaLimitUsage() {
 			row.days = append(row.days, channelQuotaDay{day, days[day]})
 		}
 		rows = append(rows, row)
-		channelQuotaWriting[channelId] = struct{}{}
+		channelQuotaWriting[channelId] = totalChannelQuotaUsage(days)
 	}
 	clear(channelQuotaPending)
 	channelQuotaLimitMu.Unlock()
@@ -253,6 +253,9 @@ func FlushChannelQuotaLimitUsage() {
 	finish := func(row *channelQuotaRow) {
 		channelQuotaLimitMu.Lock()
 		defer channelQuotaLimitMu.Unlock()
+		if _, writing := channelQuotaWriting[row.channelId]; !writing {
+			return // the exit has logged it
+		}
 		for _, unwritten := range row.days {
 			addChannelQuotaPendingLocked(row.channelId, unwritten.day, unwritten.usage, channelQuotaFlushRetryDelay)
 		}
@@ -278,6 +281,31 @@ func FlushChannelQuotaLimitUsage() {
 	if err != nil {
 		common.SysError(common.LogText("the database cannot be reached, the usage of %d limited channels is kept: %v", len(untried), err))
 	}
+}
+
+func totalChannelQuotaUsage(days map[int64]channelQuotaUsage) (total channelQuotaUsage) {
+	for _, usage := range days {
+		total = total.add(usage)
+	}
+	return total
+}
+
+// logUnsavedChannelQuotaUsage logs at exit the usage of limited channels that
+// did not reach the database, and takes it away.
+func logUnsavedChannelQuotaUsage() {
+	channelQuotaLimitMu.Lock()
+	defer channelQuotaLimitMu.Unlock()
+	describe := func(channelId int, usage channelQuotaUsage) string {
+		return common.LogText("limited channel %d: quota %+d, requests %+d", channelId, usage.quota, usage.count)
+	}
+	for channelId, days := range channelQuotaPending {
+		common.SysError(common.LogText("usage at exit: not written, please correct it: %s", describe(channelId, totalChannelQuotaUsage(days))))
+	}
+	for channelId, usage := range channelQuotaWriting {
+		common.SysError(common.LogText("usage at exit: it is not known whether it was written, please check: %s", describe(channelId, usage)))
+	}
+	clear(channelQuotaPending)
+	clear(channelQuotaWriting)
 }
 
 func channelQuotaLimits() map[int]ChannelQuotaLimit {

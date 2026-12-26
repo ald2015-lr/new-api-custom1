@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -488,6 +489,50 @@ func TestServerStopNamesAWaitingReservation(t *testing.T) {
 			assert.Contains(t, logs, fmt.Sprintf("reservation for request %s: user %d, funding %s, %s, token 7", relayInfo.RequestId, userId, source, want))
 			release <- struct{}{}
 		}
+		<-ended
+	}
+}
+
+// The refund and the settlement of a task hold up the exit too, up to their last
+// step, the usage log.
+func TestServerStopWaitsForTheBillingOfTasks(t *testing.T) {
+	truncate(t)
+	const userID, channelID = 898, 899
+	seedUser(t, userID, 10_000)
+	seedChannel(t, channelID)
+	const callback = "test:hold_log"
+	waiting, release := make(chan struct{}), make(chan struct{})
+	require.NoError(t, model.LOG_DB.Callback().Create().Before("gorm:create").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "logs" {
+			waiting <- struct{}{}
+			<-release
+		}
+	}))
+	t.Cleanup(func() { _ = model.LOG_DB.Callback().Create().Remove(callback) })
+	refunded, settled := makeTask(userID, channelID, 500, 0, BillingSourceWallet, 0), makeTask(userID, channelID, 500, 0, BillingSourceWallet, 0)
+	refunded.TaskID, settled.TaskID = "task_refunded", "task_settled"
+	drawing := &model.Midjourney{UserId: userID, MjId: "drawing", ChannelId: channelID, Quota: 300, Progress: "0%"}
+	for _, row := range []any{refunded, settled, drawing} {
+		require.NoError(t, model.DB.Create(row).Error)
+	}
+	drawing.Status, drawing.Progress = "FAILURE", "100%"
+
+	for want, work := range map[string]func(){
+		"the refund of task task_refunded: user 898, charged so far 500 quota": func() { RefundTaskQuota(context.Background(), refunded, "refused") },
+		"the settlement of task task_settled: user 898, charged so far 500 quota": func() {
+			RecalculateTaskQuota(context.Background(), settled, 700, common.NewMessage("actual usage"))
+		},
+		"the refund of failed Midjourney task drawing: user 898, 300 quota": func() { FailMidjourneyTask(context.Background(), drawing, "", "refused") },
+	} {
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			work()
+		}()
+		<-waiting
+		assert.Contains(t, captureErrorLog(func() { WaitForBilling(time.Millisecond) }), want)
+		release <- struct{}{}
+		WaitForBilling(time.Minute)
 		<-ended
 	}
 }

@@ -249,6 +249,8 @@ func (midjourneyPollHandler) Interval() time.Duration { return 15 * time.Second 
 
 func (midjourneyPollHandler) NewPayload() any { return nil }
 
+func (midjourneyPollHandler) Interruptible() {}
+
 func (midjourneyPollHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	summary := runMidjourneyTaskUpdateOnce(ctx, service.NewSystemTaskProgressReporter(task, runnerID))
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
@@ -276,6 +278,8 @@ func (asyncTaskPollHandler) Enabled() bool {
 func (asyncTaskPollHandler) Interval() time.Duration { return 15 * time.Second }
 
 func (asyncTaskPollHandler) NewPayload() any { return nil }
+
+func (asyncTaskPollHandler) Interruptible() {}
 
 func (asyncTaskPollHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
 	summary := service.RunTaskPollingOnce(ctx, service.NewSystemTaskProgressReporter(task, runnerID))

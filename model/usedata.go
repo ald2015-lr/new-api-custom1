@@ -69,6 +69,10 @@ var quotaDataSaveLock sync.Mutex
 
 const quotaDataKeepSeconds = 24 * 3600
 
+// quotaDataSaving 是正在写库、还没有结果的条目，停机时来不及等的要记日志。
+// 由 CacheQuotaDataLock 保护。
+var quotaDataSaving = map[*QuotaData]struct{}{}
+
 func logQuotaDataCache(quotaData *QuotaData) {
 	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
 		quotaData.UserID,
@@ -135,13 +139,25 @@ func SaveQuotaDataCache() {
 	CacheQuotaDataLock.Lock()
 	cache := CacheQuotaData
 	CacheQuotaData = make(map[string]*QuotaData)
+	for _, quotaData := range cache {
+		quotaDataSaving[quotaData] = struct{}{}
+	}
 	CacheQuotaDataLock.Unlock()
 	var kept, lost atomic.Int64
+	// 停机时已经记过日志的不再放回
 	keep := func(quotaData *QuotaData) {
 		kept.Add(1)
 		CacheQuotaDataLock.Lock()
 		defer CacheQuotaDataLock.Unlock()
-		logQuotaDataCache(quotaData)
+		if _, saving := quotaDataSaving[quotaData]; saving {
+			delete(quotaDataSaving, quotaData)
+			logQuotaDataCache(quotaData)
+		}
+	}
+	finish := func(quotaData *QuotaData) {
+		CacheQuotaDataLock.Lock()
+		defer CacheQuotaDataLock.Unlock()
+		delete(quotaDataSaving, quotaData)
 	}
 	untried, err := writeEach(slices.Collect(maps.Values(cache)), func(db *gorm.DB, quotaData *QuotaData) error {
 		found, err := increaseQuotaData(db, quotaData)
@@ -151,6 +167,7 @@ func SaveQuotaDataCache() {
 		return db.Table("quota_data").Create(quotaData).Error
 	}, func(quotaData *QuotaData, err error) {
 		if err == nil {
+			finish(quotaData)
 			return
 		}
 		if !IsWriteResultUnknown(err) && quotaData.CreatedAt > common.GetTimestamp()-quotaDataKeepSeconds {
@@ -158,8 +175,8 @@ func SaveQuotaDataCache() {
 			return
 		}
 		lost.Add(1)
-		common.SysError(common.LogText("dashboard data: a record could not be saved, or its write got no answer, and is not written again: user %d, model %s, hour %d, requests %d, quota %d, tokens %d: %v",
-			quotaData.UserID, quotaData.ModelName, quotaData.CreatedAt, quotaData.Count, quotaData.Quota, quotaData.TokenUsed, err))
+		finish(quotaData)
+		quotaData.logLost(err)
 	})
 	for _, quotaData := range untried {
 		keep(quotaData)
@@ -171,6 +188,26 @@ func SaveQuotaDataCache() {
 		common.SysError(common.LogText("dashboard data: %d records are kept for the next save, %d were lost", kept.Load(), lost.Load()))
 	}
 	common.SysLog(common.LogText("saved dashboard data, %d records", int64(len(cache))-kept.Load()-lost.Load()))
+}
+
+// logLost 记下看板少了的一条。
+func (quotaData *QuotaData) logLost(err error) {
+	common.SysError(common.LogText("dashboard data: a record could not be saved, or its write got no answer, and is not written again: user %d, model %s, hour %d, requests %d, quota %d, tokens %d: %v",
+		quotaData.UserID, quotaData.ModelName, quotaData.CreatedAt, quotaData.Count, quotaData.Quota, quotaData.TokenUsed, err))
+}
+
+// logUnsavedQuotaData 在停机时把没有写进库的看板数据逐条记日志，并从内存里去掉。
+func logUnsavedQuotaData() {
+	CacheQuotaDataLock.Lock()
+	defer CacheQuotaDataLock.Unlock()
+	for _, quotaData := range CacheQuotaData {
+		quotaData.logLost(errStoppedBeforeSave)
+	}
+	for quotaData := range quotaDataSaving {
+		quotaData.logLost(errStoppedBeforeSave)
+	}
+	clear(CacheQuotaData)
+	clear(quotaDataSaving)
 }
 
 // increaseQuotaData 把 quotaData 加到同一个键的每一行上（一个键有多行时每行都加，

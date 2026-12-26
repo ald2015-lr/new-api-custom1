@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -57,13 +58,16 @@ func SaveUsageDuringShutdown() (finish func(limit time.Duration) (ended <-chan s
 func saveUsageNow() {
 	FlushBatchUpdates()
 	FlushChannelQuotaLimitUsage()
-	CacheQuotaDataLock.Lock()
-	dashboard := len(CacheQuotaData)
-	CacheQuotaDataLock.Unlock()
-	if dashboard > 0 {
+	if quotaDataUnsaved() {
 		SaveQuotaDataCache()
 	}
 	settleUnknownPreConsumes()
+}
+
+func quotaDataUnsaved() bool {
+	CacheQuotaDataLock.Lock()
+	defer CacheQuotaDataLock.Unlock()
+	return len(CacheQuotaData) > 0
 }
 
 func usageUnsaved() bool {
@@ -78,8 +82,11 @@ func usageUnsaved() bool {
 	channelQuotaLimitMu.Lock()
 	limited := len(channelQuotaPending)
 	channelQuotaLimitMu.Unlock()
-	return limited > 0 || len(openUnknownPreConsumes()) > 0
+	return limited > 0 || quotaDataUnsaved() || len(openUnknownPreConsumes()) > 0
 }
+
+// errStoppedBeforeSave is the reason for which an amount was not saved at exit.
+var errStoppedBeforeSave = errors.New("the server stopped")
 
 // logUnsavedUsage logs the amounts that never reached the database, for the
 // operator to correct, those a flush is still writing, and the charges that
@@ -89,6 +96,8 @@ func logUnsavedUsage() {
 	for _, charge := range openUnknownPreConsumes() {
 		charge.giveUp(errStoppedBeforeLookup)
 	}
+	logUnsavedQuotaData()
+	logUnsavedChannelQuotaUsage()
 	// Under one lock, so that a flush cannot put a row back in between, which
 	// would neither be written nor logged.
 	batchFlushUnfinishedMu.Lock()

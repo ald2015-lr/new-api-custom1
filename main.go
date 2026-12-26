@@ -299,6 +299,7 @@ func main() {
 	// 内存里攒着的用量（用户、令牌、渠道的额度，看板数据）马上写一次，等请求结束时
 	// 每 2 秒再写，最后再写一次：容器被强制结束时，最多丢最后几秒的，而不是全部
 	finishSaving := model.SaveUsageDuringShutdown()
+	waitForSystemTasks := service.StopSystemTasks()
 
 	// SSE streams may run for minutes; give them time to finish before forced exit
 	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
@@ -307,6 +308,7 @@ func main() {
 	// and the last save share 25 seconds: the container is given 30 more than
 	// SHUTDOWN_TIMEOUT_SECONDS (deploy/docker-compose.yml).
 	deadline := time.Now().Add(25 * time.Second)
+	waitForSystemTasks(3 * time.Second)
 	service.WaitForBilling(15 * time.Second)
 	common.SysLog(common.LogText("flushing batched quota updates before exit"))
 	finishSaving(time.Until(deadline))

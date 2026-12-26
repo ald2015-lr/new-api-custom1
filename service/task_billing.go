@@ -293,6 +293,16 @@ func refundFailedTask(ctx context.Context, task *model.Task, reason string) bool
 	return RefundTaskQuota(ctx, task, reason)
 }
 
+// startTaskBillingWork makes the exit of the server wait for the refund or the
+// settlement of a task until ended is called: besides the money there are the
+// usage counters and the usage log.
+func startTaskBillingWork(task *model.Task, work string) (ended func()) {
+	taskID, userID, tokenID, quota := task.TaskID, task.UserId, task.PrivateData.TokenId, task.Quota
+	return startBillingWork(&billingWork{open: func() string {
+		return common.LogText("the %s of task %s: user %d, charged so far %d quota, token %d", work, taskID, userID, quota, tokenID)
+	}})
+}
+
 // RefundTaskQuota 统一的任务失败退款逻辑。
 // 当异步任务失败时，退还资金与令牌额度，并回减用户和渠道用量。
 // 返回资金来源是否已成功退还；失败时保留 quota，由轮询稍后重试
@@ -302,6 +312,7 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 	if task.Quota == 0 {
 		return true
 	}
+	defer startTaskBillingWork(task, "refund")()
 
 	// 1. 退还资金来源（钱包或订阅）和令牌额度
 	quota := task.Quota
@@ -384,6 +395,7 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		reason.Error(),
 	))
 
+	defer startTaskBillingWork(task, "settlement")()
 	// 调整资金来源、令牌额度和任务记录的 quota
 	if quotaDelta < 0 {
 		paid, err := task.ReturnQuota(actualQuota)

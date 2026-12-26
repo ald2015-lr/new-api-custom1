@@ -619,6 +619,35 @@ func TestLostAnswersDatabaseMatrix(t *testing.T) {
 			require.NoError(t, DB.Find(&dashboard).Error)
 			require.Len(t, dashboard, 1)
 			assert.Equal(t, 200, dashboard[0].Quota)
+
+			// A save of channels reads the same errors, but looks what is stored
+			// (runSave): the channel is there once, under the id it is given.
+			require.NoError(t, DB.AutoMigrate(&Channel{}, &Ability{}, &SystemTask{}, &SystemTaskLock{}))
+			t.Cleanup(WaitForChannelReloads)
+			for _, statement := range []string{"insert into channels", "commit"} {
+				added := []Channel{{Name: statement, Models: "m1", Group: "default"}}
+				losing(statement, func() { err = BatchInsertChannels(added) })
+				require.NoError(t, err)
+				WaitForChannelReloads()
+				var stored []Channel
+				require.NoError(t, DB.Where("name = ?", statement).Find(&stored).Error)
+				require.Len(t, stored, 1)
+				assert.Equal(t, stored[0].Id, added[0].Id)
+			}
+
+			// A failed drawing and its refund.
+			require.NoError(t, DB.AutoMigrate(&Midjourney{}))
+			drawing := &Midjourney{UserId: 1, MjId: "drawing", Status: "IN_PROGRESS", Progress: "10%", Quota: 50}
+			require.NoError(t, drawing.Insert())
+			drawing.Status, drawing.Progress = "FAILURE", "100%"
+			var ended bool
+			losing("commit", func() { ended, _, err = drawing.FailWithRefund("IN_PROGRESS") })
+			require.NoError(t, err)
+			assert.True(t, ended)
+			ended, _, err = drawing.FailWithRefund("IN_PROGRESS")
+			require.NoError(t, err)
+			assert.False(t, ended)
+			assert.Equal(t, 1000, usersByID(t)[1].Quota)
 		})
 	}
 }
@@ -764,6 +793,11 @@ func TestSaveUsageDuringShutdown(t *testing.T) {
 	assert.Equal(t, 100, dashboard.Quota)
 
 	require.NoError(t, DecreaseUserQuota(1, 70, false))
+	LogQuotaData(QuotaDataLogParams{UserID: 1, Username: "u", ModelName: "late", CreatedAt: 7200, Quota: 30, TokenUsed: 5})
+	channelQuotaLimitMu.Lock()
+	addChannelQuotaPendingLocked(9, 0, channelQuotaUsage{quota: 40, count: 2}, time.Hour)
+	addChannelQuotaPendingLocked(9, 86400, channelQuotaUsage{quota: 5, count: 1}, time.Hour)
+	channelQuotaLimitMu.Unlock()
 	faults.set(func(step string, _ bool) error {
 		if step == "connect" || step == "ping" {
 			return mysql.ErrInvalidConn
@@ -774,6 +808,8 @@ func TestSaveUsageDuringShutdown(t *testing.T) {
 	var ended <-chan struct{}
 	logs := captureSystemLog(t, func() { ended = finish(20 * time.Millisecond) })
 	assert.Contains(t, logs, "not written, please correct it: user 1: balance -70, used quota +0, requests +0, wallet usage +70, wallet refunds 0")
+	assert.Contains(t, logs, "is not written again: user 1, model late, hour 7200, requests 1, quota 30, tokens 5")
+	assert.Contains(t, logs, "limited channel 9: quota +45, requests +3")
 	assert.False(t, usageUnsaved(), "an amount that was logged must not be written after that")
 	faults.set(nil)
 	select {
