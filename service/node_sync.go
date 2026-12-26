@@ -176,6 +176,7 @@ func syncNodeTopics(ctx context.Context) bool {
 	for i, topic := range topics {
 		taskTypes[i] = model.SyncTaskType(topic)
 	}
+	var reloads sync.WaitGroup
 	revisions, err := func() (map[string]int64, error) {
 		defer nodeSync.listing.Unlock()
 		return model.GetLatestSystemTaskIDs(taskTypes)
@@ -190,7 +191,6 @@ func syncNodeTopics(ctx context.Context) bool {
 		}
 		return false
 	}
-	var reloads sync.WaitGroup
 	ran := false
 	for _, topic := range topics {
 		revision := revisions[model.SyncTaskType(topic)]

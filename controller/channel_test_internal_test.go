@@ -631,7 +631,10 @@ func TestChannelTestsGoOnPastASilentUpstream(t *testing.T) {
 			}
 			<-r.Context().Done()
 		}))
-		t.Cleanup(server.Close)
+		t.Cleanup(func() {
+			server.CloseClientConnections() // Close waits for them
+			server.Close()
+		})
 		return server.URL
 	}
 	const chatReply = `{"id":"1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}`

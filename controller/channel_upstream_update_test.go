@@ -55,6 +55,7 @@ func TestReadingTheModelListOfASilentUpstreamEnds(t *testing.T) {
 				<-r.Context().Done()
 			}))
 			defer server.Close()
+			defer server.CloseClientConnections() // Close waits for them
 			done := make(chan error, 1)
 			go func() {
 				_, err := fetchChannelUpstreamModelIDs(&model.Channel{Type: constant.ChannelTypeOpenAI, Key: "k", BaseURL: &server.URL})
