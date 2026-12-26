@@ -538,6 +538,8 @@ describe('Email code on sign-in', () => {
     for (const text of [
       'Check that the daily quota of your mail service is large enough.',
       'has to add one before it can sign in',
+      'refuse (allowed domains, QQ number only, no aliases) has to change it at its next sign-in',
+      'can no longer read the old address, cannot sign in until an administrator changes it',
       'two-factor authentication or a passkey uses that instead',
       'sends a test email to your own address first',
     ]) {

@@ -20,6 +20,7 @@ import { useTranslation } from 'react-i18next'
 
 import { Alert, AlertDescription } from '@/components/ui/alert'
 
+import type { LoginEmailOption } from '../../secure-verification/types'
 import type { LoginEmailCode } from '../hooks/use-login-email-code'
 import { loginEmailProblemText } from '../lib/login-email-problem'
 
@@ -33,6 +34,24 @@ export function LoginEmailProblemAlert(props: { email: LoginEmailCode }) {
   return (
     <Alert variant='destructive'>
       <AlertDescription>{loginEmailProblemText(t, problem)}</AlertDescription>
+    </Alert>
+  )
+}
+
+/** Says before the code that the address has to be replaced after it. */
+export function LoginEmailChangeNote(props: { option: LoginEmailOption }) {
+  const { t } = useTranslation()
+  return (
+    <Alert role='note'>
+      <AlertDescription>
+        {props.option.email_change_reason === 'qq_number'
+          ? t(
+              'This site now only supports QQ number mailboxes. After this code you have to switch to yours.'
+            )
+          : t(
+              'This site no longer accepts this address. After this code you have to switch to one it accepts.'
+            )}
+      </AlertDescription>
     </Alert>
   )
 }

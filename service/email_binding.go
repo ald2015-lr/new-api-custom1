@@ -92,6 +92,56 @@ func ValidateAccountEmail(email string) (string, error) {
 	return email, nil
 }
 
+// AccountEmailRules are the settings that limit which addresses
+// ValidateAccountEmail accepts, as a page tells them to somebody who has to
+// choose one.
+type AccountEmailRules struct {
+	Domains  []string `json:"domains,omitempty"`   // the only ones accepted
+	QQNumber bool     `json:"qq_number,omitempty"` // qq.com takes the QQ number only
+	NoAlias  bool     `json:"no_alias,omitempty"`  // no + and . before the @; not said when only QQ numbers are left
+}
+
+// CurrentAccountEmailRules returns nil when no such setting is on.
+func CurrentAccountEmailRules() *AccountEmailRules {
+	if !common.EmailDomainRestrictionEnabled && !common.EmailQQNumericOnlyEnabled && !common.EmailAliasRestrictionEnabled {
+		return nil
+	}
+	rules := &AccountEmailRules{QQNumber: common.EmailQQNumericOnlyEnabled, NoAlias: common.EmailAliasRestrictionEnabled}
+	if common.EmailDomainRestrictionEnabled {
+		rules.Domains = slices.DeleteFunc(slices.Clone(common.EmailDomainWhitelist), func(domain string) bool { return strings.TrimSpace(domain) == "" })
+		isNumeric := func(domain string) bool { return slices.Contains(qqNumericMailDomains, domain) }
+		rules.QQNumber = rules.QQNumber && slices.ContainsFunc(rules.Domains, isNumeric)
+		onlyNumbers := rules.QQNumber && !slices.ContainsFunc(rules.Domains, func(domain string) bool { return !isNumeric(domain) })
+		rules.NoAlias = rules.NoAlias && !onlyNumbers
+	}
+	return rules
+}
+
+// Why the site would refuse the address that an account has.
+const (
+	AccountEmailNeedsQQNumber = "qq_number"
+	AccountEmailNotAllowed    = "not_allowed"
+)
+
+// RefusedAccountEmail returns why the settings of today refuse an address that
+// an account already has, or "". Without such a setting every address stays,
+// and also with a list of domains that is empty: no other address would do.
+func RefusedAccountEmail(email string) string {
+	rules := CurrentAccountEmailRules()
+	if strings.TrimSpace(email) == "" || rules == nil || common.EmailDomainRestrictionEnabled && len(rules.Domains) == 0 {
+		return ""
+	}
+	_, err := ValidateAccountEmail(email)
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, ErrAccountEmailQQNumberRequired):
+		return AccountEmailNeedsQQNumber
+	default:
+		return AccountEmailNotAllowed
+	}
+}
+
 func StartEmailBinding(identity AuthIdentity, authorization *model.AuthFlowAuthorization, email string, lang string) (*EmailBindingData, error) {
 	email, err := ValidateAccountEmail(email)
 	if err != nil {

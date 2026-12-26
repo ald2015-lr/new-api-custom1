@@ -32,7 +32,11 @@ import { Label } from '@/components/ui/label'
 import { OTP_LENGTH } from '../../constants'
 import { formatWait } from '../../lib/auth-guard'
 import type { LoginEmailCode } from '../hooks/use-login-email-code'
-import { LoginEmailHint, LoginEmailProblemAlert } from './login-email-notes'
+import {
+  LoginEmailChangeNote,
+  LoginEmailHint,
+  LoginEmailProblemAlert,
+} from './login-email-notes'
 
 /** The code in a pasted text: written `123 456`, or in a line of the mail. */
 function pastedCode(text: string): string {
@@ -93,6 +97,9 @@ export function LoginEmailCodeForm(props: { email: LoginEmailCode }) {
       <p role='status' className='text-sm wrap-anywhere'>
         {status}
       </p>
+      {!email.binding && email.option.email_change_required && (
+        <LoginEmailChangeNote option={email.option} />
+      )}
       {codeSent !== 'no' && (
         <div className='grid gap-2'>
           <Label htmlFor={inputId}>{t('Verification code')}</Label>

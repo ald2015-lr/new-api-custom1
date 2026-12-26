@@ -295,7 +295,12 @@ function LoginEmailCodeNote(props: { id: string }) {
           </li>
           <li>
             {t(
-              'Somebody who cannot receive the email cannot sign in. An administrator can remove the address under "Manage Bindings" in user management; the account then adds a new one at the next sign-in.'
+              'An existing account whose address your email rules refuse (allowed domains, QQ number only, no aliases) has to change it at its next sign-in: first a code to the old address, then one to the new address.'
+            )}
+          </li>
+          <li>
+            {t(
+              'Somebody who cannot receive the email, or can no longer read the old address, cannot sign in until an administrator changes it: Users → Edit → Binding Information → Email → Change.'
             )}
           </li>
           <li>

@@ -336,6 +336,8 @@ describe('Email code of an account with an address', () => {
       send: [sent(), sent('***@example.org')],
       verify: [
         refusal('LOGIN_EMAIL_CHANGED', 'The address changed.', {
+          method: 'email',
+          available: true,
           email: '***@example.org',
         }),
       ],
@@ -548,5 +550,149 @@ describe('Email code of an account without an address', () => {
       expect(screen.getByLabelText('Email Address')).toHaveFocus()
     )
     expect(screen.getByRole('button', { name: 'Send code' })).toBeEnabled()
+  })
+})
+
+describe('Email code of an account whose address the site refuses', () => {
+  const refused: Partial<LoginEmailOption> = {
+    email: '***@qq.com',
+    email_change_required: true,
+    email_change_reason: 'qq_number',
+  }
+  const needsAnother = (
+    option: Partial<LoginEmailOption> = {
+      email_change_reason: 'qq_number',
+      email_rules: { qq_number: true },
+    }
+  ) =>
+    emailChallenge({
+      email_required: true,
+      email_change_required: true,
+      ...option,
+    })
+  const pastTheWait = () =>
+    act(() => {
+      vi.setSystemTime(Date.now() + 60_000)
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+  })
+
+  it('takes the code to the old address, then a QQ number address and its code, and signs in only then', async () => {
+    const post = mockServer({
+      send: [sent('***@qq.com'), sent('123456789@qq.com')],
+      verify: [{ success: true, data: needsAnother() }, signedIn],
+    })
+    const { router } = renderStep({ challenge: emailChallenge(refused) })
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+
+    const input = await codeInput()
+    expect(screen.getByRole('note')).toHaveTextContent(
+      'only supports QQ number mailboxes'
+    )
+    await user.type(input, '111111')
+
+    const field = await screen.findByLabelText('Email Address')
+    await waitFor(() => expect(field).toHaveFocus())
+    expect(screen.getByText(/for example 123456789@qq\.com/)).toBeVisible()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Enter the code already sent' })
+    ).not.toBeInTheDocument()
+    expect(router.state.location.pathname).toBe('/otp')
+    expect(useAuthStore.getState().auth.user).toBeNull()
+
+    // The wait for the next mail goes on from the first code.
+    expect(
+      screen.getByRole('button', { name: /^New code in (1:00|0:5\d)$/ })
+    ).toBeDisabled()
+    pastTheWait()
+    await user.type(field, 'letters@qq.com{Enter}')
+    expect(
+      await screen.findByText(
+        'QQ mail addresses must use the QQ number, for example 123456789@qq.com.'
+      )
+    ).toBeVisible()
+    expect(requests(post, SEND)).toHaveLength(1)
+
+    await user.clear(field)
+    await user.type(field, '123456789@qq.com{Enter}')
+    const next = await codeInput()
+    expect(next).toHaveValue('')
+    expect(screen.getByRole('status')).toHaveTextContent('123456789@qq.com')
+    expect(screen.queryByRole('note')).not.toBeInTheDocument()
+    await user.type(next, '222222')
+
+    await waitFor(() => expect(router.state.location.pathname).toBe('/pricing'))
+    expect(requests(post, SEND).map((call) => call[1])).toEqual([
+      { flow_token: 'login-flow' },
+      { flow_token: 'login-flow', email: '123456789@qq.com' },
+    ])
+    expect(requests(post, VERIFY).map((call) => call[1])).toEqual([
+      { flow_token: 'login-flow', method: 'email', code: '111111' },
+      { flow_token: 'login-flow', method: 'email', code: '222222' },
+    ])
+  })
+
+  it('names the general reason and what the site accepts instead', async () => {
+    mockServer({
+      send: [sent()],
+      verify: [
+        {
+          success: true,
+          data: needsAnother({
+            email_change_reason: 'not_allowed',
+            email_rules: {
+              domains: ['example.org', 'qq.com'],
+              qq_number: true,
+              no_alias: true,
+            },
+          }),
+        },
+      ],
+    })
+    renderStep({
+      challenge: emailChallenge({
+        email: MASKED,
+        email_change_required: true,
+        email_change_reason: 'not_allowed',
+      }),
+    })
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    const input = await codeInput()
+    expect(screen.getByRole('note')).toHaveTextContent(
+      'no longer accepts this address'
+    )
+    await user.type(input, '111111')
+
+    expect(
+      await screen.findByLabelText('Email Address')
+    ).toHaveAccessibleDescription(
+      'Accepted here: @example.org, @qq.com A QQ mailbox needs the QQ number, for example 123456789@qq.com. No dot or plus sign before the @.'
+    )
+    expect(screen.getByText(/replaces the old address/)).toBeVisible()
+  })
+
+  it('asks for the new address when the answer to the first code got lost', async () => {
+    mockServer({
+      send: [sent('***@qq.com')],
+      verify: [
+        new AxiosError('Network Error', 'ERR_NETWORK'),
+        refusal('LOGIN_EMAIL_REQUIRED', 'Enter your email address.', {
+          ...needsAnother().methods[0],
+        }),
+      ],
+    })
+    renderStep({ challenge: emailChallenge(refused) })
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+    await user.type(await codeInput(), '111111')
+    await screen.findByRole('alert')
+    await user.click(screen.getByRole('button', { name: 'Verify' }))
+
+    expect(await screen.findByLabelText('Email Address')).toBeVisible()
+    expect(screen.getByText(/old address is confirmed/)).toBeVisible()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 })

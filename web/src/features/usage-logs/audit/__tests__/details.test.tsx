@@ -1495,6 +1495,11 @@ describe('password reset and sign-in protection events', () => {
       'Added the email address alice@example.com at sign-in via Password',
     ],
     [
+      'user.login_email_changed',
+      { method: 'password', from: 'l***s@qq.com', to: '12***89@qq.com' },
+      'Changed the email address from l***s@qq.com to 12***89@qq.com at sign-in via Password',
+    ],
+    [
       'user.login_unlock',
       { username: 'alice', id: 7, was_locked: true },
       'Cleared the login lock of user alice (ID: 7)',

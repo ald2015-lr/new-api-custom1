@@ -28,7 +28,8 @@ import (
 )
 
 // loginEmailTest is the fixture of the email step: two servers on one
-// database, the switch on for 30 minutes, no captcha, and a mail server.
+// database, the switch on for 30 minutes, no captcha, no rules for addresses,
+// and a mail server.
 type loginEmailTest struct {
 	*authGuardTest
 	nodes   [2]*gin.Engine
@@ -41,7 +42,9 @@ func setupLoginEmailTest(t *testing.T) *loginEmailTest {
 	t.Helper()
 	env := &loginEmailTest{authGuardTest: setupAuthGuardTest(t), mailbox: newSecurityMailbox(t), logged: &bytes.Buffer{}}
 	enabled, minutes, verification, register, optionMap := common.LoginEmailCodeEnabled, common.LoginEmailCodeTrustMinutes, common.EmailVerificationEnabled, common.RegisterEnabled, common.OptionMap
+	qqNumber, domains, aliases, whitelist := common.EmailQQNumericOnlyEnabled, common.EmailDomainRestrictionEnabled, common.EmailAliasRestrictionEnabled, common.EmailDomainWhitelist
 	t.Cleanup(func() {
+		common.EmailQQNumericOnlyEnabled, common.EmailDomainRestrictionEnabled, common.EmailAliasRestrictionEnabled, common.EmailDomainWhitelist = qqNumber, domains, aliases, whitelist
 		common.LoginEmailCodeEnabled, common.LoginEmailCodeTrustMinutes, common.EmailVerificationEnabled, common.RegisterEnabled = enabled, minutes, verification, register
 		common.OptionMap = optionMap
 	})
@@ -49,6 +52,7 @@ func setupLoginEmailTest(t *testing.T) *loginEmailTest {
 	env.db.Logger = logger.Default.LogMode(logger.Silent)
 	common.LoginCaptchaEnabled = false
 	common.LoginEmailCodeEnabled, common.LoginEmailCodeTrustMinutes = true, 30
+	common.EmailQQNumericOnlyEnabled, common.EmailDomainRestrictionEnabled, common.EmailAliasRestrictionEnabled = false, false, false
 	common.OptionMap = map[string]string{"EmailProvider": "smtp", "SMTPServer": common.SMTPServer}
 	serializeSQLiteWriters(t)
 
@@ -91,12 +95,13 @@ type loginEmailAnswer struct {
 		User                struct {
 			Email string `json:"email"`
 		} `json:"user"`
-		Email         string `json:"email"`
-		EmailRequired bool   `json:"email_required"`
-		ExpiresAt     int64  `json:"expires_at"`
-		ResendAt      int64  `json:"resend_at"`
-		RetryAfter    int64  `json:"retry_after"`
-		AttemptsLeft  int    `json:"attempts_left"`
+		Email               string `json:"email"`
+		EmailRequired       bool   `json:"email_required"`
+		EmailChangeRequired bool   `json:"email_change_required"`
+		ExpiresAt           int64  `json:"expires_at"`
+		ResendAt            int64  `json:"resend_at"`
+		RetryAfter          int64  `json:"retry_after"`
+		AttemptsLeft        int    `json:"attempts_left"`
 	} `json:"data"`
 	raw string
 }
@@ -209,6 +214,33 @@ func (env *loginEmailTest) changeCode(t *testing.T, change func(code map[string]
 
 func (env *loginEmailTest) endResendWait(t *testing.T) {
 	env.changeCode(t, func(code map[string]any) { delete(code, "resend_at") })
+}
+
+// atOnce sends 32 requests at the same moment, half to each server, and counts
+// the codes of the refusals and the successes.
+func (env *loginEmailTest) atOnce(t *testing.T, request func(browser *loginBrowser) loginEmailAnswer) map[string]int {
+	t.Helper()
+	start, answers := make(chan struct{}), make(chan loginEmailAnswer, 32)
+	var group sync.WaitGroup
+	for i := range 32 {
+		group.Go(func() {
+			parallel := env.browser(t, i%2, authGuardTestIP)
+			<-start
+			answers <- request(parallel)
+		})
+	}
+	close(start)
+	group.Wait()
+	close(answers)
+	codes := map[string]int{}
+	for answer := range answers {
+		if answer.Success {
+			codes["success"]++
+		} else {
+			codes[answer.Code]++
+		}
+	}
+	return codes
 }
 
 // Only an account without a stronger second step gets the email step, and only
@@ -398,36 +430,12 @@ func TestLoginEmailCodeHoldsUnderParallelRequests(t *testing.T) {
 	env := setupLoginEmailTest(t)
 	user := createAuthGuardUser(t, env.db, "mail-ben", "ben@example.com", common.RoleCommonUser)
 	browser := env.browser(t, 0, authGuardTestIP)
-	atOnce := func(request func(browser *loginBrowser) loginEmailAnswer) map[string]int {
-		start, answers := make(chan struct{}), make(chan loginEmailAnswer, 32)
-		var group sync.WaitGroup
-		for i := range 32 {
-			group.Go(func() {
-				parallel := env.browser(t, i%2, authGuardTestIP)
-				<-start
-				answers <- request(parallel)
-			})
-		}
-		close(start)
-		group.Wait()
-		close(answers)
-		codes := map[string]int{}
-		for answer := range answers {
-			if answer.Success {
-				codes["success"]++
-			} else {
-				codes[answer.Code]++
-			}
-		}
-		return codes
-	}
-
 	flow := browser.challenge("mail-ben")
-	sends := atOnce(func(browser *loginBrowser) loginEmailAnswer { return browser.send(flow, "") })
+	sends := env.atOnce(t, func(browser *loginBrowser) loginEmailAnswer { return browser.send(flow, "") })
 	assert.Equal(t, 1, sends["success"], sends)
 	assert.Equal(t, 1, mailCount(env.mailbox, "ben@example.com"))
 	code := env.mailbox.code(t, "ben@example.com")
-	guesses := atOnce(func(browser *loginBrowser) loginEmailAnswer { return browser.verify(flow, otherCode(code)) })
+	guesses := env.atOnce(t, func(browser *loginBrowser) loginEmailAnswer { return browser.verify(flow, otherCode(code)) })
 	assert.Equal(t, map[string]int{"LOGIN_EMAIL_CODE_INVALID": 4, "AUTH_FLOW_INVALID": 28}, guesses)
 	assert.Len(t, authGuardAudits(t, "user.login_email_failed"), 5, "guesses that were compared")
 	assert.Equal(t, "AUTH_FLOW_INVALID", browser.verify(flow, code).Code)
@@ -436,7 +444,7 @@ func TestLoginEmailCodeHoldsUnderParallelRequests(t *testing.T) {
 	flow = browser.challenge("mail-ben")
 	require.True(t, browser.send(flow, "").Success)
 	code = env.mailbox.code(t, "ben@example.com")
-	wins := atOnce(func(browser *loginBrowser) loginEmailAnswer { return browser.verify(flow, code) })
+	wins := env.atOnce(t, func(browser *loginBrowser) loginEmailAnswer { return browser.verify(flow, code) })
 	assert.Equal(t, 1, wins["success"], wins)
 	assert.EqualValues(t, 1, sessionCount(t, user.Id))
 }
@@ -548,6 +556,239 @@ func TestLoginEmailCodeAddsTheMissingAddress(t *testing.T) {
 	assert.Equal(t, "LOGIN_EMAIL_LIMIT", limited.Code)
 	assert.EqualValues(t, 24*60*60, limited.Data.RetryAfter)
 	assert.True(t, browserFor().send(flow, "eve3@example.com").Success, "an address that was tried before")
+}
+
+// proveAddress enters the right code to the refused address of an account and
+// returns the flow, which needs another address now.
+func (browser *loginBrowser) proveAddress(name, email string) (flow string, answer loginEmailAnswer) {
+	browser.t.Helper()
+	flow = browser.challenge(name)
+	sent := browser.send(flow, "")
+	require.True(browser.t, sent.Success, sent.raw)
+	answer = browser.verify(flow, browser.env.mailbox.code(browser.t, email))
+	require.True(browser.t, answer.Success, answer.raw)
+	browser.env.endResendWait(browser.t)
+	return flow, answer
+}
+
+// An account whose address the rules of the site refuse by now replaces it at
+// sign-in: first a code to that address, then one to the new address. Until the
+// second code nothing is given out or written.
+func TestLoginEmailCodeReplacesARefusedAddress(t *testing.T) {
+	env := setupLoginEmailTest(t)
+	user := createAuthGuardUser(t, env.db, "mail-jana", "Letters@qq.com", common.RoleCommonUser)
+	createAuthGuardUser(t, env.db, "mail-owner", "55555555@qq.com", common.RoleCommonUser)
+	address := func(id int) string {
+		account, err := model.GetUserById(id, false)
+		require.NoError(t, err)
+		return account.Email
+	}
+	step := 0
+	browserFor := func() *loginBrowser {
+		step++
+		return env.browser(t, step%2, fmt.Sprintf("198.51.100.%d", step))
+	}
+
+	// No rule, or one that no address could meet: nothing is asked.
+	browser := env.browser(t, 0, authGuardTestIP)
+	assert.Contains(t, browser.login("mail-jana").raw, `"methods":[{"method":"email","available":true,"email":"***@qq.com"}]`)
+	browser.signIn("mail-jana", "letters@qq.com")
+	assert.NotEmpty(t, browser.login("mail-jana").Data.AccessToken, "a trusted browser")
+	common.EmailDomainRestrictionEnabled, common.EmailDomainWhitelist = true, []string{""}
+	assert.NotContains(t, browserFor().login("mail-jana").raw, "email_change_required")
+	common.EmailDomainRestrictionEnabled = false
+
+	// Part one: the code goes to the address of the account only.
+	common.EmailQQNumericOnlyEnabled = true
+	challenge := browser.login("mail-jana")
+	assert.Contains(t, challenge.raw, `"methods":[{"method":"email","available":true,"email":"***@qq.com","email_change_required":true,"email_change_reason":"qq_number"}]`,
+		"also in a trusted browser")
+	flow := challenge.Data.FlowToken
+	sent := browser.send(flow, "123456789@qq.com")
+	require.True(t, sent.Success, sent.raw)
+	assert.Equal(t, "***@qq.com", sent.Data.Email)
+	assert.Zero(t, mailCount(env.mailbox, "123456789@qq.com"), "nothing replaces an address that is not proved")
+	old := env.mailbox.code(t, "letters@qq.com")
+	for left := 4; left > 0; left-- {
+		assert.Equal(t, left, browser.verify(flow, otherCode(old)).Data.AttemptsLeft)
+	}
+	sessions := sessionCount(t, user.Id)
+	fresh := browserFor()
+	proved := fresh.verify(flow, old)
+	assert.True(t, proved.Success && proved.Data.RequireVerification, proved.raw)
+	assert.Equal(t, flow, proved.Data.FlowToken)
+	assert.Equal(t, challenge.Data.ExpiresAt, proved.Data.ExpiresAt)
+	assert.Contains(t, proved.raw, `"methods":[{"method":"email","available":true,"email_required":true,"email_change_required":true,"email_change_reason":"qq_number","email_rules":{"qq_number":true}}]`)
+	assert.NotContains(t, proved.raw, "mail-jana")
+	assert.Empty(t, proved.Data.AccessToken)
+	assert.Empty(t, fresh.trustCookies("/api/user/login"))
+	assert.Equal(t, sessions, sessionCount(t, user.Id))
+	assert.Equal(t, "Letters@qq.com", address(user.Id))
+	for name, again := range map[string]loginEmailAnswer{"the same code": browserFor().verify(flow, old), "no address": browserFor().send(flow, "")} {
+		assert.Equal(t, "LOGIN_EMAIL_REQUIRED", again.Code, name)
+		assert.True(t, again.Data.EmailRequired && again.Data.EmailChangeRequired, "%s: %s", name, again.raw)
+	}
+
+	// Part two: an address the site accepts and nobody else has. The wait for
+	// the next mail is that of the first part, the attempts are not.
+	assert.Equal(t, "LOGIN_EMAIL_WAIT", browserFor().send(flow, "123456789@qq.com").Code)
+	env.endResendWait(t)
+	for _, refused := range []string{"letters@qq.com", "other-letters@qq.com"} {
+		answer := browserFor().send(flow, refused)
+		assert.Equal(t, "EMAIL_ADDRESS_REJECTED", answer.Code, refused)
+		assert.Contains(t, answer.Message, "123456789@qq.com")
+	}
+	taken := browserFor().send(flow, "55555555@qq.com")
+	assert.Equal(t, "EMAIL_ALREADY_TAKEN", taken.Code)
+	assert.Contains(t, taken.Message, "Sign in with that account, use another address, or contact the administrator.")
+	sent = browserFor().send(flow, " 123456789@QQ.com ")
+	require.True(t, sent.Success, sent.raw)
+	assert.Equal(t, "123456789@qq.com", sent.Data.Email, "a typing error must be visible")
+	code := env.mailbox.code(t, "123456789@qq.com")
+	for left := 4; left > 0; left-- {
+		assert.Equal(t, left, browserFor().verify(flow, otherCode(code)).Data.AttemptsLeft)
+	}
+	assert.Equal(t, "Letters@qq.com", address(user.Id))
+	assert.Equal(t, sessions, sessionCount(t, user.Id))
+	done := fresh.verify(flow, code)
+	require.NotEmpty(t, done.Data.AccessToken, done.raw)
+	assert.Equal(t, "123456789@qq.com", done.Data.User.Email)
+	assert.Equal(t, "123456789@qq.com", address(user.Id))
+	assert.Equal(t, sessions+1, sessionCount(t, user.Id))
+	assert.NotEmpty(t, fresh.login("mail-jana").Data.AccessToken, "trusted from the second code on")
+	assert.Equal(t, map[string]any{"method": "password", "from": "l***s@qq.com", "to": "12***89@qq.com"}, lastAuthGuardAudit(t, "user.login_email_changed").Params)
+	require.Eventually(t, func() bool {
+		env.mailbox.mutex.Lock()
+		defer env.mailbox.mutex.Unlock()
+		last := func(receiver string) string { return env.mailbox.mail[receiver][len(env.mailbox.mail[receiver])-1] }
+		return strings.Contains(last("letters@qq.com"), "Email address changed") && strings.Contains(last("123456789@qq.com"), "Email address confirmed")
+	}, 10*time.Second, 10*time.Millisecond, "the notices to both addresses")
+	assert.NotContains(t, env.mailbox.mail["123456789@qq.com"][0], "mail-jana", "a stranger may read it")
+
+	// The other rules, and an account without an address.
+	common.EmailQQNumericOnlyEnabled = false
+	common.EmailDomainRestrictionEnabled, common.EmailDomainWhitelist = true, []string{"example.com", "qq.com"}
+	common.EmailAliasRestrictionEnabled = true
+	rules := `"email_rules":{"domains":["example.com","qq.com"],"no_alias":true}`
+	createAuthGuardUser(t, env.db, "mail-domain", "domain@example.org", common.RoleCommonUser)
+	createAuthGuardUser(t, env.db, "mail-alias", "first.last@example.com", common.RoleCommonUser)
+	createAuthGuardUser(t, env.db, "mail-none", "", common.RoleCommonUser)
+	for name, email := range map[string]string{"mail-domain": "domain@example.org", "mail-alias": "first.last@example.com"} {
+		browser := browserFor()
+		assert.Contains(t, browser.login(name).raw, `"email_change_required":true,"email_change_reason":"not_allowed"}]`, name)
+		flow, proved := browser.proveAddress(name, email)
+		assert.Contains(t, proved.raw, rules, name)
+		assert.Equal(t, "EMAIL_ADDRESS_REJECTED", browserFor().send(flow, email).Code, name)
+		require.True(t, browserFor().send(flow, name+"@example.com").Success)
+		require.NotEmpty(t, browser.verify(flow, env.mailbox.code(t, name+"@example.com")).Data.AccessToken)
+	}
+	assert.Contains(t, browser.login("mail-none").raw, `"methods":[{"method":"email","available":true,"email_required":true,`+rules+`}]`)
+
+	// A stronger second step stands on its own.
+	require.NoError(t, env.db.Create(&model.TwoFA{UserId: createAuthGuardUser(t, env.db, "mail-factor", "factor@example.org", common.RoleCommonUser).Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+	assert.Contains(t, browser.login("mail-factor").raw, `"methods":[{"method":"2fa","available":true}]`)
+}
+
+// Whatever happens to the address of the account between the two codes, the
+// proof of the old one is not worth more than that address, and the limits hold
+// for both parts together.
+func TestLoginEmailCodeReplacementCannotBeBypassed(t *testing.T) {
+	env := setupLoginEmailTest(t)
+	common.EmailQQNumericOnlyEnabled = true
+	user := createAuthGuardUser(t, env.db, "mail-kira", "kira@qq.com", common.RoleCommonUser)
+	set := func(values map[string]any) {
+		require.NoError(t, env.db.Model(&model.User{}).Where("id = ?", user.Id).Updates(values).Error)
+	}
+	step := 0
+	browserFor := func() *loginBrowser {
+		step++
+		return env.browser(t, step%2, fmt.Sprintf("198.51.100.%d", step))
+	}
+	browser := env.browser(t, 0, authGuardTestIP)
+
+	// An administrator changes or removes the address, or the password changes:
+	// before the first code, between the codes, and before the second code.
+	for name, change := range map[string]map[string]any{
+		"changed":  {"email": "987654321@qq.com"},
+		"removed":  {"email": ""},
+		"password": {"auth_version": 2},
+	} {
+		for _, moment := range []string{"first code", "between", "second code"} {
+			middleware.ClearLoginEmailLimit(context.Background(), user.Id)
+			set(map[string]any{"email": "kira@qq.com", "auth_version": 1})
+			var flow, receiver string
+			if moment == "first code" {
+				flow, receiver = browser.challenge("mail-kira"), "kira@qq.com"
+				require.True(t, browser.send(flow, "").Success)
+			} else {
+				flow, _ = browser.proveAddress("mail-kira", "kira@qq.com")
+			}
+			if moment == "second code" {
+				receiver = "123456789@qq.com"
+				require.True(t, browserFor().send(flow, receiver).Success)
+			}
+			env.endResendWait(t)
+			set(change)
+			answers := []loginEmailAnswer{browserFor().send(flow, "123456789@qq.com")}
+			if receiver != "" {
+				answers = append(answers, browserFor().verify(flow, env.mailbox.code(t, receiver)))
+			}
+			for _, answer := range answers {
+				assert.Equal(t, "AUTH_FLOW_INVALID", answer.Code, "%s, %s: %s", name, moment, answer.raw)
+				if name != "password" {
+					assert.Equal(t, "The email address of this account has changed. Please sign in again.", answer.Message)
+				}
+			}
+		}
+	}
+	account, err := model.GetUserById(user.Id, false)
+	require.NoError(t, err)
+	assert.NotEqual(t, "123456789@qq.com", account.Email)
+	assert.Zero(t, sessionCount(t, user.Id))
+
+	// Two sign-ins that both proved the address: one replaces it.
+	set(map[string]any{"email": "kira@qq.com", "auth_version": 1})
+	middleware.ClearLoginEmailLimit(context.Background(), user.Id)
+	flows, codes, answers := make([]string, 2), make([]string, 2), make([]loginEmailAnswer, 2)
+	targets := []string{"111111111@qq.com", "222222222@qq.com"}
+	for i := range flows {
+		flows[i], _ = browser.proveAddress("mail-kira", "kira@qq.com")
+		require.True(t, browserFor().send(flows[i], targets[i]).Success)
+		codes[i] = env.mailbox.code(t, targets[i])
+	}
+	var group sync.WaitGroup
+	for i := range flows {
+		group.Go(func() { answers[i] = env.browser(t, i, authGuardTestIP).verify(flows[i], codes[i]) })
+	}
+	group.Wait()
+	assert.ElementsMatch(t, []string{"", "AUTH_FLOW_INVALID"}, []string{answers[0].Code, answers[1].Code}, "%s\n%s", answers[0].raw, answers[1].raw)
+	assert.EqualValues(t, 1, sessionCount(t, user.Id))
+
+	// Parallel requests: the first code opens the second part once, and five
+	// guesses are all there are in it.
+	set(map[string]any{"email": "kira@qq.com"})
+	middleware.ClearLoginEmailLimit(context.Background(), user.Id)
+	flow := browser.challenge("mail-kira")
+	require.True(t, browser.send(flow, "").Success)
+	code := env.mailbox.code(t, "kira@qq.com")
+	opened := env.atOnce(t, func(browser *loginBrowser) loginEmailAnswer { return browser.verify(flow, code) })
+	assert.Equal(t, 1, opened["success"], opened)
+	env.endResendWait(t)
+	require.True(t, browserFor().send(flow, "333333333@qq.com").Success)
+	code = env.mailbox.code(t, "333333333@qq.com")
+	guesses := env.atOnce(t, func(browser *loginBrowser) loginEmailAnswer { return browser.verify(flow, otherCode(code)) })
+	assert.Equal(t, map[string]int{"LOGIN_EMAIL_CODE_INVALID": 4, "AUTH_FLOW_INVALID": 28}, guesses)
+	assert.Equal(t, "AUTH_FLOW_INVALID", browser.verify(flow, code).Code)
+	assert.EqualValues(t, 1, sessionCount(t, user.Id))
+
+	// Ten mails an hour, to both addresses together.
+	middleware.ClearLoginEmailLimit(context.Background(), user.Id)
+	flow, _ = browser.proveAddress("mail-kira", "kira@qq.com")
+	for range 9 {
+		require.True(t, browserFor().send(flow, "444444444@qq.com").Success)
+		env.endResendWait(t)
+	}
+	assert.Equal(t, "LOGIN_EMAIL_LIMIT", browserFor().send(flow, "444444444@qq.com").Code)
 }
 
 // Ten mails an hour and thirty a day for an account; a mail that could not be

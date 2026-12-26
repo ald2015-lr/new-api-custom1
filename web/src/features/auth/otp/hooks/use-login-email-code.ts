@@ -39,6 +39,7 @@ import {
   LOGIN_LOCKED,
   readAuthGuardRefusal,
 } from '../../lib/auth-guard'
+import { getLoginEmailOption } from '../../secure-verification/api'
 import type { LoginEmailOption } from '../../secure-verification/types'
 import {
   sendLoginEmailCode,
@@ -89,10 +90,16 @@ interface LoginEmailCodeOptions {
   onEnded: (error: unknown) => void
 }
 
-/** The mailed code of a pending sign-in, and the address of an account without one. */
+/**
+ * The mailed code of a pending sign-in, and the address of an account that has
+ * none or whose own the site refuses.
+ */
 export function useLoginEmailCode(options: LoginEmailCodeOptions) {
-  // The user types the address, because the account has none.
-  const [binding, setBinding] = useState(options.option.email_required === true)
+  // What the server asks for; its answers can change it.
+  const [option, setOption] = useState(options.option)
+  const flowToken = useRef(options.flowToken)
+  // The user types the address.
+  const binding = option.email_required === true
   const [step, setStep] = useState<'address' | 'code'>(
     binding ? 'address' : 'code'
   )
@@ -119,6 +126,15 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
     }
   }, [])
 
+  /** The next code goes to an address that the user has to type. */
+  const askForAddress = (next?: LoginEmailOption) => {
+    setOption(next ?? { ...option, email_required: true })
+    setCode('')
+    setCodeSent('no')
+    setProblem(null)
+    setStep('address')
+  }
+
   const refuseSend = (error: unknown, email?: string) => {
     if (endsLoginFlow(error)) {
       options.onEnded(error)
@@ -135,8 +151,7 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
       return
     }
     if (refusal?.code === LOGIN_EMAIL_REQUIRED) {
-      setBinding(true)
-      setStep('address')
+      askForAddress(refusal.emailOption)
     }
     if (isAnswerMissing(error) || refusal?.code === LOGIN_EMAIL_SEND_FAILED) {
       // The mail may have left all the same: with a slow mail server only the
@@ -156,7 +171,7 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
     setProblem(null)
     if (email) setAddress(email)
     try {
-      const sent = await sendLoginEmailCode(options.flowToken, email)
+      const sent = await sendLoginEmailCode(flowToken.current, email)
       if (!mounted.current) return
       setRecipient(sent.email)
       setCodeSent('yes')
@@ -181,6 +196,11 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
 
   const refuseCode = (error: unknown) => {
     const refusal = readAuthGuardRefusal(error)
+    if (refusal?.code === LOGIN_EMAIL_REQUIRED) {
+      // The code was right already, but that answer got lost.
+      askForAddress(refusal.emailOption)
+      return
+    }
     if (refusesAddress(error) || refusal?.code === LOGIN_EMAIL_CHANGED) {
       // The code is spent and the next one need not wait.
       setCode('')
@@ -191,13 +211,9 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
         setProblem({ part: 'address', error })
         return
       }
-      if (refusal?.emailRequired) {
-        setBinding(true)
-        setStep('address')
-        setProblem({ part: 'send', error })
-        return
-      }
-      setBinding(false)
+      setOption(
+        refusal?.emailOption ?? { ...option, email_required: undefined }
+      )
       void send()
       return
     }
@@ -213,14 +229,22 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
     setVerifying(true)
     setProblem(null)
     try {
-      const bundle = await verifyLoginEmailCode(
-        options.flowToken,
+      const result = await verifyLoginEmailCode(
+        flowToken.current,
         value,
         controller.signal
       )
       if (!mounted.current) return
+      if ('require_verification' in result) {
+        // The site refuses the address the code went to.
+        requesting.current = false
+        flowToken.current = result.flow_token
+        setVerifying(false)
+        askForAddress(getLoginEmailOption(result))
+        return
+      }
       // The step stays busy until the page is left.
-      await options.onVerified(bundle)
+      await options.onVerified(result)
     } catch (error) {
       requesting.current = false
       if (!mounted.current || isServerErrorCancelled(error)) return
@@ -235,6 +259,7 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
 
   return {
     step,
+    option,
     binding,
     address,
     recipient,

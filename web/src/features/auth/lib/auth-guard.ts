@@ -20,6 +20,8 @@ import type { TFunction } from 'i18next'
 
 import { getServerErrorSources } from '@/lib/server-error-message'
 
+import type { LoginEmailOption } from '../secure-verification/types'
+
 // Codes of the refusals of the sign-in and forgot password protections.
 export const PASSWORD_RESET_EMAIL_COOLDOWN = 'PASSWORD_RESET_EMAIL_COOLDOWN'
 export const PASSWORD_RESET_EMAIL_DAILY_LIMIT =
@@ -52,8 +54,8 @@ export type AuthGuardRefusal = {
   code: string
   /** Whole seconds the server asks to wait; 0 when it named none. */
   waitSeconds: number
-  /** The account has no email address (any more). */
-  emailRequired: boolean
+  /** What the mailed code of a sign-in needs now, when the refusal says so. */
+  emailOption?: LoginEmailOption
   message: ServerText
 }
 
@@ -67,13 +69,16 @@ export function readAuthGuardRefusal(value: unknown): AuthGuardRefusal | null {
     // The code of the HTTP client's own error is not the server's.
     if (source.isAxiosError) continue
     if (typeof source.code !== 'string' || !source.code) continue
-    const data = (source.data ?? {}) as Record<string, unknown>
+    const data = (source.data ?? {}) as Partial<LoginEmailOption> & {
+      retry_after?: unknown
+    }
     const wait = Number(source.wait_seconds ?? data.retry_after)
     const params = source.message_params
     return {
       code: source.code,
       waitSeconds: Number.isFinite(wait) && wait > 0 ? Math.ceil(wait) : 0,
-      emailRequired: data.email_required === true,
+      emailOption:
+        data.method === 'email' ? (data as LoginEmailOption) : undefined,
       message: {
         key:
           typeof source.message_key === 'string' && source.message_key

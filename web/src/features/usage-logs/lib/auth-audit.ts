@@ -39,6 +39,10 @@ export const AUTH_AUDIT_EVENTS = [
     labelKey: 'Email addresses added at sign-in',
   },
   {
+    value: 'user.login_email_changed',
+    labelKey: 'Email addresses changed at sign-in',
+  },
+  {
     value: 'user.password_reset_request',
     labelKey: 'Password reset requests',
   },

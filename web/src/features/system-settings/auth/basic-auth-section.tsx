@@ -268,7 +268,7 @@ export function BasicAuthSection({
                   <FormLabel>{t('QQ Mail: QQ number only')}</FormLabel>
                   <FormDescription>
                     {t(
-                      'qq.com addresses must use the numeric QQ number, such as 123456789@qq.com; English aliases are rejected. Applies to new registrations and email bindings, not to existing accounts.'
+                      'qq.com addresses must use the numeric QQ number, such as 123456789@qq.com; English aliases are rejected. Applies to new registrations and email bindings. While "Email code on sign-in" is on, an existing account with a rejected address also has to change it at its next sign-in.'
                     )}
                   </FormDescription>
                 </SettingsSwitchContent>

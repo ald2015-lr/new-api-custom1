@@ -191,6 +191,7 @@ const (
 	MsgEmailLoginCodeIntro        = "email.login_code.intro"
 	MsgEmailLoginCodeIntroLinked  = "email.login_code.intro_linked"
 	MsgEmailLoginCodeIntroAdd     = "email.login_code.intro_add"
+	MsgEmailLoginCodeIntroReplace = "email.login_code.intro_replace"
 	MsgEmailLoginCodeValidity     = "email.login_code.validity"
 	MsgEmailLoginCodeAdvice       = "email.login_code.advice"
 	MsgEmailLoginCodeAdviceLinked = "email.login_code.advice_linked"

@@ -38,6 +38,7 @@ var (
 	ErrLoginEmailRequired    = errors.New("Enter your email address to receive a sign-in code.")
 	ErrLoginEmailWait        = errors.New("a sign-in code was sent a moment ago")
 	ErrLoginEmailDelivery    = errors.New("The sign-in code could not be sent. Please try again in a moment. If it keeps failing, contact the administrator.")
+	ErrLoginEmailEnded       = errors.New("The email address of this account has changed. Please sign in again.")
 	ErrLoginEmailCodeInvalid = errors.New("the sign-in code is wrong")
 	ErrLoginEmailCodeExpired = errors.New("The sign-in code has expired or was replaced by a newer one. Request a new code.")
 )
@@ -48,9 +49,17 @@ type loginEmailPayload struct {
 }
 
 type loginEmailCode struct {
+	// Account is the address the account has, "" while it has none. Any later
+	// change of it, by an administrator for example, ends the flow.
+	Account string `json:"account,omitempty"`
+	// Proved: a code to Account was right, but the rules of the site refuse that
+	// address, so the sign-in goes on with another one that replaces it. Only a
+	// right code sets it (requireAnotherAddress).
+	Proved bool `json:"proved,omitempty"`
+	// Email is where the last code went.
 	Email string `json:"email,omitempty"`
-	// Add: the account had no address, a right code adds this one to it.
-	Add       bool   `json:"add,omitempty"`
+	// New: the user typed it, a right code writes it to the account.
+	New       bool   `json:"new,omitempty"`
 	Hash      string `json:"hash,omitempty"`
 	ExpiresAt int64  `json:"expires_at,omitempty"`
 	ResendAt  int64  `json:"resend_at,omitempty"`
@@ -71,7 +80,7 @@ type LoginEmailVerification struct {
 func StartLoginEmailVerification(account *model.User, loginMethod string) (*LoginChallenge, error) {
 	payload, err := common.Marshal(loginEmailPayload{
 		loginFlowPayload: loginFlowPayload{AuthVersion: account.AuthVersion, LoginMethod: loginMethod},
-		EmailCode:        &loginEmailCode{},
+		EmailCode:        &loginEmailCode{Account: model.NormalizeEmail(account.Email)},
 	})
 	if err != nil {
 		return nil, err
@@ -85,23 +94,30 @@ func StartLoginEmailVerification(account *model.User, loginMethod string) (*Logi
 		return nil, err
 	}
 	return &LoginChallenge{RequireVerification: true, FlowToken: token, ExpiresAt: expiresAt.Unix(),
-		Methods: []VerificationMethodOption{LoginEmailMethod(account)}}, nil
+		Methods: []VerificationMethodOption{LoginEmailMethod(account, false)}}, nil
 }
 
-// LoginEmailMethod is the email method as the sign-in page gets it.
-func LoginEmailMethod(account *model.User) VerificationMethodOption {
+// LoginEmailMethod is the email method as the sign-in page gets it: where the
+// code goes, or that the user has to type an address. proved says that a code
+// already proved the address the account has, which the site refuses.
+func LoginEmailMethod(account *model.User, proved bool) VerificationMethodOption {
 	option := VerificationMethodOption{Method: VerificationMethodEmail, Available: true}
-	if email := model.NormalizeEmail(account.Email); email != "" {
-		option.Email = common.MaskEmail(email)
-	} else {
-		option.EmailRequired = true
+	email := model.NormalizeEmail(account.Email)
+	if reason := RefusedAccountEmail(email); reason != "" || proved {
+		option.EmailChangeRequired, option.EmailChangeReason = true, reason
 	}
+	if email != "" && !proved {
+		option.Email = common.MaskEmail(email)
+		return option
+	}
+	option.EmailRequired, option.EmailRules = true, CurrentAccountEmailRules()
 	return option
 }
 
 // RequireLoginEmailVerification reads the email step of a flow. A flow of
 // another kind, an account that changed its password or was disabled, and one
-// that got a stronger second step meanwhile all have to sign in again.
+// that got a stronger second step meanwhile all have to sign in again. So does
+// one whose address is no longer the one of the flow (ErrLoginEmailEnded).
 func RequireLoginEmailVerification(token string) (*LoginEmailVerification, error) {
 	flow, err := model.GetAuthFlow(token, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeLoginVerification})
 	if err != nil {
@@ -121,8 +137,13 @@ func RequireLoginEmailVerification(token string) (*LoginEmailVerification, error
 	if err := login.requireState(state); err != nil {
 		return nil, err
 	}
-	login.Account, err = model.GetUserById(flow.UserId, false)
-	return login, err
+	if login.Account, err = model.GetUserById(flow.UserId, false); err != nil {
+		return nil, err
+	}
+	if bound := login.payload.EmailCode.Account; bound != "" && bound != model.NormalizeEmail(login.Account.Email) {
+		return nil, ErrLoginEmailEnded
+	}
+	return login, nil
 }
 
 func (login *LoginEmailVerification) requireState(state *model.UserVerificationState) error {
@@ -137,9 +158,9 @@ func (login *LoginEmailVerification) LoginMethod() string {
 	return login.payload.LoginMethod
 }
 
-// CodeAddress is where the last code went.
-func (login *LoginEmailVerification) CodeAddress() string {
-	return login.payload.EmailCode.Email
+// Method is the state of the step as the sign-in page gets it.
+func (login *LoginEmailVerification) Method() VerificationMethodOption {
+	return LoginEmailMethod(login.Account, login.payload.EmailCode.Proved)
 }
 
 // ResendWait is how many seconds the next code has to wait.
@@ -148,9 +169,10 @@ func (login *LoginEmailVerification) ResendWait() int64 {
 }
 
 // Address returns where the code goes: the account's own address, whatever the
-// request says, or the typed one when the account has none (add).
-func (login *LoginEmailVerification) Address(typed string) (email string, add bool, err error) {
-	if email := model.NormalizeEmail(login.Account.Email); email != "" {
+// request says, or the typed one when the account has none or has proved one
+// that the site refuses (isNew).
+func (login *LoginEmailVerification) Address(typed string) (email string, isNew bool, err error) {
+	if email := model.NormalizeEmail(login.Account.Email); email != "" && !login.payload.EmailCode.Proved {
 		return email, false, nil
 	}
 	if strings.TrimSpace(typed) == "" {
@@ -177,9 +199,6 @@ func (login *LoginEmailVerification) update(change func(code *loginEmailCode) er
 			return model.ErrAuthFlowInvalid
 		}
 		login.payload = payload
-		if payload.EmailCode.Attempts >= loginEmailMaxAttempts {
-			return model.ErrAuthFlowInvalid
-		}
 		if err := change(payload.EmailCode); err != nil {
 			return err
 		}
@@ -195,7 +214,8 @@ func (login *LoginEmailVerification) update(change func(code *loginEmailCode) er
 	return model.ErrAuthFlowInvalid
 }
 
-// LoginEmailSent is the answer to a sent code.
+// LoginEmailSent is the answer to a sent code. Email is masked, except for an
+// address the user typed: a typing error in it has to be visible.
 type LoginEmailSent struct {
 	Email     string `json:"email"`
 	ExpiresAt int64  `json:"expires_at"`
@@ -207,7 +227,7 @@ type LoginEmailSent struct {
 // was never sent must not be there to be guessed, or failing mail would give
 // away five guesses per sign-in without a limit. After ErrLoginEmailDelivery
 // an earlier code still works and the next one need not wait.
-func (login *LoginEmailVerification) SendCode(email string, add bool, lang string) (*LoginEmailSent, error) {
+func (login *LoginEmailVerification) SendCode(email string, isNew bool, lang string) (*LoginEmailSent, error) {
 	codes, err := generateEmailBindingCodes(false)
 	if err != nil {
 		return nil, err
@@ -216,6 +236,9 @@ func (login *LoginEmailVerification) SendCode(email string, add bool, lang strin
 	now := time.Now()
 	reserved := now.Add(model.EmailBindingResendDelay).Unix()
 	if err := login.update(func(code *loginEmailCode) error {
+		if code.Attempts >= loginEmailMaxAttempts {
+			return model.ErrAuthFlowInvalid
+		}
 		if code.ResendAt > now.Unix() {
 			return ErrLoginEmailWait
 		}
@@ -224,7 +247,7 @@ func (login *LoginEmailVerification) SendCode(email string, add bool, lang strin
 	}); err != nil {
 		return nil, err
 	}
-	if err := login.mailCode(email, add, codes.New, lang); err != nil {
+	if err := login.mailCode(email, isNew, codes.New, lang); err != nil {
 		login.repair(func(code *loginEmailCode) {
 			if code.ResendAt == reserved {
 				code.ResendAt = 0
@@ -234,21 +257,43 @@ func (login *LoginEmailVerification) SendCode(email string, add bool, lang strin
 	}
 	now = time.Now()
 	if err := login.update(func(code *loginEmailCode) error {
-		*code = loginEmailCode{Email: email, Add: add, Hash: codes.NewHash, Attempts: code.Attempts,
-			ExpiresAt: min(now.Add(model.EmailBindingTTL).Unix(), login.expiresAt.Unix()), ResendAt: now.Add(model.EmailBindingResendDelay).Unix()}
+		if code.Attempts >= loginEmailMaxAttempts {
+			return model.ErrAuthFlowInvalid
+		}
+		if !isNew {
+			if code.Proved {
+				// Proved while this mail was on its way: the step needs a new
+				// address now, and codes to the old one are over.
+				return ErrLoginEmailRequired
+			}
+			code.Account = email
+		} else if code.Account != "" && !code.Proved {
+			// The account got an address while this mail was on its way. A typed
+			// one may replace it only after a code to it.
+			return model.ErrLoginEmailChanged
+		}
+		code.Email, code.New, code.Hash = email, isNew, codes.NewHash
+		code.ExpiresAt = min(now.Add(model.EmailBindingTTL).Unix(), login.expiresAt.Unix())
+		code.ResendAt = now.Add(model.EmailBindingResendDelay).Unix()
 		return nil
 	}); err != nil {
 		return nil, err
 	}
 	stored := login.payload.EmailCode
-	return &LoginEmailSent{Email: common.MaskEmail(email), ExpiresAt: stored.ExpiresAt, ResendAt: stored.ResendAt}, nil
+	sent := &LoginEmailSent{Email: email, ExpiresAt: stored.ExpiresAt, ResendAt: stored.ResendAt}
+	if !isNew {
+		sent.Email = common.MaskEmail(email)
+	}
+	return sent, nil
 }
 
-func (login *LoginEmailVerification) mailCode(email string, add bool, code, lang string) error {
+func (login *LoginEmailVerification) mailCode(email string, isNew bool, code, lang string) error {
 	names := map[string]any{"SystemName": common.SystemName, "Username": html.EscapeString(login.Account.Username)}
 	intro, advice := i18n.MsgEmailLoginCodeIntroLinked, i18n.MsgEmailLoginCodeAdviceLinked
 	switch {
-	case add:
+	case login.payload.EmailCode.Proved:
+		intro, advice = i18n.MsgEmailLoginCodeIntroReplace, i18n.MsgEmailLoginCodeAdviceAdd
+	case isNew:
 		intro, advice = i18n.MsgEmailLoginCodeIntroAdd, i18n.MsgEmailLoginCodeAdviceAdd
 	case login.payload.LoginMethod == VerificationMethodPassword:
 		intro, advice = i18n.MsgEmailLoginCodeIntro, i18n.MsgEmailLoginCodeAdvice
@@ -289,6 +334,13 @@ func (login *LoginEmailVerification) CheckCode(typed string) (attemptsLeft int, 
 	}
 	now := time.Now().Unix()
 	if err := login.update(func(code *loginEmailCode) error {
+		if code.Attempts >= loginEmailMaxAttempts {
+			return model.ErrAuthFlowInvalid
+		}
+		if code.Proved && code.Email == "" {
+			// The code of the old address again, after an answer that got lost.
+			return ErrLoginEmailRequired
+		}
 		if code.Hash == "" || code.ExpiresAt <= now {
 			return ErrLoginEmailCodeExpired
 		}
@@ -303,23 +355,44 @@ func (login *LoginEmailVerification) CheckCode(typed string) (attemptsLeft int, 
 	return left(), nil
 }
 
-// Complete creates the session after CheckCode accepted the code: the flow is
-// consumed, a new address (added) written and the session stored in one
-// transaction, which also requires that the code is still the last one sent and
-// that the account still has the address it went to. When the address is the
-// reason for the refusal, the code is spent and a new one need not wait.
-func (login *LoginEmailVerification) Complete(ip, userAgent string) (bundle *AuthBundle, added bool, err error) {
-	code := login.payload.EmailCode
+// LoginEmailResult is what a right code led to.
+type LoginEmailResult struct {
+	// Challenge, instead of Bundle: the code proved the address of the account,
+	// but the site refuses that address, so the sign-in goes on with another.
+	Challenge *LoginChallenge
+	Bundle    *AuthBundle
+	// Email is the address of the account now. Written: it is new, and
+	// Previous is the one it replaced, "" if the account had none.
+	Email    string
+	Written  bool
+	Previous string
+}
+
+// Complete goes on after CheckCode accepted the code. To the address of the
+// account, which the site refuses, it only opens the way to another one.
+// Otherwise it creates the session: the flow is consumed, a new address written
+// and the session stored in one transaction, which also requires that the code
+// is still the last one sent and that the account still has the address it had
+// (or none). When the address is the reason for the refusal, the code is spent
+// and a new one need not wait. Written is reported with an error too.
+func (login *LoginEmailVerification) Complete(ip, userAgent string) (*LoginEmailResult, error) {
+	code := *login.payload.EmailCode
+	result := &LoginEmailResult{Email: code.Email}
 	newEmail := ""
-	if code.Add {
+	if code.New {
 		// The email policy may have changed since the code was sent.
+		var err error
 		if newEmail, err = ValidateAccountEmail(code.Email); err != nil {
-			return nil, false, err
+			return result, err
 		}
+	} else if RefusedAccountEmail(code.Email) != "" {
+		var err error
+		result.Challenge, err = login.requireAnotherAddress(code)
+		return result, err
 	}
 	session, refreshSecret, err := newLoginSession(login.Account.Id, login.payload.AuthVersion, login.payload.LoginMethod, ip, userAgent)
 	if err != nil {
-		return nil, false, err
+		return result, err
 	}
 	err = model.RepeatFailedWrite(func() error {
 		return model.CreateUserSessionFromLoginFlow(login.token, session, newEmail, func(tx *gorm.DB, flow *model.AuthFlow, state *model.UserVerificationState) error {
@@ -334,11 +407,15 @@ func (login *LoginEmailVerification) Complete(ip, userAgent string) (bundle *Aut
 				return err
 			}
 			var err error
-			added, err = model.ConfirmLoginEmailWithTx(tx, state.UserID, code.Email, code.Add)
+			result.Written, err = model.ConfirmLoginEmailWithTx(tx, state.UserID, code.Email, code.Account)
 			return err
 		})
 	})
 	if err != nil {
+		result.Written = false // rolled back
+		if errors.Is(err, model.ErrLoginEmailChanged) && code.Account != "" {
+			return result, ErrLoginEmailEnded
+		}
 		if errors.Is(err, model.ErrLoginEmailChanged) || errors.Is(err, model.ErrEmailAlreadyTaken) {
 			login.repair(func(stored *loginEmailCode) {
 				if stored.Hash == code.Hash {
@@ -346,13 +423,33 @@ func (login *LoginEmailVerification) Complete(ip, userAgent string) (bundle *Aut
 				}
 			})
 		}
-		return nil, false, err
+		return result, err
 	}
-	if bundle, err = issueAuthBundle(session, session.SID+"."+refreshSecret, true); err != nil {
+	if result.Written {
+		result.Previous = code.Account
+	}
+	if result.Bundle, err = issueAuthBundle(session, session.SID+"."+refreshSecret, true); err != nil {
 		_, _ = model.RevokeUserSession(session.UserID, session.SID, "token_issue_failed")
-		return nil, added, err
 	}
-	return bundle, added, nil
+	return result, err
+}
+
+// requireAnotherAddress turns the step of an account with a refused address, on
+// the right code to that address, into the step that replaces it. It is the
+// only way there. The new address has its own attempts; the wait for the next
+// mail goes on.
+func (login *LoginEmailVerification) requireAnotherAddress(right loginEmailCode) (*LoginChallenge, error) {
+	if err := login.update(func(code *loginEmailCode) error {
+		if code.Proved || code.New || code.Hash != right.Hash || code.Account != right.Email {
+			return ErrLoginEmailCodeExpired
+		}
+		*code = loginEmailCode{Account: code.Account, Proved: true, ResendAt: code.ResendAt}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return &LoginChallenge{RequireVerification: true, FlowToken: login.token, ExpiresAt: login.expiresAt.Unix(),
+		Methods: []VerificationMethodOption{login.Method()}}, nil
 }
 
 // --- Trusted browsers ---
@@ -416,10 +513,11 @@ func TrustLoginBrowser(c *gin.Context, userID int, authVersion int64, email stri
 
 // LoginBrowserTrusted reports whether the browser of the request finished a
 // sign-in to the account with a code within the minutes set now. Use does not
-// extend the time.
+// extend the time. An address that the rules of the site refuse by now has to be
+// replaced, trusted or not.
 func LoginBrowserTrusted(c *gin.Context, account *model.User) (bool, error) {
 	token, err := c.Cookie(loginTrustCookiePrefix + strconv.Itoa(account.Id))
-	if err != nil || token == "" {
+	if err != nil || token == "" || RefusedAccountEmail(account.Email) != "" {
 		return false, nil
 	}
 	flow, err := model.GetAuthFlow(token, model.AuthFlowMatch{Purpose: model.AuthFlowPurposeLoginEmailTrust, UserId: account.Id})

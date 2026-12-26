@@ -57,7 +57,7 @@ func startLoginEmailStep(c *gin.Context, user *model.User) (*service.LoginChalle
 
 // SendLoginEmailCode mails a sign-in code to the account of a sign-in whose
 // first step was right, or to the address the user wants to add to an account
-// that has none.
+// that has none, or has one that the site refuses and that a code has proved.
 func SendLoginEmailCode(c *gin.Context) {
 	var request struct {
 		FlowToken string `json:"flow_token"`
@@ -69,16 +69,18 @@ func SendLoginEmailCode(c *gin.Context) {
 	}
 	login, err := service.RequireLoginEmailVerification(request.FlowToken)
 	if err != nil {
-		writeSecurityOperationError(c, err)
+		writeLoginEmailError(c, nil, err)
+		return
+	}
+	// Before the wait: a page that missed that the step needs an address now
+	// must hear that first.
+	email, isNew, err := login.Address(request.Email)
+	if err != nil {
+		writeLoginEmailError(c, login, err)
 		return
 	}
 	if login.ResendWait() > 0 {
 		writeLoginEmailError(c, login, service.ErrLoginEmailWait)
-		return
-	}
-	email, add, err := login.Address(request.Email)
-	if err != nil {
-		writeLoginEmailError(c, login, err)
 		return
 	}
 	ctx, userID, newAddress := c.Request.Context(), login.Account.Id, ""
@@ -86,7 +88,7 @@ func SendLoginEmailCode(c *gin.Context) {
 		writeLoginEmailLimit(c, wait)
 		recordLoginEmailAudit(c, login, "user.login_email_code", map[string]any{"email": email, "outcome": "limit_reached", "wait_seconds": wait}, false)
 	}
-	if add {
+	if isNew {
 		// The mail goes to an address nobody has confirmed: the limits of the
 		// other mails of that kind apply too, and before the answer tells
 		// whether another account uses it.
@@ -108,7 +110,7 @@ func SendLoginEmailCode(c *gin.Context) {
 		limited(wait)
 		return
 	}
-	sent, err := login.SendCode(email, add, service.AccountMailLanguage(c, userID))
+	sent, err := login.SendCode(email, isNew, service.AccountMailLanguage(c, userID))
 	if err != nil {
 		slot.Release(ctx)
 		writeLoginEmailError(c, login, err)
@@ -122,11 +124,12 @@ func SendLoginEmailCode(c *gin.Context) {
 	common.ApiSuccess(c, sent)
 }
 
-// verifyLoginEmail finishes a sign-in with the code from the email.
+// verifyLoginEmail finishes a sign-in with the code from the email, or asks for
+// another address when the site refuses the one the code proved.
 func verifyLoginEmail(c *gin.Context, flowToken, code string) {
 	login, err := service.RequireLoginEmailVerification(flowToken)
 	if err != nil {
-		writeSecurityOperationError(c, err)
+		writeLoginEmailError(c, nil, err)
 		return
 	}
 	// As in the two-factor step, a lock of the account holds here too while a
@@ -155,16 +158,16 @@ func verifyLoginEmail(c *gin.Context, flowToken, code string) {
 			params["reason"] = "expired_code"
 			writeLoginEmailCodeExpired(c, attemptsLeft)
 		default:
-			writeSecurityOperationError(c, err)
+			writeLoginEmailError(c, login, err)
 			return
 		}
 		recordLoginEmailAudit(c, login, "user.login_email_failed", params, false)
 		return
 	}
-	bundle, added, err := login.Complete(c.ClientIP(), c.Request.UserAgent())
-	if added {
+	result, err := login.Complete(c.ClientIP(), c.Request.UserAgent())
+	if result.Written {
 		// The address is stored with the session, so the rest only reports it.
-		reportLoginEmailAdded(c, login)
+		reportLoginEmailWritten(c, login, result.Email, result.Previous)
 	}
 	if err != nil {
 		if errors.Is(err, service.ErrLoginEmailCodeExpired) {
@@ -174,22 +177,33 @@ func verifyLoginEmail(c *gin.Context, flowToken, code string) {
 		writeLoginEmailError(c, login, err)
 		return
 	}
-	trustLoginBrowser(c, login.Account.Id, login.Account.AuthVersion, login.CodeAddress())
-	completeVerifiedLoginResponse(c, bundle, service.VerificationMethodEmail, nil)
+	if result.Challenge != nil {
+		common.ApiSuccess(c, result.Challenge)
+		return
+	}
+	trustLoginBrowser(c, login.Account.Id, login.Account.AuthVersion, result.Email)
+	completeVerifiedLoginResponse(c, result.Bundle, service.VerificationMethodEmail, nil)
 }
 
-// reportLoginEmailAdded does what follows an address added in account settings:
-// cached account data, the audit row and the security notice.
-func reportLoginEmailAdded(c *gin.Context, login *service.LoginEmailVerification) {
-	userID, email := login.Account.Id, login.CodeAddress()
+// reportLoginEmailWritten does what follows an address changed in account
+// settings, previous is "" when the account had none: cached account data, the
+// audit row and the security notices.
+func reportLoginEmailWritten(c *gin.Context, login *service.LoginEmailVerification, email, previous string) {
+	userID := login.Account.Id
 	if err := model.PublishUserAuthCache(userID); err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("sign-in email code: could not refresh the cached account of user %d: %v", userID, err))
 	}
-	recordLoginEmailAudit(c, login, "user.login_email_bound", map[string]any{"email": email}, true)
+	if previous == "" {
+		recordLoginEmailAudit(c, login, "user.login_email_bound", map[string]any{"email": email}, true)
+	} else {
+		recordLoginEmailAudit(c, login, "user.login_email_changed", map[string]any{"from": common.MaskEmailMiddle(previous), "to": common.MaskEmailMiddle(email)}, true)
+	}
 	lang := service.AccountMailLanguage(c, userID)
 	// In the background: a slow mail server must not delay the sign-in.
 	gopool.Go(func() {
-		if err := service.NotifyAccountSecurityChange(lang, email, i18n.MsgSecurityEventEmailConfirmed); err != nil {
+		err := errors.Join(service.NotifyAccountSecurityChange(lang, previous, i18n.MsgSecurityEventEmailChanged),
+			service.NotifyAccountSecurityChange(lang, email, i18n.MsgSecurityEventEmailConfirmed))
+		if err != nil {
 			common.SysError(common.LogText("sign-in email code: could not send the security notice to user %d: %v", userID, err))
 		}
 	})
@@ -216,10 +230,16 @@ func writeLoginEmailLimit(c *gin.Context, waitSeconds int64) {
 	common.ApiErrorStatus(c, http.StatusOK, message, gin.H{"code": loginEmailLimitCode, "data": gin.H{"retry_after": waitSeconds}})
 }
 
+// writeLoginEmailError answers a refusal of the email step. login is nil only
+// when the step itself could not be read.
 func writeLoginEmailError(c *gin.Context, login *service.LoginEmailVerification, err error) {
 	switch {
 	case errors.Is(err, service.ErrLoginEmailRequired):
-		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage(service.ErrLoginEmailRequired.Error()), gin.H{"code": loginEmailRequiredCode})
+		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage(service.ErrLoginEmailRequired.Error()), gin.H{"code": loginEmailRequiredCode, "data": login.Method()})
+	case errors.Is(err, service.ErrLoginEmailEnded):
+		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage(service.ErrLoginEmailEnded.Error()), gin.H{"code": "AUTH_FLOW_INVALID"})
+	case errors.Is(err, model.ErrEmailAlreadyTaken):
+		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("This mailbox belongs to another account. Sign in with that account, use another address, or contact the administrator."), gin.H{"code": "EMAIL_ALREADY_TAKEN"})
 	case errors.Is(err, service.ErrLoginEmailDelivery):
 		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage(service.ErrLoginEmailDelivery.Error()), gin.H{"code": loginEmailSendFailedCode})
 	case errors.Is(err, service.ErrLoginEmailWait):
@@ -232,12 +252,8 @@ func writeLoginEmailError(c *gin.Context, login *service.LoginEmailVerification,
 			writeSecurityOperationError(c, readErr)
 			return
 		}
-		method := service.LoginEmailMethod(account)
-		data := gin.H{"email_required": true}
-		if !method.EmailRequired {
-			data = gin.H{"email": method.Email}
-		}
-		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("The email address of this account has changed. Request a new code."), gin.H{"code": loginEmailChangedCode, "data": data})
+		common.ApiErrorStatus(c, http.StatusOK, common.NewMessage("The email address of this account has changed. Request a new code."),
+			gin.H{"code": loginEmailChangedCode, "data": service.LoginEmailMethod(account, false)})
 	default:
 		writeSecurityOperationError(c, err)
 	}

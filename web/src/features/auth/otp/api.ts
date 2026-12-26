@@ -24,11 +24,17 @@ import {
 import { requireServerSuccess } from '@/lib/server-error-message'
 import type { AuthBundle } from '@/stores/auth-store'
 
+import {
+  getLoginEmailOption,
+  isLoginChallenge,
+} from '../secure-verification/api'
+import type { LoginChallenge } from '../secure-verification/types'
+
 const loginStepOptions = { ...authRequestOptions, skipAuthRefresh: true }
 
 /** Answer of POST /api/user/login/email/send; times in Unix seconds. */
 export interface LoginEmailCodeSent {
-  /** Masked */
+  /** Masked, unless the user typed it */
   email: string
   expires_at: number
   resend_at: number
@@ -36,7 +42,7 @@ export interface LoginEmailCodeSent {
 
 /**
  * Mails a new code for the pending sign-in: to the address of the account, or
- * to `email` while the account has none. A refusal keeps its code and data.
+ * to `email` while the step needs one. A refusal keeps its code and data.
  */
 export async function sendLoginEmailCode(
   flowToken: string,
@@ -50,18 +56,22 @@ export async function sendLoginEmailCode(
   return requireServerSuccess(res.data).data
 }
 
-/** Finishes the pending sign-in with the mailed code. */
+/**
+ * Checks the mailed code: it finishes the pending sign-in, or leads to its next
+ * step when the site refuses the address the code went to.
+ */
 export async function verifyLoginEmailCode(
   flowToken: string,
   code: string,
   signal: AbortSignal
-): Promise<AuthBundle> {
+): Promise<AuthBundle | LoginChallenge> {
   const res = await api.post(
     '/api/user/login/verify',
     { flow_token: flowToken, method: 'email', code },
     { ...loginStepOptions, signal }
   )
-  const bundle: unknown = requireServerSuccess(res.data).data
-  if (!isAuthBundle(bundle)) throw new AuthOperationError('Login failed')
-  return bundle
+  const result: unknown = requireServerSuccess(res.data).data
+  if (isAuthBundle(result)) return result
+  if (isLoginChallenge(result) && getLoginEmailOption(result)) return result
+  throw new AuthOperationError('Login failed')
 }

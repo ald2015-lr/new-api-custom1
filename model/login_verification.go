@@ -97,22 +97,22 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, newEmail
 	return publishCreatedUserSession(session, cacheDeadline)
 }
 
-// ConfirmLoginEmailWithTx checks, in the transaction of
-// CreateUserSessionFromLoginFlow, that the account still has the address its
-// sign-in code went to. With add, the code went to an address the account did
-// not have yet: it is written unless the account got one meanwhile, and added
-// reports whether it was.
-func ConfirmLoginEmailWithTx(tx *gorm.DB, userID int, email string, add bool) (added bool, err error) {
+// ConfirmLoginEmailWithTx makes email, which a sign-in code went to, the address
+// of the account, in the transaction of CreateUserSessionFromLoginFlow, and
+// reports whether it was another one before. account is the address the account
+// had until now ("" for none): any other one ends the sign-in, except that an
+// account without one may have got email itself meanwhile.
+func ConfirmLoginEmailWithTx(tx *gorm.DB, userID int, email, account string) (written bool, err error) {
 	var user User
 	if err := lockForUpdate(tx).Select("email").First(&user, userID).Error; err != nil {
 		return false, err
 	}
 	current := NormalizeEmail(user.Email)
+	if current != account && (account != "" || current != email) {
+		return false, ErrLoginEmailChanged
+	}
 	if current == email {
 		return false, nil
-	}
-	if !add || current != "" {
-		return false, ErrLoginEmailChanged
 	}
 	if err := ensureEmailAvailableWithTx(tx, email, userID); err != nil {
 		return false, err

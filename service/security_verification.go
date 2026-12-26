@@ -338,10 +338,15 @@ type VerificationMethodOption struct {
 	Method    string `json:"method"`
 	Available bool   `json:"available"`
 	Reason    string `json:"reason,omitempty"`
-	// Of the email method at sign-in: the masked address of the account, or
-	// that it has none and the user has to add one.
-	Email         string `json:"email,omitempty"`
-	EmailRequired bool   `json:"email_required,omitempty"`
+	// Of the email method at sign-in: the masked address of the account the
+	// code goes to, or that the user has to type one now. The latter also when
+	// the account has one that the rules of the site refuse (change): a code
+	// has to prove that one first, then it is replaced.
+	Email               string             `json:"email,omitempty"`
+	EmailRequired       bool               `json:"email_required,omitempty"`
+	EmailChangeRequired bool               `json:"email_change_required,omitempty"`
+	EmailChangeReason   string             `json:"email_change_reason,omitempty"`
+	EmailRules          *AccountEmailRules `json:"email_rules,omitempty"` // for the address to type
 }
 
 type VerificationOAuthProvider struct {

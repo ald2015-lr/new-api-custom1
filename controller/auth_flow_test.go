@@ -350,9 +350,9 @@ func TestSecurityLoginAllPrimaryTransportsRequireAdditionalVerification(t *testi
 			if byEmail {
 				methods = []service.VerificationMethodOption{{Method: "email", Available: true, EmailRequired: true}}
 				require.NoError(t, model.DB.Model(user).Update("email", "").Error)
-				previous := common.LoginEmailCodeEnabled
-				common.LoginEmailCodeEnabled = true
-				t.Cleanup(func() { common.LoginEmailCodeEnabled = previous })
+				enabled, qqNumber := common.LoginEmailCodeEnabled, common.EmailQQNumericOnlyEnabled
+				common.LoginEmailCodeEnabled, common.EmailQQNumericOnlyEnabled = true, false
+				t.Cleanup(func() { common.LoginEmailCodeEnabled, common.EmailQQNumericOnlyEnabled = enabled, qqNumber })
 			} else {
 				newSecurityLoginPasskey(t, user.Id)
 			}

@@ -133,6 +133,19 @@ func MaskEmail(email string) string {
 	return "***@" + after
 }
 
+// MaskEmailMiddle hides the middle of the part before the @, at least half of
+// it: "12***89@example.com". For records in which a reader who knows the
+// address recognizes it, where MaskEmail leaves only the domain.
+func MaskEmailMiddle(email string) string {
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok {
+		return "***"
+	}
+	characters := []rune(local)
+	kept := min(len(characters)/4, 2)
+	return string(characters[:kept]) + "***" + string(characters[len(characters)-kept:]) + "@" + domain
+}
+
 // MaskSensitiveInfo moved to the conversion kit (kitutil) because the types
 // package error formatting depends on it; host callers keep this name.
 func MaskSensitiveInfo(str string, upstreamURLs ...string) string {

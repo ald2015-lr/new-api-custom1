@@ -161,14 +161,31 @@ export type RequestVerificationOptions = VerificationOperation & {
   description?: string
 }
 
+/** What the site accepts as an address; only the rules that are on. */
+export interface AccountEmailRules {
+  /** The only domains accepted */
+  domains?: string[]
+  /** qq.com addresses take the QQ number, not an English alias */
+  qq_number?: boolean
+  /** No dot or plus sign before the @ */
+  no_alias?: boolean
+}
+
 /** A code mailed to the account's address, asked for on every sign-in. */
 export interface LoginEmailOption {
   method: 'email'
   available: boolean
   /** The masked address the code goes to; absent with `email_required`. */
   email?: string
-  /** The account has no address: one must be bound to finish signing in. */
+  /** The user has to type an address now, `email_rules` says which. */
   email_required?: boolean
+  /**
+   * The site refuses the address the account has. A code to it comes first,
+   * then (with `email_required`) another address replaces it.
+   */
+  email_change_required?: boolean
+  email_change_reason?: 'qq_number' | 'not_allowed'
+  email_rules?: AccountEmailRules
 }
 
 export interface LoginChallenge {
