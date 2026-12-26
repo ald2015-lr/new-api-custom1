@@ -1,5 +1,6 @@
 {
   "translation": {
+    "{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}": "{{failed}} trong số {{total}} kênh chưa được xóa, các kênh còn lại đã được xóa. {{errors}}",
     "{{failed}} of {{total}} channels were not saved, the others were. {{errors}}": "{{failed}} trong {{total}} kênh chưa được lưu, các kênh còn lại đã lưu. {{errors}}",
     "360": "360",
     "1000": "1000",
@@ -8496,6 +8497,7 @@
     "The key was refused ({{status}})": "Khóa bị từ chối ({{status}})",
     "The key works": "Khóa hoạt động",
     "The keys and API addresses of the channels that use it": "Khóa và địa chỉ API của các kênh dùng nó",
+    "The keys of this channel have changed. Check the list and try again": "Các khóa của kênh này đã thay đổi. Hãy kiểm tra danh sách rồi thử lại",
     "The language in the metadata does not match the file": "Ngôn ngữ trong siêu dữ liệu không khớp với tệp",
     "The last quick check was more than {{days}} days ago; waiting for a new check.": "Lần kiểm tra nhanh gần nhất đã hơn {{days}} ngày trước; đang chờ kiểm tra lại.",
     "The latest quick check ({{date}}) found nothing that contradicts its claim.": "Lần kiểm tra nhanh gần nhất ({{date}}) không thấy điều gì trái với mô hình được công bố.",
@@ -8611,8 +8613,9 @@
     "The search pattern cannot contain consecutive % wildcards": "Mẫu tìm kiếm không được chứa các ký tự đại diện % liên tiếp",
     "The server could not confirm that this email was sent, so its link was cancelled. Request a new reset email.": "Máy chủ không xác nhận được việc gửi email này nên liên kết trong đó đã bị hủy. Hãy yêu cầu email đặt lại mới.",
     "The server did not answer in time. Nothing was saved, please try again.": "Máy chủ không phản hồi kịp thời. Chưa có gì được lưu, vui lòng thử lại.",
-    "The server did not answer in time. The list now shows what is stored; check it before you try again.": "Máy chủ không phản hồi kịp thời. Danh sách hiện hiển thị nội dung đã lưu; hãy kiểm tra trước khi thử lại.",
+    "The server did not answer in time and may still be saving. Refresh the list in a few minutes and check it before you try again.": "Máy chủ không phản hồi kịp và có thể vẫn đang lưu. Hãy làm mới danh sách sau vài phút và kiểm tra trước khi thử lại.",
     "The server did not answer, and it could not be checked whether the change was saved. Reload the page and check before you try again.": "Máy chủ không phản hồi và không thể kiểm tra thay đổi đã được lưu hay chưa. Hãy tải lại trang và kiểm tra trước khi thử lại.",
+    "The server is still saving this change. Reload the page in a few minutes and check before you try again.": "Máy chủ vẫn đang lưu thay đổi này. Hãy tải lại trang sau vài phút và kiểm tra trước khi thử lại.",
     "The server rejected this rule: {{error}}": "Máy chủ đã từ chối quy tắc này: {{error}}",
     "The server returned the following result. Unselected models remain pending.": "Dưới đây là kết quả do máy chủ trả về. Mô hình không được chọn vẫn chờ xử lý.",
     "The settings changed since this run.": "Cài đặt đã thay đổi kể từ lần chạy này.",
@@ -10012,6 +10015,7 @@
     "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer": "Với ngân sách hiện tại, một vòng kiểm tra nhanh mất khoảng {{cycle}} ngày, lâu hơn thời hạn hiệu lực của kết quả ({{fresh}} ngày): hãy tăng ngân sách hằng ngày hoặc kéo dài thời hạn hiệu lực",
     "With today's budget each name is checked about every {{days}} days.": "Với ngân sách hiện tại, mỗi tên được kiểm tra khoảng {{days}} ngày một lần.",
     "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget": "Với ngân sách hiện tại, không tên nào trong kiểm tra nhanh định kỳ vừa trong một ngày: hãy tăng ngân sách hằng ngày",
+    "Withdrawn channel save": "Lần lưu kênh đã thu hồi",
     "Within (minutes)": "Trong (phút)",
     "Without additional conditions, only the type above is used for pruning.": "Không có điều kiện bổ sung, chỉ type ở trên được sử dụng để dọn dẹp.",
     "Without linked models": "Không có mô hình liên kết",

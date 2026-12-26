@@ -71,9 +71,9 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
 
   // One new channel keeps its name until it is added, so pressing the button
   // again after a lost answer never adds it twice.
-  const createSaveId = useRef('')
+  const createName = useRef('')
   useEffect(() => {
-    if (!props.open) createSaveId.current = ''
+    if (!props.open) createName.current = ''
   }, [props.open])
 
   return useMutation({
@@ -117,12 +117,12 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
       }
 
       const payload = transformFormDataToCreatePayload(data)
-      createSaveId.current ||= newSaveId()
-      const response = await createChannel(payload, createSaveId.current)
+      createName.current ||= newSaveId()
+      const response = await createChannel(payload, createName)
       if (!response.success) {
         throw createServerError(response, t(ERROR_MESSAGES.CREATE_FAILED))
       }
-      createSaveId.current = ''
+      createName.current = ''
       if (response.data?.already_added) {
         return {
           messageKey: SUCCESS_MESSAGES.ALREADY_ADDED,

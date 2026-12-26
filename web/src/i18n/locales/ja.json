@@ -1,5 +1,6 @@
 {
   "translation": {
+    "{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}": "{{total}} 件中 {{failed}} 件のチャネルは削除されませんでした。残りは削除されました。{{errors}}",
     "{{failed}} of {{total}} channels were not saved, the others were. {{errors}}": "{{total}} 件中 {{failed}} 件のチャネルは保存されませんでした。残りは保存されました。{{errors}}",
     "360": "360",
     "1000": "1000",
@@ -8496,6 +8497,7 @@
     "The key was refused ({{status}})": "キーが拒否されました（{{status}}）",
     "The key works": "キーは使えます",
     "The keys and API addresses of the channels that use it": "このプラグインを使うチャネルのキーと API アドレス",
+    "The keys of this channel have changed. Check the list and try again": "このチャネルのキーが変更されました。一覧を確認してからもう一度お試しください",
     "The language in the metadata does not match the file": "メタデータの言語がファイルと一致しません",
     "The last quick check was more than {{days}} days ago; waiting for a new check.": "前回のクイックチェックから {{days}} 日以上たっています。次のチェックを待っています。",
     "The latest quick check ({{date}}) found nothing that contradicts its claim.": "最新のクイックチェック（{{date}}）では、表示と矛盾する点は見つかりませんでした。",
@@ -8611,8 +8613,9 @@
     "The search pattern cannot contain consecutive % wildcards": "検索パターンに連続した % ワイルドカードは使用できません",
     "The server could not confirm that this email was sent, so its link was cancelled. Request a new reset email.": "このメールの送信を確認できなかったため、メール内のリンクは無効になりました。リセットメールを再度リクエストしてください。",
     "The server did not answer in time. Nothing was saved, please try again.": "サーバーが時間内に応答しませんでした。何も保存されていません。もう一度お試しください。",
-    "The server did not answer in time. The list now shows what is stored; check it before you try again.": "サーバーが時間内に応答しませんでした。一覧には実際に保存された内容が表示されています。確認してから再試行してください。",
+    "The server did not answer in time and may still be saving. Refresh the list in a few minutes and check it before you try again.": "サーバーが時間内に応答しませんでした。まだ保存中の可能性があります。数分後に一覧を更新し、確認してから再試行してください。",
     "The server did not answer, and it could not be checked whether the change was saved. Reload the page and check before you try again.": "サーバーが応答せず、変更が保存されたか確認できませんでした。再試行する前にページを再読み込みして確認してください。",
+    "The server is still saving this change. Reload the page in a few minutes and check before you try again.": "サーバーはまだこの変更を保存しています。数分後にページを再読み込みし、確認してから再試行してください。",
     "The server rejected this rule: {{error}}": "サーバーがこのルールを拒否しました：{{error}}",
     "The server returned the following result. Unselected models remain pending.": "サーバーから返された処理結果です。未選択のモデルは保留のままです。",
     "The settings changed since this run.": "この実行の後に設定が変わりました。",
@@ -10012,6 +10015,7 @@
     "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer": "現在の予算ではクイックチェックが一巡するのに約 {{cycle}} 日かかり、結果の有効期間（{{fresh}} 日）より長くなります：1 日の予算を上げるか、有効期間を延ばしてください",
     "With today's budget each name is checked about every {{days}} days.": "現在の予算では、各名前は約 {{days}} 日に 1 回チェックされます。",
     "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget": "現在の予算では、定期クイックチェックの名前を 1 日に 1 つも入れられません：1 日の予算を上げてください",
+    "Withdrawn channel save": "取り消されたチャネル保存",
     "Within (minutes)": "対象の時間（分）",
     "Without additional conditions, only the type above is used for pruning.": "追加条件がない場合、上記のtypeのみが削除に使用されます。",
     "Without linked models": "関連モデルなし",

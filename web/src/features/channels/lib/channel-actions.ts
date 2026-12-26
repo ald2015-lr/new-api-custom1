@@ -44,7 +44,7 @@ import {
 } from '../api'
 import { CHANNEL_STATUS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import type { ChannelTestResponse, CopyChannelParams } from '../types'
-import { isAnswerLost } from './confirm-save'
+import { isAnswerLost, type SaveName } from './confirm-save'
 
 // ============================================================================
 // Query Keys
@@ -124,7 +124,7 @@ function getChannelTestLabel(options?: {
 
 /**
  * Reports a change that failed, and reloads the list: a batch can be stored in
- * part, and after a lost answer only the list shows what is stored.
+ * part, and after a lost answer the server may still be storing it.
  */
 export function reportFailedChange(
   error: unknown,
@@ -135,7 +135,7 @@ export function reportFailedChange(
   if (isAnswerLost(error)) {
     toast.error(
       i18next.t(
-        'The server did not answer in time. The list now shows what is stored; check it before you try again.'
+        'The server did not answer in time and may still be saving. Refresh the list in a few minutes and check it before you try again.'
       )
     )
     return
@@ -424,10 +424,10 @@ export async function handleCopyChannel(
   params: CopyChannelParams,
   queryClient?: QueryClient,
   onSuccess?: (newId: number) => void,
-  saveId?: string
+  name?: SaveName
 ): Promise<void> {
   try {
-    const response = await copyChannel(id, params, saveId)
+    const response = await copyChannel(id, params, name)
     if (response.success) {
       toast.success(i18next.t(SUCCESS_MESSAGES.COPIED))
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })

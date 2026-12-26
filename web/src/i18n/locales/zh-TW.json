@@ -1,5 +1,6 @@
 {
   "translation": {
+    "{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}": "{{total}} 個渠道中有 {{failed}} 個沒有刪除，其餘已刪除。{{errors}}",
     "{{failed}} of {{total}} channels were not saved, the others were. {{errors}}": "{{total}} 個渠道中有 {{failed}} 個沒有儲存，其餘已儲存。{{errors}}",
     "360": "360",
     "1000": "1000",
@@ -8496,6 +8497,7 @@
     "The key was refused ({{status}})": "金鑰被拒絕（{{status}}）",
     "The key works": "金鑰可以用",
     "The keys and API addresses of the channels that use it": "使用它的渠道的金鑰和 API 位址",
+    "The keys of this channel have changed. Check the list and try again": "這個渠道的金鑰已經變了。請核對清單後重試",
     "The language in the metadata does not match the file": "中繼資料裡的語言和檔案不一致",
     "The last quick check was more than {{days}} days ago; waiting for a new check.": "上次快速檢測已超過 {{days}} 天，等待重新檢測。",
     "The latest quick check ({{date}}) found nothing that contradicts its claim.": "最近一次快速檢測（{{date}}）沒發現與聲稱不符。",
@@ -8611,8 +8613,9 @@
     "The search pattern cannot contain consecutive % wildcards": "搜尋模式中不允許包含連續的 % 萬用字元",
     "The server could not confirm that this email was sent, so its link was cancelled. Request a new reset email.": "寄送這封郵件時伺服器無法確認寄送成功，所以其中的連結已作廢。請重新申請重設郵件。",
     "The server did not answer in time. Nothing was saved, please try again.": "伺服器沒有及時回應。什麼都沒有儲存，請重試。",
-    "The server did not answer in time. The list now shows what is stored; check it before you try again.": "伺服器沒有及時回應。列表已重新整理為實際儲存的內容，請確認後再重試。",
+    "The server did not answer in time and may still be saving. Refresh the list in a few minutes and check it before you try again.": "伺服器沒有及時回應，可能還在儲存。請幾分鐘後重新整理清單，確認後再重試。",
     "The server did not answer, and it could not be checked whether the change was saved. Reload the page and check before you try again.": "伺服器沒有回應，也查不到有沒有儲存。請重新整理頁面確認後再重試。",
+    "The server is still saving this change. Reload the page in a few minutes and check before you try again.": "伺服器還在儲存這次修改。請幾分鐘後重新整理頁面，確認後再決定是否重試。",
     "The server rejected this rule: {{error}}": "伺服器拒絕了這條規則：{{error}}",
     "The server returned the following result. Unselected models remain pending.": "以下為伺服器回傳的處理結果，未勾選的模型仍保留為待處理項目。",
     "The settings changed since this run.": "設定改過了，再執行一次看看。",
@@ -10012,6 +10015,7 @@
     "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer": "按現在的預算一輪快速檢測約需 {{cycle}} 天，比結果有效期（{{fresh}} 天）長：請調高每日預算或把結果有效期調長",
     "With today's budget each name is checked about every {{days}} days.": "按現在的預算，每個名字大約每 {{days}} 天檢測一次。",
     "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget": "按現在的預算，參與定期快速檢測的名字一個也排不進一天：請調高每日預算",
+    "Withdrawn channel save": "已撤回的渠道儲存",
     "Within (minutes)": "每多少分鐘",
     "Without additional conditions, only the type above is used for pruning.": "未新增附加條件時，僅使用上方 type 進行清理。",
     "Without linked models": "無關聯模型",

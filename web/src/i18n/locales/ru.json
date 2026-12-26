@@ -1,5 +1,6 @@
 {
   "translation": {
+    "{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}": "Не удалено каналов: {{failed}} из {{total}}, остальные удалены. {{errors}}",
     "{{failed}} of {{total}} channels were not saved, the others were. {{errors}}": "Не сохранено каналов: {{failed}} из {{total}}, остальные сохранены. {{errors}}",
     "360": "360",
     "1000": "1000",
@@ -8496,6 +8497,7 @@
     "The key was refused ({{status}})": "Ключ отклонён ({{status}})",
     "The key works": "Ключ работает",
     "The keys and API addresses of the channels that use it": "Ключи и адреса API каналов, которые его используют",
+    "The keys of this channel have changed. Check the list and try again": "Ключи этого канала изменились. Проверьте список и повторите попытку",
     "The language in the metadata does not match the file": "Язык в метаданных не совпадает с файлом",
     "The last quick check was more than {{days}} days ago; waiting for a new check.": "Последняя быстрая проверка была более {{days}} дн. назад; ожидается новая.",
     "The latest quick check ({{date}}) found nothing that contradicts its claim.": "Последняя быстрая проверка ({{date}}) не нашла ничего, что противоречит заявленному.",
@@ -8611,8 +8613,9 @@
     "The search pattern cannot contain consecutive % wildcards": "Шаблон поиска не может содержать подряд идущие подстановочные знаки %",
     "The server could not confirm that this email was sent, so its link was cancelled. Request a new reset email.": "Сервер не смог подтвердить отправку этого письма, поэтому ссылка в нём отменена. Запросите новое письмо для сброса.",
     "The server did not answer in time. Nothing was saved, please try again.": "Сервер не ответил вовремя. Ничего не сохранено, повторите попытку.",
-    "The server did not answer in time. The list now shows what is stored; check it before you try again.": "Сервер не ответил вовремя. Список теперь показывает то, что сохранено; проверьте его, прежде чем повторять.",
+    "The server did not answer in time and may still be saving. Refresh the list in a few minutes and check it before you try again.": "Сервер не ответил вовремя и, возможно, ещё сохраняет. Обновите список через несколько минут и проверьте его, прежде чем повторять.",
     "The server did not answer, and it could not be checked whether the change was saved. Reload the page and check before you try again.": "Сервер не ответил, и не удалось проверить, сохранено ли изменение. Обновите страницу и проверьте, прежде чем повторять.",
+    "The server is still saving this change. Reload the page in a few minutes and check before you try again.": "Сервер ещё сохраняет это изменение. Обновите страницу через несколько минут и проверьте, прежде чем повторять.",
     "The server rejected this rule: {{error}}": "Сервер отклонил это правило: {{error}}",
     "The server returned the following result. Unselected models remain pending.": "Ниже результат, полученный от сервера. Невыбранные модели остаются в ожидании обработки.",
     "The settings changed since this run.": "Настройки изменились после этого запуска.",
@@ -10012,6 +10015,7 @@
     "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer": "При текущем бюджете полный круг быстрых проверок займёт около {{cycle}} дн., дольше срока действия результатов ({{fresh}} дн.): увеличьте дневной бюджет или срок действия",
     "With today's budget each name is checked about every {{days}} days.": "При текущем бюджете каждое имя проверяется примерно раз в {{days}} дн.",
     "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget": "При текущем бюджете ни одно имя из регулярных быстрых проверок не помещается в день: увеличьте дневной бюджет",
+    "Withdrawn channel save": "Отозванное сохранение канала",
     "Within (minutes)": "За (минут)",
     "Without additional conditions, only the type above is used for pruning.": "Без дополнительных условий для очистки используется только тип выше.",
     "Without linked models": "Без связанных моделей",

@@ -26,7 +26,7 @@ import type { LocalizedTextValue } from '@/lib/localized-text'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type { PriorityMove, PriorityOrder } from './lib/channel-priority-order'
-import { newSaveId, sendConfirmedSave } from './lib/confirm-save'
+import { newSaveId, sendConfirmedSave, type SaveName } from './lib/confirm-save'
 import type { InferenceStatus } from './lib/inference-status'
 import type {
   PluginCredentialSummary,
@@ -265,19 +265,19 @@ export async function getChannelDefaultBaseURLs(): Promise<
 /**
  * Create new channel(s)
  * Supports single, batch, and multi-key modes. The server adds them once per
- * `saveId`, so a caller that tries again after a lost answer passes the same
+ * `name`, so a caller that tries again after a lost answer passes the same
  * one; `already_added` then tells that the first request got through.
  */
 export async function createChannel(
   data: AddChannelRequest,
-  saveId: string = newSaveId()
+  name: SaveName = { current: newSaveId() }
 ): Promise<{
   success: boolean
   message?: string
   data?: { ids?: number[]; already_added?: boolean }
 }> {
   return sendConfirmedSave(
-    saveId,
+    name,
     async (config) =>
       (await api.post('/api/channel/', data, channelActionConfig(config))).data,
     (ids) => ({ success: true, data: { ids } })
@@ -292,7 +292,7 @@ export async function updateChannel(
   data: Partial<Channel>
 ): Promise<{ success: boolean; message?: string; data?: Channel }> {
   return sendConfirmedSave(
-    newSaveId(),
+    { current: newSaveId() },
     async (config) =>
       (
         await api.put(
@@ -313,7 +313,7 @@ export async function updateChannelStatus(
   status: number
 ): Promise<{ success: boolean; message?: string; data?: boolean }> {
   return sendConfirmedSave(
-    newSaveId(),
+    { current: newSaveId() },
     async (config) =>
       (
         await api.post(
@@ -436,15 +436,15 @@ export async function fetchUpstreamModels(
 }
 
 /**
- * Copy/clone a channel, once per `saveId` as in `createChannel`
+ * Copy/clone a channel, once per `name` as in `createChannel`
  */
 export async function copyChannel(
   id: number,
   params: CopyChannelParams = {},
-  saveId: string = newSaveId()
+  name: SaveName = { current: newSaveId() }
 ): Promise<CopyChannelResponse> {
   return sendConfirmedSave(
-    saveId,
+    name,
     async (config) =>
       (
         await api.post(
@@ -730,8 +730,9 @@ export async function manageMultiKeys(
       )
     ).data
   if (params.action === 'get_key_status') return send()
-  // Deleting key 3 again after a lost answer would delete the next key.
-  return sendConfirmedSave(newSaveId(), send, () => ({ success: true }))
+  return sendConfirmedSave({ current: newSaveId() }, send, () => ({
+    success: true,
+  }))
 }
 
 /**
@@ -757,12 +758,14 @@ export async function getMultiKeyStatus(
  */
 export async function enableMultiKey(
   channelId: number,
-  keyIndex: number
+  keyIndex: number,
+  keyCount: number
 ): Promise<{ success: boolean; message?: string }> {
   return manageMultiKeys({
     channel_id: channelId,
     action: 'enable_key',
     key_index: keyIndex,
+    key_count: keyCount,
   }) as Promise<{ success: boolean; message?: string }>
 }
 
@@ -771,12 +774,14 @@ export async function enableMultiKey(
  */
 export async function disableMultiKey(
   channelId: number,
-  keyIndex: number
+  keyIndex: number,
+  keyCount: number
 ): Promise<{ success: boolean; message?: string }> {
   return manageMultiKeys({
     channel_id: channelId,
     action: 'disable_key',
     key_index: keyIndex,
+    key_count: keyCount,
   }) as Promise<{ success: boolean; message?: string }>
 }
 
@@ -785,12 +790,14 @@ export async function disableMultiKey(
  */
 export async function deleteMultiKey(
   channelId: number,
-  keyIndex: number
+  keyIndex: number,
+  keyCount: number
 ): Promise<{ success: boolean; message?: string }> {
   return manageMultiKeys({
     channel_id: channelId,
     action: 'delete_key',
     key_index: keyIndex,
+    key_count: keyCount,
   }) as Promise<{ success: boolean; message?: string }>
 }
 

@@ -1,5 +1,6 @@
 {
   "translation": {
+    "{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}": "{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}",
     "{{failed}} of {{total}} channels were not saved, the others were. {{errors}}": "{{failed}} of {{total}} channels were not saved, the others were. {{errors}}",
     "360": "360",
     "1000": "1000",
@@ -8496,6 +8497,7 @@
     "The key was refused ({{status}})": "The key was refused ({{status}})",
     "The key works": "The key works",
     "The keys and API addresses of the channels that use it": "The keys and API addresses of the channels that use it",
+    "The keys of this channel have changed. Check the list and try again": "The keys of this channel have changed. Check the list and try again",
     "The language in the metadata does not match the file": "The language in the metadata does not match the file",
     "The last quick check was more than {{days}} days ago; waiting for a new check.": "The last quick check was more than {{days}} days ago; waiting for a new check.",
     "The latest quick check ({{date}}) found nothing that contradicts its claim.": "The latest quick check ({{date}}) found nothing that contradicts its claim.",
@@ -8611,8 +8613,9 @@
     "The search pattern cannot contain consecutive % wildcards": "The search pattern cannot contain consecutive % wildcards",
     "The server could not confirm that this email was sent, so its link was cancelled. Request a new reset email.": "The server could not confirm that this email was sent, so its link was cancelled. Request a new reset email.",
     "The server did not answer in time. Nothing was saved, please try again.": "The server did not answer in time. Nothing was saved, please try again.",
-    "The server did not answer in time. The list now shows what is stored; check it before you try again.": "The server did not answer in time. The list now shows what is stored; check it before you try again.",
+    "The server did not answer in time and may still be saving. Refresh the list in a few minutes and check it before you try again.": "The server did not answer in time and may still be saving. Refresh the list in a few minutes and check it before you try again.",
     "The server did not answer, and it could not be checked whether the change was saved. Reload the page and check before you try again.": "The server did not answer, and it could not be checked whether the change was saved. Reload the page and check before you try again.",
+    "The server is still saving this change. Reload the page in a few minutes and check before you try again.": "The server is still saving this change. Reload the page in a few minutes and check before you try again.",
     "The server rejected this rule: {{error}}": "The server rejected this rule: {{error}}",
     "The server returned the following result. Unselected models remain pending.": "The server returned the following result. Unselected models remain pending.",
     "The settings changed since this run.": "The settings changed since this run.",
@@ -10012,6 +10015,7 @@
     "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer": "With today's budget a full round of quick checks takes about {{cycle}} days, longer than results stay valid ({{fresh}} days): raise the daily budget or make results valid longer",
     "With today's budget each name is checked about every {{days}} days.": "With today's budget each name is checked about every {{days}} days.",
     "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget": "With today's budget not a single name of the regular quick checks fits in a day: raise the daily budget",
+    "Withdrawn channel save": "Withdrawn channel save",
     "Within (minutes)": "Within (minutes)",
     "Without additional conditions, only the type above is used for pruning.": "Without additional conditions, only the type above is used for pruning.",
     "Without linked models": "Without linked models",

@@ -21,6 +21,7 @@ import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import i18next from 'i18next'
 import { useEffect, useState } from 'react'
+import { toast } from 'sonner'
 import { afterEach, expect, test, vi } from 'vitest'
 
 import { Dialog } from '@/components/dialog'
@@ -187,7 +188,7 @@ test('after a key is deleted, Escape closes Manage Keys and not the dialog that 
   expect(post).toHaveBeenNthCalledWith(
     2,
     '/api/channel/multi_key/manage',
-    { channel_id: 7, action: 'delete_key', key_index: 1 },
+    { channel_id: 7, action: 'delete_key', key_index: 1, key_count: 2 },
     expect.anything()
   )
   // The credential panel in the edit drawer shows the lines that are left.
@@ -205,6 +206,41 @@ test('after a key is deleted, Escape closes Manage Keys and not the dialog that 
     ).not.toBeInTheDocument()
   )
   expect(screen.getByRole('dialog', { name: 'Edit Channel' })).toBeVisible()
+})
+
+test('when the keys have changed since the list was read, the refusal shows and the list is read again', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+  const refusal =
+    'The keys of this channel have changed. Check the list and try again'
+  const post = vi.spyOn(api, 'post')
+  post
+    .mockResolvedValueOnce(
+      keyStatusResponse([
+        { index: 0, status: 1 },
+        { index: 1, status: 1 },
+      ])
+    )
+    .mockResolvedValueOnce({ data: { success: false, message: refusal } })
+    .mockResolvedValueOnce(keyStatusResponse([{ index: 0, status: 1 }]))
+  const error = vi.spyOn(toast, 'error')
+  const user = userEvent.setup()
+
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channelSchema.parse(multiKeyChannel)} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  const row = await screen.findByRole('row', { name: /^#2\s/ })
+  await user.click(within(row).getByRole('button', { name: 'Delete' }))
+  await user.click(await screen.findByRole('button', { name: 'Continue' }))
+
+  await waitFor(() => expect(screen.queryByText('#2')).not.toBeInTheDocument())
+  expect(screen.getByText('#1')).toBeInTheDocument()
+  expect(error).toHaveBeenCalledExactlyOnceWith(refusal)
 })
 
 test('a plugin channel shows each key its own balance', async () => {

@@ -146,6 +146,29 @@ function lostAnswer(status?: number): AxiosError {
 
 const SAVE_CHECK_URL = /^\/api\/channel\/save\/(.+)$/
 
+/** What the server says of a save it does not have, or as given. */
+function saveState(
+  state: {
+    saved?: boolean
+    withdrawn?: boolean
+    running?: boolean
+    channel_ids?: number[]
+  } = {}
+) {
+  return {
+    data: {
+      success: true,
+      data: {
+        saved: false,
+        withdrawn: false,
+        running: false,
+        channel_ids: null,
+        ...state,
+      },
+    },
+  }
+}
+
 describe('a channel save whose answer gets lost', () => {
   let queryClient: QueryClient
 
@@ -170,9 +193,7 @@ describe('a channel save whose answer gets lost', () => {
     const get = vi
       .spyOn(api, 'get')
       .mockRejectedValueOnce(lostAnswer())
-      .mockResolvedValue({
-        data: { success: true, data: { saved: true, channel_ids: [7] } },
-      })
+      .mockResolvedValue(saveState({ saved: true, channel_ids: [7] }))
     const success = vi.spyOn(toast, 'success')
     const error = vi.spyOn(toast, 'error')
 
@@ -186,23 +207,63 @@ describe('a channel save whose answer gets lost', () => {
     expect(SAVE_CHECK_URL.exec(get.mock.calls[0][0])?.[1]).toBe(saveId)
   })
 
-  test('says that nothing was saved when the server does not have it', async () => {
-    vi.spyOn(api, 'put').mockRejectedValue(lostAnswer())
-    vi.spyOn(api, 'get').mockResolvedValue({
-      data: { success: true, data: { saved: false, channel_ids: null } },
-    })
+  test('says that nothing was saved only after withdrawing the save', async () => {
+    const put = vi.spyOn(api, 'put').mockRejectedValue(lostAnswer())
+    const get = vi.spyOn(api, 'get').mockResolvedValue(saveState())
+    const withdraw = vi
+      .spyOn(api, 'delete')
+      .mockResolvedValue(saveState({ withdrawn: true }))
     const error = vi.spyOn(toast, 'error')
 
     await settle(handleUpdateChannelField(7, 'priority', 3, queryClient))
 
+    expect(get).toHaveBeenCalledTimes(3)
+    expect(withdraw).toHaveBeenCalledOnce()
+    expect(SAVE_CHECK_URL.exec(withdraw.mock.calls[0][0])?.[1]).toBe(
+      put.mock.calls[0][2]?.headers?.['X-Save-Id']
+    )
     expect(error).toHaveBeenCalledExactlyOnceWith(
       'The server did not answer in time. Nothing was saved, please try again.'
     )
   })
 
+  test('counts as saved when it was stored before it could be withdrawn', async () => {
+    vi.spyOn(api, 'put').mockRejectedValue(lostAnswer())
+    vi.spyOn(api, 'get').mockResolvedValue(saveState())
+    vi.spyOn(api, 'delete').mockResolvedValue(
+      saveState({ saved: true, channel_ids: [7] })
+    )
+    const success = vi.spyOn(toast, 'success')
+    const error = vi.spyOn(toast, 'error')
+
+    await settle(handleUpdateChannelField(7, 'priority', 3, queryClient))
+
+    expect(success).toHaveBeenCalledOnce()
+    expect(error).not.toHaveBeenCalled()
+  })
+
+  test('is waited for while the server is still at it', async () => {
+    vi.spyOn(api, 'put').mockRejectedValue(lostAnswer(504))
+    const get = vi
+      .spyOn(api, 'get')
+      .mockResolvedValue(saveState({ running: true }))
+    const withdraw = vi.spyOn(api, 'delete')
+    const success = vi.spyOn(toast, 'success')
+
+    const save = handleUpdateChannelField(7, 'priority', 3, queryClient)
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(success).not.toHaveBeenCalled()
+    get.mockResolvedValue(saveState({ saved: true, channel_ids: [7] }))
+    await settle(save)
+
+    expect(success).toHaveBeenCalledOnce()
+    expect(withdraw).not.toHaveBeenCalled()
+  })
+
   test('says that it is not known when the server cannot be asked', async () => {
     vi.spyOn(api, 'put').mockRejectedValue(lostAnswer())
     vi.spyOn(api, 'get').mockRejectedValue(lostAnswer())
+    vi.spyOn(api, 'delete').mockRejectedValue(lostAnswer())
     const error = vi.spyOn(toast, 'error')
 
     await settle(handleUpdateChannelField(7, 'priority', 3, queryClient))
@@ -233,25 +294,16 @@ describe('a channel save whose answer gets lost', () => {
     await handleBatchDisable([1, 2], queryClient)
 
     expect(error).toHaveBeenCalledExactlyOnceWith(
-      'The server did not answer in time. The list now shows what is stored; check it before you try again.'
+      'The server did not answer in time and may still be saving. Refresh the list in a few minutes and check it before you try again.'
     )
     expect(invalidate).toHaveBeenCalledWith({
       queryKey: channelsQueryKeys.lists(),
     })
   })
 
-  test('does not add the channel twice when the button is pressed again', async () => {
+  /** Presses the button that adds a channel, and again when that failed. */
+  async function addTwice(): Promise<ReturnType<typeof vi.fn>> {
     useAuthStore.getState().auth.setUser(null)
-    const post = vi
-      .spyOn(api, 'post')
-      .mockRejectedValueOnce(lostAnswer())
-      .mockResolvedValue({
-        data: { success: true, data: { ids: [9], already_added: true } },
-      })
-    vi.spyOn(api, 'get').mockResolvedValue({
-      data: { success: true, data: { saved: false, channel_ids: null } },
-    })
-    const success = vi.spyOn(toast, 'success')
     const onSuccess = vi.fn()
     const { result } = renderHook(
       () =>
@@ -283,13 +335,63 @@ describe('a channel save whose answer gets lost', () => {
     await waitFor(() => expect(result.current.isError).toBe(true))
     act(() => result.current.mutate(values))
     await waitFor(() => expect(onSuccess).toHaveBeenCalledOnce())
+    return onSuccess
+  }
 
-    const names = post.mock.calls.map((call) => call[2]?.headers?.['X-Save-Id'])
+  const namesOf = (post: { mock: { calls: unknown[][] } }) =>
+    post.mock.calls.map(
+      (call) =>
+        (call[2] as { headers: Record<string, string> }).headers['X-Save-Id']
+    )
+
+  test('does not add the channel twice when the button is pressed again', async () => {
+    const post = vi
+      .spyOn(api, 'post')
+      .mockRejectedValueOnce(lostAnswer())
+      .mockResolvedValue({
+        data: { success: true, data: { ids: [9], already_added: true } },
+      })
+    vi.spyOn(api, 'get').mockRejectedValue(lostAnswer())
+    vi.spyOn(api, 'delete').mockRejectedValue(lostAnswer())
+    const success = vi.spyOn(toast, 'success')
+
+    await addTwice()
+
+    const names = namesOf(post)
     expect(names[0]).toBeTruthy()
-    expect(names[1]).toBe(names[0])
+    expect(names).toEqual([names[0], names[0]])
     expect(success).toHaveBeenCalledWith(
       'Your earlier attempt had already added this channel. Open it to change anything else.'
     )
+  })
+
+  test('can be added again under a new name once it is withdrawn', async () => {
+    const added = { data: { success: true, data: { ids: [9] } } }
+    const post = vi
+      .spyOn(api, 'post')
+      .mockRejectedValueOnce(lostAnswer())
+      .mockResolvedValue(added)
+    vi.spyOn(api, 'get').mockResolvedValue(saveState())
+    const withdraw = vi
+      .spyOn(api, 'delete')
+      .mockResolvedValue(saveState({ withdrawn: true }))
+
+    await addTwice()
+    expect(new Set(namesOf(post)).size).toBe(2)
+
+    // The browser did not learn that the server withdrew it.
+    post.mockReset()
+    post
+      .mockRejectedValueOnce(lostAnswer())
+      .mockResolvedValueOnce({
+        data: { success: false, message: 'withdrawn', save_withdrawn: true },
+      })
+      .mockResolvedValue(added)
+    withdraw.mockRejectedValue(lostAnswer())
+    await addTwice()
+    const names = namesOf(post)
+    expect(names).toEqual([names[0], names[0], names[2]])
+    expect(names[2]).not.toBe(names[0])
   })
 })
 

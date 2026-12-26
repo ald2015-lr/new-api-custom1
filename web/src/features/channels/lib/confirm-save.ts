@@ -28,13 +28,19 @@ import {
 /** A save that has no answer by then is looked up instead of waited for. */
 const SAVE_TIMEOUT_MS = 60_000
 
-/**
- * The waits before each look at what is stored: the server may still be at it
- * when the connection to it breaks.
- */
+/** The waits before each look at what is stored. */
 const SAVE_CHECK_DELAYS_MS = [1_000, 2_000, 4_000]
 
-/** The browser's name for one save, which the server stores only once. */
+/** The wait between looks while the server says that it is still saving. */
+const RUNNING_CHECK_DELAY_MS = 5_000
+const RUNNING_LIMIT_MS = 10 * 60_000
+
+/**
+ * The browser's name for one save, which the server stores only once. The name
+ * changes when the server says that nothing will ever be stored under it.
+ */
+export type SaveName = { current: string }
+
 export function newSaveId(): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
     return globalThis.crypto.randomUUID()
@@ -56,55 +62,99 @@ export function isAnswerLost(error: unknown): boolean {
   return [408, 502, 503, 504].includes(status) || (status > 519 && status < 528)
 }
 
-async function findChannelSave(
+interface SaveState {
+  saved: boolean
+  /** Nothing is stored, and nothing will be. */
+  withdrawn: boolean
+  /** The server that answered is still at it. */
+  running: boolean
+  channel_ids: number[] | null
+}
+
+async function askAboutSave(
+  method: 'get' | 'delete',
   saveId: string
-): Promise<{ saved: boolean; channel_ids: number[] | null }> {
-  const response = await api.get<{
-    success: boolean
-    data: { saved: boolean; channel_ids: number[] | null }
-  }>(`/api/channel/save/${encodeURIComponent(saveId)}`, {
-    disableDuplicate: true,
-    skipErrorHandler: true,
-    timeout: 10_000,
-  })
+): Promise<SaveState> {
+  const response = await api[method]<{ success: boolean; data: SaveState }>(
+    `/api/channel/save/${encodeURIComponent(saveId)}`,
+    {
+      ...(method === 'get' && { disableDuplicate: true }),
+      skipErrorHandler: true,
+      timeout: 20_000,
+    }
+  )
   return requireServerSuccess(response.data).data
 }
 
 /**
- * Sends a save under the name `saveId`. When its answer gets lost, it asks the
- * server whether the save is stored: `onStored` then makes the answer from the
- * channels it changed, and otherwise the error says that nothing was saved, or
- * that nobody knows.
+ * Finds out what became of a save whose answer got lost. The server may still
+ * be saving when the connection to it breaks, so a save that is not stored is
+ * withdrawn before anybody is told so: then it cannot be stored later either.
  */
-export async function sendConfirmedSave<T>(
-  saveId: string,
+async function settleSave(saveId: string): Promise<SaveState> {
+  const wait = (delay: number) =>
+    new Promise((resolve) => setTimeout(resolve, delay))
+  const giveUpAt = Date.now() + RUNNING_LIMIT_MS
+  let looks = 0
+  let delay = SAVE_CHECK_DELAYS_MS[0]
+  while (looks < SAVE_CHECK_DELAYS_MS.length) {
+    await wait(delay)
+    // A look that fails counts too; the next one may get through.
+    const state = await askAboutSave('get', saveId).catch(() => null)
+    if (state?.saved || state?.withdrawn) return state
+    if (state?.running) {
+      if (Date.now() > giveUpAt) return state
+      delay = RUNNING_CHECK_DELAY_MS
+      continue
+    }
+    looks++
+    delay = SAVE_CHECK_DELAYS_MS[looks]
+  }
+  return askAboutSave('delete', saveId)
+}
+
+/**
+ * Sends a save under `name`. When its answer gets lost, it asks the server
+ * what became of the save: `onStored` then makes the answer from the channels
+ * it changed, and otherwise the error says that nothing was saved, that the
+ * server is still saving, or that nobody knows.
+ */
+export async function sendConfirmedSave<T extends object>(
+  name: SaveName,
   send: (config: ApiRequestConfig) => Promise<T>,
   onStored: (channelIds: number[]) => T
 ): Promise<T> {
+  let saveId = name.current
+  const rename = () => {
+    const used = saveId
+    saveId = newSaveId()
+    if (name.current === used) name.current = saveId
+  }
+  const sendNamed = () =>
+    send({ headers: { 'X-Save-Id': saveId }, timeout: SAVE_TIMEOUT_MS })
   try {
-    return await send({
-      headers: { 'X-Save-Id': saveId },
-      timeout: SAVE_TIMEOUT_MS,
-    })
+    const answer = await sendNamed()
+    if (!('save_withdrawn' in answer && answer.save_withdrawn)) return answer
+    // An earlier attempt was withdrawn without the browser learning of it.
+    rename()
+    return await sendNamed()
   } catch (error) {
     if (!isAnswerLost(error)) throw error
   }
-  let checked = false
-  for (const delay of SAVE_CHECK_DELAYS_MS) {
-    await new Promise((resolve) => setTimeout(resolve, delay))
-    try {
-      const result = await findChannelSave(saveId)
-      if (result.saved) return onStored(result.channel_ids ?? [])
-      checked = true
-    } catch {
-      // The next look may get through.
-      checked = false
-    }
+  const state = await settleSave(saveId).catch(() => null)
+  if (state?.saved) return onStored(state.channel_ids ?? [])
+  if (state?.withdrawn) {
+    rename()
+    throw createServerError({
+      message: t(
+        'The server did not answer in time. Nothing was saved, please try again.'
+      ),
+    })
   }
   throw createServerError({
-    message: checked
+    message: state?.running
       ? t(
-          'The server did not answer in time. Nothing was saved, please try again.'
+          'The server is still saving this change. Reload the page in a few minutes and check before you try again.'
         )
       : t(
           'The server did not answer, and it could not be checked whether the change was saved. Reload the page and check before you try again.'

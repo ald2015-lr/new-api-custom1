@@ -669,6 +669,8 @@ export interface MultiKeyManageParams {
     | 'delete_key'
     | 'delete_disabled_keys'
   key_index?: number
+  /** With key_index: the length of the key list it was chosen from. */
+  key_count?: number
   page?: number
   page_size?: number
   status?: number // 1=enabled, 2=manual_disabled, 3=auto_disabled

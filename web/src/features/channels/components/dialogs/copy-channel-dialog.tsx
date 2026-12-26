@@ -47,9 +47,9 @@ export function CopyChannelDialog({
   const [resetBalance, setResetBalance] = useState(true)
   const [isCopying, setIsCopying] = useState(false)
   // Copying again after a lost answer never makes a second copy.
-  const saveId = useRef('')
+  const saveName = useRef('')
   useEffect(() => {
-    if (open) saveId.current = newSaveId()
+    if (open) saveName.current = newSaveId()
   }, [open])
 
   if (!currentRow) return null
@@ -69,7 +69,7 @@ export function CopyChannelDialog({
         setSuffix('_copy')
         setResetBalance(true)
       },
-      saveId.current
+      saveName
     )
 
     setIsCopying(false)
