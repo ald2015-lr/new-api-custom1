@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/internal/dbfault"
 	"github.com/QuantumNous/new-api/model"
 	pluginruntime "github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay"
@@ -36,7 +37,9 @@ type taskSubmissionTestBilling struct {
 	settleErr  error
 	reserveErr error
 	onSettle   func()
+	onRefund   func()
 	refunds    int
+	reserved   int
 }
 
 func (b *taskSubmissionTestBilling) Settle(int) error {
@@ -50,10 +53,13 @@ func (b *taskSubmissionTestBilling) Settle(int) error {
 func (b *taskSubmissionTestBilling) Refund(*gin.Context) {
 	*b.events = append(*b.events, "refund")
 	b.refunds++
+	if b.onRefund != nil {
+		b.onRefund()
+	}
 }
 
 func (b *taskSubmissionTestBilling) NeedsRefund() bool        { return b.refunds == 0 }
-func (b *taskSubmissionTestBilling) GetPreConsumedQuota() int { return 0 }
+func (b *taskSubmissionTestBilling) GetPreConsumedQuota() int { return b.reserved }
 func (b *taskSubmissionTestBilling) Reserve(int) error {
 	*b.events = append(*b.events, "reserve")
 	return b.reserveErr
@@ -187,6 +193,60 @@ func TestExecuteTaskSubmissionRefundsWhenInsertFails(t *testing.T) {
 	assert.False(t, c.Writer.Written())
 }
 
+// The INSERT of a submitted task got no answer and the database is away. A
+// stored task goes on and is refunded when it fails, so the reservation is not
+// given back before the database tells that the task is not there.
+func TestExecuteTaskSubmissionKeepsTheReservationOfAnUnconfirmedTask(t *testing.T) {
+	previousPause, previousLogConsumeEnabled := model.TaskInsertLookAgainAfter, common.LogConsumeEnabled
+	model.TaskInsertLookAgainAfter, common.LogConsumeEnabled = time.Millisecond, false
+	t.Cleanup(func() {
+		model.TaskInsertLookAgainAfter, common.LogConsumeEnabled = previousPause, previousLogConsumeEnabled
+	})
+	for _, tc := range []struct {
+		name   string
+		stored bool
+		events []string
+	}{
+		{"stored", true, []string{"reserve", "insert", "settle", "usage"}},
+		{"not stored", false, []string{"reserve", "insert", "refund"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events, finished := []string{}, make(chan struct{})
+			database := setupTaskSubmissionDatabase(t, true, &events)
+			pool := dbfault.Use(t, database)
+			pool.LoseCommit, pool.Applied, pool.GoAway = true, tc.stored, true
+			// The channel's usage is the last thing a charge writes.
+			require.NoError(t, database.Callback().Update().After("gorm:update").Register("test:channel-usage", func(tx *gorm.DB) {
+				if _, ok := tx.Statement.Model.(*model.Channel); ok {
+					events = append(events, "usage")
+					close(finished)
+				}
+			}))
+			billing := &taskSubmissionTestBilling{events: &events, onRefund: func() { close(finished) }}
+
+			outcome, taskErr := executeTaskSubmissionWith(taskSubmissionTestContext(), taskSubmissionRelayInfo(billing), func(_ *gin.Context, info *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+				info.PriceData.Quota = 70
+				return &relay.TaskSubmitResult{UpstreamTaskID: "upstream_private", Platform: "plugin", Quota: 70}, nil
+			})
+			assert.Nil(t, outcome)
+			require.NotNil(t, taskErr)
+			assert.Equal(t, "task_insert_failed", taskErr.Code)
+			assert.Contains(t, taskErr.Message, "task_public", "the client can ask for the task")
+
+			pool.Down.Store(false)
+			select {
+			case <-finished:
+			case <-time.After(10 * time.Second):
+				t.Fatal("neither settled nor refunded")
+			}
+			assert.Equal(t, tc.events, events)
+			var stored int64
+			require.NoError(t, database.Model(&model.Task{}).Where("task_id = ? AND quota = ?", "task_public", 70).Count(&stored).Error)
+			assert.Equal(t, tc.stored, stored == 1)
+		})
+	}
+}
+
 // The upstream works on the task when its settlement fails: the client gets the
 // task, not an error that makes it submit, and pay for, the task again. The task
 // keeps what was really charged, so that a later refund gives back that.
@@ -217,6 +277,19 @@ func TestExecuteTaskSubmissionSettlementFailureStillDeliversTheTask(t *testing.T
 	assert.Zero(t, stored.Quota, "nothing had been reserved")
 	assert.Equal(t, &relaycommon.SettlementFailure{Quota: 70}, info.SettlementFailure)
 	assert.False(t, c.Writer.Written())
+
+	// A task that failed at once costs nothing. When what is reserved for it
+	// could not be given back, a later polling pass has to do it.
+	info = taskSubmissionRelayInfo(&taskSubmissionTestBilling{events: &events, settleErr: errors.New("settlement failed"), reserved: 90})
+	info.PublicTaskID = "task_failed_at_once"
+	_, taskErr = executeTaskSubmissionWith(taskSubmissionTestContext(), info, func(*gin.Context, *relaycommon.RelayInfo) (*relay.TaskSubmitResult, *dto.TaskError) {
+		return &relay.TaskSubmitResult{Platform: "plugin", Immediate: &relaycommon.TaskInfo{Status: model.TaskStatusFailure}}, nil
+	})
+	require.Nil(t, taskErr)
+	stored = model.Task{}
+	require.NoError(t, database.Where("task_id = ?", "task_failed_at_once").First(&stored).Error)
+	assert.Equal(t, 90, stored.Quota)
+	assert.True(t, stored.PrivateData.RefundDue)
 }
 
 func TestExecuteTaskSubmissionPersistsPinnedPluginProvenance(t *testing.T) {

@@ -418,7 +418,10 @@ func TestGetTasksWithRefundDue(t *testing.T) {
 		add("due", now-1200, unchanged)
 		add("just failed, being settled", now-60, unchanged)
 		add("too old", now-4*24*3600, unchanged)
-		add("cost nothing", now-1200, func(task *Task) { task.Quota = 0 })
+		setQuota := func(quota int) func(*Task) {
+			return func(task *Task) { require.NoError(t, DB.Model(task).UpdateColumn("quota", quota).Error) }
+		}
+		add("cost nothing", now-1200, setQuota(0))
 		add("finished", now-1200, func(task *Task) { task.Status = TaskStatusSuccess })
 		// A failed task of an older version may have been refunded already.
 		require.NoError(t, DB.Create(&Task{TaskID: "older version", Quota: 500, Status: TaskStatusFailure, CreatedAt: now - 3600, UpdatedAt: now - 1200}).Error)
@@ -428,6 +431,14 @@ func TestGetTasksWithRefundDue(t *testing.T) {
 		require.NoError(t, charged.ClearRefundDue())
 		require.NoError(t, DB.Model(charged).UpdateColumn("updated_at", now-1200).Error)
 
+		// The vendor delivered the task and reports a failure later on.
+		delivered := &Task{TaskID: "delivered", Quota: 500, Status: TaskStatusSuccess, CreatedAt: now - 3600}
+		require.NoError(t, DB.Create(delivered).Error)
+		delivered.Status = TaskStatusFailure
+		_, err := delivered.UpdateWithStatus(TaskStatusSuccess)
+		require.NoError(t, err)
+		require.NoError(t, DB.Model(delivered).UpdateColumn("updated_at", now-1200).Error)
+
 		due, err := GetTasksWithRefundDue(10)
 		require.NoError(t, err)
 		require.Len(t, due, 1)
@@ -435,20 +446,93 @@ func TestGetTasksWithRefundDue(t *testing.T) {
 	})
 }
 
-// A submission whose INSERT got no answer is refunded by its caller, so a row
-// that was stored after all must be noticed: it would be refunded again.
+// The submitting server stores what it really charged while a poller works on
+// the same task. Neither may undo what the other has stored.
+func TestRecordChargeAndPollersKeepEachOthersState(t *testing.T) {
+	onWriteOutcomeDialects(t, func(t *testing.T, _ *dbfault.Pool) {
+		stored := func(t *testing.T, task *Task) *Task {
+			var row Task
+			require.NoError(t, DB.Take(&row, task.ID).Error)
+			return &row
+		}
+		submitted := func(t *testing.T) (submitter, poller *Task) {
+			submitter = &Task{TaskID: GenerateTaskID(), UserId: 1, Quota: 1000, Status: TaskStatusInProgress}
+			require.NoError(t, submitter.Insert())
+			return submitter, stored(t, submitter)
+		}
+
+		t.Run("finished meanwhile", func(t *testing.T) {
+			submitter, poller := submitted(t)
+			poller.Status, poller.PrivateData.ResultURL = TaskStatusSuccess, "https://cdn.example.com/v.mp4"
+			_, err := poller.UpdateWithStatus(TaskStatusInProgress)
+			require.NoError(t, err)
+			require.NoError(t, submitter.RecordCharge(1500))
+			row := stored(t, submitter)
+			assert.Equal(t, 1500, row.Quota)
+			assert.EqualValues(t, TaskStatusSuccess, row.Status)
+			assert.Equal(t, "https://cdn.example.com/v.mp4", row.PrivateData.ResultURL)
+		})
+		t.Run("failed meanwhile, refund not made", func(t *testing.T) {
+			submitter, poller := submitted(t)
+			poller.Status = TaskStatusFailure
+			_, err := poller.UpdateWithStatus(TaskStatusInProgress)
+			require.NoError(t, err)
+			require.NoError(t, submitter.RecordCharge(1500))
+			row := stored(t, submitter)
+			assert.Equal(t, 1500, row.Quota)
+			assert.True(t, row.PrivateData.RefundDue)
+		})
+		t.Run("refunded meanwhile", func(t *testing.T) {
+			submitter, _ := submitted(t)
+			require.NoError(t, DB.Model(&Task{}).Where("id = ?", submitter.ID).UpdateColumn("quota", 0).Error)
+			require.Error(t, submitter.RecordCharge(1500), "the caller has to log it")
+			assert.Zero(t, stored(t, submitter).Quota)
+		})
+		t.Run("polled meanwhile", func(t *testing.T) {
+			submitter, poller := submitted(t)
+			require.NoError(t, submitter.RecordCharge(1500))
+			poller.Status = TaskStatusFailure
+			_, err := poller.UpdateWithStatus(TaskStatusInProgress)
+			require.NoError(t, err)
+			row := stored(t, submitter)
+			assert.Equal(t, 1500, row.Quota)
+			assert.True(t, row.PrivateData.RefundDue)
+		})
+	})
+}
+
+// A submission that was not stored is refunded by its caller, so a row that is
+// there after all must be noticed: it would be refunded again. As long as the
+// database does not answer, the result stays unknown.
 func TestTaskInsertFindsItsRowAfterALostAnswer(t *testing.T) {
+	previousPause := TaskInsertLookAgainAfter
+	TaskInsertLookAgainAfter = 0
+	t.Cleanup(func() { TaskInsertLookAgainAfter = previousPause })
 	onWriteOutcomeDialects(t, func(t *testing.T, pool *dbfault.Pool) {
-		for _, applied := range []bool{true, false} {
-			task := &Task{TaskID: GenerateTaskID(), UserId: 1, Quota: 500}
-			pool.LoseCommit, pool.Applied = true, applied
-			err := task.Insert()
-			if applied {
-				require.NoError(t, err)
-				assert.NotZero(t, task.ID)
-			} else {
-				require.True(t, IsWriteResultUnknown(err), "%v", err)
+		for _, away := range []bool{false, true} {
+			for _, applied := range []bool{true, false} {
+				t.Run(fmt.Sprintf("applied %t, database away %t", applied, away), func(t *testing.T) {
+					task := &Task{TaskID: GenerateTaskID(), UserId: 1, Quota: 500}
+					pool.LoseCommit, pool.Applied, pool.GoAway = true, applied, away
+					err := task.Insert()
+					if away {
+						require.True(t, IsWriteResultUnknown(err), "%v", err)
+						pool.GoAway = false
+						pool.Down.Store(false)
+						err = task.AwaitInsertResult(err)
+					}
+					if applied {
+						require.NoError(t, err)
+						assert.NotZero(t, task.ID)
+					} else {
+						require.Error(t, err)
+						assert.False(t, IsWriteResultUnknown(err), "the row is not there")
+					}
+				})
 			}
 		}
+		task := &Task{TaskID: GenerateTaskID(), UserId: 1, Quota: 500}
+		pool.LoseBegins = 1
+		require.NoError(t, task.Insert(), "nothing was sent, so it may be sent again")
 	})
 }

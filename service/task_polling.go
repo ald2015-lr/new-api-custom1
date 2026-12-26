@@ -193,12 +193,13 @@ func endTaskWithoutResult(ctx context.Context, task *model.Task, reason string) 
 	task.Progress = taskcommon.ProgressComplete
 	task.FinishTime = time.Now().Unix()
 	task.FailReason = reason
+	store := task.UpdateWithStatus
 	if isLegacyTask(task) {
 		// 旧系统任务明确不退款，随终态 CAS 一并清掉 quota，
 		// 避免留下可再次退款的计费状态。
-		task.Quota = 0
+		store = task.EndWithoutRefund
 	}
-	won, err := task.UpdateWithStatus(oldStatus)
+	won, err := store(oldStatus)
 	if err != nil {
 		logger.LogError(ctx, common.LogText("failed to end task %s (%s): %v", task.TaskID, reason, err))
 		return false

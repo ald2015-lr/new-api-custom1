@@ -149,11 +149,11 @@ type TaskPrivateData struct {
 	// RequestPlugins is set when a request plugin instance may report the
 	// task: the task reports once, at its final state.
 	RequestPlugins *TaskRequestPlugins `json:"request_plugins,omitempty"`
-	// RefundDue is stored together with the failure of a task that was charged
-	// and stays until its quota is settled, so that a refund that did not go
-	// through is found again (GetTasksWithRefundDue). A failed task without it
-	// keeps its quota for a reason: its usage was charged, or it is older than
-	// this field and may have been refunded.
+	// RefundDue is stored together with the failure of a task, so that a refund
+	// that did not go through is found again (GetTasksWithRefundDue) as long as
+	// the quota is not 0. A failed task without it keeps its quota for a reason:
+	// its usage was charged, or it is older than this field and may have been
+	// refunded.
 	RefundDue bool `json:"refund_due,omitempty"`
 }
 
@@ -537,22 +537,66 @@ func (Task *Task) Insert() error {
 // InsertWithContext creates the row. omitColumns are left out of the INSERT
 // (for example "data" when the submit route discards the upstream snapshot)
 // while the in-memory task keeps its values for presentation.
+//
+// The error matters for the money: a submission that was not stored is
+// refunded, one that was stored is refunded when the task fails. With
+// IsWriteResultUnknown the database has not told yet which one it is
+// (AwaitInsertResult).
 func (Task *Task) InsertWithContext(ctx context.Context, omitColumns ...string) error {
-	tx := DB.WithContext(ctx)
-	if len(omitColumns) > 0 {
-		tx = tx.Omit(omitColumns...)
-	}
-	err := tx.Create(Task).Error
+	err := RepeatFailedWrite(func() error {
+		return transactOn(DB.WithContext(ctx), func(tx *gorm.DB) error {
+			if len(omitColumns) > 0 {
+				tx = tx.Omit(omitColumns...)
+			}
+			return tx.Create(Task).Error
+		})
+	})
 	if IsWriteResultUnknown(err) {
-		// The caller refunds a submission that was not stored. The id is this
-		// submission's own, so the row tells whether it was.
+		return Task.findInserted(err)
+	}
+	return err
+}
+
+// TaskInsertLookAgainAfter is the pause between two looks for the row of an
+// INSERT without an answer.
+var TaskInsertLookAgainAfter = 2 * time.Second
+
+// taskInsertAwaitedFor is how long AwaitInsertResult asks a database that does
+// not answer. A failover or restart takes minutes at most.
+const taskInsertAwaitedFor = 15 * time.Minute
+
+// findInserted settles insertErr, an INSERT whose COMMIT got no answer. The id
+// is this submission's own, so its row tells whether it was stored. The row must
+// be missing twice, in case the server was still at the COMMIT. When the
+// database does not answer, insertErr stays as it is.
+func (Task *Task) findInserted(insertErr error) error {
+	for look := range 2 {
+		if look > 0 {
+			time.Sleep(TaskInsertLookAgainAfter)
+		}
 		var stored struct{ ID int64 }
-		if readErr := DB.Model(Task).Select("id").Where("task_id = ? AND user_id = ?", Task.TaskID, Task.UserId).Take(&stored).Error; readErr == nil {
+		err := DB.Model(Task).Select("id").Where("task_id = ? AND user_id = ?", Task.TaskID, Task.UserId).Take(&stored).Error
+		if err == nil {
 			Task.ID = stored.ID
 			return nil
 		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return insertErr
+		}
 	}
-	return err
+	return undoneTransactionError{insertErr}
+}
+
+// AwaitInsertResult asks the database, until it answers, whether the row of an
+// InsertWithContext with an unknown result was stored: nil when it was. The
+// result is still unknown when the database stays away for too long.
+func (Task *Task) AwaitInsertResult(insertErr error) error {
+	for started := time.Now(); ; time.Sleep(TaskInsertLookAgainAfter) {
+		insertErr = Task.findInserted(insertErr)
+		if !IsWriteResultUnknown(insertErr) || time.Since(started) >= taskInsertAwaitedFor {
+			return insertErr
+		}
+	}
 }
 
 type taskSnapshot struct {
@@ -600,24 +644,33 @@ func (Task *Task) Update() error {
 }
 
 func (t *Task) UpdateQuota() error {
-	return RepeatFailedWrite(func() error { return DB.Model(t).Update("quota", t.Quota).Error })
+	return repeatTransaction(func(tx *gorm.DB) error { return tx.Model(t).Update("quota", t.Quota).Error })
 }
 
-// RecordCharge stores what a submitted task was really charged. When it has
-// failed already, that has to be given back.
+// errTaskQuotaSettled: the task has been settled or refunded meanwhile.
+var errTaskQuotaSettled = errors.New("the quota of the task has changed since")
+
+// RecordCharge stores what a submitted task was really charged, unless a poller
+// has settled the task meanwhile. It writes only the quota: the poller may have
+// stored the result of the task, or that its refund is due, which then is quota.
 func (t *Task) RecordCharge(quota int) error {
-	previous := t.Quota
-	t.Quota = quota
-	t.PrivateData.RefundDue = t.Status == TaskStatusFailure && quota != 0
-	return RepeatFailedWrite(func() error {
-		return DB.Model(t).Where("quota = ?", previous).Select("quota", "private_data").Updates(t).Error
+	err := repeatTransaction(func(tx *gorm.DB) error {
+		result := tx.Model(&Task{}).Where("id = ? AND quota = ?", t.ID, t.Quota).Update("quota", quota)
+		if result.Error == nil && result.RowsAffected == 0 {
+			return errTaskQuotaSettled
+		}
+		return result.Error
 	})
+	if err == nil {
+		t.Quota = quota
+	}
+	return err
 }
 
 // ClearRefundDue records that a failed task keeps what it was charged.
 func (t *Task) ClearRefundDue() error {
 	t.PrivateData.RefundDue = false
-	return RepeatFailedWrite(func() error { return DB.Model(t).Update("private_data", t.PrivateData).Error })
+	return repeatTransaction(func(tx *gorm.DB) error { return tx.Model(t).Update("private_data", t.PrivateData).Error })
 }
 
 // ReturnQuota lowers the quota of the task to remaining and gives the rest back
@@ -718,16 +771,32 @@ func GetTasksWithRefundDue(limit int) ([]*Task, error) {
 // falls back to INSERT ON CONFLICT when the WHERE-guarded UPDATE matches
 // zero rows, which silently bypasses the CAS guard.
 //
-// A task that fails here is stored with its refund due, unless it cost nothing.
+// The quota is not written: it changes only together with the money, and t may
+// have been read before that. An unfinished task that fails here is stored with
+// its refund due; one that had succeeded was delivered and stays charged.
 func (t *Task) UpdateWithStatus(fromStatus TaskStatus) (bool, error) {
-	if t.Status == TaskStatusFailure && fromStatus != TaskStatusFailure {
-		t.PrivateData.RefundDue = t.Quota != 0
+	if t.Status == TaskStatusFailure && fromStatus != TaskStatusFailure && fromStatus != TaskStatusSuccess {
+		t.PrivateData.RefundDue = true
 	}
-	result := DB.Model(t).Where("status = ?", fromStatus).Select("*").Updates(t)
-	if result.Error != nil {
-		return false, result.Error
-	}
-	return result.RowsAffected > 0, nil
+	return t.updateWithStatus(fromStatus, "quota")
+}
+
+// EndWithoutRefund is UpdateWithStatus for a task that fails without a refund:
+// its quota is dropped together with the status.
+func (t *Task) EndWithoutRefund(fromStatus TaskStatus) (bool, error) {
+	t.Quota = 0
+	return t.updateWithStatus(fromStatus)
+}
+
+// updateWithStatus does not repeat a failed write: the next polling pass asks
+// the upstream again, and the tasks behind this one would wait.
+func (t *Task) updateWithStatus(fromStatus TaskStatus, omitColumns ...string) (won bool, err error) {
+	err = transact(func(tx *gorm.DB) error {
+		result := tx.Model(t).Where("status = ?", fromStatus).Select("*").Omit(omitColumns...).Updates(t)
+		won = result.RowsAffected > 0
+		return result.Error
+	})
+	return won && err == nil, err
 }
 
 type TaskQuotaUsage struct {
