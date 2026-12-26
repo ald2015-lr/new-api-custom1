@@ -16,11 +16,21 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import {
+  getServerErrorStatus,
+  getServerMessage,
+} from '@/lib/server-error-message'
 
-import { modelPricingRefusals, type ModelPricingProblem } from './api'
+import {
+  modelPricingRefusals,
+  type ModelPricingProblem,
+  type ModelPricingRefusal,
+} from './api'
 
 /** Stored prices that nothing is charged with until somebody repairs them. */
 export function PricingProblemsAlert(props: {
@@ -29,7 +39,7 @@ export function PricingProblemsAlert(props: {
   const { t } = useTranslation()
   if (!props.problems?.length) return null
   return (
-    <Alert variant='destructive' className='shrink-0'>
+    <Alert variant='destructive' className='mb-3 shrink-0'>
       <AlertTitle>{t('Some stored prices cannot be used')}</AlertTitle>
       <AlertDescription>
         <p>{t('The other prices work and can be saved as usual.')}</p>
@@ -53,30 +63,67 @@ export function PricingProblemsAlert(props: {
   )
 }
 
-/** Every model because of which a save was refused; one is in the error text. */
-export function PricingRefusalsAlert(props: { error: unknown }) {
+/** The model and what is wrong with it; the server often names it itself. */
+function refusalText(t: TFunction, refusal: ModelPricingRefusal): string {
+  const model = refusal.model_name
+  if (refusal.code === 'conflict') {
+    return t('{{model}}: changed after this page loaded its price', { model })
+  }
+  const reason = getServerMessage(refusal) ?? ''
+  return reason.includes(model) ? reason : `${model}: ${reason}`
+}
+
+/**
+ * What became of a save that failed, every model because of which it was
+ * refused, and a way to go on from the prices that are saved now.
+ */
+export function FailedSaveAlert(props: {
+  error: unknown
+  /** Whether it, or one before it, may be stored all the same. */
+  uncertain: boolean
+  isReloading: boolean
+  onReload: () => void
+}) {
   const { t } = useTranslation()
   const refusals = modelPricingRefusals(props.error)
-  if (refusals.length < 2) return null
+  let problem = t('Nothing was saved.')
+  const isConflict =
+    getServerErrorStatus(props.error) === 409 ||
+    refusals.some((refusal) => refusal.code === 'conflict')
+  if (isConflict) {
+    problem = t(
+      'Some prices are no longer the ones this page loaded, so nothing was saved. Reload them: your other unsaved changes stay.'
+    )
+  } else if (props.uncertain) {
+    problem = t(
+      'The server did not answer. The save may still be running, so it is not known yet whether the prices were saved. You can safely save the same prices again.'
+    )
+  } else if (refusals.length > 1) {
+    problem = t('Nothing was saved because of these {{count}} models', {
+      count: refusals.length,
+    })
+  }
   return (
-    <Alert variant='destructive' className='shrink-0'>
-      <AlertTitle>
-        {t('Nothing was saved because of these {{count}} models', {
-          count: refusals.length,
-        })}
-      </AlertTitle>
+    <Alert variant='destructive' className='mb-3 shrink-0'>
       <AlertDescription>
-        <ul className='max-h-40 list-disc overflow-y-auto pl-4 break-words'>
-          {refusals.map((refusal) => (
-            <li key={refusal.model_name}>
-              {refusal.code === 'conflict'
-                ? t('{{model}}: changed by somebody else in the meantime', {
-                    model: refusal.model_name,
-                  })
-                : `${refusal.model_name}: ${refusal.message}`}
-            </li>
-          ))}
-        </ul>
+        <div className='flex flex-wrap items-center gap-3'>
+          <span className='min-w-0'>{problem}</span>
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={props.isReloading}
+            onClick={props.onReload}
+          >
+            {t('Reload pricing')}
+          </Button>
+        </div>
+        {refusals.length > 0 && (
+          <ul className='mt-2 max-h-40 list-disc overflow-y-auto pl-4 break-words'>
+            {refusals.map((refusal) => (
+              <li key={refusal.model_name}>{refusalText(t, refusal)}</li>
+            ))}
+          </ul>
+        )}
       </AlertDescription>
     </Alert>
   )

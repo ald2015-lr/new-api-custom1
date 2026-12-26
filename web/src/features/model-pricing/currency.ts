@@ -58,12 +58,30 @@ export function isValidPricingCurrency(
   )
 }
 
+/**
+ * A USD price in the given currency, or null when it is out of range. Prices
+ * entered in this currency before were stored in USD with twelve decimals, and
+ * old ratios with twelve more; the digits they lack must not come back as
+ * 3.999999999997.
+ */
+export function formatPricingInCurrency(
+  usd: string | number,
+  currency: PricingCurrency
+): string | null {
+  const amount = Number(usd) * currency.exchangeRate
+  if (!Number.isFinite(amount)) return null
+  if (currency.exchangeRate === 1) return formatPricingNumber(amount)
+  return formatPricingNumber(
+    amount,
+    Math.max(currency.exchangeRate * 1e-12, amount * 1e-10)
+  )
+}
+
 export function formatPricingAmount(
   value: string | number,
   currency = USD_PRICING_CURRENCY
 ): string {
   if (value === '') return ''
-  const amount = Number(value) * currency.exchangeRate
-  if (!Number.isFinite(amount)) return '—'
-  return `${currency.symbol}${formatPricingNumber(amount)}`
+  const amount = formatPricingInCurrency(value, currency)
+  return amount === null ? '—' : `${currency.symbol}${amount}`
 }

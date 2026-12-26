@@ -16,14 +16,22 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { ColumnDef } from '@tanstack/react-table'
 import { Undo2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { StaticDataTable } from '@/components/data-table'
+import {
+  DataTablePagination,
+  StaticDataTable,
+  useDataTable,
+} from '@/components/data-table'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
+import type { PricingCurrency } from '@/features/model-pricing/currency'
+import { usePricingCurrency } from '@/features/model-pricing/use-pricing-currency'
 import { combineBillingExpr } from '@/features/pricing/lib/billing-expr'
+import { useMediaQuery } from '@/hooks'
 
 import type { PricingSyncValues } from '../types'
 import {
@@ -77,9 +85,10 @@ type PriceGroup = { key: string; title?: string; lines: PriceLine[] }
 function getExpressionGroups(
   expression: string,
   t: Translate,
+  currency: PricingCurrency,
   provider = ''
 ): PriceGroup[] {
-  const parsed = getSyncExpressionPricing(expression, t)
+  const parsed = getSyncExpressionPricing(expression, t, currency)
   if (!parsed || parsed.tiers.every((tier) => tier.lines.length === 0)) {
     return [
       {
@@ -112,7 +121,8 @@ function getExpressionGroups(
 
 function getPriceGroups(
   snapshot: ModelPricingSnapshot | undefined,
-  t: Translate
+  t: Translate,
+  currency: PricingCurrency
 ): PriceGroup[] {
   if (!snapshot) return []
   const groups: PriceGroup[] = []
@@ -123,7 +133,8 @@ function getPriceGroups(
           snapshot.billingExpr,
           snapshot.requestRuleExpr ?? ''
         ),
-        t
+        t,
+        currency
       )
     )
   } else {
@@ -131,14 +142,14 @@ function getPriceGroups(
     for (const [from, to] of SYNC_FIELDS) {
       if (hasPricingValue(snapshot[from])) values[to] = Number(snapshot[from])
     }
-    const lines = getSyncPriceLines(values, t)
+    const lines = getSyncPriceLines(values, t, currency)
     if (lines.length > 0) groups.push({ key: '', lines })
   }
   const providers = Object.entries(snapshot.pluginBillingExpr ?? {}).sort(
     ([a], [b]) => a.localeCompare(b)
   )
   for (const [plugin, expression] of providers) {
-    groups.push(...getExpressionGroups(expression, t, plugin))
+    groups.push(...getExpressionGroups(expression, t, currency, plugin))
   }
   return groups
 }
@@ -148,10 +159,11 @@ const priceLineKey = (group: PriceGroup, line: PriceLine) =>
 
 function getPriceLineValues(
   snapshot: ModelPricingSnapshot | undefined,
-  t: Translate
+  t: Translate,
+  currency: PricingCurrency
 ) {
   return new Map(
-    getPriceGroups(snapshot, t).flatMap((group) =>
+    getPriceGroups(snapshot, t, currency).flatMap((group) =>
       group.lines.map((line) => [priceLineKey(group, line), line.value])
     )
   )
@@ -160,13 +172,15 @@ function getPriceLineValues(
 /** The changed prices of a modified row as old → new, at most two. */
 export function PriceChangeSummary(props: { row: ModelRow }) {
   const { t } = useTranslation()
-  const before = getPriceLineValues(props.row.saved, t)
-  const changes = getPriceGroups(props.row.draft, t).flatMap((group) =>
-    group.lines.flatMap((line) => {
-      const key = priceLineKey(group, line)
-      const old = before.get(key)
-      return old === line.value ? [] : [{ ...line, key, old }]
-    })
+  const { currency } = usePricingCurrency()
+  const before = getPriceLineValues(props.row.saved, t, currency)
+  const changes = getPriceGroups(props.row.draft, t, currency).flatMap(
+    (group) =>
+      group.lines.flatMap((line) => {
+        const key = priceLineKey(group, line)
+        const old = before.get(key)
+        return old === line.value ? [] : [{ ...line, key, old }]
+      })
   )
   if (changes.length === 0) return null
   const hidden = changes.length - 2
@@ -197,13 +211,23 @@ function PriceValues(props: {
   compareTo?: ModelPricingSnapshot
 }) {
   const { t } = useTranslation()
-  const groups = getPriceGroups(props.snapshot, t)
+  const { currency } = usePricingCurrency()
+  const groups = getPriceGroups(props.snapshot, t, currency)
   if (groups.length === 0) {
     return <span className='text-muted-foreground'>{t('Unset price')}</span>
   }
   const compared = props.compareTo
-    ? getPriceLineValues(props.compareTo, t)
+    ? getPriceLineValues(props.compareTo, t, currency)
     : undefined
+  // A price that goes away, such as a cache price, changes what its tokens
+  // cost: name it instead of only leaving it out.
+  const comparedGroups = getPriceGroups(props.compareTo, t, currency)
+  const removed =
+    groups.length === 1 && comparedGroups.length === 1
+      ? comparedGroups[0].lines.filter(
+          (line) => !groups[0].lines.some(({ label }) => label === line.label)
+        )
+      : []
   return (
     <div className='space-y-2'>
       {groups.map((group) => (
@@ -229,6 +253,18 @@ function PriceValues(props: {
                 </dd>
               </div>
             ))}
+            {removed.map((line) => (
+              <div key={line.label} className='min-w-0'>
+                <dt className='text-muted-foreground text-xs leading-4'>
+                  {line.label}
+                </dt>
+                <dd className='leading-5 font-medium'>
+                  <mark className='rounded-sm bg-amber-500/25 px-0.5 text-inherit'>
+                    {t('Not set')}
+                  </mark>
+                </dd>
+              </div>
+            ))}
           </dl>
         </div>
       ))}
@@ -241,11 +277,18 @@ function PriceAfterSaving(props: { row: ModelRow }) {
   if (props.row.isDraftDeleted) {
     return <span className='text-foreground'>{t('Remove saved price')}</span>
   }
-  return (
+  const price = (
     <PriceValues
       snapshot={props.row.draft}
       compareTo={props.row.isDraftNew ? undefined : props.row.saved}
     />
+  )
+  if (!props.row.returnsToBuiltin) return price
+  return (
+    <div className='space-y-1'>
+      <div className='text-foreground'>{t('Back to the built-in price')}</div>
+      {price}
+    </div>
   )
 }
 
@@ -294,6 +337,105 @@ export function PriceChangeCard(props: { row: ModelRow; onUndo: () => void }) {
   )
 }
 
+const CHANGES_PER_PAGE = 25
+const NO_COLUMNS: ColumnDef<ModelRow>[] = []
+
+/**
+ * Old and new price of every changed model, a page at a time: each price is
+ * parsed when it is shown, so hundreds of changes open at once.
+ */
+export function PriceChangeList(props: { rows: ModelRow[] }) {
+  const { t } = useTranslation()
+  const isMobile = useMediaQuery('(max-width: 639px)')
+  const { table } = useDataTable({
+    data: props.rows,
+    columns: NO_COLUMNS,
+    getRowId: (row) => row.name,
+    initialPagination: { pageIndex: 0, pageSize: CHANGES_PER_PAGE },
+  })
+  const page = table.getState().pagination.pageIndex
+  const rows = table.getRowModel().rows.map((row) => row.original)
+
+  return (
+    <div className='flex min-w-0 flex-col gap-3'>
+      {isMobile ? (
+        <ul
+          key={page}
+          className='max-h-[60dvh] divide-y overflow-y-auto rounded-lg border'
+        >
+          {rows.map((row) => {
+            const kind = getPriceChangeKind(row)
+            return (
+              <li key={row.name} className='space-y-3 p-3'>
+                <div className='flex min-w-0 items-start gap-2'>
+                  <span className='min-w-0 font-medium wrap-anywhere'>
+                    {row.name}
+                  </span>
+                  {kind && <PriceChangeBadge kind={kind} />}
+                </div>
+                <div className='space-y-1'>
+                  <div className='text-muted-foreground text-xs'>
+                    {t('Current Price')}
+                  </div>
+                  <PriceValues snapshot={row.saved} />
+                </div>
+                <div className='space-y-1'>
+                  <div className='text-muted-foreground text-xs'>
+                    {t('Price after saving')}
+                  </div>
+                  <PriceAfterSaving row={row} />
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      ) : (
+        <StaticDataTable
+          key={page}
+          className='max-h-[60dvh] overflow-y-auto'
+          tableClassName='min-w-[640px] table-fixed'
+          data={rows}
+          getRowKey={(row) => row.name}
+          columns={[
+            {
+              id: 'model',
+              header: t('Model'),
+              className: 'w-48',
+              cellClassName: 'align-top',
+              cell: (row) => {
+                const kind = getPriceChangeKind(row)
+                return (
+                  <div className='flex min-w-0 flex-col items-start gap-1.5'>
+                    <span className='max-w-full font-medium wrap-anywhere whitespace-normal'>
+                      {row.name}
+                    </span>
+                    {kind && <PriceChangeBadge kind={kind} />}
+                  </div>
+                )
+              },
+            },
+            {
+              id: 'saved',
+              header: t('Current Price'),
+              cellClassName: 'align-top',
+              cell: (row) => <PriceValues snapshot={row.saved} />,
+            },
+            {
+              id: 'draft',
+              header: t('Price after saving'),
+              cellClassName: 'align-top',
+              cell: (row) => <PriceAfterSaving row={row} />,
+            },
+          ]}
+        />
+      )}
+      {props.rows.length > CHANGES_PER_PAGE && (
+        <DataTablePagination table={table} compact />
+      )}
+    </div>
+  )
+}
+
 export function PriceChangesDialog(props: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -316,68 +458,7 @@ export function PriceChangesDialog(props: {
       isLoading={props.isLoading}
       handleConfirm={props.onConfirm}
     >
-      <ul className='max-h-[60dvh] divide-y overflow-y-auto rounded-lg border sm:hidden'>
-        {props.rows.map((row) => {
-          const kind = getPriceChangeKind(row)
-          return (
-            <li key={row.name} className='space-y-3 p-3'>
-              <div className='flex min-w-0 items-center gap-2'>
-                <span className='min-w-0 truncate font-medium'>{row.name}</span>
-                {kind && <PriceChangeBadge kind={kind} />}
-              </div>
-              <div className='space-y-1'>
-                <div className='text-muted-foreground text-xs'>
-                  {t('Current Price')}
-                </div>
-                <PriceValues snapshot={row.saved} />
-              </div>
-              <div className='space-y-1'>
-                <div className='text-muted-foreground text-xs'>
-                  {t('Price after saving')}
-                </div>
-                <PriceAfterSaving row={row} />
-              </div>
-            </li>
-          )
-        })}
-      </ul>
-      <StaticDataTable
-        className='hidden max-h-[60dvh] overflow-y-auto sm:block'
-        tableClassName='min-w-[640px]'
-        data={props.rows}
-        getRowKey={(row) => row.name}
-        columns={[
-          {
-            id: 'model',
-            header: t('Model'),
-            className: 'w-56',
-            cellClassName: 'align-top',
-            cell: (row) => {
-              const kind = getPriceChangeKind(row)
-              return (
-                <div className='flex min-w-0 flex-col items-start gap-1.5'>
-                  <span className='max-w-full truncate font-medium'>
-                    {row.name}
-                  </span>
-                  {kind && <PriceChangeBadge kind={kind} />}
-                </div>
-              )
-            },
-          },
-          {
-            id: 'saved',
-            header: t('Current Price'),
-            cellClassName: 'align-top',
-            cell: (row) => <PriceValues snapshot={row.saved} />,
-          },
-          {
-            id: 'draft',
-            header: t('Price after saving'),
-            cellClassName: 'align-top',
-            cell: (row) => <PriceAfterSaving row={row} />,
-          },
-        ]}
-      />
+      <PriceChangeList rows={props.rows} />
     </ConfirmDialog>
   )
 }

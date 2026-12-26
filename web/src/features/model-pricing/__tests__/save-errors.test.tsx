@@ -29,14 +29,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/http-client'
 import { createAppQueryClient } from '@/lib/query-client'
+import { AUTH_RESPONSE_USER_MISMATCH } from '@/lib/response-identity'
+import { AuthOperationError } from '@/lib/secure-verification'
 import { useAuthStore } from '@/stores/auth-store'
 import { usePricingPreferencesStore } from '@/stores/pricing-preferences-store'
 
 import {
+  lookUpSave,
   mergeModelPricing,
   refreshAfterPricingSave,
   saveBulkPricingConversion,
   saveModelPricing,
+  UnansweredSaveError,
   type ModelPricingConfig,
 } from '../api'
 import { ModelPricingPanel } from '../model-pricing-panel'
@@ -252,6 +256,51 @@ describe('a save whose answer does not arrive', () => {
     )
     await vi.runAllTimersAsync()
     await failure
+  })
+
+  const databaseGone = () =>
+    new AxiosError('failed', 'ERR_BAD_RESPONSE', undefined, undefined, {
+      data: {
+        success: false,
+        message: 'not known',
+        message_key:
+          'The database connection dropped while saving and it is not known whether the change was stored. Reload before you try again',
+      },
+      status: 500,
+      statusText: 'Error',
+      headers: {},
+      config: { headers: new AxiosHeaders() },
+    })
+  const answeredForAnotherUser = () =>
+    new AuthOperationError('blocked', AUTH_RESPONSE_USER_MISMATCH)
+
+  it.each([
+    ['the server lost its database during the save', databaseGone],
+    ['the answer was for somebody else', answeredForAnotherUser],
+  ])('is looked up when %s', async (_name, error) => {
+    vi.spyOn(api, 'patch').mockRejectedValue(error())
+    vi.spyOn(api, 'post').mockResolvedValue(checked([]))
+    await expect(saveModelPricing(changes)).resolves.toEqual([entry])
+  })
+
+  it('stays open when a model of the save has another price since', async () => {
+    const sent = [
+      ...changes,
+      { ...changes[0], model_name: 'overtaken', expected_version: 'v1' },
+    ]
+    vi.spyOn(api, 'patch').mockImplementation(failsAfterAMinute)
+    vi.spyOn(api, 'post').mockResolvedValue(checked(['overtaken']))
+
+    const failure = saveModelPricing(sent).catch((error: unknown) => error)
+    await vi.runAllTimersAsync()
+
+    const error = await failure
+    expect(error).toBeInstanceOf(UnansweredSaveError)
+    if (!(error instanceof UnansweredSaveError)) return
+    await expect(lookUpSave(error.save)).resolves.toEqual({
+      stored: { names: ['example'], complete: false, entries: [entry] },
+      isOver: true,
+    })
   })
 
   it('does not ask when the server itself refused the save', async () => {

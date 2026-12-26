@@ -71,7 +71,7 @@ export type LegacyBillingDetails = {
 
 // Mirrors the public pricing list: an expression is per-request only when
 // every tier charges a fixed request price; stored legacy prices are ignored.
-function modelPricingQuotaType(values: PricingValues): number {
+export function modelPricingQuotaType(values: PricingValues): number {
   const expression = values['billing_setting.billing_expr']
   if (values['billing_setting.billing_mode'] === 'tiered_expr') {
     return typeof expression === 'string' &&
@@ -175,6 +175,23 @@ export function pricingOptions(
   ) as PricingOptions
 }
 
+/** The form fields that hold these prices; the counterpart of pricingOptions. */
+export function pricingFormValues(options: PricingOptions) {
+  return {
+    ModelPrice: options.ModelPrice,
+    ModelRatio: options.ModelRatio,
+    CompletionRatio: options.CompletionRatio,
+    CacheRatio: options.CacheRatio,
+    CreateCacheRatio: options.CreateCacheRatio,
+    ImageRatio: options.ImageRatio,
+    AudioRatio: options.AudioRatio,
+    AudioCompletionRatio: options.AudioCompletionRatio,
+    BillingMode: options['billing_setting.billing_mode'],
+    BillingExpr: options['billing_setting.billing_expr'],
+    PluginBillingExpr: options['billing_setting.plugin_billing_expr'],
+  }
+}
+
 export function pricingRows(options: PricingOptions): ModelPricingSnapshot[] {
   return buildModelSnapshots({
     modelPrice: options.ModelPrice,
@@ -191,25 +208,35 @@ export function pricingRows(options: PricingOptions): ModelPricingSnapshot[] {
   })
 }
 
-/** Models whose draft price differs from the saved one. */
+/**
+ * Models whose draft price differs from the saved one. `builtin` holds the
+ * known prices of models that have none of their own.
+ */
 export function buildPriceChangeRows(
   saved: PricingOptions,
-  draft: PricingOptions
+  draft: PricingOptions,
+  builtin?: ReadonlyMap<string, ModelPricingSnapshot>
 ): ModelRow[] {
   const savedByName = new Map(pricingRows(saved).map((row) => [row.name, row]))
   const draftByName = new Map(pricingRows(draft).map((row) => [row.name, row]))
   return [...new Set([...savedByName.keys(), ...draftByName.keys()])]
     .map((name) =>
-      buildModelRow(name, savedByName.get(name), draftByName.get(name))
+      buildModelRow(
+        name,
+        savedByName.get(name),
+        draftByName.get(name),
+        builtin?.get(name)
+      )
     )
     .filter((row) => row.isDraftChanged)
     .sort((a, b) => a.name.localeCompare(b.name))
 }
 
-export function pricingRow(
+/** One model's prices as the table and the confirmation list show them. */
+export function pricingSnapshot(
   name: string,
   values: PricingValues
-): ModelRatioData {
+): ModelPricingSnapshot | undefined {
   const options = Object.fromEntries(
     PRICING_KEYS.map((key) => {
       if (key === 'billing_setting.plugin_billing_expr') {
@@ -233,7 +260,14 @@ export function pricingRow(
       ]
     })
   ) as PricingOptions
-  const row = pricingRows(options).find((entry) => entry.name === name)
+  return pricingRows(options).find((entry) => entry.name === name)
+}
+
+export function pricingRow(
+  name: string,
+  values: PricingValues
+): ModelRatioData {
+  const row = pricingSnapshot(name, values)
   let billingMode: ModelRatioData['billingMode'] = 'per-token'
   if (row?.billingMode === 'tiered_expr') billingMode = 'tiered_expr'
   else if (row?.price) billingMode = 'per-request'
@@ -284,57 +318,61 @@ export function applyPricingDraft(
   names: string[] = [data.name]
 ): PricingOptions {
   const values = pricingFromDraft(data)
-  if (names.length === 1 && names[0] === data.name) {
-    return applyPricingValues(options, values, names)
-  }
   // Provider bindings belong to each model. Copy only the shared model price
   // to other models, while still committing the source provider draft.
   const copied = { ...values }
   delete copied['billing_setting.plugin_billing_expr']
-  const next = applyPricingValues(options, copied, names)
-  return names.includes(data.name)
-    ? applyPricingValues(next, values, [data.name])
-    : next
+  return applyModelPrices(
+    options,
+    new Map(names.map((name) => [name, name === data.name ? values : copied]))
+  )
 }
 
-function applyPricingValues(
+/**
+ * Replaces the complete price of each given model. Every option map is read and
+ * written once, however many models change, and returned as it was when none of
+ * them touches it. Provider prices stay unless a model's values name them.
+ */
+export function applyModelPrices(
   options: PricingOptions,
-  values: PricingValues,
-  names: string[]
+  prices: ReadonlyMap<string, PricingValues>
 ): PricingOptions {
   return Object.fromEntries(
     PRICING_KEYS.map((key) => {
-      const map = JSON.parse(options[key] ?? '{}') as Record<
-        string,
-        number | string
-      >
+      const source = options[key] ?? '{}'
+      const map = JSON.parse(source) as Record<string, number | string>
+      let changed = false
       if (key === 'billing_setting.plugin_billing_expr') {
-        // Model-only imports and batch copies retain each target's provider prices.
-        if (values[key] === undefined) return [key, JSON.stringify(map)]
-        for (const name of names) {
-          for (const variant of Object.keys(map)) {
-            if (splitPluginBillingExprKey(variant)?.[1] === name) {
-              delete map[variant]
-            }
+        for (const variant of Object.keys(map)) {
+          const model = splitPluginBillingExprKey(variant)?.[1]
+          if (model !== undefined && prices.get(model)?.[key] !== undefined) {
+            delete map[variant]
+            changed = true
           }
-          for (const [plugin, expression] of Object.entries(values[key])) {
+        }
+        for (const [name, values] of prices) {
+          for (const [plugin, expression] of Object.entries(
+            values[key] ?? {}
+          )) {
             map[`${plugin}::${name}`] = expression
+            changed = true
           }
         }
-        return [key, JSON.stringify(map)]
+        return [key, changed ? JSON.stringify(map) : source]
       }
-      for (const name of names) {
+      for (const [name, values] of prices) {
+        if (values[key] === undefined && !Object.hasOwn(map, name)) continue
+        changed = true
         delete map[name]
-        if (values[key] !== undefined) {
-          Object.defineProperty(map, name, {
-            value: values[key],
-            enumerable: true,
-            writable: true,
-            configurable: true,
-          })
-        }
+        if (values[key] === undefined) continue
+        Object.defineProperty(map, name, {
+          value: values[key],
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        })
       }
-      return [key, JSON.stringify(map)]
+      return [key, changed ? JSON.stringify(map) : source]
     })
   ) as PricingOptions
 }
@@ -375,7 +413,7 @@ export function applyPriceSyncSelections(
   options: PricingOptions,
   selections: Record<string, Record<string, number | string>>
 ): PricingOptions {
-  let result = options
+  const prices = new Map<string, PricingValues>()
   for (const [name, fields] of Object.entries(selections)) {
     const next: PricingValues = {}
     const expression =
@@ -408,7 +446,7 @@ export function applyPriceSyncSelections(
       // parentheses, which would otherwise produce another upstream diff.
       validated['billing_setting.billing_expr'] = fields.billing_expr
     }
-    result = applyPricingValues(result, validated, [name])
+    prices.set(name, validated)
   }
-  return result
+  return applyModelPrices(options, prices)
 }

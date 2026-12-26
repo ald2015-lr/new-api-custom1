@@ -152,21 +152,22 @@ export type ModelPricingBulkConversion = {
 
 // Models a bulk conversion writes: legacy prices plus reconverted free
 // expressions that still have stored legacy prices.
-export function convertibleModelCount(
+export function convertibleModels(
   result: ModelPricingBulkConversion
-): number {
-  return (
-    result.converted.length +
-    result.suspicious.filter((item) => item.replacement).length
-  )
+): string[] {
+  return [
+    ...result.converted,
+    ...result.suspicious.filter((item) => item.replacement),
+  ].map((item) => item.model)
 }
 
 export async function convertAllModelPricing(
   dryRun: boolean
 ): Promise<ModelPricingBulkConversion> {
-  const response = await api.post('/api/option/model_pricing/convert_all', {
-    dry_run: dryRun,
-  })
+  const url = '/api/option/model_pricing/convert_all'
+  const response = dryRun
+    ? await api.post(url, { dry_run: true })
+    : await api.post(url, { dry_run: false }, { timeout: SAVE_TIMEOUT_MS })
   if (!response.data.success) {
     throw createServerError(
       response.data,
@@ -180,7 +181,7 @@ export async function convertAllModelPricing(
 
 /**
  * Saves the conversion shown in `preview`. When its answer does not arrive, it
- * looks whether anything is left to convert.
+ * looks whether the models are still to be converted.
  */
 export async function saveBulkPricingConversion(
   preview: ModelPricingBulkConversion
@@ -189,10 +190,16 @@ export async function saveBulkPricingConversion(
   try {
     return await convertAllModelPricing(false)
   } catch (error) {
-    if (!isAnswerMissing(error)) throw error
-    const check = async () =>
-      convertibleModelCount(await convertAllModelPricing(true)) === 0
-    await requireStored(check, sentAt, error)
+    if (!isEndUnknown(error)) throw error
+    const models = convertibleModels(preview)
+    const readStored = async () => {
+      const left = new Set(
+        convertibleModels(await convertAllModelPricing(true))
+      )
+      const names = models.filter((name) => !left.has(name))
+      return { names, complete: names.length === models.length, entries: [] }
+    }
+    await requireStored({ sentAt, readStored }, error)
     return preview
   }
 }
@@ -295,28 +302,66 @@ const STORED_CHECK_TIMEOUT_MS = 10_000
  */
 const SAVE_TIMEOUT_MS = 60_000
 
+/** What the server has of a save whose answer did not arrive. */
+export type StoredSave = {
+  /** Models that got the price the save gives them. */
+  names: string[]
+  /** Whether nothing of the save is missing. */
+  complete: boolean
+  /** The prices its models have now, if the server told them. */
+  entries: ModelPricingEntry[]
+}
+
+/** A save whose answer did not arrive. The server may still be saving it. */
+export type UnansweredSave = {
+  /** When it was sent, in the time of performance.now(). */
+  sentAt: number
+  readStored: () => Promise<StoredSave>
+}
+
+export class UnansweredSaveError extends Error {
+  readonly save: UnansweredSave
+
+  constructor(save: UnansweredSave, cause: unknown) {
+    super(
+      t(
+        'The server did not answer. The save may still be running, so it is not known yet whether the prices were saved. You can safely save the same prices again.'
+      ),
+      { cause }
+    )
+    this.save = save
+  }
+}
+
+/**
+ * Asks the server what it has of the save; `stored` is missing when it does not
+ * tell. It goes on saving when the connection to it is lost: prices that are
+ * not stored yet may still be until the save `isOver`.
+ */
+export async function lookUpSave(
+  save: UnansweredSave
+): Promise<{ stored?: StoredSave; isOver: boolean }> {
+  // Before the question, because the save may end while the server answers it.
+  const isOver = performance.now() - save.sentAt >= SAVE_TIMEOUT_MS
+  const stored = await save.readStored().catch(() => undefined)
+  return { stored, isOver }
+}
+
 /**
  * Looks whether a save without an answer is stored, and throws if that does not
- * turn out within a few seconds. The server goes on saving when the connection
- * to it is lost: until SAVE_TIMEOUT_MS after `sentAt` (performance.now()), prices
- * that are not stored yet may still be.
+ * turn out within a few seconds.
  */
 async function requireStored(
-  check: () => Promise<boolean>,
-  sentAt: number,
+  save: UnansweredSave,
   cause: unknown
-): Promise<void> {
+): Promise<StoredSave> {
   for (const delay of STORED_CHECK_DELAYS_MS) {
     if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
-    const saveIsOver = performance.now() - sentAt >= SAVE_TIMEOUT_MS
-    let stored: boolean
-    try {
-      stored = await check()
-    } catch {
-      continue // The connection may be back at the next look.
-    }
-    if (stored) return
-    if (saveIsOver) {
+    const { stored, isOver } = await lookUpSave(save)
+    // Without an answer, the connection may be back at the next look.
+    if (stored?.complete) return stored
+    // A part of it can only mean that somebody else saved after it.
+    if (isOver && stored?.names.length === 0) {
       throw createServerError({
         message: t(
           'The server did not answer and the prices are not saved. Please try again.'
@@ -325,12 +370,24 @@ async function requireStored(
       })
     }
   }
-  throw createServerError({
-    message: t(
-      'The server did not answer. The save may still be running, so it is not known yet whether the prices were saved. You can safely save the same prices again.'
-    ),
-    cause,
-  })
+  throw new UnansweredSaveError(save, cause)
+}
+
+/**
+ * The server's message when its database left it without an answer as well
+ * (saveUncertain in model/save_retry.go).
+ */
+const SAVE_UNCERTAIN_KEY =
+  'The database connection dropped while saving and it is not known whether the change was stored. Reload before you try again'
+
+/** Whether a save failed without anybody telling if it is stored. */
+function isEndUnknown(error: unknown): boolean {
+  return (
+    isAnswerMissing(error) ||
+    getServerErrorSources(error).some(
+      (source) => source.message_key === SAVE_UNCERTAIN_KEY
+    )
+  )
 }
 
 /**
@@ -359,28 +416,39 @@ export async function saveModelPricing(
     const current = await getModelPricing(names.length > 50 ? [] : names)
     return current.entries.filter((entry) => names.includes(entry.model_name))
   } catch (error) {
-    if (!isAnswerMissing(error)) throw error
-    let entries: ModelPricingEntry[] = []
-    const check = async () => {
+    if (!isEndUnknown(error)) throw error
+    const readStored = async () => {
       const res = await api.post(
         '/api/option/model_pricing/check',
         { changes },
         { timeout: STORED_CHECK_TIMEOUT_MS }
       )
       if (!res.data.success) throw createServerError(res.data)
-      entries = res.data.data.entries
-      return res.data.data.not_stored.length === 0
+      const entries: ModelPricingEntry[] = res.data.data.entries
+      const missing = new Set<string>(res.data.data.not_stored)
+      const versions = new Map(
+        entries.map((entry) => [entry.model_name, entry.version])
+      )
+      const names = changes
+        .filter(
+          ({ model_name, expected_version }) =>
+            !missing.has(model_name) &&
+            versions.get(model_name) !== expected_version
+        )
+        .map((change) => change.model_name)
+      return { names, complete: missing.size === 0, entries }
     }
-    await requireStored(check, sentAt, error)
-    return entries
+    return (await requireStored({ sentAt, readStored }, error)).entries
   }
 }
 
 export type ModelPricingRefusal = {
   model_name: string
-  /** `conflict`: somebody else saved the model since its prices were read. */
+  /** `conflict`: the model was saved since its prices were read. */
   code: 'conflict' | 'invalid' | 'damaged'
   message: string
+  message_key?: string
+  message_params?: Record<string, unknown>
 }
 
 /** The models because of which a save was refused, and why. */
