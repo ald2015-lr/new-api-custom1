@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -289,6 +290,57 @@ func TestDeleteChannelBatchReportsAndAuditsActualDeletedCount(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, common.Unmarshal(encodedAudit, &auditData))
 	assert.Equal(t, float64(1), auditData.Operation.Params["count"])
+}
+
+// Nobody can fetch the result of a task whose channel was deleted. It was
+// marked failed, but the user got nothing back. A channel this server's cache
+// does not know, or a database that does not answer, ends no task.
+func TestMidjourneyTasksOfADeletedChannelAreRefunded(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	service.InitHttpClient()
+	require.NoError(t, db.AutoMigrate(&model.Midjourney{}, &model.Token{}, &model.Log{}))
+	originalCache := common.MemoryCacheEnabled
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() { common.MemoryCacheEnabled = originalCache })
+	user := model.User{Username: "painter", Status: common.UserStatusEnabled, Group: "default", Quota: 1000, UsedQuota: 700}
+	require.NoError(t, db.Create(&user).Error)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("[]")) }))
+	t.Cleanup(upstream.Close)
+	added := &model.Channel{Type: constant.ChannelTypeMidjourney, Name: "not cached yet", Key: "k", Status: common.ChannelStatusEnabled, BaseURL: &upstream.URL}
+	require.NoError(t, db.Create(added).Error)
+	tasks := []model.Midjourney{
+		{UserId: user.Id, MjId: "gone", ChannelId: 4711, Status: "IN_PROGRESS", Progress: "10%", Quota: 700},
+		{UserId: user.Id, MjId: "running", ChannelId: added.Id, Status: "IN_PROGRESS", Progress: "10%", Quota: 50},
+	}
+	require.NoError(t, db.Create(&tasks).Error)
+
+	failReads := true
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:fail_channels", func(tx *gorm.DB) {
+		if _, channel := tx.Statement.Model.(*model.Channel); channel && failReads {
+			_ = tx.AddError(errors.New("invalid connection"))
+		}
+	}))
+	state := func() (balance int, unfinished []string) {
+		require.NoError(t, db.Model(&model.User{}).Where("id = ?", user.Id).Pluck("quota", &balance).Error)
+		require.NoError(t, db.Model(&model.Midjourney{}).Where("progress <> ?", "100%").Order("mj_id").Pluck("mj_id", &unfinished).Error)
+		return balance, unfinished
+	}
+	runMidjourneyTaskUpdateOnce(context.Background(), nil)
+	balance, unfinished := state()
+	assert.Equal(t, 1000, balance)
+	assert.Equal(t, []string{"gone", "running"}, unfinished)
+
+	failReads = false
+	for range 2 {
+		runMidjourneyTaskUpdateOnce(context.Background(), nil)
+		balance, unfinished = state()
+		assert.Equal(t, 1700, balance)
+		assert.Equal(t, []string{"running"}, unfinished)
+	}
+	var refunds []model.Log
+	require.NoError(t, db.Where("type = ?", model.LogTypeRefund).Find(&refunds).Error)
+	require.Len(t, refunds, 1)
+	assert.Equal(t, 700, refunds[0].Quota)
 }
 
 func TestSettleTestQuotaUsesTieredBilling(t *testing.T) {
