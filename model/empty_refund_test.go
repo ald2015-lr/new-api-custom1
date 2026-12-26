@@ -88,7 +88,7 @@ func TestBeijingDayStart(t *testing.T) {
 }
 
 func TestEmptyRefund(t *testing.T) {
-	models := []any{&User{}, &TopUp{}, &Redemption{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}, &Option{}, &EmptyRefund{}, &EmptyRefundLog{}}
+	models := []any{&User{}, &TopUp{}, &Redemption{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}, &Option{}, &SystemTask{}, &EmptyRefund{}, &EmptyRefundLog{}}
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			setupBonusTest(t)
@@ -259,6 +259,31 @@ func TestEmptyRefund(t *testing.T) {
 				assert.Equal(t, 1050, getUserQuotaFromDB(t, user.Id))
 			})
 
+			t.Run("parallel refunds stay within the day's limit, with those of the old site", func(t *testing.T) {
+				user := setup(t, 100)
+				today := BeijingDayStart(now)
+				for i, old := range []EmptyRefund{
+					{Status: EmptyRefundStatusGranted, Quota: 40, CreatedAt: today},
+					{Status: EmptyRefundStatusRevoked, Quota: 100, CreatedAt: today},
+					{Status: EmptyRefundStatusGranted, Quota: 100, CreatedAt: today - 1},
+				} {
+					old.UserId, old.LegacyCode = user.Id, common.GetPointer(fmt.Sprintf("OLD%d", i))
+					require.NoError(t, DB.Create(&old).Error)
+				}
+				var wait sync.WaitGroup
+				for i := range int64(6) {
+					empty(t, user.Id, 100+i, 25)
+				}
+				for i := range int64(6) {
+					wait.Go(func() {
+						_, _, err := RefundEmptyResponses(ctx, user.Id, now-100-i, now-100-i, 25)
+						assert.NoError(t, err)
+					})
+				}
+				wait.Wait()
+				assert.Equal(t, 1050, getUserQuotaFromDB(t, user.Id), "two of the six fit into the 60 that are left")
+			})
+
 			t.Run("a refund taken back once stays refunded", func(t *testing.T) {
 				user := setup(t, 1000)
 				empty(t, user.Id, 100, 70)
@@ -273,16 +298,15 @@ func TestEmptyRefund(t *testing.T) {
 				require.NoError(t, err)
 				assert.Zero(t, scan.Count)
 				assert.EqualValues(t, 1000, scan.Remaining, "a refund taken back does not count for the limit")
-				records, total, err := ListEmptyRefunds(0, user.Username, 0, 10)
+				records, sums, err := ListEmptyRefunds(0, EmptyRefundFilter{Keyword: user.Username}, 0, 10)
 				require.NoError(t, err)
-				require.EqualValues(t, 1, total)
+				require.Len(t, records, 1)
 				assert.Equal(t, []string{user.Username, EmptyRefundStatusRevoked}, []string{records[0].Username, records[0].Status})
-				totals, err := GetEmptyRefundTotals(0, 0)
+				assert.Equal(t, EmptyRefundSums{Revoked: EmptyRefundSum{RefundCount: 1, LogCount: 1, Quota: 70}}, sums)
+				overview, err := GetEmptyRefundOverview(now)
 				require.NoError(t, err)
-				assert.Equal(t, EmptyRefundTotals{}, totals)
-				top, err := GetEmptyRefundTopUsers()
-				require.NoError(t, err)
-				assert.Empty(t, top)
+				assert.Equal(t, EmptyRefundTotals{}, overview.Total)
+				assert.Empty(t, overview.TopUsers)
 
 				// The money of an imported refund is in its code.
 				for code, status := range map[string]int{"OPEN": common.RedemptionCodeStatusEnabled, "USED": common.RedemptionCodeStatusUsed, "GONE": 0} {
@@ -301,6 +325,90 @@ func TestEmptyRefund(t *testing.T) {
 				_, err = Redeem("OPEN", user.Id)
 				assert.Error(t, err)
 				assert.Equal(t, 1000, getUserQuotaFromDB(t, user.Id))
+			})
+
+			t.Run("imported refunds are not taken for this site's", func(t *testing.T) {
+				const today = 1798214400 + 3600 // 2026-12-26 01:00:00 +08:00
+				const day = 24 * 60 * 60
+				refunder := setup(t, 1000)
+				require.NoError(t, DB.Model(&User{}).Where("id = ?", refunder.Id).Update("used_quota", 100).Error)
+				spender := createReserveTestUser(t, 1000)
+				require.NoError(t, DB.Model(&User{}).Where("id = ?", spender.Id).Update("used_quota", 100_000).Error)
+				gone := spender.Id + 1000
+				codes := 0
+				add := func(userId int, imported bool, status string, age int64, quota int64) {
+					t.Helper()
+					refund := EmptyRefund{UserId: userId, Status: status, Quota: quota, LogCount: int(quota / 10), CreatedAt: today - age}
+					if imported {
+						codes++
+						refund.LegacyCode = common.GetPointer(fmt.Sprintf("CODE%d", codes))
+					}
+					require.NoError(t, DB.Create(&refund).Error)
+				}
+				add(refunder.Id, false, EmptyRefundStatusGranted, 60, 200)
+				add(refunder.Id, false, EmptyRefundStatusGranted, 10*day, 300)
+				add(refunder.Id, false, EmptyRefundStatusGranted, 40*day, 400)
+				add(refunder.Id, false, EmptyRefundStatusRevoked, 60, 990)
+				add(refunder.Id, true, EmptyRefundStatusGranted, 60, 70)
+				add(spender.Id, false, EmptyRefundStatusGranted, 60, 50)
+				add(spender.Id, false, EmptyRefundStatusGranted, 2*60*60, 10) // before midnight in Beijing
+				add(spender.Id, true, EmptyRefundStatusGranted, 100*day, 5000)
+				add(spender.Id, true, EmptyRefundStatusRevoked, 100*day, 980)
+				add(gone, false, EmptyRefundStatusGranted, 45*day, 20)
+
+				totals := func(users, refunds, quota int64) EmptyRefundTotals {
+					return EmptyRefundTotals{UserCount: users, EmptyRefundSum: EmptyRefundSum{RefundCount: refunds, LogCount: quota / 10, Quota: quota}}
+				}
+				used := map[int]*int64{refunder.Id: common.GetPointer[int64](1000), spender.Id: common.GetPointer[int64](100_060), gone: nil}
+				names := map[int]string{refunder.Id: refunder.Username, spender.Id: spender.Username}
+				top := func(userId int, refunds, quota int64) EmptyRefundTopUser {
+					return EmptyRefundTopUser{UserId: userId, Username: names[userId], EmptyRefundSum: totals(0, refunds, quota).EmptyRefundSum, UsedBeforeRefunds: used[userId]}
+				}
+				overview, err := GetEmptyRefundOverview(today)
+				require.NoError(t, err)
+				assert.Equal(t, totals(2, 2, 250), overview.Site.Today, "the old site's refund of today is not this site's")
+				assert.Equal(t, totals(3, 6, 980), overview.Site.Total)
+				assert.Equal(t, totals(2, 2, 5070), overview.Imported.Total)
+				assert.EqualValues(t, today-60, overview.Imported.LastAt)
+				assert.Equal(t, []EmptyRefundTopUser{top(refunder.Id, 3, 900), top(spender.Id, 2, 60), top(gone, 1, 20)}, overview.Site.TopUsers)
+				assert.Equal(t, []EmptyRefundTopUser{top(refunder.Id, 2, 500), top(spender.Id, 2, 60)}, overview.Site.TopUsers30Days)
+				assert.Equal(t, []EmptyRefundTopUser{top(spender.Id, 1, 5000), top(refunder.Id, 1, 70)}, overview.Imported.TopUsers)
+
+				// What scripts have read since before the two were told apart.
+				assert.Equal(t, []EmptyRefundTotals{totals(2, 3, 320), totals(3, 8, 6050)}, []EmptyRefundTotals{overview.Today, overview.Total})
+				assert.Equal(t, []EmptyRefundTopUser{top(spender.Id, 3, 5060), top(refunder.Id, 4, 970), top(gone, 1, 20)}, overview.TopUsers)
+				encoded, err := common.Marshal(map[string]any{"total": overview.Total, "top_user": overview.TopUsers[2]})
+				require.NoError(t, err)
+				assert.JSONEq(t, fmt.Sprintf(`{"total":{"user_count":3,"refund_count":8,"log_count":605,"quota":6050},
+					"top_user":{"user_id":%d,"username":"","refund_count":1,"log_count":2,"quota":20,"used_before_refunds":null}}`, gone), string(encoded))
+
+				site := EmptyRefundSum{RefundCount: 3, LogCount: 90, Quota: 900}
+				revoked := EmptyRefundSum{RefundCount: 1, LogCount: 99, Quota: 990}
+				imported := EmptyRefundSum{RefundCount: 1, LogCount: 7, Quota: 70}
+				for _, tc := range []struct {
+					name   string
+					filter EmptyRefundFilter
+					want   EmptyRefundSums
+				}{
+					{"one user", EmptyRefundFilter{UserId: refunder.Id}, EmptyRefundSums{Site: site, Imported: imported, Revoked: revoked}},
+					{"by name", EmptyRefundFilter{Keyword: refunder.Username}, EmptyRefundSums{Site: site, Imported: imported, Revoked: revoked}},
+					{"this site", EmptyRefundFilter{UserId: refunder.Id, Source: EmptyRefundSourceSite}, EmptyRefundSums{Site: site, Revoked: revoked}},
+					{"this site, 30 days", EmptyRefundFilter{UserId: refunder.Id, Source: EmptyRefundSourceSite, Since: today - 30*day}, EmptyRefundSums{Site: EmptyRefundSum{RefundCount: 2, LogCount: 50, Quota: 500}, Revoked: revoked}},
+					{"imported", EmptyRefundFilter{UserId: refunder.Id, Source: EmptyRefundSourceImported}, EmptyRefundSums{Imported: imported}},
+					{"a user who is gone, by id", EmptyRefundFilter{Keyword: fmt.Sprint(gone)}, EmptyRefundSums{Site: EmptyRefundSum{RefundCount: 1, LogCount: 2, Quota: 20}}},
+					{"nobody", EmptyRefundFilter{Keyword: "nobody"}, EmptyRefundSums{}},
+				} {
+					records, sums, err := ListEmptyRefunds(0, tc.filter, 0, 2)
+					require.NoError(t, err, tc.name)
+					assert.Equal(t, tc.want, sums, tc.name)
+					assert.NotNil(t, records, "[] and not null in the answer")
+					assert.Len(t, records, int(min(2, sums.Site.RefundCount+sums.Imported.RefundCount+sums.Revoked.RefundCount)), tc.name)
+					for _, record := range records {
+						assert.Equal(t, names[record.UserId], record.Username, tc.name)
+						assert.Equal(t, record.LegacyCode != nil, record.Imported, tc.name)
+						assert.Empty(t, record.Code, "the code is its owner's")
+					}
+				}
 			})
 
 			t.Run("the old site's refunds are imported", func(t *testing.T) {
@@ -381,7 +489,7 @@ func TestEmptyRefund(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, []int64{10, 960}, []int64{scan.Quota, scan.Remaining}, "one request is left, and today's old refunds count for the limit")
 				assert.Equal(t, 1000, getUserQuotaFromDB(t, user.Id), "no money moves")
-				records, _, err := ListEmptyRefunds(user.Id, "", 0, 10)
+				records, _, err := ListEmptyRefunds(user.Id, EmptyRefundFilter{}, 0, 10)
 				require.NoError(t, err)
 				codes := map[string]bool{}
 				for _, record := range records {
@@ -420,6 +528,20 @@ func TestEmptyRefund(t *testing.T) {
 				again, err = ImportEmptyRefunds(old, true, ignore)
 				require.NoError(t, err)
 				assert.Zero(t, again.StartTime, "it only moves forward")
+
+				// The old site was still writing CODED when it was imported.
+				insert(ids[3], now-103, "CODED", 1)
+				for _, want := range []EmptyRefundImport{{Existing: 4, Completed: 1, Logs: 1, Quota: 10, PaidTwice: 2}, {Existing: 4, PaidTwice: 2}} {
+					again, err = ImportEmptyRefunds(old, true, ignore)
+					require.NoError(t, err)
+					assert.Equal(t, want, again)
+				}
+				var completed EmptyRefund
+				require.NoError(t, DB.Where("legacy_code = ?", "CODED").Take(&completed).Error)
+				assert.Equal(t, []int64{2, 20}, []int64{int64(completed.LogCount), completed.Quota}, "not the request this site had refunded first")
+				scan, err = ScanEmptyRefund(ctx, user.Id, 1)
+				require.NoError(t, err)
+				assert.Zero(t, scan.Count, "nothing the old site refunded can be refunded here")
 			})
 		})
 	}

@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
-import { useMemo, useState } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -32,13 +32,16 @@ import { Skeleton } from '@/components/ui/skeleton'
 
 import type { RefundPage } from '../types'
 
-type RefundListProps<T> = {
+type RefundListProps<T, P extends RefundPage<T>> = {
   queryKey: readonly unknown[]
-  load: (page: number, pageSize: number) => Promise<RefundPage<T>>
+  load: (page: number, pageSize: number) => Promise<P>
   pageSize: number
   /** Memoized: a new list mounts every cell again. */
   columns: StaticDataTableColumn<T>[]
   getRowId?: (row: T) => string
+  /** Above the table, when it has rows. */
+  summary?: (page: P) => ReactNode
+  emptyTitle?: string
 }
 
 const NO_ROWS: never[] = []
@@ -47,7 +50,9 @@ const NO_ROWS: never[] = []
  * A table of refunds, or of their requests, paged by the server. Give it
  * another `key` to list something else from its first page.
  */
-export function RefundList<T>(props: RefundListProps<T>) {
+export function RefundList<T, P extends RefundPage<T> = RefundPage<T>>(
+  props: RefundListProps<T, P>
+) {
   const { t } = useTranslation()
   const [pagination, setPagination] = useState({
     pageIndex: 0,
@@ -110,11 +115,17 @@ export function RefundList<T>(props: RefundListProps<T>) {
   }
 
   if (!query.data?.items.length && !query.data?.total) {
-    return <EmptyState title={t('No refunds yet')} className='min-h-32' />
+    return (
+      <EmptyState
+        title={props.emptyTitle ?? t('No refunds yet')}
+        className='min-h-32'
+      />
+    )
   }
 
   return (
     <div aria-busy={query.isFetching}>
+      {props.summary && <div className='mb-3'>{props.summary(query.data)}</div>}
       <DataTablePage
         table={table}
         columns={columns}

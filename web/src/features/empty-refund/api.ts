@@ -20,6 +20,8 @@ import { api } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type {
+  AllRefundsPage,
+  RefundFilter,
   RefundLog,
   RefundOverview,
   RefundPage,
@@ -89,16 +91,24 @@ export async function listOwnRefundLogs(
   return requireServerSuccess(res.data).data
 }
 
-/** Everyone's refunds, or those of the user whose name or ID is `keyword`. */
+/** Everyone's refunds that match the filter, newest first. */
 export async function listAllRefunds(
-  keyword: string,
+  filter: RefundFilter,
   page: number,
   pageSize: number
-): Promise<RefundPage<RefundRecord>> {
-  const res = await api.get<ApiResponse<RefundPage<RefundRecord>>>(
-    '/api/empty_refund/',
-    { params: { keyword, p: page, page_size: pageSize } }
-  )
+): Promise<AllRefundsPage> {
+  const user = filter.userId
+    ? { user_id: filter.userId }
+    : { keyword: filter.keyword }
+  const res = await api.get<ApiResponse<AllRefundsPage>>('/api/empty_refund/', {
+    params: {
+      ...user,
+      source: filter.source,
+      days: filter.days,
+      p: page,
+      page_size: pageSize,
+    },
+  })
   return requireServerSuccess(res.data).data
 }
 

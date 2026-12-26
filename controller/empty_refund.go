@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -106,17 +107,21 @@ func CreateEmptyRefund(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{"refund": refund, "scan": scan})
 }
 
-// answerEmptyRefunds answers a page of refunds; userId 0 lists everyone's.
-func answerEmptyRefunds(c *gin.Context, userId int, keyword string) {
+// answerEmptyRefunds answers a page of refunds: the user's own, or with ownerId
+// 0 those of everyone that match filter, with the sums of the whole list.
+func answerEmptyRefunds(c *gin.Context, ownerId int, filter model.EmptyRefundFilter) {
 	pageInfo := logPageQuery(c)
-	records, total, err := model.ListEmptyRefunds(userId, keyword, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	records, sums, err := model.ListEmptyRefunds(ownerId, filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	pageInfo.SetTotal(int(total))
+	pageInfo.SetTotal(int(sums.Site.RefundCount + sums.Imported.RefundCount + sums.Revoked.RefundCount))
 	pageInfo.SetItems(records)
-	common.ApiSuccess(c, pageInfo)
+	common.ApiSuccess(c, struct {
+		*common.PageInfo
+		Sums model.EmptyRefundSums `json:"sums"`
+	}{pageInfo, sums})
 }
 
 // answerEmptyRefundLogs answers a page of the requests of refund :id; userId 0
@@ -140,7 +145,7 @@ func answerEmptyRefundLogs(c *gin.Context, userId int) {
 
 func ListSelfEmptyRefunds(c *gin.Context) {
 	if emptyRefundEnabled(c) {
-		answerEmptyRefunds(c, c.GetInt("id"), "")
+		answerEmptyRefunds(c, c.GetInt("id"), model.EmptyRefundFilter{})
 	}
 }
 
@@ -152,8 +157,23 @@ func ListSelfEmptyRefundLogs(c *gin.Context) {
 
 // The administrator's routes work while the feature is off.
 
+// AdminListEmptyRefunds lists everyone's refunds: keyword is a username or a
+// user id, user_id names exactly one user, source is one of
+// model.EmptyRefundSource*, and days counts back from now.
 func AdminListEmptyRefunds(c *gin.Context) {
-	answerEmptyRefunds(c, 0, c.Query("keyword"))
+	filter := model.EmptyRefundFilter{Keyword: c.Query("keyword"), Source: c.Query("source")}
+	userId, userErr := strconv.Atoi(c.DefaultQuery("user_id", "0"))
+	days, daysErr := strconv.Atoi(c.DefaultQuery("days", "0"))
+	known := slices.Contains([]string{"", model.EmptyRefundSourceSite, model.EmptyRefundSourceImported}, filter.Source)
+	if userErr != nil || userId < 0 || daysErr != nil || days < 0 || days > 36500 || !known {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	filter.UserId = userId
+	if days > 0 {
+		filter.Since = common.GetTimestamp() - int64(days)*24*60*60
+	}
+	answerEmptyRefunds(c, 0, filter)
 }
 
 func AdminListEmptyRefundLogs(c *gin.Context) {
@@ -161,22 +181,12 @@ func AdminListEmptyRefundLogs(c *gin.Context) {
 }
 
 func AdminGetEmptyRefundOverview(c *gin.Context) {
-	total, err := model.GetEmptyRefundTotals(0, 0)
+	overview, err := model.GetEmptyRefundOverview(common.GetTimestamp())
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	today, err := model.GetEmptyRefundTotals(0, model.BeijingDayStart(common.GetTimestamp()))
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	top, err := model.GetEmptyRefundTopUsers()
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	common.ApiSuccess(c, gin.H{"today": today, "total": total, "top_users": top})
+	common.ApiSuccess(c, overview)
 }
 
 // AdminRevokeEmptyRefund takes a refund back from the user's wallet.
