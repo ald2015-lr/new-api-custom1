@@ -16,45 +16,31 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useCallback, useState, type FormEvent } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { toast } from 'sonner'
 
-import { ConfirmDialog } from '@/components/confirm-dialog'
-import { StaticDataTable } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
-import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
-import {
-  getRefundOverview,
-  listAllRefunds,
-  revokeRefund,
-} from '@/features/empty-refund/api'
-import { RefundList } from '@/features/empty-refund/components/refund-list'
-import { RefundLogsDialog } from '@/features/empty-refund/components/refund-logs-dialog'
-import { RefundUser } from '@/features/empty-refund/components/refund-user'
-import {
-  ALL_REFUNDS_QUERY_KEY,
-  REVOKE_REFUND_KEY,
-} from '@/features/empty-refund/constants'
-import { useRefundColumns } from '@/features/empty-refund/hooks/use-refund-columns'
+import { getRefundOverview } from '@/features/empty-refund/api'
+import { ALL_REFUNDS_QUERY_KEY } from '@/features/empty-refund/constants'
 import type {
+  RefundFilter,
   RefundOverview,
-  RefundRecord,
+  RefundTotals,
 } from '@/features/empty-refund/types'
 import { toIntlLocale } from '@/i18n/languages'
-import {
-  ADMIN_PERMISSION_ACTIONS,
-  ADMIN_PERMISSION_RESOURCES,
-  holdsAdminPermission,
-} from '@/lib/admin-permissions'
-import { formatNumber, formatQuota } from '@/lib/format'
-import { handleServerError } from '@/lib/handle-server-error'
-import { useAuthStore } from '@/stores/auth-store'
+import { formatNumber, formatQuota, formatTimestampToDate } from '@/lib/format'
+import { cn } from '@/lib/utils'
 
-/** Who got how much back, and the list to look into or take back a refund. */
+import { EmptyRefundList } from './empty-refund-list'
+import { EmptyRefundTopUsers } from './empty-refund-top-users'
+
+/**
+ * Who got how much back, and the list to look into or take back a refund. What
+ * the old refund site paid is never summed up with the refunds of this site:
+ * together they look like money that was just taken.
+ */
 export function EmptyRefundOverview() {
   const { t } = useTranslation()
   const overviewQuery = useQuery({
@@ -63,6 +49,13 @@ export function EmptyRefundOverview() {
     // The section shows the failure itself.
     meta: { errorToast: false, errorPage: false },
   })
+  const overview = overviewQuery.data
+  const hasImported =
+    overview !== undefined && overview.imported.total.refund_count > 0
+  // The user picked above fills the search below, so both are kept here.
+  const [search, setSearch] = useState('')
+  const [filter, setFilter] = useState<RefundFilter>({ keyword: '' })
+  const [picks, setPicks] = useState(0)
 
   return (
     <div className='flex flex-col gap-6 border-t pt-6'>
@@ -77,229 +70,96 @@ export function EmptyRefundOverview() {
             className='min-h-32'
           />
         )}
-        {overviewQuery.data && !overviewQuery.isError && (
-          <RefundTotalsAndTopUsers overview={overviewQuery.data} />
+        {overview && !overviewQuery.isError && (
+          <RefundTotalBoxes overview={overview} hasImported={hasImported} />
         )}
       </div>
-      <AllRefunds />
+      {overview && !overviewQuery.isError && (
+        <EmptyRefundTopUsers
+          overview={overview}
+          hasImported={hasImported}
+          onPick={(user, picked) => {
+            setSearch(user.username || String(user.user_id))
+            setFilter(picked)
+            setPicks((count) => count + 1)
+          }}
+        />
+      )}
+      <EmptyRefundList
+        hasImported={hasImported}
+        search={search}
+        onSearchChange={setSearch}
+        // Without its switch, a chosen source could not be changed any more.
+        filter={hasImported ? filter : { ...filter, source: undefined }}
+        onFilterChange={setFilter}
+        picks={picks}
+      />
     </div>
   )
 }
 
-function RefundTotalsAndTopUsers(props: { overview: RefundOverview }) {
-  const { t, i18n } = useTranslation()
-  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const totals = [
-    { label: t('Refunded today'), value: props.overview.today },
-    { label: t('Refunded in total'), value: props.overview.total },
-  ]
-  return (
-    <>
-      <dl className='grid gap-3 sm:grid-cols-2'>
-        {totals.map((total) => (
-          <div key={total.label} className='rounded-lg border px-3 py-2'>
-            <dt className='text-muted-foreground text-xs'>{total.label}</dt>
-            <dd>
-              <div className='text-lg font-semibold tabular-nums'>
-                {formatQuota(total.value.quota)}
-              </div>
-              <div className='text-muted-foreground text-xs'>
-                {t('{{users}} users, {{requests}} requests', {
-                  users: formatNumber(total.value.user_count, locale),
-                  requests: formatNumber(total.value.log_count, locale),
-                })}
-              </div>
-            </dd>
-          </div>
-        ))}
-      </dl>
-      {props.overview.top_users.length > 0 && (
-        <>
-          <h4 className='mt-3 text-sm font-medium'>
-            {t('Users with the most refunds')}
-          </h4>
-          <StaticDataTable
-            data={props.overview.top_users}
-            getRowKey={(user) => user.user_id}
-            columns={[
-              {
-                id: 'user',
-                header: t('User'),
-                cell: (user) => (
-                  <RefundUser id={user.user_id} username={user.username} />
-                ),
-              },
-              {
-                id: 'requests',
-                header: t('Requests'),
-                className: 'text-right',
-                cellClassName: 'text-right',
-                cell: (user) => formatNumber(user.log_count, locale),
-              },
-              {
-                id: 'amount',
-                header: t('Amount'),
-                className: 'text-right',
-                cellClassName: 'text-right',
-                cell: (user) => formatQuota(user.quota),
-              },
-            ]}
-          />
-        </>
-      )}
-    </>
-  )
-}
-
-/**
- * A refund that can still be taken back: the money of an imported one is in
- * its redemption code, so only until somebody redeems it.
- */
-function canTakeBack(refund: RefundRecord): boolean {
-  return (
-    refund.status === 'granted' &&
-    (!refund.imported || refund.code_usable === true)
-  )
-}
-
-function AllRefunds() {
+function RefundTotalBoxes(props: {
+  overview: RefundOverview
+  hasImported: boolean
+}) {
   const { t } = useTranslation()
-  const queryClient = useQueryClient()
-  // The refund list needs billing:read, as the whole section does.
-  const canWrite = holdsAdminPermission(
-    useAuthStore((s) => s.auth.user),
-    ADMIN_PERMISSION_RESOURCES.BILLING,
-    ADMIN_PERMISSION_ACTIONS.WRITE
-  )
-  const [draft, setDraft] = useState('')
-  const [keyword, setKeyword] = useState('')
-  const [detailsOf, setDetailsOf] = useState<number | null>(null)
-  const [takeBack, setTakeBack] = useState<RefundRecord | null>(null)
-  const [confirmOpen, setConfirmOpen] = useState(false)
-
-  const revoke = useMutation({
-    mutationKey: REVOKE_REFUND_KEY,
-    mutationFn: revokeRefund,
-    onSuccess: () => {
-      setConfirmOpen(false)
-      toast.success(t('The refund was taken back'))
-    },
-    onError: (error) =>
-      handleServerError(error, t('Failed to take back the refund')),
-    // Also after a refusal: somebody else may have been faster.
-    onSettled: () => {
-      void queryClient.invalidateQueries({ queryKey: ALL_REFUNDS_QUERY_KEY })
-    },
-  })
-
-  const actions = useCallback(
-    (refund: RefundRecord) => (
-      <>
-        <Button
-          id={`refund-details-${refund.id}`}
-          variant='outline'
-          size='sm'
-          onClick={() => setDetailsOf(refund.id)}
-        >
-          {t('Details')}
-        </Button>
-        {canWrite && canTakeBack(refund) && (
-          <Button
-            variant='destructive'
-            size='sm'
-            onClick={() => {
-              setTakeBack(refund)
-              setConfirmOpen(true)
-            }}
-          >
-            {t('Take back')}
-          </Button>
-        )}
-      </>
-    ),
-    [t, canWrite]
-  )
-  const columns = useRefundColumns({ showUser: true, actions })
-
-  const handleTakeBack = (refundId: number) => {
-    // The second click of a double click can come before the button is disabled.
-    if (queryClient.isMutating({ mutationKey: REVOKE_REFUND_KEY })) return
-    revoke.mutate(refundId)
-  }
-
-  const handleSearch = (event: FormEvent) => {
-    event.preventDefault()
-    setKeyword(draft.trim())
-  }
-
-  // `takeBack` stays set while the dialog closes, so its text stays too.
-  let takeBackText = ''
-  if (takeBack) {
-    const params = {
-      user: takeBack.username || takeBack.user_id,
-      amount: formatQuota(takeBack.quota),
-    }
-    takeBackText = takeBack.imported
-      ? t(
-          'The unredeemed code of {{user}} over {{amount}} is disabled. These requests cannot be refunded again.',
-          params
-        )
-      : t(
-          '{{amount}} is deducted from the balance of {{user}}, which can become negative. These requests cannot be refunded again.',
-          params
-        )
-  }
-
+  const { site, imported } = props.overview
   return (
-    <div className='flex flex-col gap-3'>
-      <div className='flex flex-wrap items-center justify-between gap-3'>
-        <h4 className='text-sm font-medium'>{t('All refunds')}</h4>
-        <form className='flex gap-2' onSubmit={handleSearch}>
-          <Input
-            aria-label={t('Username or user ID')}
-            placeholder={t('Username or user ID')}
-            value={draft}
-            onChange={(event) => setDraft(event.target.value)}
-          />
-          <Button type='submit' variant='outline'>
-            {t('Search')}
-          </Button>
-        </form>
-      </div>
-      <RefundList
-        key={keyword}
-        queryKey={[...ALL_REFUNDS_QUERY_KEY, 'list', keyword]}
-        load={(page, pageSize) => listAllRefunds(keyword, page, pageSize)}
-        pageSize={20}
-        columns={columns}
-        getRowId={(refund) => String(refund.id)}
+    <dl
+      className={cn(
+        'grid gap-3 sm:grid-cols-2',
+        props.hasImported && 'lg:grid-cols-3'
+      )}
+    >
+      <RefundTotalBox
+        label={t('Refunded by this site today')}
+        totals={site.today}
       />
-      <RefundLogsDialog
-        admin
-        refundId={detailsOf}
-        onClose={() => setDetailsOf(null)}
+      <RefundTotalBox
+        label={t('Refunded by this site in total')}
+        totals={site.total}
       />
-      {takeBack && (
-        <ConfirmDialog
-          open={confirmOpen}
-          onOpenChange={(open) => {
-            if (!revoke.isPending) setConfirmOpen(open)
-          }}
-          title={t('Take back this refund?')}
-          desc={takeBackText}
-          confirmText={t('Take back')}
-          destructive
-          isLoading={revoke.isPending}
-          // The button that opened the dialog goes once the refund is taken back.
-          finalFocus={() =>
-            revoke.variables !== takeBack.id ||
-            document.querySelector<HTMLElement>(
-              `#refund-details-${takeBack.id}`
-            )
-          }
-          handleConfirm={() => handleTakeBack(takeBack.id)}
+      {props.hasImported && (
+        <RefundTotalBox
+          label={t(
+            'Refunded by the old refund system (imported records, not paid again)'
+          )}
+          totals={imported.total}
+          note={t('Last refund there: {{time}}', {
+            time: formatTimestampToDate(imported.last_at),
+          })}
+          className='bg-muted/50 border-dashed sm:max-lg:col-span-2'
         />
       )}
+    </dl>
+  )
+}
+
+function RefundTotalBox(props: {
+  label: string
+  totals: RefundTotals
+  note?: string
+  className?: string
+}) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  return (
+    <div className={cn('rounded-lg border px-3 py-2', props.className)}>
+      <dt className='text-muted-foreground text-xs'>{props.label}</dt>
+      <dd>
+        <div className='text-lg font-semibold tabular-nums'>
+          {formatQuota(props.totals.quota)}
+        </div>
+        <div className='text-muted-foreground text-xs'>
+          {t('{{users}} users, {{requests}} requests', {
+            users: formatNumber(props.totals.user_count, locale),
+            requests: formatNumber(props.totals.log_count, locale),
+          })}
+        </div>
+        {props.note && (
+          <div className='text-muted-foreground text-xs'>{props.note}</div>
+        )}
+      </dd>
     </div>
   )
 }

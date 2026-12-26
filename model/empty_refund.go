@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
+	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
 )
 
@@ -559,6 +560,29 @@ func RevokeEmptyRefund(id int, operatorId int, operatorRole int) (*EmptyRefund, 
 	return &refund, nil
 }
 
+// Which refunds to read: those this site paid to the balance, or those imported
+// from the old refund site, which paid them with redemption codes.
+const (
+	EmptyRefundSourceSite     = "site"
+	EmptyRefundSourceImported = "imported"
+)
+
+// emptyRefundQuery selects the refunds of one source, or with "" of both, since
+// a time, or with 0 all. It can be the start of several queries.
+func emptyRefundQuery(source string, since int64) *gorm.DB {
+	query := DB.Model(&EmptyRefund{})
+	if since > 0 {
+		query = query.Where("empty_refunds.created_at >= ?", since)
+	}
+	switch source {
+	case EmptyRefundSourceSite:
+		query = query.Where("legacy_code IS NULL")
+	case EmptyRefundSourceImported:
+		query = query.Where("legacy_code IS NOT NULL")
+	}
+	return query.Session(&gorm.Session{})
+}
+
 // EmptyRefundRecord is a refund in a list.
 type EmptyRefundRecord struct {
 	EmptyRefund
@@ -569,56 +593,101 @@ type EmptyRefundRecord struct {
 	CodeUsable bool `json:"code_usable,omitempty"`
 }
 
-// ListEmptyRefunds returns a page of refunds, newest first: the user's own, or
-// with userId 0 everyone's, narrowed to the user whose name or id is keyword.
-func ListEmptyRefunds(userId int, keyword string, startIdx int, num int) (records []EmptyRefundRecord, total int64, err error) {
-	query := DB.Model(&EmptyRefund{})
-	if userId > 0 {
-		query = query.Where("user_id = ?", userId)
-	} else if keyword != "" {
-		id, _ := strconv.Atoi(keyword)
-		query = query.Where("user_id IN (?)", DB.Unscoped().Model(&User{}).Select("id").Where("id = ? OR username = ?", id, keyword))
+// EmptyRefundFilter narrows the administrator's list of refunds. The zero value
+// lists all of them.
+type EmptyRefundFilter struct {
+	UserId  int
+	Keyword string // a username or a user id
+	Source  string // EmptyRefundSource*
+	Since   int64
+}
+
+// EmptyRefundSum adds up refunds.
+type EmptyRefundSum struct {
+	RefundCount int64 `json:"refund_count"`
+	LogCount    int64 `json:"log_count"`
+	Quota       int64 `json:"quota"`
+}
+
+// emptyRefundSumColumns fill an EmptyRefundSum.
+const emptyRefundSumColumns = "COUNT(*) AS refund_count, COALESCE(SUM(log_count), 0) AS log_count, COALESCE(SUM(quota), 0) AS quota"
+
+// EmptyRefundSums adds up all refunds of a list, not only those of its page.
+// Every refund is in exactly one of them.
+type EmptyRefundSums struct {
+	Site     EmptyRefundSum `json:"site"`
+	Imported EmptyRefundSum `json:"imported"`
+	Revoked  EmptyRefundSum `json:"revoked"` // taken back, of either source
+}
+
+// ListEmptyRefunds returns a page of refunds, newest first, and the sums of the
+// whole list: the user's own, or with ownerId 0 those of everyone that match
+// filter.
+func ListEmptyRefunds(ownerId int, filter EmptyRefundFilter, startIdx int, num int) (records []EmptyRefundRecord, sums EmptyRefundSums, err error) {
+	query, columns := emptyRefundQuery(filter.Source, filter.Since), "empty_refunds.*"
+	if ownerId > 0 {
+		query = query.Where("user_id = ?", ownerId)
+	} else {
+		columns += ", (SELECT username FROM users WHERE users.id = empty_refunds.user_id) AS username"
+		if filter.UserId > 0 {
+			query = query.Where("user_id = ?", filter.UserId)
+		}
+		if filter.Keyword != "" {
+			id, _ := strconv.Atoi(filter.Keyword)
+			query = query.Where("user_id IN (?)", DB.Unscoped().Model(&User{}).Select("id").Where("id = ? OR username = ?", id, filter.Keyword))
+		}
 	}
-	if err = query.Count(&total).Error; err != nil {
-		return nil, 0, err
+	query = query.Session(&gorm.Session{})
+
+	// Both at once: the database may be far away.
+	var group errgroup.Group
+	records = []EmptyRefundRecord{} // Scan leaves it as it is without rows
+	group.Go(func() error {
+		return query.Select(columns).Order("empty_refunds.created_at DESC, empty_refunds.id DESC").Offset(startIdx).Limit(num).Scan(&records).Error
+	})
+	var parts []struct {
+		Part string
+		EmptyRefundSum
 	}
-	var refunds []EmptyRefund
-	if err = query.Order("created_at DESC, id DESC").Offset(startIdx).Limit(num).Find(&refunds).Error; err != nil {
-		return nil, 0, err
+	group.Go(func() error {
+		return query.Select("CASE WHEN status <> ? THEN 'revoked' WHEN legacy_code IS NULL THEN 'site' ELSE 'imported' END AS part, "+emptyRefundSumColumns, EmptyRefundStatusGranted).
+			Group("part").Scan(&parts).Error
+	})
+	if err = group.Wait(); err != nil {
+		return nil, sums, err
 	}
-	records = make([]EmptyRefundRecord, len(refunds))
-	var userIds []int
+	for _, part := range parts {
+		switch part.Part {
+		case "site":
+			sums.Site = part.EmptyRefundSum
+		case "imported":
+			sums.Imported = part.EmptyRefundSum
+		default:
+			sums.Revoked = part.EmptyRefundSum
+		}
+	}
+
 	var codes []string
-	for i, refund := range refunds {
-		records[i] = EmptyRefundRecord{EmptyRefund: refund, Imported: refund.LegacyCode != nil}
-		userIds = append(userIds, refund.UserId)
-		if records[i].Imported {
-			codes = append(codes, *refund.LegacyCode)
-			if userId > 0 {
-				records[i].Code = *refund.LegacyCode
+	for i := range records {
+		if code := records[i].LegacyCode; code != nil {
+			records[i].Imported = true
+			codes = append(codes, *code)
+			if ownerId > 0 {
+				records[i].Code = *code
 			}
-		}
-	}
-	if userId == 0 {
-		names, err := usernamesByIds(userIds)
-		if err != nil {
-			return nil, 0, err
-		}
-		for i := range records {
-			records[i].Username = names[records[i].UserId]
 		}
 	}
 	if len(codes) > 0 {
 		var usable []string
 		if err := DB.Model(&Redemption{}).Where(commonKeyCol+" IN ? AND status = ? AND (expired_time = 0 OR expired_time >= ?)",
 			codes, common.RedemptionCodeStatusEnabled, common.GetTimestamp()).Pluck(commonKeyCol, &usable).Error; err != nil {
-			return nil, 0, err
+			return nil, sums, err
 		}
 		for i := range records {
 			records[i].CodeUsable = records[i].Imported && slices.Contains(usable, *records[i].LegacyCode)
 		}
 	}
-	return records, total, nil
+	return records, sums, nil
 }
 
 func usernamesByIds(ids []int) (map[int]string, error) {
@@ -649,48 +718,122 @@ func ListEmptyRefundLogs(refundId int, userId int, startIdx int, num int) (logs 
 
 // EmptyRefundTotals sums refunds that were not taken back.
 type EmptyRefundTotals struct {
-	UserCount   int64 `json:"user_count"`
-	RefundCount int64 `json:"refund_count"`
-	LogCount    int64 `json:"log_count"`
-	Quota       int64 `json:"quota"`
+	UserCount int64 `json:"user_count"`
+	EmptyRefundSum
+}
+
+// GetEmptyRefundTotals sums a user's refunds since a time.
+func GetEmptyRefundTotals(userId int, since int64) (totals EmptyRefundTotals, err error) {
+	err = emptyRefundQuery("", since).Where("user_id = ? AND status = ?", userId, EmptyRefundStatusGranted).
+		Select("COUNT(DISTINCT user_id) AS user_count, " + emptyRefundSumColumns).Scan(&totals).Error
+	return totals, err
 }
 
 // EmptyRefundTopUser is one of the users who got the most back.
 type EmptyRefundTopUser struct {
-	UserId      int    `json:"user_id"`
-	Username    string `json:"username"`
-	RefundCount int64  `json:"refund_count"`
-	LogCount    int64  `json:"log_count"`
-	Quota       int64  `json:"quota"`
+	UserId   int    `json:"user_id"`
+	Username string `json:"username"` // "" when the user is gone
+	EmptyRefundSum
+	// UsedBeforeRefunds is all the quota the user ever used. A refund of this
+	// site lowers users.used_quota, so it is added back; one of the old site
+	// never did. nil when the user is gone.
+	UsedBeforeRefunds *int64 `json:"used_before_refunds"`
 }
 
-const emptyRefundTotalColumns = "COUNT(*) AS refund_count, COALESCE(SUM(log_count), 0) AS log_count, COALESCE(SUM(quota), 0) AS quota"
+// EmptyRefundOverview sums the refunds that were not taken back and names the
+// ten users who got the most.
+type EmptyRefundOverview struct {
+	// These hold the refunds of both sites, for scripts that read them. The
+	// console shows Site and Imported: summed up, months-old imported refunds
+	// look like money this site has just paid.
+	Today    EmptyRefundTotals    `json:"today"`
+	Total    EmptyRefundTotals    `json:"total"`
+	TopUsers []EmptyRefundTopUser `json:"top_users"`
 
-// GetEmptyRefundTotals sums the refunds since a time, of one user or, with
-// userId 0, of all.
-func GetEmptyRefundTotals(userId int, since int64) (totals EmptyRefundTotals, err error) {
-	query := DB.Model(&EmptyRefund{}).Where("status = ? AND created_at >= ?", EmptyRefundStatusGranted, since)
-	if userId > 0 {
-		query = query.Where("user_id = ?", userId)
+	Site struct {
+		Today          EmptyRefundTotals    `json:"today"`
+		Total          EmptyRefundTotals    `json:"total"`
+		TopUsers       []EmptyRefundTopUser `json:"top_users"`
+		TopUsers30Days []EmptyRefundTopUser `json:"top_users_30_days"`
+	} `json:"site"`
+	Imported struct {
+		Total    EmptyRefundTotals    `json:"total"` // all zero when nothing was imported
+		LastAt   int64                `json:"last_at"`
+		TopUsers []EmptyRefundTopUser `json:"top_users"`
+	} `json:"imported"`
+}
+
+// GetEmptyRefundOverview reads the whole overview at the time now with two
+// queries that run at once: the database may be far away.
+func GetEmptyRefundOverview(now int64) (*EmptyRefundOverview, error) {
+	overview := &EmptyRefundOverview{}
+	today := BeijingDayStart(now)
+	parts := []struct {
+		source string
+		since  int64
+		totals *EmptyRefundTotals
+		top    *[]EmptyRefundTopUser
+	}{
+		{"", today, &overview.Today, nil},
+		{"", 0, &overview.Total, &overview.TopUsers},
+		{EmptyRefundSourceSite, today, &overview.Site.Today, nil},
+		{EmptyRefundSourceSite, 0, &overview.Site.Total, &overview.Site.TopUsers},
+		{EmptyRefundSourceSite, now - 30*24*60*60, nil, &overview.Site.TopUsers30Days},
+		{EmptyRefundSourceImported, 0, &overview.Imported.Total, &overview.Imported.TopUsers},
 	}
-	err = query.Select("COUNT(DISTINCT user_id) AS user_count, " + emptyRefundTotalColumns).Scan(&totals).Error
-	return totals, err
-}
+	var totalsSQL, topSQL []string
+	var totalsQueries, topQueries []any
+	for i, part := range parts {
+		query := emptyRefundQuery(part.source, part.since).Where("status = ?", EmptyRefundStatusGranted).Session(&gorm.Session{})
+		selectPart := fmt.Sprintf("SELECT * FROM (?) AS part_%d", i)
+		if part.totals != nil {
+			totalsSQL = append(totalsSQL, selectPart)
+			totalsQueries = append(totalsQueries, query.Select(fmt.Sprintf("%d AS part, COALESCE(MAX(created_at), 0) AS last_at, COUNT(DISTINCT user_id) AS user_count, ", i)+emptyRefundSumColumns))
+		}
+		if part.top != nil {
+			*part.top = []EmptyRefundTopUser{}
+			topSQL = append(topSQL, selectPart)
+			topQueries = append(topQueries, query.Select(fmt.Sprintf("%d AS part, user_id, ", i)+emptyRefundSumColumns).Group("user_id").Order("quota DESC, user_id").Limit(10))
+		}
+	}
 
-// GetEmptyRefundTopUsers returns the ten users who got the most back.
-func GetEmptyRefundTopUsers() ([]EmptyRefundTopUser, error) {
-	top := []EmptyRefundTopUser{}
-	if err := DB.Model(&EmptyRefund{}).Where("status = ?", EmptyRefundStatusGranted).
-		Select("user_id, " + emptyRefundTotalColumns).Group("user_id").Order("quota DESC, user_id").Limit(10).Scan(&top).Error; err != nil {
+	var group errgroup.Group
+	var totals []struct {
+		Part   int
+		LastAt int64
+		EmptyRefundTotals
+	}
+	group.Go(func() error {
+		return DB.Raw(strings.Join(totalsSQL, " UNION ALL "), totalsQueries...).Scan(&totals).Error
+	})
+	var top []struct {
+		Part int
+		EmptyRefundTopUser
+		UsedQuota *int64
+		SiteQuota int64
+	}
+	group.Go(func() error {
+		siteQuota := emptyRefundQuery(EmptyRefundSourceSite, 0).Where("user_id = top_users.user_id AND status = ?", EmptyRefundStatusGranted).Select("COALESCE(SUM(quota), 0)")
+		return DB.Table("(?) AS top_users", DB.Raw(strings.Join(topSQL, " UNION ALL "), topQueries...)).
+			Joins("LEFT JOIN users ON users.id = top_users.user_id").
+			Select("top_users.*, users.username, users.used_quota, (?) AS site_quota", siteQuota).
+			Order("top_users.part, top_users.quota DESC, top_users.user_id").Scan(&top).Error
+	})
+	if err := group.Wait(); err != nil {
 		return nil, err
 	}
-	var userIds []int
-	for _, user := range top {
-		userIds = append(userIds, user.UserId)
+	for _, row := range totals {
+		*parts[row.Part].totals = row.EmptyRefundTotals
+		if parts[row.Part].source == EmptyRefundSourceImported {
+			overview.Imported.LastAt = row.LastAt
+		}
 	}
-	names, err := usernamesByIds(userIds)
-	for i := range top {
-		top[i].Username = names[top[i].UserId]
+	for _, row := range top {
+		if row.UsedQuota != nil {
+			row.UsedBeforeRefunds = common.GetPointer(*row.UsedQuota + row.SiteQuota)
+		}
+		list := parts[row.Part].top
+		*list = append(*list, row.EmptyRefundTopUser)
 	}
-	return top, err
+	return overview, nil
 }
