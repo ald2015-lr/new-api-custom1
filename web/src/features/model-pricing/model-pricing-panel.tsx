@@ -92,7 +92,7 @@ export function ModelPricingPanel(props: {
     try {
       const draft = reset ? null : await editor.current?.commitDraft()
       if (!reset && !draft) return
-      await save.mutateAsync([
+      const [saved] = await save.mutateAsync([
         {
           model_name: entry.model_name,
           expected_version: entry.version,
@@ -100,12 +100,7 @@ export function ModelPricingPanel(props: {
           reset,
         },
       ])
-      const refreshed = await query.refetch()
-      setEntry(
-        refreshed.data?.entries.find(
-          (item) => item.model_name === props.modelName
-        ) ?? null
-      )
+      setEntry(saved)
       setResetOpen(false)
       toast.success(t('Model pricing saved'))
     } catch (error) {
@@ -120,7 +115,7 @@ export function ModelPricingPanel(props: {
       </div>
     )
   }
-  if (query.isError) {
+  if (query.isError && !entry) {
     return (
       <ErrorState
         description={query.error.message}

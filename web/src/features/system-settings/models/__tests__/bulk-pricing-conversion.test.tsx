@@ -19,16 +19,21 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useReducer } from 'react'
 import { toast } from 'sonner'
 import { afterEach, expect, it, vi } from 'vitest'
 
-import type { ModelPricingBulkConversion } from '@/features/model-pricing/api'
+import type {
+  ModelPricingBulkConversion,
+  ModelPricingProblem,
+} from '@/features/model-pricing/api'
 import { api } from '@/lib/api'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -80,37 +85,14 @@ const preview: ModelPricingBulkConversion = {
   ],
 }
 
-function renderCard(result: ModelPricingBulkConversion) {
-  useAuthStore
-    .getState()
-    .auth.setUser({ id: 1, username: 'administrator', role: 100 })
-  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => ({
-    data: {
-      success: true,
-      data:
-        url === '/api/option/model_pricing'
-          ? { entries: [], options: emptyOptions, empty_version: 'empty' }
-          : [],
-      vendors: [],
-    },
-  }))
-  const post = vi.spyOn(api, 'post').mockImplementation(async (_url, body) => ({
-    data: {
-      success: true,
-      data: {
-        ...result,
-        dry_run: (body as { dry_run: boolean }).dry_run,
-        suspicious: result.suspicious.map((item) => ({
-          ...item,
-          reconverted:
-            !(body as { dry_run: boolean }).dry_run && !!item.replacement,
-        })),
-      },
-    },
-  }))
-  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  render(
-    <QueryClientProvider client={client}>
+/** The page, whose settings are a new object each time they are read. */
+function Page() {
+  const [, readAgain] = useReducer((count: number) => count + 1, 0)
+  return (
+    <>
+      <button type='button' onClick={readAgain}>
+        Refresh settings
+      </button>
       <RatioSettingsCard
         modelDefaults={{
           ModelPrice: '{}',
@@ -139,6 +121,50 @@ function renderCard(result: ModelPricingBulkConversion) {
         toolPricesDefault='{}'
         visibleTabs={['models']}
       />
+    </>
+  )
+}
+
+function renderCard(
+  result: ModelPricingBulkConversion,
+  problems?: ModelPricingProblem[]
+) {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'administrator', role: 100 })
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      data:
+        url === '/api/option/model_pricing'
+          ? {
+              entries: [],
+              options: emptyOptions,
+              empty_version: 'empty',
+              problems,
+            }
+          : [],
+      vendors: [],
+    },
+  }))
+  const post = vi.spyOn(api, 'post').mockImplementation(async (_url, body) => ({
+    data: {
+      success: true,
+      data: {
+        ...result,
+        dry_run: (body as { dry_run: boolean }).dry_run,
+        suspicious: result.suspicious.map((item) => ({
+          ...item,
+          reconverted:
+            !(body as { dry_run: boolean }).dry_run && !!item.replacement,
+        })),
+      },
+    },
+  }))
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(
+    <QueryClientProvider client={client}>
+      <Page />
     </QueryClientProvider>
   )
   return { get, post }
@@ -253,4 +279,124 @@ it('keeps the confirmation disabled and writes nothing when no model can be conv
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
   )
   expect(post).toHaveBeenCalledTimes(1)
+})
+
+it('ends a save with its answer: no second read of the prices, and a new edit survives the refresh of the settings', async () => {
+  const user = userEvent.setup()
+  const success = vi.spyOn(toast, 'success')
+  const { get } = renderCard(preview)
+  const patch = vi.spyOn(api, 'patch').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        entries: [
+          {
+            model_name: 'priced',
+            version: 'v2',
+            configured: { ModelPrice: 2 },
+            effective: { ModelPrice: 2 },
+          },
+        ],
+      },
+    },
+  })
+  await user.click(
+    await screen.findByRole('button', { name: 'Switch to JSON' })
+  )
+  const prices = () =>
+    screen.getByRole('textbox', { name: 'Model fixed pricing' })
+  fireEvent.input(prices(), { target: { value: '{"priced":2}' } })
+  // The lists that are refreshed after the save never answer.
+  get.mockImplementation(() => new Promise(() => {}))
+  get.mockClear()
+  await user.click(screen.getByRole('button', { name: /Save model prices/ }))
+  await user.click(
+    await screen.findByRole('button', { name: 'Confirm and save' })
+  )
+
+  await waitFor(() =>
+    expect(success).toHaveBeenCalledWith('Model pricing saved')
+  )
+  expect(patch).toHaveBeenCalledWith(
+    '/api/option/model_pricing',
+    {
+      changes: [
+        {
+          model_name: 'priced',
+          expected_version: 'empty',
+          pricing: { ModelPrice: 2 },
+        },
+      ],
+    },
+    expect.anything()
+  )
+  expect(
+    get.mock.calls.filter(([url]) => url === '/api/option/model_pricing')
+  ).toEqual([])
+
+  // Another edit is typed before the settings of the page arrive again.
+  fireEvent.input(prices(), { target: { value: '{"priced":2,"next":3}' } })
+  await user.click(screen.getByRole('button', { name: 'Refresh settings' }))
+  expect(prices()).toHaveValue('{"priced":2,"next":3}')
+  await user.click(screen.getByRole('button', { name: /Save model prices/ }))
+  await user.click(
+    await screen.findByRole('button', { name: 'Confirm and save' })
+  )
+  await waitFor(() => expect(patch).toHaveBeenCalledTimes(2))
+  expect(patch).toHaveBeenLastCalledWith(
+    '/api/option/model_pricing',
+    {
+      changes: [
+        {
+          model_name: 'next',
+          expected_version: 'empty',
+          pricing: { ModelPrice: 3 },
+        },
+      ],
+    },
+    expect.anything()
+  )
+})
+
+it('lists every model because of which nothing was saved, and the stored prices that cannot be used', async () => {
+  const user = userEvent.setup()
+  renderCard(preview, [
+    { key: 'CompletionRatio', error: 'unexpected end of JSON input' },
+    { key: 'ModelRatio', models: ['broken'] },
+  ])
+  const problems = await screen.findByText('Some stored prices cannot be used')
+  const alert = problems.closest('[role="alert"]') as HTMLElement
+  expect(alert).toHaveTextContent('CompletionRatio: the stored setting')
+  expect(alert).toHaveTextContent('ModelRatio: the values of broken')
+
+  vi.spyOn(api, 'patch').mockResolvedValue({
+    data: {
+      success: false,
+      message: 'refused',
+      data: {
+        errors: [
+          { model_name: 'a', code: 'conflict', message: 'changed' },
+          { model_name: 'b', code: 'invalid', message: 'not a number' },
+        ],
+      },
+    },
+  })
+  await user.click(screen.getByRole('button', { name: 'Switch to JSON' }))
+  fireEvent.input(
+    screen.getByRole('textbox', { name: 'Model fixed pricing' }),
+    { target: { value: '{"a":1,"b":2}' } }
+  )
+  await user.click(screen.getByRole('button', { name: /Save model prices/ }))
+  await user.click(
+    await screen.findByRole('button', { name: 'Confirm and save' })
+  )
+  const refusals = await screen.findByText(
+    'Nothing was saved because of these 2 models'
+  )
+  const list = refusals.closest('[role="alert"]') as HTMLElement
+  expect(list).toHaveTextContent('a: changed by somebody else')
+  expect(list).toHaveTextContent('b: not a number')
+  expect(
+    screen.getByRole('textbox', { name: 'Model fixed pricing' })
+  ).toHaveValue('{"a":1,"b":2}')
 })

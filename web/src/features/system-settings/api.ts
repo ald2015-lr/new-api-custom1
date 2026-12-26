@@ -45,8 +45,15 @@ export async function getSystemOptions() {
   return res.data
 }
 
-export async function updateSystemOption(request: UpdateOptionRequest) {
-  const res = await api.put<UpdateOptionResponse>('/api/option/', request)
+/** Several options are saved with one request, all of them or none. */
+export async function updateSystemOption(
+  request: UpdateOptionRequest | UpdateOptionRequest[]
+) {
+  const options = Array.isArray(request) ? request : [request]
+  const res = await api.put<UpdateOptionResponse>(
+    '/api/option/',
+    options.length === 1 ? options[0] : { options }
+  )
   return res.data
 }
 

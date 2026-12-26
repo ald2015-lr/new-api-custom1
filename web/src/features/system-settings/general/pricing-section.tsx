@@ -53,6 +53,7 @@ import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useSettingsForm } from '../hooks/use-settings-form'
 import { useUpdateOption } from '../hooks/use-update-option'
+import type { UpdateOptionRequest } from '../types'
 import { safeNumberFieldProps } from '../utils/numeric-field'
 
 const createPricingSchema = (t: (key: string) => string) =>
@@ -116,6 +117,7 @@ export function PricingSection({ defaultValues }: PricingSectionProps) {
       >,
       defaultValues,
       onSubmit: async (_data, changedFields) => {
+        const updates: UpdateOptionRequest[] = []
         for (const [key, value] of Object.entries(changedFields)) {
           if (value === undefined || value === null) continue
           if (typeof value === 'object') continue
@@ -128,11 +130,9 @@ export function PricingSection({ defaultValues }: PricingSectionProps) {
             serialized = Number.isFinite(value) ? String(value) : '0'
           }
 
-          await updateOption.mutateAsync({
-            key,
-            value: serialized,
-          })
+          updates.push({ key, value: serialized })
         }
+        if (updates.length > 0) await updateOption.mutateAsync(updates)
       },
     })
 
@@ -238,9 +238,7 @@ export function PricingSection({ defaultValues }: PricingSectionProps) {
                     <FormLabel>
                       {displayType === 'CNY'
                         ? t('CNY per USD')
-                        : displayType === 'USD'
-                          ? t('USD Exchange Rate')
-                          : t('USD Exchange Rate')}
+                        : t('USD Exchange Rate')}
                     </FormLabel>
                     <FormControl>
                       <Input

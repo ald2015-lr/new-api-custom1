@@ -25,7 +25,10 @@ import i18next from 'i18next'
 import { toast } from 'sonner'
 
 import { handleServerError } from '@/lib/handle-server-error'
-import { requireServerSuccess } from '@/lib/server-error-message'
+import {
+  isAnswerMissing,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 
 import {
   publishAnnouncementPopup,
@@ -94,11 +97,15 @@ function refreshStatusAfterSave(queryClient: QueryClient, savedKeys: string[]) {
   }
 }
 
+/**
+ * Saves one option, or the options one save of a form changed: with one
+ * request, all of them or none.
+ */
 export function useUpdateOption() {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: async (request: UpdateOptionRequest) =>
+    mutationFn: async (request: UpdateOptionRequest | UpdateOptionRequest[]) =>
       requireServerSuccess(await updateSystemOption(request)),
     onSuccess: (data, variables) => {
       if (data.success) {
@@ -106,17 +113,35 @@ export function useUpdateOption() {
         queryClient.invalidateQueries({ queryKey: ['system-options'] })
 
         // If updating frontend-display-related config, also refresh status
-        refreshStatusAfterSave(queryClient, [variables.key])
+        refreshStatusAfterSave(
+          queryClient,
+          (Array.isArray(variables) ? variables : [variables]).map(
+            (option) => option.key
+          )
+        )
 
         toast.success(i18next.t('Setting updated successfully'))
       } else {
         handleServerError(data, i18next.t('Failed to update setting'))
       }
     },
-    onError: (error: Error) => {
-      handleServerError(error, i18next.t('Failed to update setting'))
-    },
+    onError: reportSaveError,
   })
+}
+
+/** A request without an answer may have been carried out all the same. */
+function reportSaveError(error: Error) {
+  handleServerError(
+    error,
+    i18next.t('Failed to update setting'),
+    isAnswerMissing(error)
+      ? {
+          title: i18next.t(
+            'The server did not answer. It is not known whether the settings were saved; you can safely save them again.'
+          ),
+        }
+      : undefined
+  )
 }
 
 type OptionValues = Record<string, UpdateOptionRequest['value']>
@@ -134,8 +159,7 @@ function useUpdateOptionGroup(
       refreshStatusAfterSave(queryClient, Object.keys(options))
       toast.success(i18next.t('Setting updated successfully'))
     },
-    onError: (error: Error) =>
-      handleServerError(error, i18next.t('Failed to update setting')),
+    onError: reportSaveError,
   })
 }
 

@@ -28,8 +28,9 @@ import { ButtonGroup } from '@/components/ui/button-group'
 import {
   buildPricingChanges,
   getModelPricing,
+  mergeModelPricing,
+  refreshAfterPricingSave,
   saveModelPricing,
-  invalidateModelPricing,
   type ModelPricingConfig,
   type ModelPricingChange,
 } from '@/features/model-pricing/api'
@@ -231,28 +232,25 @@ export function UpstreamRatioSync() {
   })
   const syncMutation = useMutation({
     mutationFn: async (confirmed: SyncPreview) => {
-      await saveModelPricing(confirmed.changes)
-      return confirmed.resolutions
+      const entries = await saveModelPricing(confirmed.changes)
+      return { entries, resolutions: confirmed.resolutions }
     },
-    onSuccess: async (saved) => {
+    onSuccess: ({ entries, resolutions }) => {
       setPrices((previous) =>
         Object.fromEntries(
           Object.entries(previous).map(([name, row]) => [
             name,
-            { ...row, current: saved[name] ?? row.current },
+            { ...row, current: resolutions[name] ?? row.current },
           ])
         )
       )
       setSelections({})
       setConflictDialogOpen(false)
-      setPricingBaseline(null)
+      setPricingBaseline(
+        (baseline) => baseline && mergeModelPricing(baseline, entries)
+      )
       toast.success(t('Prices synced successfully'))
-      await invalidateModelPricing(queryClient)
-      try {
-        setPricingBaseline(await getModelPricing())
-      } catch (error) {
-        handleServerError(error, t('Reload pricing'))
-      }
+      refreshAfterPricingSave(queryClient, entries)
     },
     onError: (error: Error) =>
       handleServerError(error, t('Failed to sync prices')),

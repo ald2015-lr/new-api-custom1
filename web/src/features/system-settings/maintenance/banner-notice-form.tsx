@@ -108,12 +108,9 @@ export function BannerNoticeForm(props: BannerNoticeSettings) {
       toast.info(t('No changes to save'))
       return
     }
-    // The text goes first when the banner is turned on and last when it is
-    // turned off, so visitors never see the half-saved state.
-    if (!values.enabled) updates.reverse()
     savingRef.current = true
     try {
-      for (const update of updates) await updateOption.mutateAsync(update)
+      await updateOption.mutateAsync(updates)
       form.reset({ enabled: values.enabled, content })
     } catch {
       /* useUpdateOption reports the failure. */

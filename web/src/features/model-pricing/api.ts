@@ -20,11 +20,15 @@ import {
   useMutation,
   useQuery,
   useQueryClient,
+  type Query,
   type QueryClient,
 } from '@tanstack/react-query'
 import { t } from 'i18next'
 
-import { pluginExpressionsEqual } from '@/features/pricing/lib/plugin-pricing'
+import {
+  pluginExpressionsEqual,
+  splitPluginBillingExprKey,
+} from '@/features/pricing/lib/plugin-pricing'
 import type {
   BillingUsageSchema,
   BillingUsageExample,
@@ -35,7 +39,11 @@ import {
   holdsAdminPermission,
 } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
-import { createServerError } from '@/lib/server-error-message'
+import {
+  createServerError,
+  getServerErrorSources,
+  isAnswerMissing,
+} from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
@@ -76,10 +84,21 @@ export type ModelPricingEntry = ModelPricingDescription & {
   usage_schema?: BillingUsageSchema
 }
 
+/**
+ * Stored prices the server cannot use: with `models` the prices of these models
+ * in the setting `key`, else the whole setting, which is not a JSON object.
+ */
+export type ModelPricingProblem = {
+  key: string
+  models?: string[]
+  error?: string
+}
+
 export type ModelPricingConfig = {
   entries: ModelPricingEntry[]
   options: PricingOptions
   empty_version: string
+  problems?: ModelPricingProblem[]
 }
 export type ModelPricingChange = {
   model_name: string
@@ -127,6 +146,8 @@ export type ModelPricingBulkConversion = {
   converted: ModelPricingBulkConversionItem[]
   skipped: ModelPricingBulkConversionItem[]
   suspicious: ModelPricingSuspiciousExpression[]
+  /** The saved prices of the converted models. */
+  entries?: ModelPricingEntry[]
 }
 
 // Models a bulk conversion writes: legacy prices plus reconverted free
@@ -155,6 +176,26 @@ export async function convertAllModelPricing(
     )
   }
   return response.data.data
+}
+
+/**
+ * Saves the conversion shown in `preview`. When its answer does not arrive, it
+ * looks whether anything is left to convert.
+ */
+export async function saveBulkPricingConversion(
+  preview: ModelPricingBulkConversion
+): Promise<ModelPricingBulkConversion> {
+  try {
+    return await convertAllModelPricing(false)
+  } catch (error) {
+    if (!isAnswerMissing(error)) throw error
+    const stored = await askWhetherStored(async () => {
+      const left = await convertAllModelPricing(true)
+      return convertibleModelCount(left) === 0
+    }, error)
+    if (stored) return preview
+    throw notSavedError(error)
+  }
 }
 
 export async function previewModelPricing(request: {
@@ -232,6 +273,12 @@ export function useModelPricing(names: string[] = [], enabled = true) {
 export async function invalidateModelPricing(client: QueryClient) {
   await Promise.all([
     client.invalidateQueries({ queryKey: ['model-pricing-config'] }),
+    invalidatePriceLists(client),
+  ])
+}
+
+async function invalidatePriceLists(client: QueryClient) {
+  await Promise.all([
     client.invalidateQueries({ queryKey: ['model-pricing-preview'] }),
     client.invalidateQueries({ queryKey: ['system-options'] }),
     client.invalidateQueries({ queryKey: ['pricing'] }),
@@ -239,19 +286,219 @@ export async function invalidateModelPricing(client: QueryClient) {
   ])
 }
 
-export async function saveModelPricing(changes: ModelPricingChange[]) {
-  if (!changes.length) return
-  const res = await api.patch('/api/option/model_pricing', { changes })
-  if (!res.data.success) {
-    throw createServerError(res.data, t('Failed to save model pricing'))
+/** Waits before each look at what is stored after a save without an answer. */
+const STORED_CHECK_DELAYS_MS = [0, 2_000, 4_000]
+const STORED_CHECK_TIMEOUT_MS = 10_000
+/** A save takes less than a second; the server gives up before a minute. */
+const SAVE_TIMEOUT_MS = 60_000
+
+function notSavedError(cause: unknown): Error {
+  return createServerError({
+    message: t(
+      'The server did not answer and the prices are not saved. Please try again.'
+    ),
+    cause,
+  })
+}
+
+/** Repeats `check` for a few seconds: the server may still be saving. */
+async function askWhetherStored(
+  check: () => Promise<boolean>,
+  cause: unknown
+): Promise<boolean> {
+  let answered = false
+  for (const delay of STORED_CHECK_DELAYS_MS) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay))
+    try {
+      if (await check()) return true
+      answered = true
+    } catch {
+      // The connection may be back at the next look.
+    }
   }
+  if (answered) return false
+  throw createServerError({
+    message: t(
+      'The server did not answer, and it is not known whether the prices were saved. Reload the page and check them before you save again.'
+    ),
+    cause,
+  })
+}
+
+/**
+ * Saves the changes, all of them or none, and returns the saved prices of their
+ * models. When the answer does not arrive, the server is asked what it has:
+ * the result is "saved" or "not saved", never a mere network error.
+ */
+export async function saveModelPricing(
+  changes: ModelPricingChange[]
+): Promise<ModelPricingEntry[]> {
+  if (!changes.length) return []
+  try {
+    const res = await api.patch(
+      '/api/option/model_pricing',
+      { changes },
+      { timeout: SAVE_TIMEOUT_MS }
+    )
+    if (!res.data.success) {
+      throw createServerError(res.data, t('Failed to save model pricing'))
+    }
+    if (res.data.data?.entries) return res.data.data.entries
+    // A node that still runs an older version names only the models. Their
+    // names fit into the address of a request up to a point.
+    const names = changes.map((change) => change.model_name)
+    const current = await getModelPricing(names.length > 50 ? [] : names)
+    return current.entries.filter((entry) => names.includes(entry.model_name))
+  } catch (error) {
+    if (!isAnswerMissing(error)) throw error
+    let entries: ModelPricingEntry[] = []
+    const stored = await askWhetherStored(async () => {
+      const res = await api.post(
+        '/api/option/model_pricing/check',
+        { changes },
+        { timeout: STORED_CHECK_TIMEOUT_MS }
+      )
+      if (!res.data.success) throw createServerError(res.data)
+      entries = res.data.data.entries
+      return res.data.data.not_stored.length === 0
+    }, error)
+    if (stored) return entries
+    throw notSavedError(error)
+  }
+}
+
+export type ModelPricingRefusal = {
+  model_name: string
+  /** `conflict`: somebody else saved the model since its prices were read. */
+  code: 'conflict' | 'invalid' | 'damaged'
+  message: string
+}
+
+/** The models because of which a save was refused, and why. */
+export function modelPricingRefusals(error: unknown): ModelPricingRefusal[] {
+  for (const source of getServerErrorSources(error)) {
+    const data = source.data as { errors?: ModelPricingRefusal[] } | undefined
+    if (source.success === false && Array.isArray(data?.errors)) {
+      return data.errors
+    }
+  }
+  return []
+}
+
+/**
+ * The configuration with the saved prices of some models, as the server would
+ * return it now, so that it need not be read again after a save.
+ */
+export function mergeModelPricing(
+  config: ModelPricingConfig,
+  saved: ModelPricingEntry[]
+): ModelPricingConfig {
+  if (!saved.length) return config
+  const names = new Set(saved.map((entry) => entry.model_name))
+  // Values as the editors show them: a built-in expression counts as set.
+  const shown = saved.map((entry) => {
+    const values = { ...entry.configured }
+    if (entry.effective['billing_setting.billing_mode'] === 'tiered_expr') {
+      values['billing_setting.billing_mode'] ??= 'tiered_expr'
+      values['billing_setting.billing_expr'] ??=
+        entry.effective['billing_setting.billing_expr']
+    }
+    return { entry, values }
+  })
+  const listed = shown.filter((item) => Object.keys(item.values).length > 0)
+  const options = Object.fromEntries(
+    PRICING_KEYS.map((key) => {
+      const map: Record<string, number | string> = JSON.parse(
+        config.options[key] ?? '{}'
+      )
+      const next = new Map(
+        Object.entries(map).filter(([name]) => {
+          const model =
+            key === 'billing_setting.plugin_billing_expr'
+              ? splitPluginBillingExprKey(name)?.[1]
+              : name
+          return model === undefined || !names.has(model)
+        })
+      )
+      for (const { entry, values } of listed) {
+        const value = values[key]
+        if (value === undefined) continue
+        if (typeof value === 'object') {
+          for (const [plugin, expression] of Object.entries(value)) {
+            next.set(`${plugin}::${entry.model_name}`, expression)
+          }
+        } else {
+          next.set(entry.model_name, value)
+        }
+      }
+      return [key, JSON.stringify(Object.fromEntries(next))]
+    })
+  ) as PricingOptions
+  return {
+    ...config,
+    entries: [
+      ...config.entries.filter((entry) => !names.has(entry.model_name)),
+      ...listed.map((item) => item.entry),
+    ].sort((a, b) => (a.model_name < b.model_name ? -1 : 1)),
+    options,
+    problems: config.problems?.flatMap((problem) => {
+      const models = problem.models?.filter((name) => !names.has(name))
+      return models?.length === 0 ? [] : [{ ...problem, models }]
+    }),
+  }
+}
+
+/** Shows saved prices everywhere at once, then reads the lists again. */
+export function refreshAfterPricingSave(
+  client: QueryClient,
+  saved: ModelPricingEntry[] | undefined
+) {
+  // Not awaited: the save is done, whatever these reads take.
+  if (!saved) {
+    void invalidateModelPricing(client)
+    return
+  }
+  // Other lists are kept under the same key, such as the pricing issues.
+  const isConfig = (query: Query) =>
+    query.queryKey.slice(1).every((name) => typeof name === 'string')
+  const queries = client.getQueriesData<ModelPricingConfig>({
+    queryKey: ['model-pricing-config'],
+    predicate: isConfig,
+  })
+  for (const [queryKey, config] of queries) {
+    if (!config) continue
+    const names = queryKey.slice(1)
+    client.setQueryData(
+      queryKey,
+      names.length
+        ? {
+            ...config,
+            entries: config.entries.map(
+              (entry) =>
+                saved.find((item) => item.model_name === entry.model_name) ??
+                entry
+            ),
+          }
+        : mergeModelPricing(config, saved)
+    )
+  }
+  void client.invalidateQueries({
+    queryKey: ['model-pricing-config'],
+    predicate: isConfig,
+    refetchType: 'none', // up to date already
+  })
+  void client.invalidateQueries({
+    queryKey: ['model-pricing-config'],
+    predicate: (query) => !isConfig(query),
+  })
+  void invalidatePriceLists(client)
 }
 
 export function useSaveModelPricing() {
   const client = useQueryClient()
   return useMutation({
     mutationFn: saveModelPricing,
-    onSuccess: () => invalidateModelPricing(client),
+    onSuccess: (saved) => refreshAfterPricingSave(client, saved),
   })
 }
 

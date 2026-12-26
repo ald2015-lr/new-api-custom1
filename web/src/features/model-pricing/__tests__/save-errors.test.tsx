@@ -16,19 +16,29 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { QueryClientProvider, type QueryClient } from '@tanstack/react-query'
+import {
+  QueryClientProvider,
+  QueryObserver,
+  type QueryClient,
+} from '@tanstack/react-query'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { AxiosError, type AxiosAdapter } from 'axios'
+import { AxiosError, AxiosHeaders, type AxiosAdapter } from 'axios'
 import { toast } from 'sonner'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/http-client'
 import { createAppQueryClient } from '@/lib/query-client'
 import { useAuthStore } from '@/stores/auth-store'
 import { usePricingPreferencesStore } from '@/stores/pricing-preferences-store'
 
-import type { ModelPricingConfig } from '../api'
+import {
+  mergeModelPricing,
+  refreshAfterPricingSave,
+  saveBulkPricingConversion,
+  saveModelPricing,
+  type ModelPricingConfig,
+} from '../api'
 import { ModelPricingPanel } from '../model-pricing-panel'
 import { pricingOptions } from '../pricing'
 
@@ -149,3 +159,202 @@ it.each([200, 400])(
     expect(requests[0]).toContain('p * 3')
   }
 )
+
+describe('a save whose answer does not arrive', () => {
+  const changes = [
+    {
+      model_name: 'example',
+      expected_version: 'v1',
+      pricing: { ModelPrice: 2 },
+    },
+  ]
+  const entry = {
+    model_name: 'example',
+    version: 'v2',
+    configured: { ModelPrice: 2 },
+    effective: { ModelPrice: 2 },
+  }
+  const noAnswer = () => new AxiosError('Network Error', 'ERR_NETWORK')
+  const gatewayTimeout = () =>
+    new AxiosError(
+      'Request failed with status code 504',
+      'ERR_BAD_RESPONSE',
+      undefined,
+      undefined,
+      {
+        data: '<html>504</html>',
+        status: 504,
+        statusText: 'Gateway Timeout',
+        headers: {},
+        config: { headers: new AxiosHeaders() },
+      }
+    )
+  const checked = (notStored: string[]) => ({
+    data: { success: true, data: { entries: [entry], not_stored: notStored } },
+  })
+
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+
+  it.each([
+    ['a lost connection', noAnswer],
+    ['a proxy timeout', gatewayTimeout],
+  ])('is saved when the server has the prices (%s)', async (_name, error) => {
+    vi.spyOn(api, 'patch').mockRejectedValue(error())
+    const check = vi
+      .spyOn(api, 'post')
+      .mockResolvedValueOnce(checked(['example']))
+      .mockResolvedValue(checked([]))
+
+    const saved = saveModelPricing(changes)
+    await vi.runAllTimersAsync()
+
+    await expect(saved).resolves.toEqual([entry])
+    expect(check).toHaveBeenCalledTimes(2)
+    expect(check).toHaveBeenLastCalledWith(
+      '/api/option/model_pricing/check',
+      { changes },
+      expect.anything()
+    )
+  })
+
+  it('is not saved when the server never gets the prices', async () => {
+    vi.spyOn(api, 'patch').mockRejectedValue(noAnswer())
+    vi.spyOn(api, 'post').mockResolvedValue(checked(['example']))
+
+    const saved = saveModelPricing(changes)
+    const failure = expect(saved).rejects.toThrow(
+      'The server did not answer and the prices are not saved. Please try again.'
+    )
+    await vi.runAllTimersAsync()
+    await failure
+  })
+
+  it('is unknown when the server cannot be asked either', async () => {
+    vi.spyOn(api, 'patch').mockRejectedValue(noAnswer())
+    vi.spyOn(api, 'post').mockRejectedValue(noAnswer())
+
+    const failure = expect(saveModelPricing(changes)).rejects.toThrow(
+      'it is not known whether the prices were saved'
+    )
+    await vi.runAllTimersAsync()
+    await failure
+  })
+
+  it('does not ask when the server itself refused the save', async () => {
+    const check = vi.spyOn(api, 'post')
+    vi.spyOn(api, 'patch').mockRejectedValue(
+      new AxiosError('failed', 'ERR_BAD_RESPONSE', undefined, undefined, {
+        data: { success: false, message: 'Nothing was saved' },
+        status: 500,
+        statusText: 'Error',
+        headers: {},
+        config: { headers: new AxiosHeaders() },
+      })
+    )
+    await expect(saveModelPricing(changes)).rejects.toThrow()
+    expect(check).not.toHaveBeenCalled()
+  })
+
+  it('counts a bulk conversion as saved when nothing is left to convert', async () => {
+    const preview = {
+      dry_run: true,
+      converted: [{ model: 'example', expression: 'tier("base", p * 1)' }],
+      skipped: [],
+      suspicious: [],
+    }
+    vi.spyOn(api, 'post')
+      .mockRejectedValueOnce(noAnswer())
+      .mockResolvedValue({
+        data: { success: true, data: { ...preview, converted: [] } },
+      })
+    const saved = saveBulkPricingConversion(preview)
+    await vi.runAllTimersAsync()
+    await expect(saved).resolves.toEqual(preview)
+  })
+})
+
+describe('the prices after a save', () => {
+  const values = (price: number) => ({
+    configured: { ModelPrice: price },
+    effective: { ModelPrice: price },
+  })
+  const config: ModelPricingConfig = {
+    entries: [
+      { model_name: 'first', version: 'v1', ...values(1) },
+      { model_name: 'gone', version: 'v1', ...values(1) },
+    ],
+    options: {
+      ...pricingOptions({}),
+      ModelPrice: '{"first":1,"gone":1}',
+      'billing_setting.plugin_billing_expr':
+        '{"plug::first":"a","plug::x":"b"}',
+    },
+    empty_version: 'empty',
+    problems: [{ key: 'ModelPrice', models: ['first', 'other'] }],
+  }
+
+  it('are the ones a new read would return', () => {
+    const merged = mergeModelPricing(config, [
+      { model_name: 'first', version: 'v2', ...values(2) },
+      { model_name: 'gone', version: 'empty', configured: {}, effective: {} },
+      {
+        model_name: 'built-in',
+        version: 'empty',
+        configured: {},
+        effective: {
+          'billing_setting.billing_mode': 'tiered_expr',
+          'billing_setting.billing_expr': 'tier("base", p * 1)',
+        },
+      },
+    ])
+    expect(
+      merged.entries.map((item) => [item.model_name, item.version])
+    ).toEqual([
+      ['built-in', 'empty'],
+      ['first', 'v2'],
+    ])
+    const options = Object.fromEntries(
+      Object.entries(merged.options).map(([key, text]) => [
+        key,
+        JSON.parse(text),
+      ])
+    )
+    expect(options.ModelPrice).toEqual({ first: 2 })
+    expect(options['billing_setting.billing_mode']).toEqual({
+      'built-in': 'tiered_expr',
+    })
+    expect(options['billing_setting.plugin_billing_expr']).toEqual({
+      'plug::x': 'b',
+    })
+    expect(merged.problems).toEqual([{ key: 'ModelPrice', models: ['other'] }])
+  })
+
+  it('are shown at once, without reading the configuration again', async () => {
+    client = createAppQueryClient()
+    const readConfig = vi.fn(async () => config)
+    const readIssues = vi.fn(async () => [])
+    const issuesKey = ['model-pricing-config', { issues: true }]
+    const observers = [
+      new QueryObserver(client, {
+        queryKey: ['model-pricing-config'],
+        queryFn: readConfig,
+      }),
+      new QueryObserver(client, { queryKey: issuesKey, queryFn: readIssues }),
+    ].map((observer) => observer.subscribe(() => {}))
+    await waitFor(() => expect(readConfig).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(client?.isFetching()).toBe(0))
+
+    refreshAfterPricingSave(client, [
+      { model_name: 'first', version: 'v2', ...values(2) },
+    ])
+
+    const shown = client.getQueryData<ModelPricingConfig>([
+      'model-pricing-config',
+    ])
+    expect(shown?.entries[0]).toMatchObject({ version: 'v2', ...values(2) })
+    await waitFor(() => expect(readIssues).toHaveBeenCalledTimes(2))
+    expect(readConfig).toHaveBeenCalledTimes(1)
+    observers.forEach((unsubscribe) => unsubscribe())
+  })
+})

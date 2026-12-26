@@ -114,13 +114,10 @@ beforeEach(async () => {
 })
 
 describe('Bot Protection settings saves', () => {
-  it('saves both keys before enabling Turnstile in one save', async () => {
-    const savedOptions: Record<string, string | number | boolean> = {}
-    const put = vi.spyOn(api, 'put').mockImplementation(async (_url, body) => {
-      const request = body as UpdateOptionRequest
-      savedOptions[request.key] = request.value
-      return { data: { success: true, message: '' } } as never
-    })
+  it('saves both keys together with the switch that enables Turnstile', async () => {
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true, message: '' } })
     const user = userEvent.setup()
     await renderSettings()
     await user.type(
@@ -131,15 +128,13 @@ describe('Bot Protection settings saves', () => {
     await user.click(screen.getByRole('switch', { name: 'Enable Turnstile' }))
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
 
-    await waitFor(() => expect(put).toHaveBeenCalledTimes(3))
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1))
+    const { options } = put.mock.calls[0][1] as {
+      options: UpdateOptionRequest[]
+    }
     expect(
-      put.mock.calls.map(([, body]) => (body as UpdateOptionRequest).key)
-    ).toEqual([
-      'TurnstileSiteKey',
-      'TurnstileSecretKey',
-      'TurnstileCheckEnabled',
-    ])
-    expect(savedOptions).toEqual({
+      Object.fromEntries(options.map(({ key, value }) => [key, value]))
+    ).toEqual({
       TurnstileSiteKey: 'site-key',
       TurnstileSecretKey: 'secret-key',
       TurnstileCheckEnabled: true,
@@ -170,7 +165,7 @@ describe('Registration protection settings', () => {
     await waitFor(() => expect(localStorage.getItem('status')).toBeNull())
   })
 
-  it('saves the IP limit count and window before turning the limit on', async () => {
+  it('saves the IP limit count and window together with the switch of the limit', async () => {
     const put = vi.spyOn(api, 'put')
     const user = userEvent.setup()
     await renderSettings()
@@ -188,12 +183,14 @@ describe('Registration protection settings', () => {
     await user.type(timeWindow, '30')
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
 
-    await waitFor(() => expect(put).toHaveBeenCalledTimes(3))
-    expect(savedKeys(put)).toEqual([
-      { key: 'RegisterIPRateLimitNum', value: 10 },
-      { key: 'RegisterIPRateLimitMinutes', value: 30 },
-      { key: 'RegisterIPRateLimitEnabled', value: true },
-    ])
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1))
+    expect(put).toHaveBeenCalledWith('/api/option/', {
+      options: expect.arrayContaining([
+        { key: 'RegisterIPRateLimitNum', value: 10 },
+        { key: 'RegisterIPRateLimitMinutes', value: 30 },
+        { key: 'RegisterIPRateLimitEnabled', value: true },
+      ]),
+    })
   })
 
   it.each([
@@ -388,7 +385,7 @@ describe('Password reset and login protection settings', () => {
     expect(put).not.toHaveBeenCalled()
   })
 
-  it('saves the cooldown, daily maximum and lockout numbers before turning the limit and the lockout on', async () => {
+  it('saves the cooldown, daily maximum and lockout numbers together with the switches of the limit and the lockout', async () => {
     const put = vi.spyOn(api, 'put')
     const user = userEvent.setup()
     await renderSettings({
@@ -412,15 +409,17 @@ describe('Password reset and login protection settings', () => {
     }
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
 
-    await waitFor(() => expect(put).toHaveBeenCalledTimes(6))
-    expect(savedKeys(put)).toEqual([
-      { key: 'PasswordResetEmailCooldownSeconds', value: 300 },
-      { key: 'PasswordResetEmailDailyMax', value: 3 },
-      { key: 'LoginLockoutMaxFailures', value: 5 },
-      { key: 'LoginLockoutMinutes', value: 30 },
-      { key: 'PasswordResetEmailLimitEnabled', value: true },
-      { key: 'LoginLockoutEnabled', value: true },
-    ])
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1))
+    expect(put).toHaveBeenCalledWith('/api/option/', {
+      options: expect.arrayContaining([
+        { key: 'PasswordResetEmailCooldownSeconds', value: 300 },
+        { key: 'PasswordResetEmailDailyMax', value: 3 },
+        { key: 'LoginLockoutMaxFailures', value: 5 },
+        { key: 'LoginLockoutMinutes', value: 30 },
+        { key: 'PasswordResetEmailLimitEnabled', value: true },
+        { key: 'LoginLockoutEnabled', value: true },
+      ]),
+    })
   })
 
   it('when the reset link validity is changed, saves it and drops the cached status that states it', async () => {

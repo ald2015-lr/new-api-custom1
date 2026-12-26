@@ -117,8 +117,14 @@ function serveOptions(options: Record<string, string>) {
     },
   }))
   vi.mocked(api.put).mockImplementation(async (_url, body) => {
-    const option = body as { key: string; value: unknown }
-    options[option.key] = String(option.value)
+    const saved = body as {
+      options?: Array<{ key: string; value: unknown }>
+      key: string
+      value: unknown
+    }
+    for (const option of saved.options ?? [saved]) {
+      options[option.key] = String(option.value)
+    }
     return { data: { success: true } }
   })
 }
@@ -494,7 +500,7 @@ test('adding a group after a model rule saves neither until Save, then both', as
   expect(screen.getByRole('row', { name: /vip/ })).toBeVisible()
 
   await user.click(screen.getByRole('button', { name: 'Save rate limits' }))
-  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(2))
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
   expect(JSON.parse(options.ModelRequestRateLimitGroup)).toEqual({
     vip: [0, 1],
   })

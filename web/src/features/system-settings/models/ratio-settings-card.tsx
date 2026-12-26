@@ -33,14 +33,20 @@ import {
   buildPricingChanges,
   convertAllModelPricing,
   convertibleModelCount,
-  invalidateModelPricing,
+  mergeModelPricing,
+  refreshAfterPricingSave,
+  saveBulkPricingConversion,
   useModelPricing,
   useSaveModelPricing,
   type ModelPricingBulkConversion,
   type ModelPricingConfig,
 } from '@/features/model-pricing/api'
 import { BulkPricingConversionDialog } from '@/features/model-pricing/bulk-pricing-conversion-dialog'
-import { pricingOptions } from '@/features/model-pricing/pricing'
+import { PRICING_KEYS, pricingOptions } from '@/features/model-pricing/pricing'
+import {
+  PricingProblemsAlert,
+  PricingRefusalsAlert,
+} from '@/features/model-pricing/pricing-alerts'
 import { useMediaQuery } from '@/hooks'
 import { handleServerError } from '@/lib/handle-server-error'
 
@@ -162,6 +168,29 @@ type RatioTabId =
   | 'tool-prices'
   | 'upstream-sync'
 
+/** Whether both hold the same prices, in whatever order the models are. */
+function sameModelPrices(
+  first: Record<string, string | boolean>,
+  second: Record<string, string | boolean>
+): boolean {
+  const before = pricingOptions(first)
+  const after = pricingOptions(second)
+  return PRICING_KEYS.every((key) => {
+    if (before[key] === after[key]) return true
+    try {
+      const values: Record<string, unknown> = JSON.parse(before[key])
+      const others: Record<string, unknown> = JSON.parse(after[key])
+      const names = Object.keys(values)
+      return (
+        names.length === Object.keys(others).length &&
+        names.every((name) => values[name] === others[name])
+      )
+    } catch {
+      return false
+    }
+  })
+}
+
 type RatioSettingsCardProps = {
   modelDefaults: ModelFormValues
   groupDefaults: GroupFormValues
@@ -213,7 +242,7 @@ export function RatioSettingsCard({
   const resetMutation = useMutation({
     mutationFn: async () => {
       if (!pricingBaseline) return
-      await savePricing.mutateAsync(
+      const saved = await savePricing.mutateAsync(
         pricingBaseline.entries.map((entry) => ({
           model_name: entry.model_name,
           expected_version: entry.version,
@@ -221,8 +250,7 @@ export function RatioSettingsCard({
           reset: true,
         }))
       )
-      const refreshed = await pricingQuery.refetch()
-      setPricingBaseline(refreshed.data ?? null)
+      setPricingBaseline(mergeModelPricing(pricingBaseline, saved))
     },
     onSuccess: () => {
       toast.success(t('Model prices reset successfully'))
@@ -238,11 +266,15 @@ export function RatioSettingsCard({
       handleServerError(error, t('Failed to prepare pricing conversion')),
   })
   const bulkConversionSave = useMutation({
-    mutationFn: async () => {
-      const result = await convertAllModelPricing(false)
-      await invalidateModelPricing(queryClient)
-      const refreshed = await pricingQuery.refetch()
-      setPricingBaseline(refreshed.data ?? null)
+    mutationFn: async (preview: ModelPricingBulkConversion) => {
+      const result = await saveBulkPricingConversion(preview)
+      refreshAfterPricingSave(queryClient, result.entries)
+      if (pricingBaseline && result.entries) {
+        setPricingBaseline(mergeModelPricing(pricingBaseline, result.entries))
+      } else {
+        const refreshed = await pricingQuery.refetch()
+        setPricingBaseline(refreshed.data ?? null)
+      }
       return result
     },
     onSuccess: (result) => {
@@ -329,7 +361,8 @@ export function RatioSettingsCard({
   })
 
   useEffect(() => {
-    modelNormalizedDefaults.current = {
+    const saved = modelNormalizedDefaults.current
+    const loaded = {
       ModelPrice: normalizeJsonString(modelDefaults.ModelPrice),
       ModelRatio: normalizeJsonString(modelDefaults.ModelRatio),
       CacheRatio: normalizeJsonString(modelDefaults.CacheRatio),
@@ -345,7 +378,16 @@ export function RatioSettingsCard({
       BillingExpr: normalizeJsonString(modelDefaults.BillingExpr),
       PluginBillingExpr: normalizeJsonString(modelDefaults.PluginBillingExpr),
     }
-    setSavedModelValues(modelNormalizedDefaults.current)
+    modelNormalizedDefaults.current = loaded
+    setSavedModelValues(loaded)
+    // The settings are read again after every save. Without another price the
+    // form keeps what was typed since.
+    if (sameModelPrices(saved, loaded)) {
+      if (saved.ExposeRatioEnabled !== loaded.ExposeRatioEnabled) {
+        modelForm.setValue('ExposeRatioEnabled', loaded.ExposeRatioEnabled)
+      }
+      return
+    }
 
     modelForm.reset({
       ...modelDefaults,
@@ -366,7 +408,8 @@ export function RatioSettingsCard({
   }, [modelDefaults, modelForm])
 
   useEffect(() => {
-    groupNormalizedDefaults.current = {
+    const saved = groupNormalizedDefaults.current
+    const loaded = {
       GroupRatio: normalizeJsonString(groupDefaults.GroupRatio),
       TopupGroupRatio: normalizeJsonString(groupDefaults.TopupGroupRatio),
       UserUsableGroups: normalizeJsonString(groupDefaults.UserUsableGroups),
@@ -377,6 +420,15 @@ export function RatioSettingsCard({
       GroupSpecialUsableGroup: normalizeJsonString(
         groupDefaults.GroupSpecialUsableGroup
       ),
+    }
+    groupNormalizedDefaults.current = loaded
+    // As above: keep what was typed while the settings were read again.
+    if (
+      (Object.keys(loaded) as Array<keyof typeof loaded>).every(
+        (key) => saved[key] === loaded[key]
+      )
+    ) {
+      return
     }
 
     groupForm.reset({
@@ -423,23 +475,33 @@ export function RatioSettingsCard({
           toast.info(t('No model price changes to save'))
           return
         }
-        await savePricing.mutateAsync(changes)
+        if (changes.length > 0) {
+          const saved = await savePricing.mutateAsync(changes)
+          modelNormalizedDefaults.current = {
+            ...normalized,
+            ExposeRatioEnabled:
+              modelNormalizedDefaults.current.ExposeRatioEnabled,
+          }
+          // The answer holds the saved prices: no need to read them all again.
+          setPricingBaseline(mergeModelPricing(pricingBaseline, saved))
+          toast.success(t('Model pricing saved'))
+        }
         if (visibilityChanged) {
           await updateOption.mutateAsync({
             key: 'ExposeRatioEnabled',
             value: normalized.ExposeRatioEnabled,
           })
+          modelNormalizedDefaults.current = {
+            ...modelNormalizedDefaults.current,
+            ExposeRatioEnabled: normalized.ExposeRatioEnabled,
+          }
+          setSavedModelValues(modelNormalizedDefaults.current)
         }
-        const refreshed = await pricingQuery.refetch()
-        setPricingBaseline(refreshed.data ?? null)
-        modelNormalizedDefaults.current = normalized
-        setSavedModelValues(normalized)
-        toast.success(t('Model pricing saved'))
       } catch (error) {
         handleServerError(error)
       }
     },
-    [t, updateOption, pricingBaseline, savePricing, pricingQuery]
+    [t, updateOption, pricingBaseline, savePricing]
   )
 
   const saveGroupRatios = useCallback(
@@ -469,10 +531,14 @@ export function RatioSettingsCard({
         (key) => normalized[key] !== groupNormalizedDefaults.current[key]
       )
 
-      for (const key of updates) {
-        const apiKey = apiKeyMap[key] || key
-        await updateOption.mutateAsync({ key: apiKey, value: normalized[key] })
-      }
+      if (updates.length === 0) return
+      // One request: a failure leaves all of them as they were.
+      await updateOption.mutateAsync(
+        updates.map((key) => ({
+          key: apiKeyMap[key] || key,
+          value: normalized[key],
+        }))
+      )
 
       groupNormalizedDefaults.current = normalized
     },
@@ -507,7 +573,8 @@ export function RatioSettingsCard({
 
   const renderTabContent = (tab: RatioTabId) => {
     if (tab === 'models' || tab === 'unset-models') {
-      if (pricingQuery.isError) {
+      // A failed refresh of the list must not take away the open editor.
+      if (pricingQuery.isError && !pricingBaseline) {
         return (
           <ErrorState
             description={pricingQuery.error.message}
@@ -518,6 +585,8 @@ export function RatioSettingsCard({
       if (!pricingBaseline) return <LoadingState />
       return (
         <>
+          <PricingProblemsAlert problems={pricingBaseline.problems} />
+          <PricingRefusalsAlert error={savePricing.error} />
           {savePricing.isError && (
             <Button
               variant='outline'
@@ -644,7 +713,7 @@ export function RatioSettingsCard({
           isConverting={bulkConversionSave.isPending}
           discardsUnsavedChanges={modelForm.formState.isDirty}
           onCancel={() => setBulkConversion(null)}
-          onConfirm={() => bulkConversionSave.mutate()}
+          onConfirm={() => bulkConversionSave.mutate(bulkConversion)}
         />
       )}
     </>
