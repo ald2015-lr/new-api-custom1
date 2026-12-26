@@ -10341,6 +10341,24 @@
     "This row stands for several models. The server reads only a price per call or old ratios from it, so a price per token or an expression would not count.": "This row stands for several models. The server reads only a price per call or old ratios from it, so a price per token or an expression would not count.",
     "Too many columns. Expected: model, input, output, cache read, cache write.": "Too many columns. Expected: model, input, output, cache read, cache write.",
     "Unknown vendor": "Unknown vendor",
-    "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.": "Write \"{{value}}\" with a point as the decimal sign and without thousands separators."
+    "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.": "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.",
+    "Change email address": "Change email address",
+    "Change your own email address in Security & Access.": "Change your own email address in Security & Access.",
+    "Changed the email address of user {{username}} (ID: {{id}}): {{from}} → {{to}}": "Changed the email address of user {{username}} (ID: {{id}}): {{from}} → {{to}}",
+    "Current email address": "Current email address",
+    "Email address changed": "Email address changed",
+    "Email address removed": "Email address removed",
+    "Failed to change the email address": "Failed to change the email address",
+    "It gets an email that an administrator changed the address.": "It gets an email that an administrator changed the address.",
+    "Make sure first that this person owns the account": "Make sure first that this person owns the account",
+    "New email address": "New email address",
+    "Only remove the current address": "Only remove the current address",
+    "Password reset emails will go to the new address: whoever can read them can take over the account.": "Password reset emails will go to the new address: whoever can read them can take over the account.",
+    "Remove email address": "Remove email address",
+    "Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.": "Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.",
+    "This is already the email address of this user.": "This is already the email address of this user.",
+    "Verify to change email address": "Verify to change email address",
+    "You can change the email address here. The other bindings are read-only; the user manages them in Security & Access.": "You can change the email address here. The other bindings are read-only; the user manages them in Security & Access.",
+    "The account then has no email address, and a forgotten password cannot be reset by email until a new one is added.": "The account then has no email address, and a forgotten password cannot be reset by email until a new one is added."
   }
 }

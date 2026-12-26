@@ -1504,6 +1504,11 @@ describe('password reset and sign-in protection events', () => {
       { username: 'alice', id: 7, was_locked: true },
       'Cleared the login lock of user alice (ID: 7)',
     ],
+    [
+      'user.email_change',
+      { username: 'alice', id: 7, from: '12***89@example.com', to: '-' },
+      'Changed the email address of user alice (ID: 7): 12***89@example.com → -',
+    ],
   ])('summarizes %s with %j', async (action, params, summary) => {
     const detail = buildAuditDetails(
       authEntry(action, params),
@@ -1606,6 +1611,28 @@ describe('password reset and sign-in protection events', () => {
     )
     expect(unlock.target).toBe('alice (ID: 7)')
     expect(unlock.fields).toContainEqual({ label: 'Was locked', value: false })
+  })
+
+  it('names the user, both addresses and the verification of an email change', async () => {
+    const detail = buildAuditDetails(
+      authEntry('user.email_change', {
+        username: 'alice',
+        id: 7,
+        target_user_id: 7,
+        from: '12***89@example.com',
+        to: '98***21@example.com',
+        verification_method: 'session',
+      }),
+      await englishT()
+    )
+
+    expect(detail.target).toBe('alice (ID: 7)')
+    expect(detail.fields).toEqual([
+      { label: 'User ID', value: 7 },
+      { label: 'Previous value', value: '12***89@example.com' },
+      { label: 'New value', value: '98***21@example.com' },
+      { label: 'Verification method', value: 'Recent verification' },
+    ])
   })
 
   it.each([

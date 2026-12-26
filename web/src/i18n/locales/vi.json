@@ -10341,6 +10341,24 @@
     "This row stands for several models. The server reads only a price per call or old ratios from it, so a price per token or an expression would not count.": "Dòng này đại diện cho nhiều mô hình. Máy chủ chỉ đọc giá theo lượt gọi hoặc hệ số cũ ở dòng này, nên giá theo token hay biểu thức sẽ không có tác dụng.",
     "Too many columns. Expected: model, input, output, cache read, cache write.": "Quá nhiều cột. Cần có: mô hình, đầu vào, đầu ra, đọc bộ nhớ đệm, ghi bộ nhớ đệm.",
     "Unknown vendor": "Nhà cung cấp không rõ",
-    "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.": "Hãy viết \"{{value}}\" với dấu chấm thập phân và không có dấu phân cách hàng nghìn."
+    "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.": "Hãy viết \"{{value}}\" với dấu chấm thập phân và không có dấu phân cách hàng nghìn.",
+    "Change email address": "Đổi địa chỉ email",
+    "Change your own email address in Security & Access.": "Hãy đổi địa chỉ email của chính bạn trong « Bảo mật và truy cập ».",
+    "Changed the email address of user {{username}} (ID: {{id}}): {{from}} → {{to}}": "Đã đổi địa chỉ email của người dùng {{username}} (ID: {{id}}): {{from}} → {{to}}",
+    "Current email address": "Địa chỉ email hiện tại",
+    "Email address changed": "Đã đổi địa chỉ email",
+    "Email address removed": "Đã xóa địa chỉ email",
+    "Failed to change the email address": "Đổi địa chỉ email thất bại",
+    "It gets an email that an administrator changed the address.": "Địa chỉ này sẽ nhận email báo rằng quản trị viên đã đổi địa chỉ.",
+    "Make sure first that this person owns the account": "Trước tiên hãy chắc chắn người này là chủ tài khoản",
+    "New email address": "Địa chỉ email mới",
+    "Only remove the current address": "Chỉ xóa địa chỉ hiện tại",
+    "Password reset emails will go to the new address: whoever can read them can take over the account.": "Email đặt lại mật khẩu sẽ được gửi tới địa chỉ mới: ai đọc được đều có thể chiếm tài khoản.",
+    "Remove email address": "Xóa địa chỉ email",
+    "Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.": "Xóa địa chỉ email của người dùng này? Không thể đặt lại mật khẩu đã quên qua email cho đến khi thêm địa chỉ mới. Địa chỉ cũ sẽ nhận được email báo về việc xóa.",
+    "This is already the email address of this user.": "Đây đã là địa chỉ email của người dùng này.",
+    "Verify to change email address": "Xác minh để đổi địa chỉ email",
+    "You can change the email address here. The other bindings are read-only; the user manages them in Security & Access.": "Bạn có thể đổi địa chỉ email tại đây. Các liên kết khác chỉ đọc, người dùng quản lý trong « Bảo mật và truy cập ».",
+    "The account then has no email address, and a forgotten password cannot be reset by email until a new one is added.": "Khi đó tài khoản không có địa chỉ email và không thể đặt lại mật khẩu đã quên qua email cho đến khi thêm địa chỉ mới."
   }
 }

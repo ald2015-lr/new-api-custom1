@@ -10341,6 +10341,24 @@
     "This row stands for several models. The server reads only a price per call or old ratios from it, so a price per token or an expression would not count.": "這一列代表一批模型。伺服器在這一列只認按次價格和舊倍率，按 token 的價格和表達式不會生效。",
     "Too many columns. Expected: model, input, output, cache read, cache write.": "欄太多。應為：模型名稱、輸入、輸出、快取讀取、快取寫入。",
     "Unknown vendor": "未知供應商",
-    "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.": "「{{value}}」裡有逗號：小數請用點，不要寫千分位符號。"
+    "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.": "「{{value}}」裡有逗號：小數請用點，不要寫千分位符號。",
+    "Change email address": "更改信箱地址",
+    "Change your own email address in Security & Access.": "自己的信箱請在「安全與存取」中更改。",
+    "Changed the email address of user {{username}} (ID: {{id}}): {{from}} → {{to}}": "更改用戶 {{username}}（ID: {{id}}）的信箱：{{from}} → {{to}}",
+    "Current email address": "目前信箱地址",
+    "Email address changed": "信箱地址已更改",
+    "Email address removed": "信箱地址已移除",
+    "Failed to change the email address": "更改信箱地址失敗",
+    "It gets an email that an administrator changed the address.": "這個信箱會收到一封提醒郵件：管理員更改了帳號的信箱地址。",
+    "Make sure first that this person owns the account": "請先確認對方就是帳號本人",
+    "New email address": "新信箱地址",
+    "Only remove the current address": "只移除目前信箱，不填新信箱",
+    "Password reset emails will go to the new address: whoever can read them can take over the account.": "以後重設密碼的郵件會寄到新信箱，能看到這些郵件的人就能拿走這個帳號。",
+    "Remove email address": "移除信箱地址",
+    "Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.": "確定要移除該用戶的信箱嗎？移除後，在新增信箱之前無法透過郵件重設忘記的密碼。舊信箱會收到一封提醒郵件。",
+    "This is already the email address of this user.": "這已經是該用戶的信箱地址。",
+    "Verify to change email address": "驗證後更改信箱地址",
+    "You can change the email address here. The other bindings are read-only; the user manages them in Security & Access.": "這裡可以更改信箱，其他綁定唯讀，由使用者在「安全與存取」中管理。",
+    "The account then has no email address, and a forgotten password cannot be reset by email until a new one is added.": "移除後帳號沒有信箱，忘記密碼時無法透過郵件重設，直到重新綁定信箱。"
   }
 }

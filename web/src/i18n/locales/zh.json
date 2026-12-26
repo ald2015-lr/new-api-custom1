@@ -10341,6 +10341,24 @@
     "This row stands for several models. The server reads only a price per call or old ratios from it, so a price per token or an expression would not count.": "这一行代表一批模型。服务器在这一行只认按次价格和旧倍率，按 token 的价格和表达式不会生效。",
     "Too many columns. Expected: model, input, output, cache read, cache write.": "列太多。应为：模型名、输入、输出、缓存读取、缓存写入。",
     "Unknown vendor": "未知供应商",
-    "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.": "“{{value}}”里有逗号：小数请用点，不要写千位分隔符。"
+    "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.": "“{{value}}”里有逗号：小数请用点，不要写千位分隔符。",
+    "Change email address": "更改邮箱地址",
+    "Change your own email address in Security & Access.": "自己的邮箱请在“安全与访问”中更改。",
+    "Changed the email address of user {{username}} (ID: {{id}}): {{from}} → {{to}}": "更改用户 {{username}}（ID: {{id}}）的邮箱：{{from}} → {{to}}",
+    "Current email address": "当前邮箱地址",
+    "Email address changed": "邮箱地址已更改",
+    "Email address removed": "邮箱地址已移除",
+    "Failed to change the email address": "更改邮箱地址失败",
+    "It gets an email that an administrator changed the address.": "这个邮箱会收到一封提醒邮件：管理员更改了账号的邮箱地址。",
+    "Make sure first that this person owns the account": "请先确认对方就是账号本人",
+    "New email address": "新邮箱地址",
+    "Only remove the current address": "只移除当前邮箱，不填新邮箱",
+    "Password reset emails will go to the new address: whoever can read them can take over the account.": "以后重置密码的邮件会发到新邮箱，能看到这些邮件的人就能拿走这个账号。",
+    "Remove email address": "移除邮箱地址",
+    "Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.": "确定要移除该用户的邮箱吗？移除后，在添加新邮箱之前无法通过邮件重置忘记的密码。旧邮箱会收到一封提醒邮件。",
+    "This is already the email address of this user.": "这已经是该用户的邮箱地址。",
+    "Verify to change email address": "验证后更改邮箱地址",
+    "You can change the email address here. The other bindings are read-only; the user manages them in Security & Access.": "这里可以更改邮箱，其他绑定只读，由用户在“安全与访问”中管理。",
+    "The account then has no email address, and a forgotten password cannot be reset by email until a new one is added.": "移除后账号没有邮箱，忘记密码时无法通过邮件重置，直到重新绑定邮箱。"
   }
 }

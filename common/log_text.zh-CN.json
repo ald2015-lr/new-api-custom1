@@ -158,6 +158,7 @@
   "channel #%d was deleted, its %d unfinished tasks are failed and refunded": "渠道 #%d 已删除，它的 %d 个未完成任务标记为失败并退款",
   "channel #%d: %d of %d tasks polled, the next pass goes on after them": "渠道 #%d: 本轮查询了 %d / %d 个任务，下一轮接着查后面的",
   "channel #%d: tasks of %d of %d accounts polled, the next pass goes on after them": "渠道 #%d: 本轮查询了 %d / %d 个凭证账号的任务，下一轮接着查后面的",
+  "email change by an administrator: could not send the notice to the old address of user %d: %s": "管理员修改邮箱：无法给用户 %d 的旧邮箱发送通知邮件：%s",
   "failed to charge violation fee: user %d, %d quota, token %d, result unknown: %t: %s": "违规费用扣费失败: 用户 %d，额度 %d，令牌 %d，结果不明: %t: %s",
   "failed to end task %s (%s): %v": "结束任务 %s 失败（%s）: %v",
   "failed to end the refund attempts of task %s: %s": "停止任务 %s 的退款重试失败: %s",

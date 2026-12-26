@@ -279,6 +279,23 @@ export async function getUserOAuthBindings(
 }
 
 /**
+ * Replace a user's email address, or remove it with an empty one; requires an
+ * `admin.user.email.update` proof bound to the user and the new address
+ */
+export async function updateUserEmail(
+  userId: number,
+  email: string,
+  proofToken: string
+): Promise<ApiResponse<{ email: string }>> {
+  const res = await api.put(
+    `/api/user/${userId}/email`,
+    { email },
+    securityProofConfig(proofToken)
+  )
+  return res.data
+}
+
+/**
  * Clear a user's built-in binding (admin); requires an
  * `admin.user.binding.clear` proof bound to the binding type
  */

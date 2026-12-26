@@ -460,12 +460,19 @@ export function UserBindingDialog(props: Props) {
         open={!!unbindTarget && !verificationActive}
         onOpenChange={(open) => !open && !unbinding && setUnbindTarget(null)}
         title={t('Confirm Unbind')}
-        desc={t(
-          'Are you sure you want to unbind {{provider}} for this user? The user will no longer be able to log in via this method.',
-          {
-            provider: unbindTarget?.label || '',
-          }
-        )}
+        desc={
+          // An address signs nobody in, but the user hears of its removal.
+          unbindTarget?.key === 'email'
+            ? t(
+                'Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.'
+              )
+            : t(
+                'Are you sure you want to unbind {{provider}} for this user? The user will no longer be able to log in via this method.',
+                {
+                  provider: unbindTarget?.label || '',
+                }
+              )
+        }
         confirmText={t('Confirm Unbind')}
         destructive
         handleConfirm={handleUnbind}

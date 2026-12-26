@@ -10341,6 +10341,24 @@
     "This row stands for several models. The server reads only a price per call or old ratios from it, so a price per token or an expression would not count.": "この行は複数のモデルを表します。サーバーがこの行から読むのは呼び出しごとの価格と旧倍率だけなので、トークン単価や式は使われません。",
     "Too many columns. Expected: model, input, output, cache read, cache write.": "列が多すぎます。モデル、入力、出力、キャッシュ読み取り、キャッシュ書き込みの順です。",
     "Unknown vendor": "不明なベンダー",
-    "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.": "「{{value}}」は小数点にピリオドを使い、桁区切りなしで書いてください。"
+    "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.": "「{{value}}」は小数点にピリオドを使い、桁区切りなしで書いてください。",
+    "Change email address": "メールアドレスを変更",
+    "Change your own email address in Security & Access.": "ご自身のメールアドレスは「セキュリティとアクセス」で変更してください。",
+    "Changed the email address of user {{username}} (ID: {{id}}): {{from}} → {{to}}": "ユーザー {{username}}（ID: {{id}}）のメールアドレスを変更しました：{{from}} → {{to}}",
+    "Current email address": "現在のメールアドレス",
+    "Email address changed": "メールアドレスを変更しました",
+    "Email address removed": "メールアドレスを削除しました",
+    "Failed to change the email address": "メールアドレスの変更に失敗しました",
+    "It gets an email that an administrator changed the address.": "このアドレスには、管理者がアドレスを変更したことを知らせるメールが届きます。",
+    "Make sure first that this person owns the account": "先に、相手がアカウントの本人であることを確認してください",
+    "New email address": "新しいメールアドレス",
+    "Only remove the current address": "現在のアドレスを削除するだけにする",
+    "Password reset emails will go to the new address: whoever can read them can take over the account.": "今後、パスワードリセットのメールは新しいアドレスに届きます。メールを読める人はアカウントを乗っ取ることができます。",
+    "Remove email address": "メールアドレスを削除",
+    "Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.": "このユーザーのメールアドレスを削除しますか？新しいアドレスを追加するまで、忘れたパスワードをメールでリセットできません。古いアドレスには削除を知らせるメールが届きます。",
+    "This is already the email address of this user.": "すでにこのユーザーのメールアドレスです。",
+    "Verify to change email address": "認証してメールアドレスを変更",
+    "You can change the email address here. The other bindings are read-only; the user manages them in Security & Access.": "メールアドレスはここで変更できます。その他の連携は読み取り専用で、ユーザーが「セキュリティとアクセス」で管理します。",
+    "The account then has no email address, and a forgotten password cannot be reset by email until a new one is added.": "アカウントにメールアドレスがなくなり、新しいアドレスを追加するまで、忘れたパスワードをメールでリセットできません。"
   }
 }

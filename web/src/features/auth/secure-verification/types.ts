@@ -47,6 +47,7 @@ export type SecurityProofScope =
   | 'admin.user.passkey.reset'
   | 'admin.user.2fa.disable'
   | 'admin.user.binding.clear'
+  | 'admin.user.email.update'
 
 /**
  * ManageUser actions that change a user's status, role or login lock and
@@ -102,6 +103,11 @@ export type VerificationOperation =
       context:
         | { user_id: number; binding_type: string }
         | { user_id: number; provider_id: number }
+    }
+  | {
+      scope: 'admin.user.email.update'
+      // The exact new address; an empty one removes it.
+      context: { user_id: number; email: string }
     }
   | {
       scope: 'access_token.generate'

@@ -1212,6 +1212,9 @@ export const STATIC_I18N_KEYS = [
   'Added the email address {{email}} at sign-in via {{method}}',
   'Changed the email address from {{from}} to {{to}} at sign-in via {{method}}',
   'Cleared the login lock of user {{username}} (ID: {{id}})',
+  // An administrator changing the email address of a user.
+  'Changed the email address of user {{username}} (ID: {{id}}): {{from}} → {{to}}',
+  'This is already the email address of this user.',
   'Successful logins',
   'Failed logins',
   'Failed two-factor verifications',

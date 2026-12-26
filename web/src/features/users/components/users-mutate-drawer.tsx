@@ -106,6 +106,7 @@ import {
   UNREADABLE_ACCESS_RESTRICTIONS,
 } from '../lib'
 import type { User, UserAccessRestrictions } from '../types'
+import { UserEmailDialog } from './dialogs/user-email-dialog'
 import { UserAccessRestrictionsSection } from './user-access-restrictions-section'
 import { UserQuotaDialog } from './user-quota-dialog'
 import { useUsers } from './users-provider'
@@ -127,6 +128,10 @@ export function UsersMutateDrawer({
   const currentUser = useAuthStore((s) => s.auth.user)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [quotaDialogOpen, setQuotaDialogOpen] = useState(false)
+  const [emailDialogOpen, setEmailDialogOpen] = useState(false)
+  // The address saved from here. The row this drawer was opened with keeps the
+  // old one: replacing it would load the user again and drop unsaved edits.
+  const [savedEmail, setSavedEmail] = useState<string>()
   // Matrix as loaded from the server; an unchanged matrix is not resubmitted so
   // routine edits of an administrator do not require step-up verification.
   const loadedPermissions = useRef<AdminPermissionMatrix | undefined>(undefined)
@@ -156,6 +161,10 @@ export function UsersMutateDrawer({
     resolver: zodResolver(userFormSchema),
     defaultValues: USER_FORM_DEFAULT_VALUES,
   })
+
+  useEffect(() => {
+    if (!open) setSavedEmail(undefined)
+  }, [open])
 
   // Load existing data when updating
   useEffect(() => {
@@ -221,6 +230,15 @@ export function UsersMutateDrawer({
     ADMIN_PERMISSION_RESOURCES.BILLING,
     ADMIN_PERMISSION_ACTIONS.READ
   )
+  // Password reset links go to the address, so changing it takes the same
+  // permission. The own address is changed with codes on the security page.
+  const isOwnAccount = isUpdate && currentUser?.id === currentRow?.id
+  const canChangeEmail =
+    canResetPassword &&
+    !isOwnAccount &&
+    (currentUser?.role === ROLE.SUPER_ADMIN ||
+      (currentUser?.role ?? 0) > (currentRow?.role ?? 0))
+  const email = savedEmail ?? currentRow?.email ?? ''
 
   const onSubmit = async (data: UserFormValues) => {
     if (!isUpdate || data.password) {
@@ -672,31 +690,63 @@ export function UsersMutateDrawer({
                   </SideDrawerSection>
                 )}
 
-              {/* Binding Information (Read-only) */}
+              {/* Binding Information (read-only except the email address) */}
               {isUpdate && (
                 <SideDrawerSection>
                   <h3 className='text-sm font-medium'>
                     {t('Binding Information')}
                   </h3>
                   <p className='text-muted-foreground text-xs'>
-                    {t(
-                      'Third-party account bindings (read-only, managed by user in Security & Access)'
-                    )}
+                    {canChangeEmail
+                      ? t(
+                          'You can change the email address here. The other bindings are read-only; the user manages them in Security & Access.'
+                        )
+                      : t(
+                          'Third-party account bindings (read-only, managed by user in Security & Access)'
+                        )}
                   </p>
 
                   <div className='flex flex-col gap-3'>
                     {BINDING_FIELDS.map(({ key, label }) => (
                       <div key={key}>
-                        <Label className='text-muted-foreground text-xs'>
+                        <Label
+                          htmlFor={`user-binding-${key}`}
+                          className='text-muted-foreground text-xs'
+                        >
                           {t(label)}
                         </Label>
-                        <Input
-                          value={
-                            (currentRow?.[key as keyof User] as string) || '-'
-                          }
-                          disabled
-                          className='mt-1'
-                        />
+                        <div className='mt-1 flex gap-2'>
+                          <Input
+                            id={`user-binding-${key}`}
+                            value={
+                              (key === 'email'
+                                ? email
+                                : (currentRow?.[
+                                    key as keyof User
+                                  ] as string)) || '-'
+                            }
+                            disabled
+                            className='flex-1'
+                          />
+                          {key === 'email' && canChangeEmail && (
+                            <Button
+                              type='button'
+                              variant='outline'
+                              aria-label={t('Change email address')}
+                              onClick={() => setEmailDialogOpen(true)}
+                            >
+                              <Pencil className='mr-1 h-4 w-4' />
+                              {t('Change')}
+                            </Button>
+                          )}
+                        </div>
+                        {key === 'email' && isOwnAccount && (
+                          <p className='text-muted-foreground mt-1 text-xs'>
+                            {t(
+                              'Change your own email address in Security & Access.'
+                            )}
+                          </p>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -725,6 +775,19 @@ export function UsersMutateDrawer({
           userId={currentRow.id}
           currentQuota={parseQuotaFromDollars(currentQuotaRaw || 0)}
           onSuccess={refreshUserData}
+        />
+      )}
+
+      {currentRow && canChangeEmail && (
+        <UserEmailDialog
+          open={emailDialogOpen}
+          onOpenChange={setEmailDialogOpen}
+          user={currentRow}
+          currentEmail={email}
+          onSaved={(saved) => {
+            setSavedEmail(saved)
+            triggerRefresh()
+          }}
         />
       )}
     </>

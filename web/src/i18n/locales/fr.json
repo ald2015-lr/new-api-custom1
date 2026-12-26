@@ -10341,6 +10341,24 @@
     "This row stands for several models. The server reads only a price per call or old ratios from it, so a price per token or an expression would not count.": "Cette ligne représente plusieurs modèles. Le serveur n'y lit qu'un prix par appel ou d'anciens ratios : un prix par token ou une expression n'aurait aucun effet.",
     "Too many columns. Expected: model, input, output, cache read, cache write.": "Trop de colonnes. Attendu : modèle, entrée, sortie, lecture du cache, écriture du cache.",
     "Unknown vendor": "Fournisseur inconnu",
-    "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.": "Écrivez « {{value}} » avec un point décimal et sans séparateur de milliers."
+    "Write \"{{value}}\" with a point as the decimal sign and without thousands separators.": "Écrivez « {{value}} » avec un point décimal et sans séparateur de milliers.",
+    "Change email address": "Modifier l’adresse e-mail",
+    "Change your own email address in Security & Access.": "Modifiez votre propre adresse e-mail dans « Sécurité et accès ».",
+    "Changed the email address of user {{username}} (ID: {{id}}): {{from}} → {{to}}": "Adresse e-mail de l’utilisateur {{username}} (ID : {{id}}) modifiée : {{from}} → {{to}}",
+    "Current email address": "Adresse e-mail actuelle",
+    "Email address changed": "Adresse e-mail modifiée",
+    "Email address removed": "Adresse e-mail supprimée",
+    "Failed to change the email address": "Échec de la modification de l’adresse e-mail",
+    "It gets an email that an administrator changed the address.": "Elle reçoit un e-mail indiquant qu’un administrateur a modifié l’adresse.",
+    "Make sure first that this person owns the account": "Vérifiez d’abord que cette personne est bien la propriétaire du compte",
+    "New email address": "Nouvelle adresse e-mail",
+    "Only remove the current address": "Supprimer seulement l’adresse actuelle",
+    "Password reset emails will go to the new address: whoever can read them can take over the account.": "Les e-mails de réinitialisation du mot de passe seront envoyés à la nouvelle adresse : toute personne qui peut les lire peut prendre le contrôle du compte.",
+    "Remove email address": "Supprimer l’adresse e-mail",
+    "Remove the email address of this user? A forgotten password can then no longer be reset by email until a new address is added. The old address gets an email about the removal.": "Supprimer l’adresse e-mail de cet utilisateur ? Un mot de passe oublié ne pourra plus être réinitialisé par e-mail tant qu’une nouvelle adresse n’est pas ajoutée. L’ancienne adresse reçoit un e-mail l’informant de la suppression.",
+    "This is already the email address of this user.": "C’est déjà l’adresse e-mail de cet utilisateur.",
+    "Verify to change email address": "Vérifier pour modifier l’adresse e-mail",
+    "You can change the email address here. The other bindings are read-only; the user manages them in Security & Access.": "Vous pouvez modifier l’adresse e-mail ici. Les autres liaisons sont en lecture seule ; l’utilisateur les gère dans « Sécurité et accès ».",
+    "The account then has no email address, and a forgotten password cannot be reset by email until a new one is added.": "Le compte n’a alors plus d’adresse e-mail : un mot de passe oublié ne peut pas être réinitialisé par e-mail tant qu’une nouvelle adresse n’est pas ajoutée."
   }
 }

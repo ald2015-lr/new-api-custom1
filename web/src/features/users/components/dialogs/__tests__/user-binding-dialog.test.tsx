@@ -226,6 +226,12 @@ describe('UserBindingDialog built-in bindings', () => {
     await screen.findByText('bound-user (ID: 7)')
     for (const [provider, bindingType] of expectedBindings) {
       fireEvent.click(findUnbindButton(provider))
+      // Only a login account is a way to sign in; the old mailbox gets a notice.
+      expect(screen.getByRole('alertdialog')).toHaveTextContent(
+        bindingType === 'email'
+          ? 'The old address gets an email about the removal.'
+          : 'The user will no longer be able to log in via this method.'
+      )
       fireEvent.click(screen.getByRole('button', { name: 'Confirm Unbind' }))
       await completeUnbindVerification()
       await waitFor(() => {

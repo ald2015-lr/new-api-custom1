@@ -537,6 +537,8 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'user.quota_subtract': 'Decreased user quota by {{quota}}',
   'user.quota_override': 'Overrode user quota from {{from}} to {{to}}',
   'user.binding_clear': 'Cleared {{bindingType}} binding for user {{username}}',
+  'user.email_change':
+    'Changed the email address of user {{username}} (ID: {{id}}): {{from}} → {{to}}',
   'user.2fa_disable': 'Force-disabled two-factor authentication for the user',
   'user.passkey_register': 'Registered a passkey',
   'user.passkey_delete': 'Deleted a passkey',

@@ -49,6 +49,7 @@ const (
 	VerificationScopeAdminUserPasskeyReset = "admin.user.passkey.reset"
 	VerificationScopeAdminUserTwoFADisable = "admin.user.2fa.disable"
 	VerificationScopeAdminUserBindingClear = "admin.user.binding.clear"
+	VerificationScopeAdminUserEmailUpdate  = "admin.user.email.update"
 	verificationScopeAdminUserPrefix       = "admin.user."
 )
 
@@ -123,6 +124,13 @@ type AdminUserBindingContext struct {
 	UserID      int    `json:"user_id"`
 	BindingType string `json:"binding_type,omitempty"`
 	ProviderID  int    `json:"provider_id,omitempty"`
+}
+
+// AdminUserEmailContext binds the exact address the user gets; an empty one
+// removes the address.
+type AdminUserEmailContext struct {
+	UserID int    `json:"user_id"`
+	Email  string `json:"email"`
 }
 
 // AdminUserCreateContext binds the role of the created user, and for a deputy
@@ -258,6 +266,16 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 		}
 		context.BindingType = strings.ToLower(strings.TrimSpace(context.BindingType))
 		if (context.BindingType == "") == (context.ProviderID == 0) || len(context.BindingType) > 32 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		normalized = context
+	case VerificationScopeAdminUserEmailUpdate:
+		var context AdminUserEmailContext
+		if len(fields) != 2 || common.GetJsonType(fields["email"]) != "string" || common.Unmarshal(operation.Context, &context) != nil || context.UserID <= 0 {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		context.Email = model.NormalizeEmail(context.Email)
+		if common.Validate.Var(context.Email, "omitempty,email") != nil {
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		normalized = context
@@ -440,7 +458,7 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 		VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 		VerificationScopeAdminUserManage, VerificationScopeAdminUserBatch, VerificationScopeAdminUserPasskeyReset,
-		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
+		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear, VerificationScopeAdminUserEmailUpdate:
 		if scope == VerificationScopeAccountDelete && state.Role == common.RoleRootUser {
 			return nil, ErrVerificationForbidden
 		}
@@ -529,7 +547,7 @@ func GetVerificationCeremonies(identity AuthIdentity, scope string) (*Verificati
 			case VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 				VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 				VerificationScopeAdminUserManage, VerificationScopeAdminUserBatch, VerificationScopeAdminUserPasskeyReset,
-				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
+				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear, VerificationScopeAdminUserEmailUpdate:
 				methods[i].Available, methods[i].Reason = false, "Password authentication is disabled."
 			}
 		}
