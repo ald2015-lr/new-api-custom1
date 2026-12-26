@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -37,15 +38,17 @@ type LogHour struct {
 
 // LogHourUsage is what the consumption logs of one hour add up to: by channel,
 // model and group together, and by each of them alone. The statistics with one of
-// these filters read only the few rows of that kind.
+// these filters read only the few rows of that kind. Together there may be
+// thousands in an hour: two filters find theirs in the index of the channel or
+// the model.
 type LogHourUsage struct {
-	Kind      int    `gorm:"primaryKey;autoIncrement:false"`
-	StartedAt int64  `gorm:"primaryKey;autoIncrement:false"`
+	Kind      int    `gorm:"primaryKey;autoIncrement:false;index:idx_log_hour_usages_channel,priority:1;index:idx_log_hour_usages_model,priority:1"`
+	StartedAt int64  `gorm:"primaryKey;autoIncrement:false;index:idx_log_hour_usages_channel,priority:3;index:idx_log_hour_usages_model,priority:3"`
 	Number    int    `gorm:"primaryKey;autoIncrement:false"` // within the hour and kind
-	ChannelId int    `gorm:"bigint"`
-	ModelName string `gorm:"size:191"`
-	UseGroup  string `gorm:"size:191"`
-	Quota     int64  `gorm:"bigint"`
+	ChannelId int    `gorm:"bigint;index:idx_log_hour_usages_channel,priority:2;index:idx_log_hour_usages_model,priority:5"`
+	ModelName string `gorm:"size:191;index:idx_log_hour_usages_channel,priority:4;index:idx_log_hour_usages_model,priority:2"`
+	UseGroup  string `gorm:"size:191;index:idx_log_hour_usages_channel,priority:5;index:idx_log_hour_usages_model,priority:4"`
+	Quota     int64  `gorm:"bigint;index:idx_log_hour_usages_channel,priority:6;index:idx_log_hour_usages_model,priority:6"`
 }
 
 const (
@@ -230,7 +233,12 @@ func storedLogHours(db *gorm.DB, filter LogFilter, start int64, until int64) (ho
 	case filter.Channel == 0 && filter.ModelName == "":
 		kind = logUsageByGroup
 	}
-	used := db.Table("log_hour_usages AS u").Select("u.started_at, SUM(u.quota) AS quota").
+	columns := "u.started_at, SUM(u.quota) AS quota"
+	if kind == logUsageTogether && common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+		// It would rather read all of these hours than those of several models.
+		columns = "/*+ INDEX(u idx_log_hour_usages_channel, idx_log_hour_usages_model) */ " + columns
+	}
+	used := db.Table("log_hour_usages AS u").Select(columns).
 		Where("u.kind = ? AND u.started_at >= ? AND u.started_at <= ?", kind, start, until-logHour).Group("u.started_at")
 	if filter.Channel != 0 {
 		used = used.Where("u.channel_id = ?", filter.Channel)
@@ -238,7 +246,23 @@ func storedLogHours(db *gorm.DB, filter LogFilter, start int64, until int64) (ho
 	if filter.Group != "" {
 		used = used.Where("u.use_group = ?", filter.Group)
 	}
-	if used, err = applyExplicitLogTextFilter(used, "u.model_name", filter.ModelName); err != nil {
+	names := filter.ModelName
+	if kind == logUsageTogether && strings.Contains(names, "%") {
+		// The index has those of a model, not of a pattern.
+		models, err := applyExplicitLogTextFilter(db.Model(&LogHourUsage{}).Where("kind = ?", logUsageByModel), "model_name", names)
+		if err != nil {
+			return nil, err
+		}
+		var matching []string
+		if err := models.Distinct(logPageColumns(db, "model_name", "")).Pluck("model_name", &matching).Error; err != nil {
+			return nil, err
+		}
+		if len(matching) <= logNamesMost {
+			// Without any it finds nothing.
+			used, names = used.Where("u.model_name IN ?", matching), ""
+		}
+	}
+	if used, err = applyExplicitLogTextFilter(used, "u.model_name", names); err != nil {
 		return nil, err
 	}
 	err = db.Table("log_hours AS h").Select(logPageColumns(db, "h.started_at, COALESCE(used.quota, 0) AS quota", "")).

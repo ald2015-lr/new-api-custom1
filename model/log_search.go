@@ -1,6 +1,7 @@
 package model
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -31,26 +32,38 @@ const (
 	// logWindowLeast is the shortest one: a search that does not get through it
 	// in logSearchTime fails.
 	logWindowLeast = int64(60)
+	// logRareTries is how many requests try to read all logs of a rare value
+	// (logWalk.rareIndex) before the search goes back by time.
+	logRareTries = int64(4)
 	// logWindowMost is as good as everything.
 	logWindowMost = int64(20 * 366 * 24 * 3600)
 	// logWindowTime is how long the read of one period may take, unless it is
 	// the shortest or everything.
 	logWindowTime = time.Second
-	// logNamesMost is how many names a pattern may stand for. The logs of many
-	// names are searched in the order of time.
-	logNamesMost = 50
+	// logNamesFew is how many names a pattern stands for whose logs are searched
+	// by their names in any case. When there are more, the search first looks
+	// whether their logs are frequent (logWalk.findNames), and knows up to
+	// logNamesMost names. The logs of still more are searched in the order of time.
+	logNamesFew  = 50
+	logNamesMost = 1000
+	// logNamesKnown is for how long the names of a pattern are remembered. It has
+	// to be much less than logWindowFirst: the logs of the latest hour are
+	// searched by the pattern, and nothing else finds a name that came up since.
+	logNamesKnown = 10 * time.Minute
 	// logSkipAtOnce is how many logs a page skips without counting them first.
 	logSkipAtOnce = 1000
 )
 
 // logsOfRareValue is how many logs are read at once to find the newest of them,
-// while an index does not know their times (logWalk.rareIndex). Tests lower it.
-var logsOfRareValue = 5000
+// while an index does not know their times (logWalk.rareIndex): each is a read of
+// the disk. Tests lower it.
+var logsOfRareValue = 1000
 
 // logPosition is a place in the logs of a search: after the first skip of those
 // up to the second before. A position in the middle of a second is told by a
 // number and not by the id of a log, which users do not see. window is how long
-// a period to search first.
+// a period to search first; less than logWindowLeast it chooses, and counts the
+// requests of logRareTries.
 type logPosition struct {
 	before int64
 	skip   int
@@ -177,8 +190,12 @@ func (f LogFilter) searchIndexes(userId int) (indexes []string, whole bool) {
 		return []string{"idx_logs_upstream_request_id"}, true
 	}
 	usable := usableLogIndexes()
+	if userId != 0 {
+		// selectLogs asks for the logs of the account, whatever their names.
+		f.Username, f.usernames = "", nil
+	}
 	conditions := 0 // ExcludeTypes leaves out only a few logs
-	for _, set := range []bool{f.Type != LogTypeUnknown, f.ModelName != "", f.TokenName != "", f.Channel != 0, f.Group != "", userId == 0 && f.Username != ""} {
+	for _, set := range []bool{f.Type != LogTypeUnknown, f.ModelName != "", f.TokenName != "", f.Channel != 0, f.Group != "", f.Username != ""} {
 		if set {
 			conditions++
 		}
@@ -187,10 +204,16 @@ func (f LogFilter) searchIndexes(userId int) (indexes []string, whole bool) {
 		// The first has every column a filter asks for.
 		for _, index := range []string{"idx_logs_user_usage", "idx_logs_user_id"} {
 			if usable[index] {
-				return []string{index}, conditions == 0
+				indexes = append(indexes, index)
+				break
 			}
 		}
-		return nil, false
+		if len(indexes) == 0 {
+			return nil, false
+		}
+		if conditions == 0 {
+			return indexes, true
+		}
 	}
 	if conditions == 0 {
 		return nil, true
@@ -200,15 +223,29 @@ func (f LogFilter) searchIndexes(userId int) (indexes []string, whole bool) {
 			indexes = append(indexes, index)
 		}
 	}
+	if userId != 0 {
+		// The others have the user too. They find at once that somebody with very
+		// many logs has only a few of a value, or none.
+		if f.Type != LogTypeUnknown && usable["idx_created_at_type"] {
+			indexes = append(indexes, "idx_created_at_type")
+		}
+		return indexes, false
+	}
 	if f.Channel != 0 && slices.Contains(f.valueIndexes(), "idx_logs_model_name") && usable["index_username_model_name"] {
 		return []string{"index_username_model_name"}, conditions == 2 && len(f.modelNames) == 0
 	}
 	whole = conditions == 1 && len(indexes) == 1 && len(f.modelNames)+len(f.usernames) == 0
+	if f.Type != LogTypeUnknown && conditions == 1 && !usable["idx_created_at_type"] && f.StartTimestamp == f.EndTimestamp {
+		// MySQL 8.0 reads the former index in the wrong direction when it has
+		// nothing but the logs of one second: the page would begin with the
+		// oldest of them.
+		return []string{"idx_created_at_id"}, true
+	}
 	if f.Type != LogTypeUnknown {
 		whole = conditions == 1 && usable["idx_created_at_type"]
 		// With its former columns it answers the search for a type alone, but
 		// only by going through all logs of the period.
-		if conditions == 1 || len(indexes) > 0 && usable["idx_created_at_type"] {
+		if conditions == 1 || usable["idx_created_at_type"] {
 			indexes = append(indexes, "idx_created_at_type")
 		}
 	}
@@ -241,10 +278,19 @@ type logWalk struct {
 	ctx      context.Context
 	userId   int
 	filter   LogFilter // EndTimestamp moves back as the walk goes on
-	window   int64     // seconds of the next period; 0 chooses
+	window   int64     // seconds of the next period, as in logPosition
 	deadline time.Time
-	named    bool // the names of the patterns were looked for
-	empty    bool // and there are none
+	// firstWindow is what it chooses instead of an hour, or of everything when an
+	// index finds nothing but logs that match.
+	firstWindow int64
+	// wanted is how many logs the search is after, 0 for all of them. A page
+	// needs the newest of them, a total just as many.
+	wanted int
+	page   bool
+	slow   bool // a period took its time
+	named  bool // the names of all patterns were looked for
+	empty  bool // and there are none
+	plenty bool // and their logs are more than wanted
 	// An index with all logs of a value that has only a few, once it was looked
 	// for (rareIndex).
 	rare     string
@@ -252,10 +298,12 @@ type logWalk struct {
 }
 
 func newLogWalk(ctx context.Context, userId int, filter LogFilter, position logPosition, deadline time.Time) *logWalk {
+	if userId != 0 {
+		filter.Username = "" // as in selectLogs
+	}
 	walk := &logWalk{ctx: ctx, userId: userId, filter: filter, window: position.window, deadline: deadline}
-	// An index has all the logs of a user with the names, and ClickHouse searches
-	// a column quickly by itself.
-	walk.named = userId != 0 || !strings.Contains(filter.ModelName+filter.Username, "%") || common.UsingLogDatabase(common.DatabaseTypeClickHouse)
+	// ClickHouse searches a column quickly by itself.
+	walk.named = !strings.Contains(filter.ModelName+filter.Username, "%") || common.UsingLogDatabase(common.DatabaseTypeClickHouse)
 	if position.before != 0 && (filter.EndTimestamp == 0 || position.before < filter.EndTimestamp) {
 		walk.filter.EndTimestamp = position.before
 	}
@@ -297,7 +345,7 @@ func (w *logWalk) run(read func(db *gorm.DB, filter LogFilter, index string) (en
 			if found, err := w.findNames(); err != nil || !found {
 				return false, err
 			}
-			if w.empty {
+			if w.empty || w.plenty {
 				return true, nil
 			}
 		}
@@ -308,25 +356,27 @@ func (w *logWalk) run(read func(db *gorm.DB, filter LogFilter, index string) (en
 		} else if left < logWindowTime/10 {
 			return false, nil
 		}
+		window := w.window
 		indexes, whole := w.filter.searchIndexes(w.userId)
 		if len(indexes) == 0 && !whole && w.named {
-			if err := w.rareIndex(); err != nil {
-				return false, err
+			if window < logRareTries {
+				if err := w.rareIndex(); err != nil {
+					return false, err
+				}
 			}
 			if w.rare != "" {
-				indexes, whole = []string{w.rare}, true
+				indexes, window = []string{w.rare}, logWindowMost
 			} else if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
 				// It would read all logs of the value for each period again.
 				indexes = []string{"idx_created_at_id"}
 			}
 		}
-		window := w.window
-		if window == 0 {
-			if window = logWindowFirst; whole {
+		if window < logWindowLeast {
+			window = cmp.Or(w.firstWindow, logWindowFirst)
+			if whole && w.firstWindow == 0 {
 				window = logWindowMost
 			}
 		}
-		window = max(window, logWindowLeast)
 		period := w.filter
 		if start := newest - window + 1; start > period.StartTimestamp && window < logWindowMost {
 			period.StartTimestamp = start
@@ -350,6 +400,14 @@ func (w *logWalk) run(read func(db *gorm.DB, filter LogFilter, index string) (en
 			if !first && limit < logWindowTime/2 {
 				return false, nil // only the rest of the time was too short
 			}
+			w.slow = true
+			if w.rare != "" {
+				// The disk is busy, and a shorter period would not help: all of them
+				// are read for it too. Those that were read are in the memory of the
+				// database, so the next request gets further.
+				w.window++
+				return false, nil
+			}
 			if window == logWindowLeast {
 				return false, ErrLogSearchTooLong
 			}
@@ -368,6 +426,7 @@ func (w *logWalk) run(read func(db *gorm.DB, filter LogFilter, index string) (en
 			return true, nil
 		}
 		w.filter.EndTimestamp = period.StartTimestamp - 1
+		w.slow = w.slow || took >= logWindowTime/3
 		switch {
 		case took < logWindowTime/8:
 			w.window = min(window*8, logWindowMost)
@@ -396,31 +455,92 @@ func (w *logWalk) position(skip int) (next string, searchedTo int64) {
 // pattern without any name needs no search. found is false when the time was up
 // before all names were looked at; the next request goes on from there.
 func (w *logWalk) findNames() (found bool, err error) {
+	w.named = true
 	for _, pattern := range []struct {
-		column, value string
-		names         *[]string
+		column, value, index string
+		names                *[]string
 	}{
-		{"model_name", w.filter.ModelName, &w.filter.modelNames},
-		{"username", w.filter.Username, &w.filter.usernames},
+		{"model_name", w.filter.ModelName, "idx_logs_model_name", &w.filter.modelNames},
+		{"username", w.filter.Username, "idx_logs_username", &w.filter.usernames},
 	} {
 		if !strings.Contains(pattern.value, "%") {
 			continue
 		}
-		names, err := w.namesInLogs(pattern.column, pattern.value)
-		if err != nil || !names.complete {
+		// Usually the logs of one user, or those that match the other filters, are
+		// read faster than the names are found. There are only a few models.
+		if !w.slow && (w.userId != 0 || pattern.column == "username") {
+			if indexes, _ := w.filter.searchIndexes(w.userId); len(indexes) > 0 {
+				w.named = false
+				continue
+			}
+		}
+		names, err := w.namesInLogs(pattern.column, pattern.value, logNamesFew)
+		if err != nil || !names.complete && len(names.names) <= logNamesFew {
 			return false, err
 		}
-		if len(names.names) > logNamesMost {
-			continue
+		if len(names.names) > logNamesFew {
+			if w.userId != 0 || !usableLogIndexes()[pattern.index] {
+				continue
+			}
+			// The logs of a part of the names may be enough.
+			*pattern.names = names.names[:logNamesFew+1]
+			frequent, err := w.frequent(pattern.index)
+			*pattern.names = nil
+			if err != nil {
+				return false, err
+			}
+			if frequent && !w.page {
+				w.plenty = true
+				return true, nil
+			}
+			if frequent {
+				continue // the order of time finds them faster
+			}
+			names, err = w.namesInLogs(pattern.column, pattern.value, logNamesMost)
+			if err != nil || !names.complete && len(names.names) <= logNamesMost {
+				return false, err
+			}
+			if len(names.names) > logNamesMost {
+				continue
+			}
+		}
+		if len(names.names) == 0 {
+			w.empty = true
+			return true, nil
 		}
 		*pattern.names = names.names
-		w.empty = w.empty || len(names.names) == 0
 	}
-	w.named = true
 	return true, nil
 }
 
-// logNames remembers for a moment what namesInLogs found, and how far it came.
+// frequent reports whether index has as many logs of the filter as the search is
+// after: anywhere in its period, or for a page in the next hours to search.
+func (w *logWalk) frequent(index string) (bool, error) {
+	if w.wanted == 0 {
+		return false, nil
+	}
+	filter := w.filter
+	if w.page {
+		newest := common.GetTimestamp()
+		if filter.EndTimestamp != 0 {
+			newest = min(newest, filter.EndTimestamp)
+		}
+		filter.StartTimestamp = max(filter.StartTimestamp, newest-2*logWindowFirst)
+	}
+	db, ended, cancel := w.database(logWindowTime / 2)
+	defer cancel()
+	tx, err := selectLogs(db.Model(&Log{}), w.userId, filter)
+	if err != nil {
+		return false, err
+	}
+	found, err := countLogs(tx, logIndexHint(index), w.wanted)
+	if err != nil && ended(err) {
+		return false, nil
+	}
+	return int(found) >= w.wanted, err
+}
+
+// logNames remembers for a while what namesInLogs found, and how far it came.
 var logNames = struct {
 	sync.Mutex
 	found map[[2]string]foundLogNames
@@ -428,31 +548,29 @@ var logNames = struct {
 
 type foundLogNames struct {
 	db       *gorm.DB
-	at       time.Time
+	began    time.Time // names that came up since may be missing
 	names    []string
 	after    string // the last name that was looked at
-	complete bool   // all were, or too many match
+	complete bool   // all were
 }
 
-// namesInLogs returns the names of a column that a pattern stands for, at most
-// one more than logNamesMost. There may be many thousands to look at, each with a
-// page of the index of its own, so it does so in steps too.
-func (w *logWalk) namesInLogs(column string, value string) (found foundLogNames, err error) {
+// namesInLogs returns the names of a column that a pattern stands for, or some
+// of them when there are more than most. There may be many thousands to look at,
+// each with a page of the index of its own, so it does so in steps too.
+func (w *logWalk) namesInLogs(column string, value string, most int) (found foundLogNames, err error) {
 	key := [2]string{column, value}
 	logNames.Lock()
 	found = logNames.found[key]
 	logNames.Unlock()
-	found.names = slices.Clip(found.names) // others may go on from the same place
-	// A name that came up since is only in the latest logs (logWalk.run).
-	if found.db != LOG_DB || time.Since(found.at) > time.Minute {
-		found = foundLogNames{db: LOG_DB}
+	if found.db != LOG_DB || time.Since(found.began) > logNamesKnown {
+		found = foundLogNames{db: LOG_DB, began: time.Now()}
 	}
 	condition, pattern, err := buildLogLikeCondition("name", value)
 	if err != nil {
 		return found, err
 	}
+	found.names = slices.Clip(found.names) // others may go on from the same place
 	defer func() {
-		found.at = time.Now()
 		logNames.Lock()
 		defer logNames.Unlock()
 		if len(logNames.found) >= 100 {
@@ -460,8 +578,8 @@ func (w *logWalk) namesInLogs(column string, value string) (found foundLogNames,
 		}
 		logNames.found[key] = found
 	}()
-	const least, most = 20, 5000
-	for step, first := 500, true; !found.complete; first = false {
+	const leastStep, mostStep = 20, 5000
+	for step, first := 200, true; !found.complete && len(found.names) <= most; first = false {
 		left := time.Until(w.deadline)
 		if !first && left < logWindowTime/10 {
 			return found, nil
@@ -471,6 +589,9 @@ func (w *logWalk) namesInLogs(column string, value string) (found foundLogNames,
 		next := db.Table("logs").Distinct(column+" AS name").Where(column+" > ?", found.after).Order(column).Limit(step)
 		if !common.UsingLogDatabase(common.DatabaseTypeMySQL) {
 			next = db.Raw("WITH RECURSIVE names(name) AS (SELECT MIN("+column+") FROM logs WHERE "+column+" > ? UNION ALL SELECT (SELECT MIN("+column+") FROM logs WHERE "+column+" > names.name) FROM names WHERE names.name IS NOT NULL) SELECT name FROM names WHERE name IS NOT NULL LIMIT ?", found.after, step)
+		} else if beginning, _, _ := strings.Cut(pattern, "%"); beginning != "" {
+			// All of them are in one place of the index.
+			next = next.Where(column+" LIKE ? ESCAPE '!'", beginning+"%")
 		}
 		var names []struct {
 			Name    string
@@ -482,10 +603,10 @@ func (w *logWalk) namesInLogs(column string, value string) (found foundLogNames,
 		switch {
 		case err != nil && !ended(err):
 			return found, err
-		case err != nil && step == least:
+		case err != nil && step == leastStep:
 			return found, ErrLogSearchTooLong
 		case err != nil:
-			step = max(step/5, least)
+			step = max(step/5, leastStep)
 			continue
 		}
 		for _, name := range names {
@@ -494,9 +615,9 @@ func (w *logWalk) namesInLogs(column string, value string) (found foundLogNames,
 				found.names = append(found.names, name.Name)
 			}
 		}
-		found.complete = len(names) < step || len(found.names) > logNamesMost
+		found.complete = len(names) < step
 		if time.Since(began) < logWindowTime/4 {
-			step = min(step*3, most)
+			step = min(step*3, mostStep)
 		}
 	}
 	return found, nil
@@ -511,6 +632,10 @@ func (w *logWalk) rareIndex() error {
 		return nil // the other databases know that by themselves
 	}
 	w.rareRead = true
+	most := logsOfRareValue
+	if w.wanted == 0 {
+		most *= 5 // going back by time would read very many others for a sum
+	}
 	indexes := w.filter.valueIndexes()
 	if w.userId != 0 {
 		indexes = []string{"idx_logs_user_id"}
@@ -533,8 +658,8 @@ func (w *logWalk) rareIndex() error {
 		tx, err := selectLogs(db.Model(&Log{}), w.userId, value)
 		if err == nil {
 			var found int64
-			found, err = countLogs(tx, logIndexHint(index), logsOfRareValue+1)
-			if err == nil && int(found) <= logsOfRareValue {
+			found, err = countLogs(tx, logIndexHint(index), most+1)
+			if err == nil && int(found) <= most {
 				w.rare = index
 			}
 		}
@@ -607,6 +732,7 @@ func (search LogSearch) find(ctx context.Context) (page LogSearchPage, err error
 		return page, err
 	}
 	skip := position.skip
+	walk.page, walk.wanted = true, skip+search.Num+1
 	if !ok {
 		page.Next, page.SearchedTo = walk.position(skip)
 		return page, nil
@@ -701,6 +827,7 @@ func CountLogs(ctx context.Context, search LogSearch) (total int64, atLeast bool
 		return 0, true, err
 	}
 	defer leave()
+	walk.wanted = LogCountCap + 1
 	all, err := walk.run(func(db *gorm.DB, filter LogFilter, index string) (bool, error) {
 		tx, err := selectLogs(db, walk.userId, filter)
 		if err != nil {
@@ -712,7 +839,7 @@ func CountLogs(ctx context.Context, search LogSearch) (total int64, atLeast bool
 		}
 		return total > int64(LogCountCap), err
 	})
-	if total > int64(LogCountCap) {
+	if walk.plenty || total > int64(LogCountCap) {
 		return int64(LogCountCap), true, err
 	}
 	return total, !all, err
@@ -729,13 +856,12 @@ func SumLogs(ctx context.Context, search LogSearch) (sum LogSum, err error) {
 		return sum, nil
 	}
 	defer leave()
+	walk.filter.Type = LogTypeUnknown // only consumption counts, whatever the list shows
 	hourly := walk.filter.summedByHour(walk.userId)
 	walk.named = walk.named || hourly
-	if walk.window == 0 {
-		// All logs that match are read, unless their hours were added up.
-		if walk.window = 24 * logWindowFirst; hourly {
-			walk.window = logWindowMost
-		}
+	// All logs that match are read, unless their hours were added up.
+	if walk.firstWindow = 24 * logWindowFirst; hourly {
+		walk.firstWindow = logWindowMost
 	}
 	all, err := walk.run(func(db *gorm.DB, filter LogFilter, index string) (bool, error) {
 		quota, err := sumQuota(db, walk.userId, filter, index)

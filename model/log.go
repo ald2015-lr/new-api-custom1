@@ -122,8 +122,9 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 
 // Log is a usage log. The index of a filter goes on with created_at, id and type,
 // so that it finds the newest logs of a value, also those of one type, without
-// reading the others. Those of the token and the username also have the quota,
-// for the statistics; LogHourUsage has it for the other filters.
+// reading the others. The user is in it too, for the logs of one user with that
+// value: one with very many logs may have none of them. The quota is for the
+// statistics; LogHourUsage has it for all users.
 //
 // On a table that is there already, the migration leaves the index of a name as it
 // is; BuildLargeIndexes builds it again. index_username_model_name had the model
@@ -131,14 +132,14 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 // the logs of a model on a channel; under another name it would be one more.
 type Log struct {
 	Id                int    `json:"id" gorm:"index:idx_created_at_id,priority:2;index:idx_user_id_id,priority:2;index:idx_created_at_type,priority:3;index:idx_logs_user_id,priority:3;index:idx_logs_username,priority:3;index:idx_logs_token_name,priority:3;index:idx_logs_model_name,priority:3;index:idx_logs_channel_id,priority:3;index:idx_logs_group,priority:3;index:index_username_model_name,priority:4"`
-	UserId            int    `json:"user_id" gorm:"index:idx_logs_user_id,priority:1;index:idx_user_id_id,priority:1"`
+	UserId            int    `json:"user_id" gorm:"index:idx_logs_user_id,priority:1;index:idx_user_id_id,priority:1;index:idx_created_at_type,priority:4;index:idx_logs_token_name,priority:5;index:idx_logs_model_name,priority:5;index:idx_logs_channel_id,priority:5;index:idx_logs_group,priority:5"`
 	CreatedAt         int64  `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:1;index:idx_created_at_type,priority:2;index:idx_logs_user_id,priority:2;index:idx_logs_username,priority:2;index:idx_logs_token_name,priority:2;index:idx_logs_model_name,priority:2;index:idx_logs_channel_id,priority:2;index:idx_logs_group,priority:2;index:index_username_model_name,priority:3"`
 	Type              int    `json:"type" gorm:"index:idx_created_at_type,priority:1;index:idx_logs_user_id,priority:4;index:idx_logs_username,priority:4;index:idx_logs_token_name,priority:4;index:idx_logs_model_name,priority:4;index:idx_logs_channel_id,priority:4;index:idx_logs_group,priority:4;index:index_username_model_name,priority:5"`
 	Content           string `json:"content"`
 	Username          string `json:"username" gorm:"index:idx_logs_username,priority:1;default:''"`
 	TokenName         string `json:"token_name" gorm:"index:idx_logs_token_name,priority:1;default:''"`
 	ModelName         string `json:"model_name" gorm:"index:idx_logs_model_name,priority:1;index:index_username_model_name,priority:1;default:''"`
-	Quota             int    `json:"quota" gorm:"default:0;index:idx_logs_username,priority:5;index:idx_logs_token_name,priority:5"`
+	Quota             int    `json:"quota" gorm:"default:0;index:idx_logs_username,priority:5;index:idx_logs_token_name,priority:6;index:idx_logs_model_name,priority:6;index:idx_logs_channel_id,priority:6;index:idx_logs_group,priority:6"`
 	PromptTokens      int    `json:"prompt_tokens" gorm:"default:0"`
 	CompletionTokens  int    `json:"completion_tokens" gorm:"default:0"`
 	UseTime           int    `json:"use_time" gorm:"default:0"`

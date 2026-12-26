@@ -37,15 +37,15 @@ var largeIndexes = []largeIndex{
 	{"logs", "idx_logs_user_usage", "user_id, created_at, id, type, quota, prompt_tokens, completion_tokens, channel_id, model_name, token_name, #group", 220, 0},
 	// The statistics of all users.
 	{"logs", "idx_logs_time_usage", "created_at, type, quota, prompt_tokens, completion_tokens", 90, 0},
-	// The newest logs of a channel, a model and so on, also of one type. A new
-	// table gets them from the tags of Log.
-	{"logs", "idx_logs_channel_id", "channel_id, created_at, id, type", 65, 35},
-	{"logs", "idx_logs_model_name", "model_name, created_at, id, type", 80, 50},
-	{"logs", "idx_logs_group", "#group, created_at, id, type", 70, 35},
-	{"logs", "idx_logs_token_name", "token_name, created_at, id, type, quota", 80, 35},
+	// The newest logs of a channel, a model and so on, also of one type or one
+	// user, and their quota. A new table gets them from the tags of Log.
+	{"logs", "idx_logs_channel_id", "channel_id, created_at, id, type, user_id, quota", 85, 35},
+	{"logs", "idx_logs_model_name", "model_name, created_at, id, type, user_id, quota", 100, 50},
+	{"logs", "idx_logs_group", "#group, created_at, id, type, user_id, quota", 90, 35},
+	{"logs", "idx_logs_token_name", "token_name, created_at, id, type, user_id, quota", 90, 35},
 	{"logs", "idx_logs_username", "username, created_at, id, type, quota", 85, 40},
 	{"logs", "index_username_model_name", "model_name, channel_id, created_at, id, type", 90, 65},
-	{"logs", "idx_created_at_type", "type, created_at, id", 50, 50},
+	{"logs", "idx_created_at_type", "type, created_at, id, user_id", 60, 50},
 	// The dashboard of all users, the rankings and the order of the model square.
 	{"quota_data", "idx_quota_data_time_usage", "created_at, model_name, count, quota, token_used, cache_read_tokens, cache_creation_tokens", 130, 0},
 	// The dashboard of one user, and of the top users.

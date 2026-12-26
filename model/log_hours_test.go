@@ -1,6 +1,7 @@
 package model
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -133,5 +134,56 @@ func TestOldLogsAreDeletedInBatches(t *testing.T) {
 			require.NoError(t, db.Model(&Log{}).Order("created_at").Pluck("created_at", &left).Error)
 			assert.Equal(t, []int64{1025, 1026, 1027, 1028, 1029}, left)
 		})
+	}
+}
+
+// The statistics with two filters do not go through every combination of channel,
+// model and group that was used in each hour.
+func TestLogSumsWithTwoFiltersReadTheirCombinationsOnly(t *testing.T) {
+	const hours, channels, models, groups = 200, 20, 10, 5
+	db := useLogPageDatabase(t, "mysql", &Log{}, &User{}, &Channel{}, &LogHour{}, &LogHourUsage{})
+	now := common.GetTimestamp()
+	end := now - now%logHour - logHour
+	var stored []LogHour
+	var usages []LogHourUsage
+	for hour := range hours {
+		start := end - int64(hour+1)*logHour
+		stored = append(stored, LogHour{StartedAt: start, Detailed: true})
+		for model := range models {
+			usages = append(usages, LogHourUsage{Kind: logUsageByModel, StartedAt: start, Number: model, ModelName: fmt.Sprint("chat-", model)})
+		}
+		for i := range channels * models * groups {
+			usages = append(usages, LogHourUsage{StartedAt: start, Number: i, ChannelId: i%channels + 1, ModelName: fmt.Sprint("chat-", i/channels%models), UseGroup: fmt.Sprint("group-", i/channels/models), Quota: 1})
+		}
+	}
+	require.NoError(t, db.CreateInBatches(&stored, 1000).Error)
+	require.NoError(t, db.CreateInBatches(&usages, 5000).Error)
+	require.NoError(t, db.Create(&Log{CreatedAt: end - hours*logHour, Type: LogTypeConsume, Username: "x"}).Error)
+	require.NoError(t, db.Exec("ANALYZE TABLE log_hour_usages").Error)
+	for name, test := range map[string]struct {
+		filter LogFilter
+		want   int64
+	}{
+		"channel and model":    {LogFilter{Channel: 3, ModelName: "chat-3"}, hours * groups},
+		"channel and group":    {LogFilter{Channel: 3, Group: "group-1"}, hours * models},
+		"model and group":      {LogFilter{ModelName: "chat-3", Group: "group-1"}, hours * channels},
+		"channel, model group": {LogFilter{Channel: 3, ModelName: "chat-3", Group: "group-1"}, hours},
+		"channel and pattern":  {LogFilter{Channel: 3, ModelName: "chat%"}, hours * groups * models},
+		"pattern and group":    {LogFilter{ModelName: "%-3%", Group: "group-1"}, hours * channels},
+		"unused channel":       {LogFilter{Channel: 90, Group: "group-1"}, 0},
+		"no such model":        {LogFilter{ModelName: "%nothing%", Group: "group-1"}, 0},
+	} {
+		require.NoError(t, db.Exec("FLUSH LOCAL STATUS").Error)
+		sum, err := SumLogs(t.Context(), LogSearch{All: true, Filter: test.filter})
+		require.NoError(t, err)
+		assert.Equal(t, LogSum{Quota: test.want}, sum, name)
+		var status []struct{ Value int64 }
+		require.NoError(t, db.Raw("SHOW SESSION STATUS LIKE 'Handler_read%'").Scan(&status).Error)
+		var rows int64
+		for _, counter := range status {
+			rows += counter.Value
+		}
+		// All combinations would be 200,000.
+		assert.Less(t, rows, int64(30_000), name)
 	}
 }
