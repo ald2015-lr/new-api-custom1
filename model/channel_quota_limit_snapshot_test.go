@@ -256,6 +256,8 @@ func TestChannelQuotaLimitUsageDatabaseMatrix(t *testing.T) {
 				{ChannelId: 1, LimitQuota: 1000, UsedQuota: 100, UsedCount: 1, PeriodStart: yesterday},
 				{ChannelId: 2, LimitCount: 3, DailyReset: true, UsedQuota: 900, UsedCount: 3, PeriodStart: yesterday},
 				{ChannelId: 3, LimitCount: 3, DailyReset: true, UsedQuota: 900, UsedCount: 2, PeriodStart: today},
+				// The day of the node that wrote it last began later than here.
+				{ChannelId: 4, LimitQuota: 1000, DailyReset: true, UsedQuota: 10, UsedCount: 1, PeriodStart: today + 8*3600},
 			}).Error)
 			assert.False(t, exhausted(2), "yesterday's usage does not count today")
 			var wg sync.WaitGroup
@@ -288,6 +290,11 @@ func TestChannelQuotaLimitUsageDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, [3]int64{30, 3, today}, [3]int64{row.UsedQuota, row.UsedCount, row.PeriodStart})
 			row = channelQuotaLimitRow(t, 3)
 			assert.Equal(t, [3]int64{905, 3, today}, [3]int64{row.UsedQuota, row.UsedCount, row.PeriodStart})
+			AddChannelQuotaLimitUsage(4, 990, 1)
+			assert.True(t, exhausted(4), "a node with another time zone counts too")
+			FlushChannelQuotaLimitUsage()
+			row = channelQuotaLimitRow(t, 4)
+			assert.Equal(t, [3]int64{1000, 2, today + 8*3600}, [3]int64{row.UsedQuota, row.UsedCount, row.PeriodStart})
 
 			// Refunds stop at zero.
 			UpdateChannelUsedQuotaForRequestRefund(2, -100)

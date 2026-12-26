@@ -70,9 +70,9 @@ func (l ChannelQuotaLimit) CurrentUsedCount(now time.Time) int64 {
 }
 
 // withUsage returns the limit after usage made on the day that starts at day,
-// exactly as channelQuotaRow.write changes its row.
-func (l ChannelQuotaLimit) withUsage(day int64, usage channelQuotaUsage) ChannelQuotaLimit {
-	if l.DailyReset && l.PeriodStart > day {
+// exactly as channelQuotaRow.write changes its row at now.
+func (l ChannelQuotaLimit) withUsage(day int64, usage channelQuotaUsage, now time.Time) ChannelQuotaLimit {
+	if l.DailyReset && l.PeriodStart > day && day < channelQuotaPeriodStart(now) {
 		return l
 	}
 	if l.DailyReset && l.PeriodStart < day {
@@ -171,9 +171,9 @@ func addChannelQuotaPendingLocked(channelId int, day int64, usage channelQuotaUs
 // withPendingLocked adds this node's queued usage to a limit read from the
 // database. The caller holds channelQuotaLimitMu.
 func withPendingLocked(limit ChannelQuotaLimit) ChannelQuotaLimit {
-	days := channelQuotaPending[limit.ChannelId]
+	days, now := channelQuotaPending[limit.ChannelId], time.Now()
 	for _, day := range slices.Sorted(maps.Keys(days)) {
-		limit = limit.withUsage(day, days[day])
+		limit = limit.withUsage(day, days[day], now)
 	}
 	return limit
 }
@@ -192,15 +192,19 @@ type channelQuotaDay struct {
 
 // write adds the usage with one statement per day and drops each day it has
 // written. The row starts again at the first usage of a new day; usage of a day
-// that is over no longer counts.
+// that is over no longer counts then. A row can also be ahead of a day that is
+// not over here, when its last writer has another time zone or a clock ahead:
+// the usage counts into the period of the row, or a limit would not hold until
+// the days meet.
 func (r *channelQuotaRow) write(db *gorm.DB) error {
-	const newDay, overDay = "daily_reset = ? AND period_start < ?", "daily_reset = ? AND period_start > ?"
+	const newDay, overDay = "daily_reset = ? AND period_start < ?", "? AND daily_reset = ? AND period_start > ?"
 	for len(r.days) > 0 {
 		day, usage := r.days[0].day, r.days[0].usage
+		over := day < channelQuotaPeriodStart(time.Now())
 		used := func(column string, delta int64) clause.Assignment {
 			return clause.Assignment{Column: clause.Column{Name: column}, Value: gorm.Expr(
 				"CASE WHEN "+newDay+" THEN ? WHEN "+overDay+" THEN "+column+" WHEN "+column+" + ? < 0 THEN 0 ELSE "+column+" + ? END",
-				true, day, max(delta, 0), true, day, delta, delta)}
+				true, day, max(delta, 0), over, true, day, delta, delta)}
 		}
 		if err := db.Model(&ChannelQuotaLimit{}).Where("channel_id = ?", r.channelId).Clauses(clause.Set{
 			used("used_quota", usage.quota),
@@ -448,7 +452,8 @@ func AddChannelQuotaLimitUsage(channelId int, quota int, requests int) {
 	if _, limited := channelQuotaLimits()[channelId]; !limited {
 		return
 	}
-	day := channelQuotaPeriodStart(time.Now())
+	now := time.Now()
+	day := channelQuotaPeriodStart(now)
 	usage := channelQuotaUsage{quota: int64(quota), count: int64(requests)}
 	channelQuotaLimitMu.Lock()
 	defer channelQuotaLimitMu.Unlock()
@@ -456,7 +461,7 @@ func AddChannelQuotaLimitUsage(channelId int, quota int, requests int) {
 	if !limited {
 		return
 	}
-	limit = limit.withUsage(day, usage)
+	limit = limit.withUsage(day, usage, now)
 	replaceChannelQuotaLimitLocked(channelId, &limit)
 	addChannelQuotaPendingLocked(channelId, day, usage, channelQuotaFlushDelay)
 }
