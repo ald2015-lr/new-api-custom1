@@ -7772,6 +7772,7 @@
     "Send a user safety identifier to OpenAI": "Отправлять в OpenAI идентификатор безопасности пользователя",
     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "Отправлять chat completions на OpenAI-совместимый /v1/chat/completions вместо нативного /api/chat Ollama",
     "Send code": "Отправить код",
+    "Send code in {{time}}": "Отправить код через {{time}}",
     "Send keep-alive data every interval while waiting so clients and proxies do not time out. Streaming responses get an SSE comment line (\": PING\").": "Во время ожидания отправлять keep-alive данные с заданным интервалом, чтобы клиенты и прокси не обрывали соединение по тайм-ауту. Потоковые ответы получают строку комментария SSE (\": PING\").",
     "Send reset email": "Отправить письмо для сброса пароля",
     "Send the original request body to upstream without conversion. Only available for native forwarding routes.": "Отправлять исходное тело запроса вышестоящему серверу без преобразования. Доступно только для маршрутов с нативной пересылкой.",

@@ -606,7 +606,7 @@ describe('Email code of an account whose address the site refuses', () => {
 
     // The wait for the next mail goes on from the first code.
     expect(
-      screen.getByRole('button', { name: /^New code in (1:00|0:5\d)$/ })
+      screen.getByRole('button', { name: /^Send code in (1:00|0:5\d)$/ })
     ).toBeDisabled()
     pastTheWait()
     await user.type(field, 'letters@qq.com{Enter}')
@@ -670,7 +670,11 @@ describe('Email code of an account whose address the site refuses', () => {
     expect(
       await screen.findByLabelText('Email Address')
     ).toHaveAccessibleDescription(
-      'Accepted here: @example.org, @qq.com A QQ mailbox needs the QQ number, for example 123456789@qq.com. No dot or plus sign before the @.'
+      [
+        'Accepted here: @example.org, @qq.com',
+        'A QQ mailbox needs the QQ number, for example 123456789@qq.com.',
+        'No dot or plus sign before the @.',
+      ].join('\n')
     )
     expect(screen.getByText(/replaces the old address/)).toBeVisible()
   })

@@ -7772,6 +7772,7 @@
     "Send a user safety identifier to OpenAI": "Gửi mã định danh an toàn của người dùng tới OpenAI",
     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "Gửi yêu cầu chat completions tới /v1/chat/completions tương thích OpenAI thay vì /api/chat gốc của Ollama",
     "Send code": "Gửi mã",
+    "Send code in {{time}}": "Gửi mã sau {{time}}",
     "Send keep-alive data every interval while waiting so clients and proxies do not time out. Streaming responses get an SSE comment line (\": PING\").": "Trong khi chờ, gửi dữ liệu duy trì kết nối theo mỗi khoảng thời gian để máy khách và proxy không bị hết thời gian chờ. Phản hồi phát trực tuyến sẽ nhận một dòng chú thích SSE (\": PING\").",
     "Send reset email": "Gửi email đặt lại",
     "Send the original request body to upstream without conversion. Only available for native forwarding routes.": "Gửi phần thân yêu cầu gốc lên upstream mà không chuyển đổi. Chỉ dùng được cho các tuyến chuyển tiếp nguyên bản.",

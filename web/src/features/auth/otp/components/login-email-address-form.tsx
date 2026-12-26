@@ -120,7 +120,7 @@ export function LoginEmailAddressForm(props: { email: LoginEmailCode }) {
 
   let action = t('Send code')
   if (wait.active) {
-    action = t('New code in {{time}}', { time: formatWait(wait.secondsLeft) })
+    action = t('Send code in {{time}}', { time: formatWait(wait.secondsLeft) })
   }
 
   return (
@@ -150,7 +150,9 @@ export function LoginEmailAddressForm(props: { email: LoginEmailCode }) {
                 />
               </FormControl>
               {accepted.length > 0 && (
-                <FormDescription>{accepted.join(' ')}</FormDescription>
+                <FormDescription className='whitespace-pre-line'>
+                  {accepted.join('\n')}
+                </FormDescription>
               )}
               <FormMessage />
             </FormItem>
