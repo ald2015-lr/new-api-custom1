@@ -59,3 +59,11 @@ export function formatPricingNumber(value: unknown): string {
   const normalized = snapFloatDrift(num)
   return Number.parseFloat(normalized.toFixed(DISPLAY_DECIMALS)).toString()
 }
+
+/**
+ * Fifteen significant digits drop float noise such as 3.3000000000000003, keep
+ * every digit an administrator enters, and never turn a small price into zero.
+ */
+export function roundPrice(price: number): number {
+  return Number(price.toPrecision(15))
+}

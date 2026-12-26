@@ -43,13 +43,26 @@ export function adjustSyncPrice(
   if (rate === null || !Number.isFinite(rate) || rate <= 0) {
     return { error: 'A valid site exchange rate is required.' }
   }
+  return mapSyncPriceAmounts(values, (amount) =>
+    adjustPriceAmount(amount, mode, rate)
+  )
+}
+
+/**
+ * Converts every amount of a price and keeps its tiers, conditions and request
+ * rules. `convert` returns null for an amount it cannot represent.
+ */
+export function mapSyncPriceAmounts(
+  values: PricingSyncValues,
+  convert: (amount: number) => number | null
+): AdjustedSyncPrice {
   const adjusted = { ...values }
   if (values.billing_mode !== 'tiered_expr') {
     const field =
       typeof values.model_price === 'number' ? 'model_price' : 'model_ratio'
     const amount = values[field]
     if (typeof amount !== 'number') return { error: 'Unset price' }
-    const price = adjustPriceAmount(amount, mode, rate)
+    const price = convert(amount)
     if (price === null) {
       return { error: 'The adjusted price is outside the supported range.' }
     }
@@ -94,14 +107,14 @@ export function adjustSyncPrice(
     if (!document || document.root.kind !== 'tier') return unsupported
     const tier = document.root
     if (tier.billingUnit === 'request') {
-      const price = adjustPriceAmount(Number(tier.fixedPrice), mode, rate)
+      const price = convert(Number(tier.fixedPrice))
       if (price === null) {
         return { error: 'The adjusted price is outside the supported range.' }
       }
       tier.fixedPrice = String(price)
     } else {
       for (const entry of tier.prices) {
-        const price = adjustPriceAmount(Number(entry.value), mode, rate)
+        const price = convert(Number(entry.value))
         if (price === null) {
           return { error: 'The adjusted price is outside the supported range.' }
         }

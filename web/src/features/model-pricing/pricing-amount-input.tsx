@@ -21,7 +21,10 @@ import { useTranslation } from 'react-i18next'
 
 import { Input } from '@/components/ui/input'
 import { InputGroupInput } from '@/components/ui/input-group'
-import { formatPricingNumber } from '@/features/system-settings/models/pricing-format'
+import {
+  formatPricingNumber,
+  roundPrice,
+} from '@/features/system-settings/models/pricing-format'
 
 import { USD_PRICING_CURRENCY, type PricingCurrency } from './currency'
 
@@ -109,8 +112,15 @@ export function PricingAmountInput({
             setDraft({ text: next, source, rate: currency.exchangeRate })
             return
           }
-          const canonical =
-            next === '' || next === '.' ? '' : formatPricingNumber(nextUSD)
+          let canonical = ''
+          if (next !== '' && next !== '.') {
+            canonical = formatPricingNumber(nextUSD)
+            // Twelve decimals are too few for a tiny amount: rounding it there
+            // would lose digits, or turn a price above zero into a free one.
+            if (Math.abs(Number(canonical) - nextUSD) > nextUSD * 1e-7) {
+              canonical = String(roundPrice(nextUSD))
+            }
+          }
           const nextSource =
             typeof value === 'number' ? String(Number(canonical)) : canonical
           setDraft({
