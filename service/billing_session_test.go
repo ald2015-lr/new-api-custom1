@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/internal/dbfault"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -223,14 +225,15 @@ func TestWalletBillingSessionMovesWalletUsageByNetCharge(t *testing.T) {
 }
 
 // The settlement after an answer. An error that shows that the database changed
-// nothing is tried again and the request is charged once. When it stays, the
-// usage log claims what was really charged, the reservation, and tells the
-// administrator what the request cost. A lost connection leaves the result open:
-// the settlement is not repeated.
+// nothing, a connection lost before COMMIT among them, is tried again and the
+// request is charged once. When it stays, the usage log claims what was really
+// charged, the reservation, and tells the administrator what the request cost. A
+// COMMIT without an answer leaves the result open: it is not repeated.
 func TestFailedSettlementIsNotClaimedByTheUsageLog(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const walletQuota, reserved, cost = 1_000_000, 500, 800
-	deadlock, lost := error(&mysqldriver.MySQLError{Number: 1213, Message: "Deadlock found"}), mysqldriver.ErrInvalidConn
+	deadlock, lost, lostCommit := error(&mysqldriver.MySQLError{Number: 1213, Message: "Deadlock found"}), mysqldriver.ErrInvalidConn, errors.New("no answer to the COMMIT")
+	pool := dbfault.Use(t, model.DB)
 	var failure error
 	failures, attempts := 0, 0
 	const callback = "test:settlement_failures"
@@ -239,10 +242,15 @@ func TestFailedSettlementIsNotClaimedByTheUsageLog(t *testing.T) {
 			return
 		}
 		attempts++
-		if failures > 0 {
-			failures--
-			_ = tx.AddError(failure)
+		if failures == 0 {
+			return
 		}
+		failures--
+		if failure == lostCommit {
+			pool.LoseCommit = true
+			return
+		}
+		_ = tx.AddError(failure)
 	}))
 	t.Cleanup(func() { require.NoError(t, model.DB.Callback().Update().Remove(callback)) })
 
@@ -257,7 +265,8 @@ func TestFailedSettlementIsNotClaimedByTheUsageLog(t *testing.T) {
 	}{
 		{"deadlock, then settled", deadlock, 2, 3, cost, cost, ""},
 		{"deadlock every time", deadlock, 3, 3, reserved, reserved, `{"quota":800,"charged":500}`},
-		{"connection lost", lost, 1, 1, reserved, cost, `{"quota":800,"charged":500,"result_unknown":true}`},
+		{"connection lost, then settled", lost, 1, 2, cost, cost, ""},
+		{"no answer to the COMMIT", lostCommit, 1, 1, reserved, cost, `{"quota":800,"charged":500,"result_unknown":true}`},
 	} {
 		for j, source := range []string{BillingSourceWallet, BillingSourceSubscription} {
 			t.Run(tc.name+", "+source, func(t *testing.T) {

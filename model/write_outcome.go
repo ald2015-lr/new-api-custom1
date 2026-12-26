@@ -27,28 +27,41 @@ const writeAttempts = 3
 // before the third is twice as long.
 var writeRepeatPause = 200 * time.Millisecond
 
-// undoneTransactionError is a connection lost before COMMIT was sent. The
-// server undoes the transaction, so nothing of it stays.
+// undoneTransactionError is a write that left nothing behind although its
+// connection was lost: the loss came before COMMIT was sent, and the server
+// undoes such a transaction, or a look at the database showed it.
 type undoneTransactionError struct{ error }
 
 func (e undoneTransactionError) Unwrap() error { return e.error }
 
 // transact runs fn in a transaction. Unlike with DB.Transaction, the error
 // tells whether a lost connection leaves the result open: only when the COMMIT
-// had been sent does IsWriteResultUnknown report true.
+// had been sent does IsWriteResultUnknown report true. A single statement needs
+// it as much as several do: gorm sends START TRANSACTION before and COMMIT after
+// it, and a pooled connection that died unnoticed fails at the first of them.
 func transact(fn func(tx *gorm.DB) error) error {
+	return transactOn(DB, fn)
+}
+
+func transactOn(db *gorm.DB, fn func(tx *gorm.DB) error) error {
 	commitSent := false
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	err := db.Transaction(func(tx *gorm.DB) error {
 		if err := fn(tx); err != nil {
 			return err
 		}
 		commitSent = true
 		return nil
 	})
-	if !commitSent && connectionLost(err) {
+	if !commitSent && IsWriteResultUnknown(err) {
 		return undoneTransactionError{err}
 	}
 	return err
+}
+
+// repeatTransaction runs fn in a transaction, and up to two times more like
+// RepeatFailedWrite. fn must not leave anything behind outside tx.
+func repeatTransaction(fn func(tx *gorm.DB) error) error {
+	return RepeatFailedWrite(func() error { return transact(fn) })
 }
 
 // RepeatFailedWrite runs write, and up to two times more as long as it fails

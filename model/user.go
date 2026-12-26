@@ -1661,7 +1661,7 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 		}
 		return nil
 	}
-	if err := RepeatFailedWrite(func() error { return increaseUserQuota(DB, id, quota) }); err != nil {
+	if err := repeatTransaction(func(tx *gorm.DB) error { return increaseUserQuotaTx(tx, id, quota) }); err != nil {
 		return err
 	}
 	if common.RedisEnabled {
@@ -1674,8 +1674,8 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	return nil
 }
 
-func increaseUserQuota(db *gorm.DB, id int, quota int) (err error) {
-	result := db.Model(&User{}).
+func increaseUserQuotaTx(tx *gorm.DB, id int, quota int) error {
+	result := tx.Model(&User{}).
 		Where("id = ? AND quota <= ?", id, common.MaxWalletQuota-quota).
 		Update("quota", gorm.Expr("quota + ?", quota))
 	if result.Error != nil {
@@ -1685,7 +1685,7 @@ func increaseUserQuota(db *gorm.DB, id int, quota int) (err error) {
 		return nil
 	}
 	var count int64
-	if err := db.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
+	if err := tx.Model(&User{}).Where("id = ?", id).Count(&count).Error; err != nil {
 		return err
 	}
 	if count == 0 {
@@ -1718,8 +1718,18 @@ func RefundUserQuota(id int, quota int, chargedAt int64) error {
 		} else {
 			addNewRecord(BatchUpdateTypeUserQuota, id, quota)
 		}
-	} else if err := RepeatFailedWrite(func() error { return refundUserQuotaDB(DB, id, quota, chargedAt) }); err != nil {
-		return err
+	} else {
+		done := false
+		err := repeatTransaction(func(tx *gorm.DB) (err error) {
+			done, err = refundUnsettledChargeTx(tx, id, quota, chargedAt)
+			return err
+		})
+		if err == nil && !done {
+			err = repeatTransaction(func(tx *gorm.DB) error { return refundSettledChargeTx(tx, id, quota, chargedAt) })
+		}
+		if err != nil {
+			return err
+		}
 	}
 	if common.RedisEnabled {
 		gopool.Go(func() {
@@ -1731,49 +1741,49 @@ func RefundUserQuota(id int, quota int, chargedAt int64) error {
 	return nil
 }
 
-// refundUserQuotaDB writes a usage refund directly. The common case, a charge
-// applied after the last settlement, is one statement; a refund that may
-// cross a settlement is booked under the account lock.
-func refundUserQuotaDB(db *gorm.DB, id int, quota int, chargedAt int64) error {
+// refundUnsettledChargeTx writes the refund of a usage charge that no bonus
+// settlement has attributed, the common case, in one statement. It is false,
+// and nothing is written, when the charge may be older than the last settlement:
+// refundSettledChargeTx is for that. In a transaction it has to be the first
+// statement on the user, for it locks like every other scoped UPDATE.
+func refundUnsettledChargeTx(tx *gorm.DB, id int, quota int, chargedAt int64) (done bool, err error) {
 	if chargedAt <= 0 {
-		return increaseUserQuota(db, id, quota)
+		return true, increaseUserQuotaTx(tx, id, quota)
 	}
-	result := db.Model(&User{}).
+	result := tx.Model(&User{}).
 		Where("id = ? AND quota <= ? AND bonus_settled_at < ?", id, common.MaxWalletQuota-quota, chargedAt-bonusRefundSkewSeconds).
 		Updates(map[string]any{
 			"quota":              gorm.Expr("quota + ?", quota),
 			"wallet_spent_quota": gorm.Expr("wallet_spent_quota - ?", quota),
 		})
-	if result.Error != nil {
-		return result.Error
+	return result.RowsAffected == 1, result.Error
+}
+
+// refundSettledChargeTx books a refund that may cross a settlement under the
+// account lock.
+func refundSettledChargeTx(tx *gorm.DB, id int, quota int, chargedAt int64) error {
+	acct, err := lockBonusAccount(tx, id)
+	if err != nil {
+		return err
 	}
-	if result.RowsAffected == 1 {
-		return nil
+	if acct.DeletedAt.Valid {
+		return gorm.ErrRecordNotFound
 	}
-	return db.Transaction(func(tx *gorm.DB) error {
-		acct, err := lockBonusAccount(tx, id)
-		if err != nil {
-			return err
-		}
-		if acct.DeletedAt.Valid {
-			return gorm.ErrRecordNotFound
-		}
-		if acct.Quota > common.MaxWalletQuota-int64(quota) {
-			return ErrWalletQuotaLimitExceeded
-		}
-		booking, err := bookWalletRefundTx(tx, acct, int64(quota), chargedAt, common.GetTimestamp())
-		if err != nil {
-			return err
-		}
-		updates := map[string]any{"quota": gorm.Expr("quota + ?", quota)}
-		if booking.spentDecrease > 0 {
-			updates["wallet_spent_quota"] = gorm.Expr("wallet_spent_quota - ?", booking.spentDecrease)
-		}
-		if booking.paidDecrease > 0 {
-			updates["bonus_settled_paid"] = gorm.Expr("bonus_settled_paid - ?", booking.paidDecrease)
-		}
-		return tx.Unscoped().Model(&User{}).Where("id = ?", id).Updates(updates).Error
-	})
+	if acct.Quota > common.MaxWalletQuota-int64(quota) {
+		return ErrWalletQuotaLimitExceeded
+	}
+	booking, err := bookWalletRefundTx(tx, acct, int64(quota), chargedAt, common.GetTimestamp())
+	if err != nil {
+		return err
+	}
+	updates := map[string]any{"quota": gorm.Expr("quota + ?", quota)}
+	if booking.spentDecrease > 0 {
+		updates["wallet_spent_quota"] = gorm.Expr("wallet_spent_quota - ?", booking.spentDecrease)
+	}
+	if booking.paidDecrease > 0 {
+		updates["bonus_settled_paid"] = gorm.Expr("bonus_settled_paid - ?", booking.paidDecrease)
+	}
+	return tx.Unscoped().Model(&User{}).Where("id = ?", id).Updates(updates).Error
 }
 
 // DecreaseUserQuota debits the wallet for USAGE: every caller must be billing.
@@ -1790,8 +1800,8 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 	}
 	if !db && common.BatchUpdateEnabled {
 		addWalletUsageDebitRecord(id, quota)
-	} else if err := RepeatFailedWrite(func() error {
-		return DB.Model(&User{}).Where("id = ?", id).Updates(walletUsageDebitUpdates(quota)).Error
+	} else if err := repeatTransaction(func(tx *gorm.DB) error {
+		return tx.Model(&User{}).Where("id = ?", id).Updates(walletUsageDebitUpdates(quota)).Error
 	}); err != nil {
 		return err
 	}

@@ -2,7 +2,6 @@ package model
 
 import (
 	"context"
-	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/internal/dbfault"
 	"github.com/glebarez/sqlite"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -22,47 +22,10 @@ import (
 	"gorm.io/gorm"
 )
 
-// faultyCommits is a connection pool that loses its connection at the next
-// COMMIT: after the server got it (applied) or before.
-type faultyCommits struct {
-	*sql.DB
-	fault   bool
-	applied bool
-	commits int
-}
-
-type faultyCommitTx struct {
-	*sql.Tx
-	pool *faultyCommits
-}
-
-func (pool *faultyCommits) GetDBConn() (*sql.DB, error) { return pool.DB, nil }
-
-func (pool *faultyCommits) BeginTx(ctx context.Context, opts *sql.TxOptions) (gorm.ConnPool, error) {
-	tx, err := pool.DB.BeginTx(ctx, opts)
-	return &faultyCommitTx{tx, pool}, err
-}
-
-func (tx *faultyCommitTx) Commit() error {
-	tx.pool.commits++
-	if !tx.pool.fault {
-		return tx.Tx.Commit()
-	}
-	tx.pool.fault = false
-	if tx.pool.applied {
-		if err := tx.Tx.Commit(); err != nil {
-			return err
-		}
-	} else if err := tx.Tx.Rollback(); err != nil {
-		return err
-	}
-	return mysqldriver.ErrInvalidConn
-}
-
 // onWriteOutcomeDialects runs test on SQLite and, when TEST_MYSQL_DSN and
 // TEST_POSTGRES_DSN are set, on MySQL and PostgreSQL. DB is the dialect's
 // database meanwhile, its COMMITs fail as the pool says.
-func onWriteOutcomeDialects(t *testing.T, test func(t *testing.T, pool *faultyCommits)) {
+func onWriteOutcomeDialects(t *testing.T, test func(t *testing.T, pool *dbfault.Pool)) {
 	models := []any{&User{}, &Log{}, &Token{}, &TopUp{}, &Redemption{}, &Task{}, &SubscriptionPlan{}, &SubscriptionOrder{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}}
 	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
 		t.Run(string(dialect), func(t *testing.T) {
@@ -89,10 +52,9 @@ func onWriteOutcomeDialects(t *testing.T, test func(t *testing.T, pool *faultyCo
 			require.NoError(t, db.Migrator().DropTable(models...))
 			require.NoError(t, db.AutoMigrate(models...))
 
-			pool := &faultyCommits{DB: sqlDB}
+			pool := dbfault.Use(t, db)
 			previousDB, previousLogDB, previousPause := DB, LOG_DB, writeRepeatPause
 			previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
-			db.ConnPool, db.Statement.ConnPool = pool, pool
 			DB, LOG_DB, writeRepeatPause = db, db, 0
 			common.SetDatabaseTypes(dialect, dialect)
 			initCol()
@@ -130,7 +92,7 @@ func TestLostCommitAnswerMovesMoneyOnce(t *testing.T) {
 	common.QuotaPerUnit = 1000
 	t.Cleanup(func() { common.QuotaPerUnit = previousQuotaPerUnit })
 
-	onWriteOutcomeDialects(t, func(t *testing.T, pool *faultyCommits) {
+	onWriteOutcomeDialects(t, func(t *testing.T, pool *dbfault.Pool) {
 		for _, applied := range []bool{true, false} {
 			for _, tc := range []struct {
 				name   string
@@ -151,7 +113,7 @@ func TestLostCommitAnswerMovesMoneyOnce(t *testing.T) {
 					order.UserId, order.TradeNo, order.Status = user.Id, "lost-"+common.GetRandomString(12), common.TopUpStatusPending
 					require.NoError(t, DB.Create(&order).Error)
 
-					pool.fault, pool.applied = true, applied
+					pool.LoseCommit, pool.Applied = true, applied
 					err := tc.settle(order.TradeNo)
 					if applied {
 						require.NoError(t, err, "the stored order shows that it went through")
@@ -177,9 +139,9 @@ func TestLostCommitAnswerMovesMoneyOnce(t *testing.T) {
 
 				// The refund and the mark on the record are one transaction: with
 				// two, losing the second one gave the amount back twice.
-				pool.fault, pool.applied, pool.commits = true, applied, 0
+				pool.LoseCommit, pool.Applied, pool.Commits = true, applied, 0
 				require.Error(t, RefundSubscriptionPreConsume(requestId))
-				assert.Equal(t, 1, pool.commits)
+				assert.Equal(t, 1, pool.Commits)
 				require.NoError(t, RefundSubscriptionPreConsume(requestId))
 				require.NoError(t, DB.Take(subscription, subscription.Id).Error)
 				assert.EqualValues(t, 5000, subscription.AmountUsed)
@@ -199,7 +161,7 @@ func TestLostCommitAnswerMovesMoneyOnce(t *testing.T) {
 					require.NoError(t, DB.Create(task).Error)
 					again := *task
 
-					pool.fault, pool.applied = true, applied
+					pool.LoseCommit, pool.Applied = true, applied
 					paid, err := task.ReturnQuota(0)
 					if applied {
 						require.NoError(t, err)
@@ -230,9 +192,9 @@ func TestLostCommitAnswerMovesMoneyOnce(t *testing.T) {
 				for i := range codes {
 					codes[i] = &Redemption{Key: common.GetUUID(), Name: name, Quota: 5, Status: common.RedemptionCodeStatusEnabled}
 				}
-				pool.fault, pool.applied, pool.commits = true, applied, 0
+				pool.LoseCommit, pool.Applied, pool.Commits = true, applied, 0
 				err := CreateRedemptions(codes)
-				assert.Equal(t, 1, pool.commits, "one statement for all codes")
+				assert.Equal(t, 1, pool.Commits, "one statement for all codes")
 				var stored int64
 				require.NoError(t, DB.Model(&Redemption{}).Where("name = ?", name).Count(&stored).Error)
 				if applied {
@@ -247,10 +209,10 @@ func TestLostCommitAnswerMovesMoneyOnce(t *testing.T) {
 
 			t.Run(fmt.Sprintf("quota adjustment, applied %t", applied), func(t *testing.T) {
 				user := createMoneyUser(t, 100)
-				pool.fault, pool.applied, pool.commits = true, applied, 0
+				pool.LoseCommit, pool.Applied, pool.Commits = true, applied, 0
 				_, err := AdjustUserQuota(user.Id, common.RoleRootUser, "add", 50)
 				require.True(t, IsWriteResultUnknown(err), "%v", err)
-				assert.Equal(t, 1, pool.commits, "never repeated on its own")
+				assert.Equal(t, 1, pool.Commits, "never repeated on its own")
 			})
 		}
 	})
@@ -306,40 +268,88 @@ func TestRepeatFailedWriteDatabaseErrors(t *testing.T) {
 	assert.True(t, writeMayBeRepeated(err))
 }
 
-// The settlement after an answer: a deadlock is tried again and charges once,
-// a lost connection is left alone.
-func TestWalletChargeRepeatsOnlyCertainFailures(t *testing.T) {
-	onWriteOutcomeDialects(t, func(t *testing.T, _ *faultyCommits) {
-		user := createMoneyUser(t, 1000)
+// The writes of a settlement, each of them one UPDATE between the START
+// TRANSACTION and the COMMIT of gorm. A deadlock, and a connection lost before
+// COMMIT, leave nothing behind: the write is tried again and counts once. A
+// COMMIT without an answer is left alone.
+func TestSettlementWritesRepeatOnlyCertainFailures(t *testing.T) {
+	onWriteOutcomeDialects(t, func(t *testing.T, pool *dbfault.Pool) {
 		var failure error
-		failures, attempts := 0, 0
+		failures := 0
 		require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:fail_updates", func(tx *gorm.DB) {
-			attempts++
 			if failures > 0 {
 				failures--
 				_ = tx.AddError(failure)
 			}
 		}))
+		user := createMoneyUser(t, 1000)
+		token := &Token{UserId: user.Id, Key: common.GetRandomString(48), RemainQuota: 1000, UsedQuota: 1000}
+		require.NoError(t, DB.Create(token).Error)
+		subscription := &UserSubscription{UserId: user.Id, AmountTotal: 9000, AmountUsed: 1000, Status: "active"}
+		require.NoError(t, DB.Create(subscription).Error)
+		wallet := func(t *testing.T) int { return storedUserQuota(t, user.Id) }
+		remaining := func(t *testing.T) int {
+			var stored Token
+			require.NoError(t, DB.Take(&stored, token.Id).Error)
+			return stored.RemainQuota
+		}
 
-		failure, failures, attempts = &mysqldriver.MySQLError{Number: 1213}, 2, 0
-		require.NoError(t, DecreaseUserQuota(user.Id, 100, false))
-		assert.Equal(t, 3, attempts)
-		assert.Equal(t, 900, storedUserQuota(t, user.Id))
+		for _, tc := range []struct {
+			name   string
+			write  func() error
+			stored func(t *testing.T) int
+			change int
+		}{
+			{"wallet charge", func() error { return DecreaseUserQuota(user.Id, 100, false) }, wallet, -100},
+			{"wallet refund", func() error { return RefundUserQuota(user.Id, 100, time.Now().Unix()) }, wallet, 100},
+			{"wallet credit", func() error { return IncreaseUserQuota(user.Id, 100, false) }, wallet, 100},
+			{"token charge", func() error { return DecreaseTokenQuota(token.Id, token.Key, 100) }, remaining, -100},
+			{"token refund", func() error { return IncreaseTokenQuota(token.Id, token.Key, 100) }, remaining, 100},
+			{"subscription charge", func() error {
+				return RepeatFailedWrite(func() error { _, err := ConsumeUserSubscriptionUpTo(subscription.Id, 100); return err })
+			}, func(t *testing.T) int {
+				require.NoError(t, DB.Take(subscription, subscription.Id).Error)
+				return int(subscription.AmountUsed)
+			}, 100},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				before := tc.stored(t)
+				failure, failures = &mysqldriver.MySQLError{Number: 1213}, 2
+				require.NoError(t, tc.write())
+				assert.Equal(t, before+tc.change, tc.stored(t), "deadlock")
 
-		failure, failures, attempts = &mysqldriver.MySQLError{Number: 1213}, 1, 0
-		require.NoError(t, RefundUserQuota(user.Id, 100, 0))
-		assert.Equal(t, 1000, storedUserQuota(t, user.Id))
+				pool.LoseBegins, pool.Begins = 1, 0
+				require.NoError(t, tc.write())
+				assert.Equal(t, 2, pool.Begins)
+				assert.Equal(t, before+2*tc.change, tc.stored(t), "lost at START TRANSACTION")
 
-		failure, failures, attempts = mysqldriver.ErrInvalidConn, 1, 0
-		err := DecreaseUserQuota(user.Id, 100, false)
-		assert.True(t, IsWriteResultUnknown(err), "%v", err)
-		assert.Equal(t, 1, attempts)
+				failure, failures, pool.Begins = mysqldriver.ErrInvalidConn, 1, 0
+				require.NoError(t, tc.write())
+				assert.Equal(t, 2, pool.Begins)
+				assert.Equal(t, before+3*tc.change, tc.stored(t), "lost at the UPDATE")
+
+				pool.LoseBegins, pool.Begins = 3, 0
+				err := tc.write()
+				require.Error(t, err)
+				assert.False(t, IsWriteResultUnknown(err), "%v", err)
+				assert.Equal(t, 3, pool.Begins)
+				assert.Equal(t, before+3*tc.change, tc.stored(t))
+
+				for i, applied := range []bool{false, true} {
+					pool.LoseCommit, pool.Applied, pool.Begins = true, applied, 0
+					err = tc.write()
+					assert.True(t, IsWriteResultUnknown(err), "%v", err)
+					assert.Equal(t, 1, pool.Begins, "a lost COMMIT is not repeated")
+					assert.Equal(t, before+(3+i)*tc.change, tc.stored(t))
+				}
+			})
+		}
 	})
 }
 
 // A database that does not answer must not make a paid order look unknown.
 func TestPaymentOrderReadFailureIsNotAMissingOrder(t *testing.T) {
-	onWriteOutcomeDialects(t, func(t *testing.T, _ *faultyCommits) {
+	onWriteOutcomeDialects(t, func(t *testing.T, _ *dbfault.Pool) {
 		user := createMoneyUser(t, 0)
 		require.NoError(t, (&SubscriptionOrder{UserId: user.Id, PlanId: 1, TradeNo: "paid", PaymentProvider: PaymentProviderStripe, Status: common.TopUpStatusPending}).Insert())
 		down := false
@@ -375,7 +385,7 @@ func TestPaymentOrderReadFailureIsNotAMissingOrder(t *testing.T) {
 }
 
 func TestTakenAccountValuesAreExplained(t *testing.T) {
-	onWriteOutcomeDialects(t, func(t *testing.T, _ *faultyCommits) {
+	onWriteOutcomeDialects(t, func(t *testing.T, _ *dbfault.Pool) {
 		user := createMoneyUser(t, 0)
 		insert := func(username string, affCode string) error {
 			return ExplainTakenAccountValue(DB.Create(&User{Username: username, AffCode: affCode, Password: "x"}).Error)
@@ -392,7 +402,7 @@ func TestTakenAccountValuesAreExplained(t *testing.T) {
 }
 
 func TestGetTasksWithRefundDue(t *testing.T) {
-	onWriteOutcomeDialects(t, func(t *testing.T, _ *faultyCommits) {
+	onWriteOutcomeDialects(t, func(t *testing.T, _ *dbfault.Pool) {
 		now := time.Now().Unix()
 		add := func(taskID string, updatedAt int64, change func(task *Task)) {
 			task := &Task{TaskID: taskID, Quota: 500, Status: TaskStatusInProgress, CreatedAt: now - 3600, UpdatedAt: updatedAt}
@@ -428,10 +438,10 @@ func TestGetTasksWithRefundDue(t *testing.T) {
 // A submission whose INSERT got no answer is refunded by its caller, so a row
 // that was stored after all must be noticed: it would be refunded again.
 func TestTaskInsertFindsItsRowAfterALostAnswer(t *testing.T) {
-	onWriteOutcomeDialects(t, func(t *testing.T, pool *faultyCommits) {
+	onWriteOutcomeDialects(t, func(t *testing.T, pool *dbfault.Pool) {
 		for _, applied := range []bool{true, false} {
 			task := &Task{TaskID: GenerateTaskID(), UserId: 1, Quota: 500}
-			pool.fault, pool.applied = true, applied
+			pool.LoseCommit, pool.Applied = true, applied
 			err := task.Insert()
 			if applied {
 				require.NoError(t, err)

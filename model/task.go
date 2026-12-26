@@ -648,7 +648,11 @@ func (t *Task) ReturnQuota(remaining int) (paid bool, err error) {
 				return postConsumeUserSubscriptionDeltaTx(tx, t.PrivateData.SubscriptionId, -int64(amount))
 			default:
 				fromWallet = true
-				return refundUserQuotaDB(tx, t.UserId, amount, t.PrivateData.WalletChargedAt)
+				done, err := refundUnsettledChargeTx(tx, t.UserId, amount, t.PrivateData.WalletChargedAt)
+				if err == nil && !done {
+					err = refundSettledChargeTx(tx, t.UserId, amount, t.PrivateData.WalletChargedAt)
+				}
+				return err
 			}
 		})
 	})

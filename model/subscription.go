@@ -1634,7 +1634,7 @@ func ConsumeUserSubscriptionUpTo(userSubscriptionId int, delta int64) (int64, er
 		return 0, errors.New("delta must be > 0")
 	}
 	applied := delta
-	err := DB.Transaction(func(tx *gorm.DB) error {
+	err := transact(func(tx *gorm.DB) error {
 		var sub UserSubscription
 		if err := lockForUpdate(tx).
 			Where("id = ?", userSubscriptionId).

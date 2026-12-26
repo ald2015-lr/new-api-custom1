@@ -196,7 +196,7 @@ func CreateRedemptions(redemptions []*Redemption) error {
 			return err
 		}
 	}
-	err := RepeatFailedWrite(func() error { return DB.Create(&redemptions).Error })
+	err := repeatTransaction(func(tx *gorm.DB) error { return tx.Create(&redemptions).Error })
 	if !IsWriteResultUnknown(err) {
 		return err
 	}
