@@ -547,9 +547,12 @@ func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
 	setting.StripeWebhookSecret = "whsec_synthetic"
 	setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret = "synthetic", `[{"productId":"p"}]`, "creem-secret"
 
-	databaseDown := false
+	databaseDown, lostReads := false, 0
 	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("test:down", func(tx *gorm.DB) {
 		if databaseDown {
+			_ = tx.AddError(mysqldriver.ErrInvalidConn)
+		} else if lostReads > 0 {
+			lostReads--
 			_ = tx.AddError(mysqldriver.ErrInvalidConn)
 		}
 	}))
@@ -642,7 +645,8 @@ func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
 
 			databaseDown = true
 			assert.False(t, callback(tradeNo), "the gateway has to call again")
-			databaseDown = false
+			databaseDown, lostReads = false, 1
+			assert.False(t, callback(tradeNo), "one lost read must not pass for an unknown order")
 			assert.Zero(t, subscriptions())
 			assert.True(t, callback(tradeNo))
 			assert.True(t, callback(tradeNo))
