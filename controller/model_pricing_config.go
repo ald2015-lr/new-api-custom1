@@ -139,7 +139,13 @@ func writeModelPricingError(c *gin.Context, err error) {
 	case len(conflicts) == len(refused.Models):
 		message = common.NewMessage("The prices of {{models}} and {{count}} more models were changed in the meantime. Nothing was saved: reload the prices and make your change again.", map[string]any{"models": strings.Join(conflicts[:named], ", "), "count": len(conflicts) - named})
 	case len(refused.Models) > 1:
-		message = common.NewMessage("Nothing was saved: {{count}} models were refused. The first is {{model}}: {{reason}}", map[string]any{"count": len(refused.Models), "model": refused.Models[0].ModelName, "reason": refused.Models[0].Message})
+		first := refused.Models[0]
+		reason := any(first.Message)
+		if first.MessageKey != "" {
+			// A message of its own, which the console translates too.
+			reason = common.NewMessage(first.MessageKey, first.MessageParams)
+		}
+		message = common.NewMessage("Nothing was saved: {{count}} models were refused. The first is {{model}}: {{reason}}", map[string]any{"count": len(refused.Models), "model": first.ModelName, "reason": reason})
 	}
 	common.ApiErrorStatus(c, status, message, gin.H{"data": gin.H{"errors": refused.Models}})
 }

@@ -1006,10 +1006,11 @@ export function parseTaskResult() { return {}; }
 			})
 			t.Run("pricing_save_answers_with_the_saved_prices_or_every_refusal", func(t *testing.T) {
 				type saveResponse struct {
-					Success    bool
-					Message    string
-					MessageKey string `json:"message_key"`
-					Data       struct {
+					Success       bool
+					Message       string
+					MessageKey    string         `json:"message_key"`
+					MessageParams map[string]any `json:"message_params"`
+					Data          struct {
 						Entries []model.ModelPricingEntry
 						Errors  []model.ModelPricingRefusal
 					}
@@ -1064,6 +1065,20 @@ export function parseTaskResult() { return {}; }
 				assert.Equal(t, http.StatusConflict, status)
 				assert.Contains(t, response.MessageKey, "were changed in the meantime")
 				assert.Contains(t, response.Message, "answer-taken")
+
+				intact, err := model.GetStoredOptionValue("CompletionRatio")
+				require.NoError(t, err)
+				require.NoError(t, db.Save(&model.Option{Key: "CompletionRatio", Value: "{"}).Error)
+				unsavable := model.PricingValues{"ModelRatio": 1.0, "CompletionRatio": 2.0}
+				status, response = patch(change("answer-good", unsavable), change("answer-other", unsavable))
+				require.NoError(t, db.Save(&model.Option{Key: "CompletionRatio", Value: intact}).Error)
+				assert.Equal(t, http.StatusBadRequest, status)
+				require.Len(t, response.Data.Errors, 2)
+				assert.Equal(t, "Nothing was saved: 2 models were refused. The first is answer-good: "+response.Data.Errors[0].Message, response.Message)
+				assert.Equal(t, map[string]any{
+					"key":    response.Data.Errors[0].MessageKey,
+					"params": map[string]any{"model": "answer-good", "key": "CompletionRatio"},
+				}, response.MessageParams["reason"], "the console translates the reason too")
 
 				reset := model.ModelPricingChange{ModelName: "answer-taken", ExpectedVersion: loaded.Entries[0].Version, Reset: true}
 				assert.Equal(t, []string{"answer-taken"}, check(reset))
