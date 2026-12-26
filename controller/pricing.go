@@ -155,7 +155,7 @@ func GetModelSquareUsage(c *gin.Context) {
 	dayCount, _ := strconv.Atoi(days)
 	totals, err := service.GetModelUsageTotals(dayCount)
 	if err != nil {
-		common.ApiError(c, err)
+		answerUsageError(c, err)
 		return
 	}
 	usage := make(map[string]model.ModelUsageTotal, len(totals))

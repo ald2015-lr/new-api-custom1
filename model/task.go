@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	commonRelay "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/types"
 )
 
 type TaskStatus string
@@ -320,9 +321,8 @@ func InitTask(platform constant.TaskPlatform, relayInfo *commonRelay.RelayInfo) 
 	return t
 }
 
-func TaskGetAllUserTask(userId int, startIdx int, num int, queryParams SyncTaskQueryParams) []*Task {
+func TaskGetAllUserTask(userId int, startIdx int, num int, queryParams SyncTaskQueryParams) ([]*Task, error) {
 	var tasks []*Task
-	var err error
 
 	// 初始化查询构建器
 	query := DB.Where("user_id = ?", userId)
@@ -350,17 +350,12 @@ func TaskGetAllUserTask(userId int, startIdx int, num int, queryParams SyncTaskQ
 	// 获取数据
 	// Task lists never render the persisted upstream snapshot; the dashboard
 	// loads media through the artifacts endpoint instead.
-	err = query.Omit("channel_id", "data").Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
-	if err != nil {
-		return nil
-	}
-
-	return tasks
+	err := query.Omit("channel_id", "data").Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
+	return tasks, err
 }
 
-func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) []*Task {
+func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) ([]*Task, error) {
 	var tasks []*Task
-	var err error
 
 	// 初始化查询构建器
 	query := DB
@@ -395,12 +390,28 @@ func TaskGetAllTasks(startIdx int, num int, queryParams SyncTaskQueryParams) []*
 	}
 
 	// 获取数据
-	err = query.Omit("data").Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
-	if err != nil {
+	err := query.Omit("data").Order("id desc").Limit(num).Offset(startIdx).Find(&tasks).Error
+	return tasks, err
+}
+
+// FillTaskUsernames sets the present name of each task's user, also of a
+// deleted one, with one query for all of them.
+func FillTaskUsernames(tasks []*Task) error {
+	if len(tasks) == 0 {
 		return nil
 	}
-
-	return tasks
+	userIds := types.NewSet[int]()
+	for _, task := range tasks {
+		userIds.Add(task.UserId)
+	}
+	names, err := usernamesByIds(userIds.Items())
+	if err != nil {
+		return err
+	}
+	for _, task := range tasks {
+		task.Username = names[task.UserId]
+	}
+	return nil
 }
 
 func GetTimedOutUnfinishedTasks(cutoffUnix int64, limit int) []*Task {
@@ -620,7 +631,7 @@ type TaskQuotaUsage struct {
 }
 
 // TaskCountAllTasks returns total tasks that match the given query params (admin usage)
-func TaskCountAllTasks(queryParams SyncTaskQueryParams) int64 {
+func TaskCountAllTasks(queryParams SyncTaskQueryParams) (int64, error) {
 	var total int64
 	query := DB.Model(&Task{})
 	if queryParams.ChannelID != "" {
@@ -650,12 +661,12 @@ func TaskCountAllTasks(queryParams SyncTaskQueryParams) int64 {
 	if queryParams.EndTimestamp != 0 {
 		query = query.Where("submit_time <= ?", queryParams.EndTimestamp)
 	}
-	_ = query.Count(&total).Error
-	return total
+	err := query.Count(&total).Error
+	return total, err
 }
 
 // TaskCountAllUserTask returns total tasks for given user
-func TaskCountAllUserTask(userId int, queryParams SyncTaskQueryParams) int64 {
+func TaskCountAllUserTask(userId int, queryParams SyncTaskQueryParams) (int64, error) {
 	var total int64
 	query := DB.Model(&Task{}).Where("user_id = ?", userId)
 	if queryParams.TaskID != "" {
@@ -676,8 +687,8 @@ func TaskCountAllUserTask(userId int, queryParams SyncTaskQueryParams) int64 {
 	if queryParams.EndTimestamp != 0 {
 		query = query.Where("submit_time <= ?", queryParams.EndTimestamp)
 	}
-	_ = query.Count(&total).Error
-	return total
+	err := query.Count(&total).Error
+	return total, err
 }
 func (t *Task) ToOpenAIVideo() *dto.OpenAIVideo {
 	openAIVideo := dto.NewOpenAIVideo()

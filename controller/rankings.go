@@ -1,8 +1,10 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
@@ -10,10 +12,7 @@ import (
 func GetRankings(c *gin.Context) {
 	result, err := service.GetRankingsSnapshot(c.DefaultQuery("period", "week"))
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		answerRankingsError(c, err)
 		return
 	}
 
@@ -21,4 +20,14 @@ func GetRankings(c *gin.Context) {
 		"success": true,
 		"data":    result,
 	})
+}
+
+func answerRankingsError(c *gin.Context, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, service.ErrRankingsBeingPrepared) {
+		// The web console asks again by itself after a 503, a few times.
+		c.Header("Retry-After", "3")
+		status = http.StatusServiceUnavailable
+	}
+	common.ApiErrorStatus(c, status, err)
 }

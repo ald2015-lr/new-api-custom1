@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -254,8 +255,8 @@ func useQuotaDataTestDB(t *testing.T, dialect string) *quotaDataTestDB {
 	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 	t.Logf("database version: %s", version)
 	require.False(t, db.Migrator().HasTable(&QuotaData{}), "%s must name a database without a quota_data table", envName)
-	require.NoError(t, db.AutoMigrate(&QuotaData{}))
-	t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(&QuotaData{})) })
+	require.NoError(t, db.AutoMigrate(&QuotaData{}, &User{}))
+	t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(&QuotaData{}, &User{})) })
 
 	testDB := &quotaDataTestDB{}
 	callbacks := db.Callback()
@@ -650,5 +651,282 @@ func TestSaveQuotaDataCacheDatabaseMatrix(t *testing.T) {
 				assert.Equal(t, [2]int{2, 30}, [2]int{rows[0].Count, rows[0].Quota})
 			})
 		})
+	}
+}
+
+// seedDashboardUsage stores three days of usage of 60 users: more than the
+// users tab tells apart. User 1 was renamed after the first day, user 60 is
+// gone, model names differ in case only, and the rows of an old version have no
+// group.
+func seedDashboardUsage(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	users := make([]User, 0, 59)
+	for id := 1; id <= 59; id++ {
+		users = append(users, User{Id: id, Username: fmt.Sprintf("user-%d", id), AffCode: fmt.Sprint(id)})
+	}
+	users[0].Username = "renamed"
+	require.NoError(t, db.Create(&users).Error)
+	require.NoError(t, db.Delete(&User{Id: 2}).Error)
+	var rows []QuotaData
+	for hour := range int64(72) {
+		for i := range 15 {
+			user := (int(hour)*7+i*11)%60 + 1
+			row := QuotaData{
+				UserID: user, Username: fmt.Sprintf("user-%d", user), CreatedAt: quotaDataTestHour + hour*3600,
+				ModelName: []string{"chat-a", "Chat-A", "chat-b", "image", ""}[(i+int(hour))%5], UseGroup: []string{"default", "vip", ""}[i%3],
+				TokenID: user * 10, ChannelID: i%4 + 1, NodeName: "node", Count: i%3 + 1, Quota: user * (i + 1), TokenUsed: (i % 4) * 100,
+				CacheReadTokens: int64(i), CacheCreationTokens: int64(user),
+			}
+			if user == 1 && hour >= 24 {
+				row.Username = "renamed"
+			}
+			rows = append(rows, row)
+		}
+	}
+	require.NoError(t, db.CreateInBatches(&rows, 200).Error)
+}
+
+// The dashboard, the rankings and the model square read what the statements of
+// before read, without the indexes and with them.
+func TestUsageReadsKeepTheirResultsDatabaseMatrix(t *testing.T) {
+	const day = int64(24 * 3600)
+	start, end := quotaDataTestHour+day+1800, quotaDataTestHour+3*day
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useInviteTestDatabase(t, dialect, "", &QuotaData{}, &User{}, &Token{}, &Channel{}, &Log{})
+			previousLogDB, previousLogType := LOG_DB, common.LogDatabaseType()
+			LOG_DB = db
+			common.SetLogDatabaseType(common.DatabaseType(dialect))
+			initCol()
+			t.Cleanup(func() {
+				LOG_DB = previousLogDB
+				common.SetLogDatabaseType(previousLogType)
+				initCol()
+			})
+			seedDashboardUsage(t, db)
+			// Names equal under MySQL's collation are one model, under either of them.
+			modelName := func(name string) string {
+				if dialect == "mysql" {
+					return strings.ToLower(name)
+				}
+				return name
+			}
+			before := func(groups string, condition string, args ...any) []QuotaData {
+				var rows []*QuotaData
+				require.NoError(t, db.Table("quota_data").Select(groups+", "+quotaDataSums).
+					Where("created_at >= ? and created_at <= ?", start, end).Where(condition, args...).Group(groups).Find(&rows).Error)
+				for _, row := range rows {
+					row.ModelName = modelName(row.ModelName)
+				}
+				return sortedQuotaData(rows)
+			}
+			read := func(rows []*QuotaData, err error) []QuotaData {
+				require.NoError(t, err)
+				for _, row := range rows {
+					row.ModelName = modelName(row.ModelName)
+				}
+				return sortedQuotaData(rows)
+			}
+			for _, indexed := range []bool{false, true} {
+				if indexed {
+					sqlDB, err := db.DB()
+					require.NoError(t, err)
+					if dialect != "sqlite" {
+						sqlDB.SetMaxOpenConns(4)
+					}
+					nothing := func(string, time.Duration) {}
+					require.NoError(t, BuildLargeIndexes(func(string) {}, func(time.Duration) {}, nothing))
+				}
+				all := before("model_name, created_at", "1 = 1")
+				require.NotEmpty(t, all)
+				assert.Equal(t, all, read(GetAllQuotaDates(start, end, "")))
+				perUser := "user_id, username, model_name, created_at"
+				assert.Equal(t, before(perUser, "user_id = 7"), read(GetQuotaDataByUserId(7, start, end)))
+				assert.Equal(t, before(perUser, "user_id = 7"), read(GetAllQuotaDates(start, end, "user-7")))
+				assert.Equal(t, before(perUser, "user_id = 60"), read(GetAllQuotaDates(start, end, "user-60")), "an account that is gone")
+				var renamed []*QuotaData
+				require.NoError(t, db.Table("quota_data").Where("user_id = 1").Find(&renamed).Error)
+				byNewName, err := GetAllQuotaDates(0, end, "renamed")
+				require.NoError(t, err)
+				assert.Len(t, byNewName, len(renamed), "also what the account used under its old name")
+				byOldName, err := GetAllQuotaDates(0, end, "user-1")
+				require.NoError(t, err)
+				assert.NotEmpty(t, byOldName, "nobody has this name now: what was used under it")
+				assert.Less(t, len(byOldName), len(renamed))
+
+				var totals []ModelUsageTotal
+				require.NoError(t, db.Table("quota_data").Select("model_name, sum(count) as requests, sum(token_used) as tokens").
+					Where("model_name <> '' AND created_at >= ? AND created_at <= ?", start, end).Group("model_name").Find(&totals).Error)
+				usage, err := GetModelUsageTotals(start, end)
+				require.NoError(t, err)
+				for _, rows := range [][]ModelUsageTotal{totals, usage} {
+					for i := range rows {
+						rows[i].ModelName = modelName(rows[i].ModelName)
+					}
+				}
+				assert.ElementsMatch(t, totals, usage)
+
+				tokensBefore := func(selected string, groups string, from int64, to int64) (rows []RankingQuotaBucket) {
+					require.NoError(t, db.Table("quota_data").Select(selected+", sum(token_used) as tokens").
+						Where("model_name <> '' AND created_at >= ? AND created_at <= ?", from, to).Group(groups).Having("sum(token_used) > 0").Find(&rows).Error)
+					for i := range rows {
+						rows[i].ModelName = modelName(rows[i].ModelName)
+					}
+					return rows
+				}
+				bucket := "(created_at / 86400) * 86400"
+				if dialect == "mysql" {
+					bucket = "FLOOR(created_at / 86400) * 86400"
+				}
+				previousStart := start - day
+				quota, err := GetRankingQuota(previousStart, start, end, 86400)
+				require.NoError(t, err)
+				for i := range quota.Buckets {
+					quota.Buckets[i].ModelName = modelName(quota.Buckets[i].ModelName)
+				}
+				assert.ElementsMatch(t, tokensBefore("model_name, "+bucket+" as bucket", "model_name, "+bucket, start, end), quota.Buckets)
+				for _, period := range []struct {
+					want []RankingQuotaBucket
+					got  []RankingQuotaTotal
+				}{{tokensBefore("model_name", "model_name", start, end), quota.Totals}, {tokensBefore("model_name", "model_name", previousStart, start-1), quota.PreviousTotals}} {
+					require.NotEmpty(t, period.want)
+					got := make([]RankingQuotaBucket, len(period.got))
+					for i, total := range period.got {
+						got[i] = RankingQuotaBucket{ModelName: modelName(total.ModelName), Tokens: total.TotalTokens}
+						assert.True(t, i == 0 || total.TotalTokens <= period.got[i-1].TotalTokens, "most used first")
+					}
+					assert.ElementsMatch(t, period.want, got)
+				}
+
+				// The users tab: the first 50 by quota, everybody else in one row an hour.
+				byUser, err := GetQuotaDataGroupByUser(start, end)
+				require.NoError(t, err)
+				var wantTotal, gotTotal QuotaData
+				quotas := map[string]int{}
+				hours := map[int64]bool{}
+				for _, row := range before("user_id, created_at", "1 = 1") {
+					addUsage(&wantTotal, row)
+					hours[row.CreatedAt] = true
+					name := fmt.Sprintf("user-%d", row.UserID)
+					if row.UserID == 1 {
+						name = "renamed"
+					}
+					quotas[name] += row.Quota
+				}
+				ranked := slices.SortedFunc(maps.Values(quotas), func(a, b int) int { return b - a })
+				require.Greater(t, len(ranked), QuotaDataTopUsers)
+				shown, gotHours := map[string]int{}, map[int64]bool{}
+				for _, row := range byUser {
+					addUsage(&gotTotal, *row)
+					gotHours[row.CreatedAt] = true
+					if row.Others {
+						assert.Empty(t, row.Username)
+						assert.Positive(t, row.Count)
+						continue
+					}
+					shown[row.Username] += row.Quota
+				}
+				assert.Equal(t, wantTotal, gotTotal, "nothing is left out")
+				assert.Equal(t, hours, gotHours)
+				assert.Len(t, shown, QuotaDataTopUsers)
+				for name, quota := range shown {
+					assert.Equal(t, quotas[name], quota, name)
+					assert.GreaterOrEqual(t, quota, ranked[QuotaDataTopUsers-1], name)
+				}
+
+				// The flow tab: the rows with the highest quota, the others in one.
+				for _, viewer := range []struct {
+					username string
+					userId   int
+					role     int
+					root     bool
+					groups   string
+					where    string
+				}{
+					{"", 0, common.RoleRootUser, true, "user_id, username, node_name, token_id, use_group, model_name, channel_id", "1 = 1"},
+					{"", 0, common.RoleAdminUser, false, "user_id, username, use_group, model_name, channel_id", "1 = 1"},
+					{"renamed", 0, common.RoleAdminUser, false, "user_id, username, use_group, model_name, channel_id", "user_id = 1"},
+					{"user-60", 0, common.RoleAdminUser, false, "user_id, username, use_group, model_name, channel_id", "username = 'user-60'"},
+					{"", 7, common.RoleCommonUser, false, "token_id, use_group, model_name", "user_id = 7"},
+				} {
+					var want []FlowQuotaData
+					require.NoError(t, db.Table("quota_data").Select(viewer.groups+", sum(count) as count, sum(quota) as quota, sum(token_used) as token_used").
+						Where("use_group <> '' and created_at >= ? and created_at <= ?", start, end).Where(viewer.where).Group(viewer.groups).Find(&want).Error)
+					require.NotEmpty(t, want)
+					flow := func() (rows []FlowQuotaData) {
+						got, err := GetFlowQuotaData(start, end, viewer.username, viewer.userId, viewer.role, viewer.root)
+						require.NoError(t, err)
+						for i, row := range got {
+							assert.True(t, row.Others || i == 0 || row.Quota <= got[i-1].Quota, "highest quota first")
+							row.ChannelName, row.TokenName = "", ""
+							row.ModelName = modelName(row.ModelName)
+							rows = append(rows, *row)
+						}
+						return rows
+					}
+					var sum FlowQuotaData
+					for i := range want {
+						want[i].ModelName = modelName(want[i].ModelName)
+						sum.Count, sum.Quota, sum.TokenUsed = sum.Count+want[i].Count, sum.Quota+want[i].Quota, sum.TokenUsed+want[i].TokenUsed
+					}
+					assert.ElementsMatch(t, want, flow())
+					if len(want) < 4 {
+						continue
+					}
+					limit := FlowQuotaDataRows
+					FlowQuotaDataRows = 3
+					limited := flow()
+					FlowQuotaDataRows = limit
+					require.Len(t, limited, 4)
+					assert.Subset(t, want, limited[:3])
+					others := limited[3]
+					assert.True(t, others.Others)
+					for _, row := range limited[:3] {
+						others.Count, others.Quota, others.TokenUsed = others.Count+row.Count, others.Quota+row.Quota, others.TokenUsed+row.TokenUsed
+					}
+					assert.Equal(t, FlowQuotaData{Count: sum.Count, Quota: sum.Quota, TokenUsed: sum.TokenUsed, Others: true}, others)
+				}
+			}
+		})
+	}
+}
+
+func addUsage(sum *QuotaData, row QuotaData) {
+	sum.Count += row.Count
+	sum.Quota += row.Quota
+	sum.TokenUsed += row.TokenUsed
+	sum.CacheReadTokens += row.CacheReadTokens
+	sum.CacheCreationTokens += row.CacheCreationTokens
+}
+
+// Without the limit a read of a long period goes on in MySQL after its page was
+// closed, and the console starts it again.
+func TestUsageReadsThatTakeTooLongEnd(t *testing.T) {
+	db := useInviteTestDatabase(t, "mysql", "", &QuotaData{}, &User{})
+	rows := make([]QuotaData, 20_000)
+	for i := range rows {
+		// User 1 has half of them.
+		rows[i] = QuotaData{UserID: max(1, i%100-48), Username: "u", ModelName: fmt.Sprint("chat-", i%90), CreatedAt: int64(i+1) * 3600, UseGroup: "default", Count: 1, Quota: 1, TokenUsed: 1}
+	}
+	require.NoError(t, db.CreateInBatches(rows, 2000).Error)
+	const end = int64(20_000 * 3600)
+	reads := map[string]func() error{
+		"chart":    func() error { _, err := GetAllQuotaDates(0, end, ""); return err },
+		"own":      func() error { _, err := GetQuotaDataByUserId(1, 0, end); return err },
+		"username": func() error { _, err := GetAllQuotaDates(0, end, "u"); return err },
+		"users":    func() error { _, err := GetQuotaDataGroupByUser(0, end); return err },
+		"flow":     func() error { _, err := GetFlowQuotaData(0, end, "", 0, common.RoleRootUser, true); return err },
+		"own flow": func() error { _, err := GetFlowQuotaData(0, end, "", 1, common.RoleCommonUser, false); return err },
+		"rankings": func() error { _, err := GetRankingQuota(0, end/2, end, 3600); return err },
+		"square":   func() error { _, err := GetModelUsageTotals(0, end); return err },
+	}
+	for name, read := range reads {
+		require.NoError(t, read(), name)
+	}
+	previous := quotaDataTimeout
+	quotaDataTimeout = time.Millisecond
+	t.Cleanup(func() { quotaDataTimeout = previous })
+	for name, read := range reads {
+		assert.ErrorIs(t, read(), ErrQuotaDataTooLong, name)
 	}
 }
