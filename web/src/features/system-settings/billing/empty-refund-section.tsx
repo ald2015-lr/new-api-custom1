@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import i18next from 'i18next'
-import { useMemo, type FormEvent } from 'react'
+import { useMemo, useState, type FormEvent } from 'react'
 import type { Resolver } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import * as z from 'zod'
@@ -36,6 +36,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { getCurrencyDisplay } from '@/lib/currency'
 import { formatQuota } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { dateToUnixTimestamp, getLocalTimeZoneLabel } from '@/lib/time'
@@ -59,10 +60,11 @@ import { EmptyRefundOverview } from './empty-refund-overview'
 
 // The bounds the server enforces
 // (setting/operation_setting/empty_refund_setting.go).
-const MAX_DAYS = 90
+const MAX_DAYS = 365
 const MAX_ABORTED_WAIT_SECONDS = 3600
 const MAX_EXCLUDED_MODELS_LENGTH = 2000
 const MAX_UNIX_TIME = 253402300799
+const SECONDS_PER_DAY = 24 * 60 * 60
 
 const emptyRefundSchema = z.object({
   empty_refund_setting: z
@@ -134,12 +136,23 @@ export function EmptyRefundSection(props: EmptyRefundSectionProps) {
       },
     })
 
+  const currency = getCurrencyDisplay()
   const startTime = form.watch('empty_refund_setting.start_time')
   // One Date per time: the picker shows its value again whenever it changes.
   const startDate = useMemo(
     () => (startTime > 0 ? new Date(startTime * 1000) : undefined),
     [startTime]
   )
+
+  // A longer period reaches no further back than the start time: without a word
+  // about it the setting would seem not to work.
+  const [openedAt] = useState(() => Date.now() / 1000)
+  const daysSinceStart = Math.max(
+    0,
+    Math.ceil((openedAt - startTime) / SECONDS_PER_DAY)
+  )
+  const maxDays = Number(form.watch('empty_refund_setting.max_days'))
+  const startTimeShortensPeriod = startTime > 0 && daysSinceStart < maxDays
 
   const save = async (event?: FormEvent) => {
     event?.preventDefault()
@@ -209,6 +222,17 @@ export function EmptyRefundSection(props: EmptyRefundSectionProps) {
                   {t('{{formattedQuota}} per user and Beijing day', {
                     formattedQuota: formatQuota(Number(field.value) || 0),
                   })}
+                  {currency.meta.kind !== 'tokens' && (
+                    <span className='block'>
+                      {t(
+                        'Enter {{units}} for {{amount}}. The limit can be as high as you like.',
+                        {
+                          units: currency.config.quotaPerUnit,
+                          amount: formatQuota(currency.config.quotaPerUnit),
+                        }
+                      )}
+                    </span>
+                  )}
                 </FormDescription>
                 <FormMessage />
               </FormItem>
@@ -238,6 +262,14 @@ export function EmptyRefundSection(props: EmptyRefundSectionProps) {
                   {t('How far back users can search, 1 to {{max}} days', {
                     max: MAX_DAYS,
                   })}
+                  {startTimeShortensPeriod && (
+                    <span className='text-warning block'>
+                      {t(
+                        'For now users can only search the last {{days}} days, because of the time set in "Only refund requests since".',
+                        { days: daysSinceStart }
+                      )}
+                    </span>
+                  )}
                 </FormDescription>
                 <FormMessage />
               </FormItem>

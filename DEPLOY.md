@@ -2698,7 +2698,7 @@ FROM invite_commissions WHERE inviter_id = <用户ID> ORDER BY id DESC LIMIT 50;
 |---|---|---|---|---|
 | 允许用户申请空回退款 | `empty_refund_setting.enabled` | `false` | `true` / `false` | 总开关 |
 | 每人每日退款上限 | `empty_refund_setting.daily_limit_quota` | 150000000（$300） | 1 ～ 9007199254740991（内部额度单位，默认 500000 = $1） | 每人每个北京时间自然日最多退多少 |
-| 最多可查天数 | `empty_refund_setting.max_days` | 90 | 1 ～ 90 | 用户最多能退多少天以内的请求 |
+| 最多可查天数 | `empty_refund_setting.max_days` | 90 | 1 ～ 365 | 用户最多能退多少天以内的请求。下面的起始时间比它近时，只能查到起始时间，设置页会写明现在实际能查几天 |
 | 只退这个时间之后的请求 | `empty_refund_setting.start_time` | 0（没有设置） | Unix 时间（秒），0 ～ 253402300799 | 更早的请求一律不退。`0` 时即使开关打开也不生效 |
 | 退还被拒绝的请求 | `empty_refund_setting.refund_refused` | `true` | `true` / `false` | 模型拒绝回答、或被内容过滤拦截而没有输出的请求退不退 |
 | 退还客户端提前断开的请求 | `empty_refund_setting.refund_aborted` | `false` | `true` / `false` | 一个字都没出、客户端就断开的请求退不退（出过字的一律不退，和这个开关无关）。用户可以故意在出第一个字之前断开再来退款，而上游照样收你的钱，所以默认不退，只退等了很久才断开的（见下一行）。手机切到后台、用户那边的代理或 CDN 等太久断开，也算客户端断开 |
