@@ -29,6 +29,7 @@ import {
   Link2,
   CreditCard,
   ShieldCheck,
+  Globe,
   UserCog,
   LockOpen,
   Users,
@@ -142,6 +143,11 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const handleDelete = () => {
     setCurrentRow(user)
     setOpen('delete')
+  }
+
+  const handleShowIps = () => {
+    setCurrentRow(user)
+    setOpen('ips')
   }
 
   const handleManage = async (action: AdminUserManageAction) => {
@@ -371,6 +377,15 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             {t('Set as full admin')}
             <DropdownMenuShortcut>
               <ShieldCheck size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
+
+        {viewerIsRoot && (
+          <DropdownMenuItem onClick={handleShowIps}>
+            {t('API call addresses')}
+            <DropdownMenuShortcut>
+              <Globe size={16} />
             </DropdownMenuShortcut>
           </DropdownMenuItem>
         )}

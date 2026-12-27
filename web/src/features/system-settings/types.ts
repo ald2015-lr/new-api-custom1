@@ -560,6 +560,8 @@ export type OperationsSettings = {
   WorkerAllowHttpImageRequestEnabled: boolean
   LogConsumeEnabled: boolean
   LogResponseModelEnabled: boolean
+  UserIpRecordEnabled: boolean
+  UserIpRecordDays: number
   'log_setting.user_export_enabled': boolean
   'log_setting.max_range_days': number
   'log_setting.reject_texts': string

@@ -51,7 +51,7 @@ import {
   LogIn,
   Workflow,
 } from 'lucide-react'
-import { useRef } from 'react'
+import { useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
@@ -68,6 +68,7 @@ import {
 } from '@/features/pricing/lib/cache-pricing'
 import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
 import { PolicyDecisionRecord } from '@/features/system-settings/request-policies/decision-record'
+import { LazyUserIpsDialog } from '@/features/users/components/lazy-user-ips-dialog'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import {
   ADMIN_PERMISSION_ACTIONS,
@@ -76,6 +77,7 @@ import {
 } from '@/lib/admin-permissions'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { formatLogQuota, formatTokens, formatUseTime } from '@/lib/format'
+import { ROLE } from '@/lib/roles'
 import { translateServerText } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
@@ -565,6 +567,11 @@ export function DetailsDialog(props: DetailsDialogProps) {
       ADMIN_PERMISSION_ACTIONS.READ
     )
   )
+  // Not isRoot: administrators may hold that tier, addresses are for root.
+  const canSeeUserIps =
+    useAuthStore((state) => state.auth.user?.role === ROLE.SUPER_ADMIN) &&
+    props.isAdmin
+  const [ipsOpen, setIpsOpen] = useState(false)
   const other = getLogOther(props.log)
   const typeConfig = getLogTypeConfig(props.log.type)
 
@@ -592,6 +599,9 @@ export function DetailsDialog(props: DetailsDialogProps) {
   const showAdminIp =
     !!props.log.ip && (showTiming || (props.isAdmin && isTopup))
   const adminInfo = other?.admin_info
+  const rootInfo = props.isRoot ? other?.root_info : undefined
+  const hasDiagnostics =
+    rootInfo?.task_plugin || rootInfo?.upstream_task_id || rootInfo?.node_name
   const rejectReason = getRejectReasonText(other, t, props.rejectTexts)
   const rawRejectReason = props.isAdmin ? adminInfo?.reject_reason : undefined
   const clientTask = getClientTaskText(props.log, other, t)
@@ -812,9 +822,30 @@ export function DetailsDialog(props: DetailsDialogProps) {
             <DetailRow
               label={t('IP Address')}
               value={
-                <span className='flex items-center gap-1'>
-                  <Globe className='size-3 text-amber-500' aria-hidden='true' />
-                  {props.log.ip}
+                <span className='flex flex-wrap items-center gap-x-2'>
+                  <span className='flex items-center gap-1'>
+                    <Globe
+                      className='size-3 text-amber-500'
+                      aria-hidden='true'
+                    />
+                    {props.log.ip}
+                  </span>
+                  {canSeeUserIps && showTiming && (
+                    <Button
+                      type='button'
+                      variant='link'
+                      aria-haspopup='dialog'
+                      className='h-auto px-0 py-0 font-sans text-xs max-sm:min-h-6'
+                      onClick={() => setIpsOpen(true)}
+                    >
+                      {t('All addresses of this user')}
+                    </Button>
+                  )}
+                  {canSeeUserIps && rootInfo?.site_ip && (
+                    <span className='text-muted-foreground font-sans'>
+                      {t('Only root sees this address.')}
+                    </span>
+                  )}
                 </span>
               }
               mono
@@ -1126,33 +1157,33 @@ export function DetailsDialog(props: DetailsDialogProps) {
           </DetailSection>
         ) : null}
 
-        {props.isRoot && other?.root_info ? (
+        {hasDiagnostics ? (
           <DetailSection label={t('Upstream diagnostics')}>
-            {other.root_info.task_plugin ? (
+            {rootInfo.task_plugin ? (
               <>
                 <DetailRow
                   label={t('API Version')}
-                  value={String(other.root_info.task_plugin.api_version)}
+                  value={String(rootInfo.task_plugin.api_version)}
                   mono
                 />
                 <DetailRow
                   label={t('Plugin Generation')}
-                  value={String(other.root_info.task_plugin.generation)}
+                  value={String(rootInfo.task_plugin.generation)}
                   mono
                 />
               </>
             ) : null}
-            {other.root_info.upstream_task_id ? (
+            {rootInfo.upstream_task_id ? (
               <DetailRow
                 label={t('Upstream Task ID')}
-                value={other.root_info.upstream_task_id}
+                value={rootInfo.upstream_task_id}
                 mono
               />
             ) : null}
-            {other.root_info.node_name ? (
+            {rootInfo.node_name ? (
               <DetailRow
                 label={t('Node Name')}
-                value={other.root_info.node_name}
+                value={rootInfo.node_name}
                 mono
               />
             ) : null}
@@ -1595,6 +1626,14 @@ export function DetailsDialog(props: DetailsDialogProps) {
             </div>
           </div>
         )}
+        <LazyUserIpsDialog
+          user={
+            ipsOpen
+              ? { id: props.log.user_id, username: props.log.username }
+              : null
+          }
+          onClose={() => setIpsOpen(false)}
+        />
       </div>
     </Dialog>
   )

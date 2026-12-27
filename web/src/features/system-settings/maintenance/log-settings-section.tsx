@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
+import i18next from 'i18next'
 import { useId, useMemo } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -39,6 +40,7 @@ import {
   ADMIN_PERMISSION_RESOURCES,
   holdsAdminPermission,
 } from '@/lib/admin-permissions'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
@@ -61,10 +63,27 @@ import {
 } from './reject-texts'
 import { RejectTextsFields } from './reject-texts-fields'
 import { ServerLogFiles } from './server-log-files'
+import {
+  MAX_USER_IP_RECORD_DAYS,
+  UserIpRecordFields,
+} from './user-ip-record-fields'
+
+// The message of the server for the same limits.
+const userIpRecordDaysError = () =>
+  i18next.t(
+    'The days to keep IP addresses must be a whole number between 1 and {{max}}',
+    { max: MAX_USER_IP_RECORD_DAYS }
+  )
 
 const logSettingsSchema = z.object({
   LogConsumeEnabled: z.boolean(),
   LogResponseModelEnabled: z.boolean(),
+  UserIpRecordEnabled: z.boolean(),
+  UserIpRecordDays: z
+    .number()
+    .int({ error: userIpRecordDaysError })
+    .min(1, { error: userIpRecordDaysError })
+    .max(MAX_USER_IP_RECORD_DAYS, { error: userIpRecordDaysError }),
   log_setting: z.object({
     user_export_enabled: z.boolean(),
     max_range_days: z.number().int().min(1),
@@ -81,6 +100,8 @@ type LogSettingsSectionProps = {
   defaultValues: {
     LogConsumeEnabled: boolean
     LogResponseModelEnabled: boolean
+    UserIpRecordEnabled: boolean
+    UserIpRecordDays: number
     'log_setting.user_export_enabled': boolean
     'log_setting.max_range_days': number
     'log_setting.reject_texts': string
@@ -91,6 +112,7 @@ type LogSettingsSectionProps = {
 export function LogSettingsSection(props: LogSettingsSectionProps) {
   const { t } = useTranslation()
   const user = useAuthStore((s) => s.auth.user)
+  const isRoot = user?.role === ROLE.SUPER_ADMIN
   // History log cleanup also deletes top-up records, so the server needs
   // billing:write besides ops:write; a deputy admin never holds it.
   const canCleanHistoryLogs =
@@ -112,6 +134,8 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
     () => ({
       LogConsumeEnabled: props.defaultValues.LogConsumeEnabled,
       LogResponseModelEnabled: props.defaultValues.LogResponseModelEnabled,
+      UserIpRecordEnabled: props.defaultValues.UserIpRecordEnabled,
+      UserIpRecordDays: props.defaultValues.UserIpRecordDays,
       log_setting: {
         user_export_enabled:
           props.defaultValues['log_setting.user_export_enabled'],
@@ -146,6 +170,8 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
     const changes = [
       ['LogConsumeEnabled', values.LogConsumeEnabled],
       ['LogResponseModelEnabled', values.LogResponseModelEnabled],
+      ['UserIpRecordEnabled', values.UserIpRecordEnabled],
+      ['UserIpRecordDays', values.UserIpRecordDays],
       [
         'log_setting.user_export_enabled',
         values.log_setting.user_export_enabled,
@@ -228,6 +254,13 @@ export function LogSettingsSection(props: LogSettingsSectionProps) {
               )}
             />
           </div>
+
+          {isRoot && (
+            <>
+              <Separator />
+              <UserIpRecordFields />
+            </>
+          )}
 
           <Separator />
 

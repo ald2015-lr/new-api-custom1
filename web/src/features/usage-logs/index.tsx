@@ -24,6 +24,7 @@ import { SectionPageLayout } from '@/components/layout'
 import type { NavGroup } from '@/components/layout/types'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { CacheStatsDialog } from '@/features/system-settings/general/channel-affinity/cache-stats-dialog'
+import { LazyUserIpsDialog } from '@/features/users/components/lazy-user-ips-dialog'
 import { useSidebarConfig } from '@/hooks/use-sidebar-config'
 
 import { UserInfoDialog } from './components/dialogs/user-info-dialog'
@@ -67,6 +68,8 @@ function UsageLogsContent() {
     selectedUserId,
     userInfoDialogOpen,
     setUserInfoDialogOpen,
+    ipsUser,
+    setIpsUser,
     affinityTarget,
     affinityDialogOpen,
     setAffinityDialogOpen,
@@ -163,6 +166,8 @@ function UsageLogsContent() {
         open={userInfoDialogOpen}
         onOpenChange={setUserInfoDialogOpen}
       />
+
+      <LazyUserIpsDialog user={ipsUser} onClose={() => setIpsUser(null)} />
 
       <CacheStatsDialog
         open={affinityDialogOpen}

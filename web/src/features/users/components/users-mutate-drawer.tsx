@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
-import { Pencil } from 'lucide-react'
+import { Globe, Pencil } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -107,6 +107,7 @@ import {
 } from '../lib'
 import type { User, UserAccessRestrictions } from '../types'
 import { UserEmailDialog } from './dialogs/user-email-dialog'
+import { LazyUserIpsDialog } from './lazy-user-ips-dialog'
 import { UserAccessRestrictionsSection } from './user-access-restrictions-section'
 import { UserQuotaDialog } from './user-quota-dialog'
 import { useUsers } from './users-provider'
@@ -129,6 +130,7 @@ export function UsersMutateDrawer({
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [quotaDialogOpen, setQuotaDialogOpen] = useState(false)
   const [emailDialogOpen, setEmailDialogOpen] = useState(false)
+  const [ipsDialogOpen, setIpsDialogOpen] = useState(false)
   // The address saved from here. The row this drawer was opened with keeps the
   // old one: replacing it would load the user again and drop unsaved edits.
   const [savedEmail, setSavedEmail] = useState<string>()
@@ -194,7 +196,8 @@ export function UsersMutateDrawer({
   const currentQuotaRaw = form.watch('quota_dollars') || 0
   const selectedRole = form.watch('role')
   const selectedAdminRole = form.watch('admin_role')
-  const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
+  const viewerIsRoot = currentUser?.role === ROLE.SUPER_ADMIN
+  const canEditAdminPermissions = viewerIsRoot
   // Only root creates administrators of either kind (the server refuses a
   // role at or above the operator's own).
   const roleOptions = [
@@ -626,6 +629,28 @@ export function UsersMutateDrawer({
                 </SideDrawerSection>
               )}
 
+              {isUpdate && viewerIsRoot && (
+                <SideDrawerSection>
+                  <h3 className='text-sm font-medium'>
+                    {t('API call addresses')}
+                  </h3>
+                  <p className='text-muted-foreground text-xs'>
+                    {t(
+                      'Where the calls of this user came from, to judge whether an API key was stolen. Only root sees this.'
+                    )}
+                  </p>
+                  <Button
+                    type='button'
+                    variant='outline'
+                    className='self-start'
+                    onClick={() => setIpsDialogOpen(true)}
+                  >
+                    <Globe aria-hidden='true' />
+                    {t('Show addresses')}
+                  </Button>
+                </SideDrawerSection>
+              )}
+
               {isUpdate && (
                 <UserAccessRestrictionsSection
                   groups={groupsLoaded ? groups : undefined}
@@ -775,6 +800,13 @@ export function UsersMutateDrawer({
           userId={currentRow.id}
           currentQuota={parseQuotaFromDollars(currentQuotaRaw || 0)}
           onSuccess={refreshUserData}
+        />
+      )}
+
+      {currentRow && (
+        <LazyUserIpsDialog
+          user={ipsDialogOpen ? currentRow : null}
+          onClose={() => setIpsDialogOpen(false)}
         />
       )}
 

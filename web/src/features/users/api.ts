@@ -33,6 +33,8 @@ import type {
   ManageUserQuotaPayload,
   ManageUsersBatchPayload,
   ManageUsersBatchResult,
+  IpUsersReport,
+  UserIpsReport,
   ApiResponse,
 } from './types'
 
@@ -324,5 +326,37 @@ export async function adminUnbindCustomOAuth(
     `/api/user/${userId}/oauth/bindings/${providerId}`,
     securityProofConfig(proofToken)
   )
+  return res.data
+}
+
+// ============================================================================
+// Addresses of API calls (root only)
+// ============================================================================
+
+/** The addresses a user's API calls came from in the last `days` days. */
+export async function getUserIps(
+  userId: number,
+  days: number,
+  signal?: AbortSignal
+): Promise<ApiResponse<UserIpsReport>> {
+  const res = await api.get(`/api/user/${userId}/ips`, {
+    params: { days },
+    signal,
+    disableDuplicate: true,
+  })
+  return res.data
+}
+
+/** The users whose API calls came from an address in the last `days` days. */
+export async function getIpUsers(
+  ip: string,
+  days: number,
+  signal?: AbortSignal
+): Promise<ApiResponse<IpUsersReport>> {
+  const res = await api.get('/api/user_ips', {
+    params: { ip, days },
+    signal,
+    disableDuplicate: true,
+  })
   return res.data
 }
