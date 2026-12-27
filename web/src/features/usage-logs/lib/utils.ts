@@ -166,6 +166,8 @@ export function buildApiParams(config: {
   isAdmin: boolean
   /** The viewer cannot see recharge log types (see useLogsViewScope). */
   hideRechargeTypes?: boolean
+  /** The viewer may filter by address (see useLogsViewScope). */
+  canSeeUserIps?: boolean
 }): GetLogsParams {
   const { page, pageSize, searchParams, columnFilters = [], isAdmin } = config
 
@@ -198,6 +200,9 @@ export function buildApiParams(config: {
       : {}),
     ...(isAdmin && searchParams.username
       ? { username: String(searchParams.username) }
+      : {}),
+    ...(config.canSeeUserIps && searchParams.ip
+      ? { ip: String(searchParams.ip) }
       : {}),
     ...(searchParams.requestId
       ? { request_id: String(searchParams.requestId) }
@@ -279,6 +284,7 @@ export async function fetchLogsByCategory(
       columnFilters,
       isAdmin,
       hideRechargeTypes: config.hideRechargeTypes,
+      canSeeUserIps: config.canSeeUserIps,
     })
     params.fast = 1
     params.cursor = config.step?.cursor

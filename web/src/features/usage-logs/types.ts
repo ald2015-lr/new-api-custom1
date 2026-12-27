@@ -55,6 +55,8 @@ export interface CommonLogFilters extends CommonFilters {
   token?: string
   group?: string
   username?: string
+  /** Root only: the address the call came from */
+  ip?: string
   requestId?: string
   upstreamRequestId?: string
 }
@@ -249,6 +251,9 @@ export interface LogOtherData {
     task_plugin?: TaskPluginRuntimeInfo
     upstream_task_id?: string
     node_name?: string
+    // The site recorded the address, so nobody but root sees it. Without the
+    // mark the user switched recording on and sees the address too.
+    site_ip?: boolean
   }
   // Structured log content: English source keys plus params, rendered in the
   // viewer's language. `content` keeps the English text for older clients.
@@ -560,6 +565,8 @@ export interface GetLogsParams {
   end_timestamp?: number
   channel?: number
   group?: string
+  /** Root only */
+  ip?: string
   request_id?: string
   upstream_request_id?: string
 }
@@ -616,6 +623,8 @@ export interface GetLogStatsParams {
   end_timestamp?: number
   channel?: number
   group?: string
+  /** Root only */
+  ip?: string
   request_id?: string
   upstream_request_id?: string
 }
@@ -668,6 +677,7 @@ export interface FetchLogsConfig {
   searchParams: Record<string, unknown>
   columnFilters?: Array<{ id: string; value: unknown }>
   hideRechargeTypes?: boolean
+  canSeeUserIps?: boolean
   /** Usage logs only: where the page or the rest of it begins, if known. */
   step?: { cursor?: string; limit?: number }
   signal?: AbortSignal

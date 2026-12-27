@@ -19,6 +19,10 @@ const (
 
 	logOtherRejectReasonKey = "reject_reason"
 	logOtherRejectCodeKey   = "reject_code"
+
+	// logOtherSiteIpKey in root_info marks a log whose address was recorded for
+	// root (common.UserIpRecordEnabled) and not because its user wanted that.
+	logOtherSiteIpKey = "site_ip"
 )
 
 // legacySensitiveLogOtherKeys are historical top-level fields that must never
@@ -35,6 +39,9 @@ type logOtherVisibility int
 const (
 	logOtherVisibilityUser logOtherVisibility = iota
 	logOtherVisibilityAdmin
+	// An administrator with ops:read also sees root_info, but not what is for
+	// root alone: the addresses that the site records.
+	logOtherVisibilityOps
 	logOtherVisibilityRoot
 )
 
@@ -262,24 +269,64 @@ func publicRejectCode(values map[string]json.RawMessage) string {
 	}
 }
 
+// format shapes the log for a reader. Every list, search and export of logs goes
+// through it. The address stays only for root when the site recorded it, and when
+// other cannot tell whether it did.
+func (log *Log) format(visibility logOtherVisibility) {
+	var siteIp bool
+	log.Other, siteIp = formatLogOtherJSON(log.Other, visibility)
+	if siteIp && visibility != logOtherVisibilityRoot {
+		log.Ip = ""
+	}
+}
+
+// takeSiteIpMark removes the mark of an address that the site recorded from
+// root_info, and reports whether it was there or may have been.
+func takeSiteIpMark(values map[string]json.RawMessage) bool {
+	raw, exists := values[logOtherRootInfoKey]
+	if !exists {
+		return false
+	}
+	var rootInfo map[string]json.RawMessage
+	if err := common.Unmarshal(raw, &rootInfo); err != nil {
+		delete(values, logOtherRootInfoKey)
+		return true
+	}
+	if _, marked := rootInfo[logOtherSiteIpKey]; !marked {
+		return false
+	}
+	delete(rootInfo, logOtherSiteIpKey)
+	rest, err := common.Marshal(rootInfo)
+	if err != nil || len(rootInfo) == 0 {
+		delete(values, logOtherRootInfoKey)
+	} else {
+		values[logOtherRootInfoKey] = rest
+	}
+	return true
+}
+
 // formatLogOtherJSON applies the role projection while keeping untouched JSON
 // values as RawMessage. This preserves integers larger than JavaScript's safe
-// range instead of round-tripping them through float64.
-func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
+// range instead of round-tripping them through float64. siteIp reports for
+// everybody but root that the address of the log is for root only.
+func formatLogOtherJSON(value string, visibility logOtherVisibility) (formatted string, siteIp bool) {
 	if value == "" {
-		return ""
+		return "", false
 	}
 
 	var values map[string]json.RawMessage
 	if err := common.UnmarshalJsonStr(value, &values); err != nil {
 		if visibility == logOtherVisibilityRoot {
-			return value
+			return value, true
 		}
-		return "{}"
+		return "{}", true
 	}
 
 	rejectCode := publicRejectCode(values)
-	changed := false
+	if visibility != logOtherVisibilityRoot {
+		siteIp = takeSiteIpMark(values)
+	}
+	changed := siteIp
 	if visibility == logOtherVisibilityUser {
 		for _, key := range []string{logOtherAdminInfoKey, logOtherRootInfoKey, logOtherAuditInfoKey} {
 			if _, exists := values[key]; exists {
@@ -294,7 +341,7 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 			}
 		}
 	} else {
-		changed = normalizeLegacyRejectReason(values)
+		changed = normalizeLegacyRejectReason(values) || changed
 		if visibility == logOtherVisibilityAdmin {
 			if _, exists := values[logOtherRootInfoKey]; exists {
 				delete(values, logOtherRootInfoKey)
@@ -320,14 +367,14 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility) string {
 	}
 
 	if !changed {
-		return value
+		return value, siteIp
 	}
-	formatted, err := common.Marshal(values)
+	encoded, err := common.Marshal(values)
 	if err != nil {
 		if visibility == logOtherVisibilityRoot {
-			return value
+			return value, siteIp
 		}
-		return "{}"
+		return "{}", siteIp
 	}
-	return string(formatted)
+	return string(encoded), siteIp
 }

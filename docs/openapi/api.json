@@ -2074,6 +2074,115 @@
         ]
       }
     },
+    "/api/user/{id}/ips": {
+      "get": {
+        "summary": "查看用户调用 API 的 IP",
+        "deprecated": false,
+        "description": "👑 需要超级管理员权限（Root）。IPv6 按 /64 网段合并；first_at 是有记录以来第一次使用的时间，不限于所选天数；others 是当天 IP 太多、没有逐个保存的部分。",
+        "tags": [
+          "用户管理"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "",
+            "required": true,
+            "example": 0,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "description": "最近几天（北京时间，含今天），1 到 365，默认 30",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365,
+              "default": 30
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "quota：花费最多的在前；last_at：最近使用的在前（默认）。每个 IP 的密钥也按这个顺序",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "quota",
+                "last_at"
+              ],
+              "default": "last_at"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功：enabled、days、recorded_since（全站最早一次有记录的使用时间）、first_at、totals、ips（最多 500 个，顺序由 sort 决定）、others、truncated",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "Combination343": []
+          },
+          {
+            "Combination1243": []
+          }
+        ]
+      }
+    },
+    "/api/user_ips": {
+      "get": {
+        "summary": "查看哪些用户用过某个 IP 调用 API",
+        "deprecated": false,
+        "description": "👑 需要超级管理员权限（Root）。",
+        "tags": [
+          "用户管理"
+        ],
+        "parameters": [
+          {
+            "name": "ip",
+            "in": "query",
+            "description": "IPv4 地址、IPv6 地址或 IPv6 的 /64 网段",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "days",
+            "in": "query",
+            "description": "最近几天（北京时间，含今天），1 到 365，默认 30",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365,
+              "default": 30
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功：ip、days、recorded_since、users（最多 500 个，最近使用的在前）、truncated；ip 不是地址时返回错误",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "Combination343": []
+          },
+          {
+            "Combination1243": []
+          }
+        ]
+      }
+    },
     "/api/user/{id}/reset_passkey": {
       "delete": {
         "summary": "管理员重置用户Passkey",
@@ -4361,6 +4470,15 @@
             "required": false,
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "name": "ip",
+            "in": "query",
+            "description": "只看从这个 IP 调用的日志（完整地址，或以 /64 结尾的 IPv6 网段）。只有超级管理员（Root）可用，其他人传了也不起作用",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
         ],

@@ -326,6 +326,7 @@ func newChannelTestContext(ctx context.Context, w http.ResponseWriter, channel *
 		bodyReader = bytes.NewReader(body)
 	}
 	c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, requestPath, bodyReader)
+	c.Request.RemoteAddr = "" // nobody sent it; httptest made up an address
 
 	cache, err := model.GetUserCache(userID)
 	if err != nil {

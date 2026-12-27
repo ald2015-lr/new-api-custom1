@@ -121,6 +121,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/user/:id/bindings/:binding_type":      accessTokenScopeRule("user:write"),
 	"PUT /api/user/:id/email":                          accessTokenScopeRule("user:write"),
 	"GET /api/user/:id":                                accessTokenScopeRule("user:read"),
+	"GET /api/user/:id/ips":                            accessTokenScopeRule("user:read"), // root only
+	"GET /api/user_ips":                                accessTokenScopeRule("user:read"), // root only
 	"POST /api/user/":                                  accessTokenScopeRule("user:write"),
 	"POST /api/user/manage":                            accessTokenScopeRule("user:write"),
 	"POST /api/user/manage/batch":                      accessTokenScopeRule("user:write"),

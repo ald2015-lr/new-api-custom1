@@ -104,6 +104,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     isRootView: isRoot,
     viewAccess,
     hideRechargeTypes,
+    canSeeUserIps,
   } = useLogsViewScope()
   const isMobile = useMediaQuery('(max-width: 640px)')
   const searchParams = route.useSearch()
@@ -187,6 +188,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     logCategory,
     viewAccess,
     hideRechargeTypes,
+    canSeeUserIps,
     pageIndex: pagination.pageIndex,
     pageSize: pagination.pageSize,
     searchParams,

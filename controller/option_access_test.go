@@ -2,6 +2,7 @@ package controller
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -123,6 +124,11 @@ func TestGetOptionsHidesPaymentGatewayKeysFromAdmins(t *testing.T) {
 		assert.NotContains(t, admin, key, "secrets are never listed")
 		assert.NotContains(t, root, key, "secrets are never listed")
 	}
+	// Nobody but root learns that the addresses of users are recorded.
+	for _, key := range []string{model.UserIpRecordEnabledOptionKey, model.UserIpRecordDaysOptionKey} {
+		assert.NotContains(t, admin, key)
+		assert.Contains(t, root, key)
+	}
 	for key := range admin {
 		assert.False(t, model.IsPaymentGatewayOptionKey(key) && optionKeyArea(key) != optionAreaPaymentStatus, "admin sees %s", key)
 	}
@@ -192,6 +198,10 @@ func TestUpdateOptionKeyAreas(t *testing.T) {
 		{"admin without plugin write", "TaskPluginMarketplaceSources", `["https://plugins.example"]`, pluginWriteDenied, common.RoleAdminUser, false},
 		{"admin sign-in review hold", model.PrivilegedSignInReviewOptionKey, "false", optionTestAdmin, common.RoleAdminUser, false},
 		{"root sign-in review hold", model.PrivilegedSignInReviewOptionKey, "false", optionTestRoot, common.RoleRootUser, true},
+		{"admin recording of addresses", model.UserIpRecordEnabledOptionKey, "false", optionTestAdmin, common.RoleAdminUser, false},
+		{"admin days of addresses", model.UserIpRecordDaysOptionKey, "1", optionTestAdmin, common.RoleAdminUser, false},
+		{"root recording of addresses", model.UserIpRecordEnabledOptionKey, "false", optionTestRoot, common.RoleRootUser, true},
+		{"root days of addresses", model.UserIpRecordDaysOptionKey, "365", optionTestRoot, common.RoleRootUser, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			before, wasStored := stored(tc.key)
@@ -211,7 +221,7 @@ func TestUpdateOptionKeyAreas(t *testing.T) {
 			}
 			assert.Equal(t, http.StatusForbidden, recorder.Code)
 			message := "Unauthorized, insufficient privileges"
-			if tc.key == model.PrivilegedSignInReviewOptionKey {
+			if tc.key == model.PrivilegedSignInReviewOptionKey || strings.HasPrefix(tc.key, "UserIpRecord") {
 				message = "Only root can change this setting"
 			}
 			assert.Contains(t, recorder.Body.String(), `"message_key":"`+message+`"`)
@@ -257,6 +267,17 @@ func TestUpdateOptionKeyAreas(t *testing.T) {
 		})
 	}
 	assert.False(t, common.PrivilegedSignInReviewRequired)
+
+	assert.Equal(t, []any{false, 365}, []any{common.UserIpRecordEnabled, common.UserIpRecordDays})
+	for key, value := range map[string]string{model.UserIpRecordEnabledOptionKey: "maybe", model.UserIpRecordDaysOptionKey: "366"} {
+		recorder := optionRequest(UpdateOption, http.MethodPut, "/api/option/", fmt.Sprintf(`{"key":%q,"value":%q}`, key, value), optionTestRoot, common.RoleRootUser)
+		assert.Contains(t, recorder.Body.String(), `"success":false`)
+	}
+	for _, days := range []string{"0", "-1", "1.5", ""} {
+		recorder := optionRequest(UpdateOption, http.MethodPut, "/api/option/", fmt.Sprintf(`{"key":%q,"value":%q}`, model.UserIpRecordDaysOptionKey, days), optionTestRoot, common.RoleRootUser)
+		assert.Contains(t, recorder.Body.String(), `"message_key":"The days to keep IP addresses must be a whole number between 1 and {{max}}"`, days)
+	}
+	assert.Equal(t, []any{false, 365}, []any{common.UserIpRecordEnabled, common.UserIpRecordDays})
 
 	// The bulk writers keep their own key allowlists: a payment key is
 	// refused there too.

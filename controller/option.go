@@ -71,6 +71,9 @@ const (
 	// optionAreaRootOnly: the privileged sign-in review hold, which only
 	// root clears (any option reader may see it).
 	optionAreaRootOnly
+	// optionAreaUserIp: the recording of the users' addresses. Nobody but root
+	// sees them, so nobody else gets to see or change the settings.
+	optionAreaUserIp
 )
 
 // billingOptionKeys and billingOptionKeyPrefixes are the keys the Billing &
@@ -106,6 +109,8 @@ func optionKeyArea(key string) optionArea {
 	switch {
 	case key == model.PrivilegedSignInReviewOptionKey:
 		return optionAreaRootOnly
+	case key == model.UserIpRecordEnabledOptionKey || key == model.UserIpRecordDaysOptionKey:
+		return optionAreaUserIp
 	case key == "payment_setting.compliance_confirmed" || key == "payment_setting.compliance_terms_version":
 		return optionAreaPaymentStatus
 	case model.IsPaymentGatewayOptionKey(key):
@@ -184,6 +189,8 @@ func (access optionAccess) canRead(key string) bool {
 		return access.can(authz.ModelAuditRead)
 	case optionAreaPlugin:
 		return access.can(authz.PluginRead)
+	case optionAreaUserIp:
+		return access.root && access.can(authz.OptionRead)
 	}
 	return access.can(authz.OptionRead)
 }
@@ -206,7 +213,7 @@ func (access optionAccess) canWrite(key string) bool {
 		return access.can(authz.PaymentGatewayWrite)
 	case optionAreaBilling:
 		return access.can(authz.BillingWrite)
-	case optionAreaRootOnly:
+	case optionAreaRootOnly, optionAreaUserIp:
 		return access.root
 	}
 	return true
@@ -518,7 +525,7 @@ func UpdateOption(c *gin.Context) {
 		// refused key stores nothing.
 		if !access.canWrite(update.Key) {
 			message := common.NewMessage("Unauthorized, insufficient privileges")
-			if optionKeyArea(update.Key) == optionAreaRootOnly {
+			if area := optionKeyArea(update.Key); area == optionAreaRootOnly || area == optionAreaUserIp {
 				message = common.NewMessage("Only root can change this setting")
 			}
 			common.ApiErrorStatus(c, http.StatusForbidden, message)

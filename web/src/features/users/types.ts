@@ -208,7 +208,7 @@ export interface ManageUserQuotaPayload {
 // Dialog Types
 // ============================================================================
 
-export type UsersDialogType = 'create' | 'update' | 'delete'
+export type UsersDialogType = 'create' | 'update' | 'delete' | 'ips'
 
 /** What the batch dialog asks to confirm. */
 export interface UsersBatchRequest {
@@ -216,4 +216,75 @@ export interface UsersBatchRequest {
   users: User[]
   /** Called once the server has gone through every user */
   onDone?: () => void
+}
+
+// ============================================================================
+// Addresses of API calls (root only)
+// ============================================================================
+
+/**
+ * What was called and spent in the period, in raw quota. The times are Unix
+ * seconds; the first use is the first on record, also before the period.
+ */
+export interface IpUsage {
+  /**
+   * Calls to models, failed ones included. 0 when a key was only used to list
+   * models, read the balance or poll tasks.
+   */
+  requests: number
+  errors: number
+  quota: number
+  first_at: number
+  last_at: number
+}
+
+export interface UserIpToken extends IpUsage {
+  /** 0 for the playground */
+  id: number
+  /** Empty when the key is gone */
+  name: string
+  deleted: boolean
+}
+
+export interface UserIp extends IpUsage {
+  /** An IPv4 address or the /64 network of an IPv6 address */
+  ip: string
+  user_agent: string
+  /** How many other users used the address in the period */
+  other_users: number
+  tokens: UserIpToken[]
+}
+
+/** The highest spending first, or the latest use */
+export type UserIpsOrder = 'quota' | 'last_at'
+
+export interface UserIpsReport {
+  /** Whether addresses are recorded at present */
+  enabled: boolean
+  days: number
+  /** The first use on record of the whole site; 0 while there is none */
+  recorded_since: number
+  /** The first use on record of this user; 0 while there is none */
+  first_at: number
+  totals: Pick<IpUsage, 'requests' | 'errors' | 'quota'> & { ips: number }
+  /** In the order that was asked for, the keys of each address too */
+  ips: UserIp[]
+  /** Uses whose addresses were too many in a day to be kept one by one */
+  others: IpUsage | null
+  /** More addresses were used than are listed */
+  truncated: boolean
+}
+
+export interface IpUser extends IpUsage {
+  user_id: number
+  /** Empty when the account was deleted completely */
+  username: string
+  user_agent: string
+}
+
+export interface IpUsersReport {
+  ip: string
+  days: number
+  users: IpUser[]
+  truncated: boolean
 }

@@ -62,13 +62,23 @@ function StatBadge(props: {
 
 export function CommonLogsStats() {
   const { t } = useTranslation()
-  const { isAdminView: isAdmin, hideRechargeTypes } = useLogsViewScope()
+  const {
+    isAdminView: isAdmin,
+    hideRechargeTypes,
+    canSeeUserIps,
+  } = useLogsViewScope()
   // The page shown does not matter.
   const { page: _page, pageSize: _size, ...filters } = route.useSearch()
   const { sensitiveVisible } = useUsageLogsContext()
 
   const query = useInfiniteQuery({
-    queryKey: ['usage-logs-stats', isAdmin, hideRechargeTypes, filters],
+    queryKey: [
+      'usage-logs-stats',
+      isAdmin,
+      hideRechargeTypes,
+      canSeeUserIps,
+      filters,
+    ],
     initialPageParam: '',
     queryFn: async ({ pageParam, signal }): Promise<LogStatsPart> => {
       const params: GetLogStatsParams = {
@@ -78,6 +88,7 @@ export function CommonLogsStats() {
           searchParams: filters,
           isAdmin,
           hideRechargeTypes,
+          canSeeUserIps,
         }),
         fast: 1,
         cursor: pageParam,

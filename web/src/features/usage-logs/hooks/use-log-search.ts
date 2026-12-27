@@ -52,6 +52,7 @@ interface LogSearchOptions {
   logCategory: LogCategory
   viewAccess: LogsViewAccess
   hideRechargeTypes: boolean
+  canSeeUserIps: boolean
   pageIndex: number
   pageSize: number
   /** The URL search: it holds every filter. */
@@ -125,11 +126,23 @@ export function searchLogsAgain(queryClient: QueryClient) {
 export function useLogSearch(options: LogSearchOptions) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
-  const { logCategory, viewAccess, hideRechargeTypes, pageIndex, pageSize } =
-    options
+  const {
+    logCategory,
+    viewAccess,
+    hideRechargeTypes,
+    canSeeUserIps,
+    pageIndex,
+    pageSize,
+  } = options
   const isAdmin = viewAccess !== 'self'
   const { page: _page, pageSize: _size, ...filters } = options.searchParams
-  const searchKey = [logCategory, viewAccess, hideRechargeTypes, filters]
+  const searchKey = [
+    logCategory,
+    viewAccess,
+    hideRechargeTypes,
+    canSeeUserIps,
+    filters,
+  ]
   // Where the pages of this search begin: each right after the page before as it
   // was shown, whatever arrived since. A page that was read with another
   // beginning is another page, or the logs in between would be on neither.
@@ -152,6 +165,7 @@ export function useLogSearch(options: LogSearchOptions) {
         pageSize,
         searchParams: filters,
         hideRechargeTypes,
+        canSeeUserIps,
         step: pageParam ?? { cursor: start },
         signal,
       })
@@ -221,6 +235,7 @@ export function useLogSearch(options: LogSearchOptions) {
         searchParams: filters,
         isAdmin,
         hideRechargeTypes,
+        canSeeUserIps,
       })
       params.count = 'only'
       const { data } = requireServerSuccess(

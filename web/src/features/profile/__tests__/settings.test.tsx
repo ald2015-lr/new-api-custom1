@@ -248,7 +248,7 @@ describe('user settings saves across profile and security', () => {
       />
     )
     expect(
-      screen.queryByRole('switch', { name: 'Record IP Address' })
+      screen.queryByRole('switch', { name: 'Show IP addresses in my logs' })
     ).not.toBeInTheDocument()
     fireEvent.change(
       screen.getByRole('spinbutton', { name: 'Reminder threshold (USD)' }),

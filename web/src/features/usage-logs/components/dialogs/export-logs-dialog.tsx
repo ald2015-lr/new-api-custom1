@@ -52,7 +52,8 @@ const DEFAULT_MAX_RANGE_DAYS = 365
 export function ExportLogsDialog() {
   const { t } = useTranslation()
   const searchParams = route.useSearch()
-  const { canManageScope, isAdminView, hideRechargeTypes } = useLogsViewScope()
+  const { canManageScope, isAdminView, hideRechargeTypes, canSeeUserIps } =
+    useLogsViewScope()
   const { status } = useStatus()
   const [open, setOpen] = useState(false)
   const [range, setRange] = useState<{ start?: Date; end?: Date }>({})
@@ -113,6 +114,7 @@ export function ExportLogsDialog() {
             searchParams,
             isAdmin: isAdminView,
             hideRechargeTypes,
+            canSeeUserIps,
           }),
           p: undefined,
           page_size: undefined,

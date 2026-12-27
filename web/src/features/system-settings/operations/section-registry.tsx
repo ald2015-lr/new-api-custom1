@@ -113,6 +113,8 @@ const OPERATIONS_SECTIONS = [
         defaultValues={{
           LogConsumeEnabled: Boolean(settings.LogConsumeEnabled),
           LogResponseModelEnabled: Boolean(settings.LogResponseModelEnabled),
+          UserIpRecordEnabled: settings.UserIpRecordEnabled,
+          UserIpRecordDays: settings.UserIpRecordDays,
           'log_setting.user_export_enabled':
             settings['log_setting.user_export_enabled'] ?? true,
           'log_setting.max_range_days':

@@ -58,3 +58,48 @@ func RunLogIndexCLI(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintln(stdout, common.LogText("done: all indexes are there"))
 	return 0
 }
+
+// RunLogIpClearCLI runs "new-api log-ip-clear", which removes the addresses that
+// the site recorded for root from the usage logs (model.ClearSiteIps). An older
+// version would show them to everybody who sees the logs. Without --apply it only
+// says how many logs have an address. It returns the exit code.
+func RunLogIpClearCLI(args []string, stdout, stderr io.Writer) int {
+	apply := len(args) == 1 && args[0] == "--apply"
+	if len(args) != 0 && !apply {
+		fmt.Fprintln(stderr, "usage: new-api log-ip-clear [--apply]")
+		return 2
+	}
+	if err := openDatabasesForCLI(); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if common.UserIpRecordEnabled {
+		// The servers would go on writing them.
+		fmt.Fprintln(stderr, common.LogText("the site still records IP addresses: switch it off in the log settings, wait 10 seconds and run this again"))
+		return 1
+	}
+	if !apply {
+		count, err := model.CountLogIps()
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintln(stdout, common.LogText("%d usage logs have an IP address; nothing was changed; add --apply to remove those that the site recorded, those of users who show IP addresses in their own logs stay", count))
+		return 0
+	}
+	fmt.Fprintln(stdout, common.LogText("the site keeps working; if this stops, run the same command again to go on"))
+	var cleared int64
+	told := time.Now()
+	err := model.ClearSiteIps(func(looked int64, sum int64) {
+		if cleared = sum; time.Since(told) >= 5*time.Second {
+			told = time.Now()
+			fmt.Fprintln(stdout, common.LogText("looked at %d usage logs so far, removed %d IP addresses", looked, cleared))
+		}
+	})
+	if err != nil {
+		fmt.Fprintln(stderr, common.LogText("stopped at an error: %s; run the same command again to go on", err.Error()))
+		return 1
+	}
+	fmt.Fprintln(stdout, common.LogText("done: %d IP addresses were removed from the usage logs", cleared))
+	return 0
+}

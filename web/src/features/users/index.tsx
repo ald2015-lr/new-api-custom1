@@ -20,6 +20,7 @@ import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
 
+import { LazyUserIpsDialog } from './components/lazy-user-ips-dialog'
 import { UsersBatchDialog } from './components/users-batch-dialog'
 import { UsersDeleteDialog } from './components/users-delete-dialog'
 import { UsersMutateDrawer } from './components/users-mutate-drawer'
@@ -50,6 +51,10 @@ function UsersContent() {
       />
       <UsersDeleteDialog />
       <UsersBatchDialog />
+      <LazyUserIpsDialog
+        user={open === 'ips' ? currentRow : null}
+        onClose={() => setOpen(null)}
+      />
     </>
   )
 }

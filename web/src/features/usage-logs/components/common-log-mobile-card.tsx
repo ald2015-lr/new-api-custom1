@@ -41,7 +41,7 @@ import {
 import { ModelBadge, ResponseModelDetails } from './model-badge'
 import { RequestTag } from './request-tag'
 import { StreamTpsCell, TimingMetricsCell } from './timing-metrics-cell'
-import { useUsageLogsContext } from './usage-logs-provider'
+import { useLogsViewScope, useUsageLogsContext } from './usage-logs-provider'
 
 type FieldName =
   | 'model'
@@ -50,6 +50,7 @@ type FieldName =
   | 'channel'
   | 'token'
   | 'group'
+  | 'ip'
   | 'time'
 type LogField = {
   label: string
@@ -65,6 +66,7 @@ export function CommonLogMobileCard<TData>(props: {
 }) {
   const { t } = useTranslation()
   const context = useUsageLogsContext()
+  const { canSeeUserIps } = useLogsViewScope()
   const [selectedField, setSelectedField] = useState<FieldName | null>(null)
   const log = props.log
   const other = getLogOther(log)
@@ -117,13 +119,19 @@ export function CommonLogMobileCard<TData>(props: {
       visible: displayable && props.cells.has('token_name') && !!group,
       sensitive: true,
     },
+    ip: {
+      label: t('IP address'),
+      value: log.ip,
+      visible: canSeeUserIps && timing && props.cells.has('user') && !!log.ip,
+      sensitive: true,
+    },
   }
   const selected = selectedField ? fields[selectedField] : undefined
   const activeField =
     selected?.visible && (!selected.sensitive || context.sensitiveVisible)
       ? selected
       : undefined
-  const metadata: FieldName[] = ['user', 'channel', 'token', 'group']
+  const metadata: FieldName[] = ['user', 'channel', 'token', 'group', 'ip']
   const visibleMetadata = metadata.filter((id) => fields[id].visible)
   const costCell = props.cells.get('quota')
   const contentCell = props.cells.get('content')
@@ -388,6 +396,21 @@ export function CommonLogMobileCard<TData>(props: {
                 }}
               >
                 {t('User Information')}
+              </Button>
+            )}
+            {selectedField === 'ip' && (
+              <Button
+                variant='outline'
+                className='min-h-11'
+                onClick={() => {
+                  setSelectedField(null)
+                  context.setIpsUser({
+                    id: log.user_id,
+                    username: log.username,
+                  })
+                }}
+              >
+                {t('All addresses of this user')}
               </Button>
             )}
           </div>

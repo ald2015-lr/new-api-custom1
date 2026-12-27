@@ -45,6 +45,8 @@ function Fixture(props: { rejectTexts?: string }) {
           defaultValues={{
             LogConsumeEnabled: true,
             LogResponseModelEnabled: false,
+            UserIpRecordEnabled: true,
+            UserIpRecordDays: 90,
             'log_setting.user_export_enabled': true,
             'log_setting.max_range_days': 30,
             'log_setting.reject_texts': props.rejectTexts ?? '{}',
@@ -93,6 +95,7 @@ test('the page shows the log modules in order, each with its own controls', asyn
     screen.getAllByRole('heading', { level: 4 }).map((h) => h.textContent)
   ).toEqual([
     'Log recording',
+    'API call addresses',
     'Log search and export',
     'Messages users see when there is no output',
     'System task records',
@@ -192,6 +195,80 @@ test('an admin without Operations: Edit sees the server log files without the cl
   expect(
     screen.queryByRole('group', { name: 'Clean history logs' })
   ).not.toBeInTheDocument()
+})
+
+test('root saves the recording of addresses and its days with one request', async () => {
+  const user = userEvent.setup()
+  await renderSettings()
+  const addresses = within(
+    screen.getByRole('group', { name: 'API call addresses' })
+  )
+  const recording = addresses.getByRole('switch', {
+    name: 'Record the IP address of every API call',
+  })
+  const days = addresses.getByRole('spinbutton', {
+    name: 'Keep the address list for (days)',
+  })
+  expect(recording).toBeChecked()
+  expect(days).toHaveValue(90)
+
+  await user.click(recording)
+  fireEvent.change(days, { target: { value: '30' } })
+  await user.click(screen.getByRole('button', { name: 'Save log settings' }))
+
+  await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
+  expect(api.put).toHaveBeenCalledWith('/api/option/', {
+    options: [
+      { key: 'UserIpRecordEnabled', value: false },
+      { key: 'UserIpRecordDays', value: 30 },
+    ],
+  })
+})
+
+test.each(['0', '366', '1.5'])(
+  'keeping addresses for %s days shows a field error and is not saved',
+  async (value) => {
+    const user = userEvent.setup()
+    await renderSettings()
+    fireEvent.change(
+      screen.getByRole('spinbutton', {
+        name: 'Keep the address list for (days)',
+      }),
+      { target: { value } }
+    )
+    await user.click(screen.getByRole('button', { name: 'Save log settings' }))
+
+    expect(
+      await screen.findByText(
+        'The days to keep IP addresses must be a whole number between 1 and 365'
+      )
+    ).toBeVisible()
+    expect(api.put).not.toHaveBeenCalled()
+  }
+)
+
+test('an administrator who may change every setting is told nothing about the addresses', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 6,
+    username: 'admin',
+    role: ROLE.ADMIN,
+    permissions: {
+      admin_permissions: {
+        option: { read: true, write: true },
+        ops: { read: true, write: true },
+        billing: { read: true, write: true },
+      },
+    },
+  })
+  await renderSettings()
+
+  expect(
+    screen.getByRole('group', { name: 'Clean history logs' })
+  ).toBeVisible()
+  expect(
+    screen.queryByRole('group', { name: 'API call addresses' })
+  ).not.toBeInTheDocument()
+  expect(document.body).not.toHaveTextContent(/address/i)
 })
 
 test('confirming a history cleanup starts the task and shows its progress in that module', async () => {

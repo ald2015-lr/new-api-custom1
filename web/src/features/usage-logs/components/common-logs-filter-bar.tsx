@@ -22,6 +22,7 @@ import type { Table } from '@tanstack/react-table'
 import { Eye, EyeOff } from 'lucide-react'
 import { useState, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -50,7 +51,7 @@ import {
   RECHARGE_LOG_TYPE_FILTER_VALUES,
 } from '../constants'
 import { searchLogsAgain, useIsReadingLogs } from '../hooks/use-log-search'
-import { buildSearchParams } from '../lib/filter'
+import { buildSearchParams, isLogIpFilter } from '../lib/filter'
 import { getDefaultTimeRange } from '../lib/utils'
 import type { CommonLogFilters } from '../types'
 import { CommonLogsStats } from './common-logs-stats'
@@ -97,6 +98,7 @@ function buildSearchSourceKey(values: {
   token?: unknown
   group?: unknown
   username?: unknown
+  ip?: unknown
   requestId?: unknown
   upstreamRequestId?: unknown
   type?: unknown
@@ -109,6 +111,7 @@ function buildSearchSourceKey(values: {
     values.token,
     values.group,
     values.username,
+    values.ip,
     values.requestId,
     values.upstreamRequestId,
     Array.isArray(values.type) ? values.type.join(',') : values.type,
@@ -129,7 +132,11 @@ export function CommonLogsFilterBar<TData>(
   const navigate = useNavigate()
   const queryClient = useQueryClient()
   const searchParams = route.useSearch()
-  const { isAdminView: isAdmin, hideRechargeTypes } = useLogsViewScope()
+  const {
+    isAdminView: isAdmin,
+    hideRechargeTypes,
+    canSeeUserIps,
+  } = useLogsViewScope()
   const logTypeFilters = useMemo(
     () =>
       hideRechargeTypes
@@ -170,6 +177,7 @@ export function CommonLogsFilterBar<TData>(
       token: searchParams.token,
       group: searchParams.group,
       username: searchParams.username,
+      ip: searchParams.ip,
       requestId: searchParams.requestId,
       upstreamRequestId: searchParams.upstreamRequestId,
       type: searchParams.type,
@@ -184,6 +192,7 @@ export function CommonLogsFilterBar<TData>(
       token: searchParams.token || undefined,
       group: searchParams.group || undefined,
       username: searchParams.username || undefined,
+      ip: (canSeeUserIps && searchParams.ip) || undefined,
       requestId: searchParams.requestId || undefined,
       upstreamRequestId: searchParams.upstreamRequestId || undefined,
     }
@@ -200,6 +209,8 @@ export function CommonLogsFilterBar<TData>(
     searchParams.token,
     searchParams.group,
     searchParams.username,
+    searchParams.ip,
+    canSeeUserIps,
     searchParams.requestId,
     searchParams.upstreamRequestId,
     searchParams.type,
@@ -233,6 +244,10 @@ export function CommonLogsFilterBar<TData>(
 
   const handleApply = useCallback(
     (nextFilters: CommonLogFilters = filters) => {
+      if (nextFilters.ip?.trim() && !isLogIpFilter(nextFilters.ip)) {
+        toast.error(t('Enter a valid IP address'))
+        return
+      }
       const filterParams = buildSearchParams(nextFilters, 'common')
       navigate({
         to: '/usage-logs/$section',
@@ -245,7 +260,7 @@ export function CommonLogsFilterBar<TData>(
       })
       searchLogsAgain(queryClient)
     },
-    [filters, logType, navigate, queryClient]
+    [filters, logType, navigate, queryClient, t]
   )
 
   const handleReset = useCallback(() => {
@@ -284,6 +299,7 @@ export function CommonLogsFilterBar<TData>(
     !!filters.token ||
     !!filters.username ||
     !!filters.channel ||
+    !!filters.ip ||
     !!filters.requestId ||
     !!filters.upstreamRequestId
 
@@ -295,6 +311,7 @@ export function CommonLogsFilterBar<TData>(
     filters.token,
     isAdmin ? filters.username : undefined,
     isAdmin ? filters.channel : undefined,
+    filters.ip,
     filters.requestId,
     filters.upstreamRequestId,
   ].filter(Boolean).length
@@ -479,6 +496,19 @@ export function CommonLogsFilterBar<TData>(
             placeholder={t('Channel ID')}
             value={filters.channel || ''}
             onChange={(e) => handleChange('channel', e.target.value)}
+            onKeyDown={handleKeyDown}
+          />
+        </LogsFilterField>
+      )}
+      {canSeeUserIps && (
+        <LogsFilterField>
+          <LogsFilterInput
+            aria-label={t('IP address')}
+            placeholder={t('IP address')}
+            className={sensitiveInputClass}
+            value={filters.ip || ''}
+            aria-invalid={!!filters.ip?.trim() && !isLogIpFilter(filters.ip)}
+            onChange={(e) => handleChange('ip', e.target.value)}
             onKeyDown={handleKeyDown}
           />
         </LogsFilterField>

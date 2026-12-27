@@ -80,7 +80,7 @@ import { ModelBadge } from '../model-badge'
 import { RequestPluginLogMarker } from '../request-plugin-record'
 import { RequestTag } from '../request-tag'
 import { TimingMetricsCell, StreamTpsCell } from '../timing-metrics-cell'
-import { useUsageLogsContext } from '../usage-logs-provider'
+import { useLogsViewScope, useUsageLogsContext } from '../usage-logs-provider'
 
 interface DetailSegment {
   text: string
@@ -587,12 +587,14 @@ export function useCommonLogsColumns(
               sensitiveVisible,
               setSelectedUserId,
               setUserInfoDialogOpen,
+              setIpsUser,
             } = useUsageLogsContext()
+            const { canSeeUserIps } = useLogsViewScope()
             const log = row.original
 
             if (!log.username) return null
 
-            return (
+            const userButton = (
               <button
                 type='button'
                 className='flex items-center gap-1.5 text-left'
@@ -634,6 +636,29 @@ export function useCommonLogsColumns(
                   </Tooltip>
                 </TooltipProvider>
               </button>
+            )
+            if (!canSeeUserIps || !log.ip || !isTimingLogType(log.type)) {
+              return userButton
+            }
+
+            const ip = sensitiveVisible ? log.ip : '••••'
+            return (
+              <div className='flex min-w-0 flex-col items-start gap-0.5'>
+                {userButton}
+                <button
+                  type='button'
+                  aria-haspopup='dialog'
+                  aria-label={`${ip}: ${t('All addresses of this user')}`}
+                  title={sensitiveVisible ? log.ip : undefined}
+                  className='text-muted-foreground max-w-[130px] truncate text-left leading-none hover:underline'
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    setIpsUser({ id: log.user_id, username: log.username })
+                  }}
+                >
+                  {ip}
+                </button>
+              </div>
             )
           },
           size: 120,

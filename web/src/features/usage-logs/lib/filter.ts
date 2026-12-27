@@ -27,10 +27,21 @@ import type {
   DrawingLogFilters,
   TaskLogFilters,
 } from '../types'
+import { isAuditIpFilter } from './auth-audit'
 
 // ============================================================================
 // Filter Building Functions
 // ============================================================================
+
+/**
+ * Whether the filter is a whole IP address, or an IPv6 network as the list of a
+ * user's addresses shows it.
+ */
+export function isLogIpFilter(value: string): boolean {
+  const ip = value.trim()
+  const address = ip.replace(/\/64$/, '')
+  return isAuditIpFilter(address) && (address === ip || ip.includes(':'))
+}
 
 /**
  * Build search params from filters based on log category
@@ -48,12 +59,14 @@ export function buildSearchParams(
   switch (logCategory) {
     case 'common': {
       const commonFilters = filters as CommonLogFilters
+      const ip = commonFilters.ip?.trim()
       return {
         ...baseParams,
         ...(commonFilters.model && { model: commonFilters.model }),
         ...(commonFilters.token && { token: commonFilters.token }),
         ...(commonFilters.group && { group: commonFilters.group }),
         ...(commonFilters.username && { username: commonFilters.username }),
+        ...(ip && { ip }),
         ...(commonFilters.requestId && { requestId: commonFilters.requestId }),
         ...(commonFilters.upstreamRequestId && {
           upstreamRequestId: commonFilters.upstreamRequestId,

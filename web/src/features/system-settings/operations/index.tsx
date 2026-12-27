@@ -50,6 +50,9 @@ const defaultOperationsSettings: OperationsSettings = {
   WorkerAllowHttpImageRequestEnabled: false,
   LogConsumeEnabled: false,
   LogResponseModelEnabled: false,
+  // The server lists these two for root only.
+  UserIpRecordEnabled: true,
+  UserIpRecordDays: 90,
   'log_setting.user_export_enabled': true,
   'log_setting.max_range_days': 365,
   'log_setting.reject_texts': '{}',

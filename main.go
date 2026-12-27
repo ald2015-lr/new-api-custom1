@@ -63,6 +63,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "log-index" {
 		os.Exit(service.RunLogIndexCLI(os.Args[2:], os.Stdout, os.Stderr))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "log-ip-clear" {
+		os.Exit(service.RunLogIpClearCLI(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "empty-refund" {
 		os.Exit(service.RunEmptyRefundCLI(os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -173,6 +176,9 @@ func main() {
 	// 数据看板
 	go model.UpdateQuotaData()
 	service.WarmModelSquareOrder()
+
+	// The addresses from which users call the API, added up in memory
+	model.StartUserIpSaving()
 
 	// CHANNEL_UPDATE_FREQUENCY schedules the update of all balances, a system
 	// task registered below.
@@ -296,7 +302,7 @@ func main() {
 	sig := <-quit
 	common.SysLog(common.LogText("received signal: %v, shutting down...", sig))
 
-	// 内存里攒着的用量（用户、令牌、渠道的额度，看板数据）马上写一次，等请求结束时
+	// 内存里攒着的用量（用户、令牌、渠道的额度，看板数据，用户的调用 IP）马上写一次，等请求结束时
 	// 每 2 秒再写，最后再写一次：容器被强制结束时，最多丢最后几秒的，而不是全部
 	finishSaving := model.SaveUsageDuringShutdown()
 	waitForSystemTasks := service.StopSystemTasks()

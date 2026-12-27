@@ -32,6 +32,9 @@ const (
 	// logWindowLeast is the shortest one: a search that does not get through it
 	// in logSearchTime fails.
 	logWindowLeast = int64(60)
+	// logNeighbours is how many logs that follow each other in time are read as
+	// fast as one that is anywhere.
+	logNeighbours = 5
 	// logRareTries is how many requests try to read all logs of a rare value
 	// (logWalk.rareIndex) before the search goes back by time.
 	logRareTries = int64(4)
@@ -58,6 +61,11 @@ const (
 // while an index does not know their times (logWalk.rareIndex): each is a read of
 // the disk. Tests lower it.
 var logsOfRareValue = 1000
+
+// logsOfAddress is how many logs with the address, or the network, of the filter
+// are read at once when going back in time takes longer (logWalk.longerThan): its
+// index has no times. Tests lower it.
+var logsOfAddress = 100_000
 
 // logPosition is a place in the logs of a search: after the first skip of those
 // up to the second before. A position in the middle of a second is told by a
@@ -195,7 +203,7 @@ func (f LogFilter) searchIndexes(userId int) (indexes []string, whole bool) {
 		f.Username, f.usernames = "", nil
 	}
 	conditions := 0 // ExcludeTypes leaves out only a few logs
-	for _, set := range []bool{f.Type != LogTypeUnknown, f.ModelName != "", f.TokenName != "", f.Channel != 0, f.Group != "", f.Username != ""} {
+	for _, set := range []bool{f.Type != LogTypeUnknown, f.ModelName != "", f.TokenName != "", f.Channel != 0, f.Group != "", f.Username != "", f.Ip != ""} {
 		if set {
 			conditions++
 		}
@@ -295,6 +303,12 @@ type logWalk struct {
 	// for (rareIndex).
 	rare     string
 	rareRead bool
+	// ofAddress is how many logs with the address idx_logs_ip has, when they are
+	// not only a few but could be read, until it is known whether that is the
+	// fastest way. tries is how many requests of the search did not get through
+	// them (logRareTries).
+	ofAddress int
+	tries     int64
 }
 
 func newLogWalk(ctx context.Context, userId int, filter LogFilter, position logPosition, deadline time.Time) *logWalk {
@@ -302,6 +316,9 @@ func newLogWalk(ctx context.Context, userId int, filter LogFilter, position logP
 		filter.Username = "" // as in selectLogs
 	}
 	walk := &logWalk{ctx: ctx, userId: userId, filter: filter, window: position.window, deadline: deadline}
+	if position.window < logRareTries {
+		walk.tries = position.window
+	}
 	// ClickHouse searches a column quickly by itself.
 	walk.named = !strings.Contains(filter.ModelName+filter.Username, "%") || common.UsingLogDatabase(common.DatabaseTypeClickHouse)
 	if position.before != 0 && (filter.EndTimestamp == 0 || position.before < filter.EndTimestamp) {
@@ -358,15 +375,26 @@ func (w *logWalk) run(read func(db *gorm.DB, filter LogFilter, index string) (en
 		}
 		window := w.window
 		indexes, whole := w.filter.searchIndexes(w.userId)
-		if len(indexes) == 0 && !whole && w.named {
+		found := len(indexes) > 0 || whole
+		if (!found || w.filter.Ip != "") && w.named {
 			if window < logRareTries {
-				if err := w.rareIndex(); err != nil {
+				if err := w.rareIndex(found); err != nil {
 					return false, err
+				}
+			}
+			// The latest logs of an address that is in use may fill a page at once.
+			if w.ofAddress > 0 && !(w.page && first) {
+				longer, err := w.longerThan(w.ofAddress)
+				if err != nil {
+					return false, err
+				}
+				if w.ofAddress = 0; longer {
+					w.rare, w.window = "idx_logs_ip", w.tries
 				}
 			}
 			if w.rare != "" {
 				indexes, window = []string{w.rare}, logWindowMost
-			} else if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+			} else if !found && common.UsingLogDatabase(common.DatabaseTypeMySQL) {
 				// It would read all logs of the value for each period again.
 				indexes = []string{"idx_created_at_id"}
 			}
@@ -626,8 +654,10 @@ func (w *logWalk) namesInLogs(column string, value string, most int) (found foun
 // rareIndex finds a value of the filter that has only a few logs in all. Until
 // the indexes were built again with the times (BuildLargeIndexes) the newest of
 // them is found by reading them all, which is faster than going back through the
-// logs of everybody.
-func (w *logWalk) rareIndex() error {
+// logs of everybody. The index of the addresses never knows the times, so it is
+// also of use for an address with more logs (ofAddress). With addressOnly there
+// is another index that finds the logs in their order.
+func (w *logWalk) rareIndex(addressOnly bool) error {
 	if w.rareRead || !common.UsingLogDatabase(common.DatabaseTypeMySQL) {
 		return nil // the other databases know that by themselves
 	}
@@ -640,8 +670,15 @@ func (w *logWalk) rareIndex() error {
 	if w.userId != 0 {
 		indexes = []string{"idx_logs_user_id"}
 	}
+	if addressOnly {
+		indexes = nil
+	}
+	if w.filter.Ip != "" {
+		indexes = append([]string{"idx_logs_ip"}, indexes...)
+	}
 	for _, index := range indexes {
 		var value LogFilter
+		userId, limit := w.userId, most
 		switch index {
 		case "idx_logs_channel_id":
 			value.Channel = w.filter.Channel
@@ -653,25 +690,50 @@ func (w *logWalk) rareIndex() error {
 			value.TokenName = w.filter.TokenName
 		case "idx_logs_group":
 			value.Group = w.filter.Group
+		case "idx_logs_ip":
+			value.Ip, userId = w.filter.Ip, 0 // the index does not have the user
+			limit = max(most, logsOfAddress)
 		}
 		db, ended, cancel := w.database(logWindowTime)
-		tx, err := selectLogs(db.Model(&Log{}), w.userId, value)
+		tx, err := selectLogs(db.Model(&Log{}), userId, value)
+		var found int64
 		if err == nil {
-			var found int64
-			found, err = countLogs(tx, logIndexHint(index), most+1)
-			if err == nil && int(found) <= most {
-				w.rare = index
-			}
+			found, err = countLogs(tx, logIndexHint(index), limit+1)
 		}
 		cancel()
-		if err != nil && !ended(err) {
+		switch {
+		case err != nil && !ended(err):
 			return err
-		}
-		if w.rare != "" {
+		case err != nil || int(found) > limit:
+		case int(found) <= most:
+			w.rare, w.ofAddress = index, 0
 			return nil
+		default:
+			w.ofAddress = int(found)
 		}
 	}
 	return nil
+}
+
+// longerThan reports whether going back through the rest of the period, the logs
+// of the user or of everybody, takes longer than to read count logs that are
+// anywhere. The indexes with times know that without the logs.
+func (w *logWalk) longerThan(count int) (bool, error) {
+	index, userId, most := "idx_created_at_id", 0, count*logNeighbours
+	if own, _ := (LogFilter{}).searchIndexes(w.userId); len(own) > 0 {
+		index, userId, most = own[0], w.userId, count
+	}
+	db, ended, cancel := w.database(logWindowTime)
+	defer cancel()
+	tx, err := selectLogs(db.Model(&Log{}), userId, LogFilter{StartTimestamp: w.filter.StartTimestamp, EndTimestamp: w.filter.EndTimestamp})
+	if err != nil {
+		return false, err
+	}
+	found, err := countLogs(tx, logIndexHint(index), most+1)
+	if err != nil && ended(err) {
+		return true, nil
+	}
+	return int(found) > most, err
 }
 
 // owner returns the user whose logs to search, 0 for all users.

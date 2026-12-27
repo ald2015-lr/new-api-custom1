@@ -55,12 +55,13 @@ func searchTestLogs(now int64) []Log {
 			Type: []int{LogTypeConsume, LogTypeConsume, LogTypeError, LogTypeConsume, LogTypeTopup, LogTypeConsume, LogTypeManage}[i%7], ModelName: []string{"chat-1", "chat-2", "image", ""}[i%4],
 			TokenName: fmt.Sprintf("token-%d", i%4), ChannelId: i%3 + 1, Group: []string{"default", "vip"}[i/7%2], Quota: i + 1,
 			RequestId: fmt.Sprintf("request-%d", i), Content: "content", Other: `{"admin_info":{"use_channel":["1"]}}`,
+			Ip: []string{"192.0.2.1", "2001:db8::5", ""}[i%4%3],
 		}
 		if user == 3 {
 			log.Username = fmt.Sprintf("guest-%d", i%70)
 		}
 		if now-at > 80*24*3600 {
-			log.ChannelId, log.ModelName, log.Group, log.Username, log.TokenName = 9, "former-model", "former", "former", "former"
+			log.ChannelId, log.ModelName, log.Group, log.Username, log.TokenName, log.Ip = 9, "former-model", "former", "former", "former", "203.0.113.9"
 		}
 		logs = append(logs, log)
 	}
@@ -112,6 +113,15 @@ func TestLogSearchFindsEveryLogOnceDatabaseMatrix(t *testing.T) {
 		"names on channel":  {Username: "%uest%", Channel: 2, EndTimestamp: now - 20*day},
 		"many names, type":  {Username: "%uest%", Type: LogTypeError, EndTimestamp: now - 20*day},
 		"request id":        {RequestId: "request-77"},
+		"address":           {Ip: "192.0.2.1"},
+		"address, past":     {Ip: "203.0.113.9"},
+		"address, period":   {Ip: "203.0.113.9", StartTimestamp: now - 90*day, EndTimestamp: now - 85*day},
+		"no such address":   {Ip: "198.51.100.1"},
+		"address and type":  {Ip: "2001:db8::5", Type: LogTypeError},
+		"address and user":  {Ip: "2001:db8::5", Username: "user-2"},
+		"address, names":    {Ip: "203.0.113.9", Username: "%orme%", Channel: 9},
+		"network":           {Ip: "2001:db8::/64"},
+		"network and user":  {Ip: "2001:db8::/64", Username: "user-2"},
 	}
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
@@ -125,8 +135,10 @@ func TestLogSearchFindsEveryLogOnceDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Create(&Channel{Id: 9, Name: "former channel"}).Error)
 			logs := searchTestLogs(now)
 			require.NoError(t, LOG_DB.CreateInBatches(&logs, 100).Error)
-			previousTime, previousRare := logSearchTime, logsOfRareValue
-			t.Cleanup(func() { logSearchTime, logsOfRareValue = previousTime, previousRare })
+			previousTime, previousRare, previousAddress := logSearchTime, logsOfRareValue, logsOfAddress
+			t.Cleanup(func() {
+				logSearchTime, logsOfRareValue, logsOfAddress = previousTime, previousRare, previousAddress
+			})
 
 			for _, indexes := range []string{"new", "former", "former, many logs of each value", "built"} {
 				switch indexes {
@@ -135,6 +147,7 @@ func TestLogSearchFindsEveryLogOnceDatabaseMatrix(t *testing.T) {
 				case "former, many logs of each value":
 					logsOfRareValue = 0
 				case "built":
+					logsOfAddress = 0
 					buildLogIndexes(t)
 				}
 				for name, filter := range filters {
@@ -310,13 +323,18 @@ func TestLogSearchTakesShorterStepsWhenTheDatabaseIsSlow(t *testing.T) {
 	logs := searchTestLogs(now)
 	require.NoError(t, db.CreateInBatches(&logs, 100).Error)
 	tooLong := slowLogQueries(t, 5*24*3600)
+	previousRare := logsOfRareValue
+	logsOfRareValue = 0
+	t.Cleanup(func() { logsOfRareValue = previousRare })
 	filter := LogFilter{Channel: 9, StartTimestamp: now - 85*24*3600, EndTimestamp: now - 60}
 	for name, search := range map[string]LogSearch{
-		"all":      {All: true, Filter: filter, Num: 100},
-		"one user": {UserId: 1, Filter: LogFilter{ModelName: "%mer-mod%", StartTimestamp: filter.StartTimestamp, EndTimestamp: filter.EndTimestamp}, Num: 100},
+		"all":                  {All: true, Filter: filter, Num: 100},
+		"one user":             {UserId: 1, Filter: LogFilter{ModelName: "%mer-mod%", StartTimestamp: filter.StartTimestamp, EndTimestamp: filter.EndTimestamp}, Num: 100},
+		"one user, an address": {UserId: 1, Filter: LogFilter{Ip: "203.0.113.9", StartTimestamp: filter.StartTimestamp, EndTimestamp: filter.EndTimestamp}, Num: 100},
 	} {
 		var want, got []string
 		for _, log := range logs {
+			// These are the logs of the channel, the model and the address.
 			if log.ChannelId == 9 && log.CreatedAt >= filter.StartTimestamp && (search.All || log.UserId == search.UserId) {
 				want = append(want, log.RequestId)
 			}
@@ -418,6 +436,7 @@ func TestLogSumsOfTheConsoleAddUp(t *testing.T) {
 			filters := []LogFilter{
 				{}, {Channel: 9}, {ModelName: "chat-1"}, {ModelName: "%mer-mod%"}, {Group: "vip"}, {Group: "vip", Channel: 2}, {Channel: 1, ModelName: "chat-%"}, {TokenName: "token-1"},
 				{Username: "former"}, {Username: "%orm%"}, {Username: "%uest%"}, {Channel: 2, ModelName: "%nothing%"}, {Group: "former", StartTimestamp: now - 90*24*3600 + 77, EndTimestamp: now - 81*24*3600 + 5},
+				{Ip: "192.0.2.1"}, {Ip: "203.0.113.9"}, {Ip: "2001:db8::5", ModelName: "chat-2", Username: "user-1"},
 			}
 			previousTime := logSearchTime
 			t.Cleanup(func() { logSearchTime = previousTime })
@@ -450,7 +469,7 @@ func TestLogSumsOfTheConsoleAddUp(t *testing.T) {
 						}
 						for _, log := range logs {
 							if log.Type == LogTypeConsume && matches(log.ModelName, filter.ModelName) && matches(log.Username, filter.Username) &&
-								(filter.Channel == 0 || filter.Channel == log.ChannelId) && matches(log.Group, filter.Group) && matches(log.TokenName, filter.TokenName) &&
+								(filter.Channel == 0 || filter.Channel == log.ChannelId) && matches(log.Group, filter.Group) && matches(log.TokenName, filter.TokenName) && matches(log.Ip, filter.Ip) &&
 								(userId == 0 || userId == log.UserId) && log.CreatedAt >= filter.StartTimestamp && (filter.EndTimestamp == 0 || log.CreatedAt <= filter.EndTimestamp) {
 								want += int64(log.Quota)
 							}
@@ -471,7 +490,7 @@ func TestLogSumsOfTheConsoleAddUp(t *testing.T) {
 							}
 							assert.Equal(t, want, total, message)
 						}
-						stat, err := SumUsedQuota(userId, 0, filter.StartTimestamp, filter.EndTimestamp, filter.ModelName, filter.Username, filter.TokenName, filter.Channel, filter.Group)
+						stat, err := SumUsedQuota(userId, filter)
 						require.NoError(t, err)
 						assert.EqualValues(t, want, stat.Quota, "%+v", filter)
 					}
@@ -573,6 +592,64 @@ func TestLogSearchDoesNotReadTheLogsOfOthers(t *testing.T) {
 	}
 }
 
+// An address, or a network, whose logs are not few and all old is found by its
+// index, which has no times, without going back through the logs of the others.
+func TestLogSearchOfAnAddressThatIsNotUsedAnyMore(t *testing.T) {
+	// used is more than logsOfRareValue. To count is to read an index only, but the
+	// server counts that as a read too.
+	const count, used, most = 40_000, 1500, 25_000
+	db := useLogPageDatabase(t, "mysql", &Log{}, &User{}, &Channel{}, &QuotaData{})
+	require.NoError(t, db.Create(&User{Id: 1, Username: "user-1"}).Error)
+	now := common.GetTimestamp()
+	logs := make([]Log, count)
+	for i := range logs {
+		logs[i] = Log{UserId: 1, Username: "user-1", CreatedAt: now - int64(count-i)*100, Type: LogTypeConsume, Quota: 5, Ip: fmt.Sprintf("192.0.2.%d", i%250), Other: strings.Repeat("x", 300)}
+		if i < used {
+			logs[i].Ip = "203.0.113.9"
+		} else if i < 2*used {
+			logs[i].Ip = fmt.Sprintf("2001:db8::%x", i)
+		}
+	}
+	require.NoError(t, db.CreateInBatches(&logs, 2000).Error)
+	require.NoError(t, db.Exec("ANALYZE TABLE logs").Error)
+	for ip, newest := range map[string]int{"203.0.113.9": used, "2001:db8::/64": 2 * used} {
+		for name, start := range map[string]int64{"all": 0, "a period with them": logs[0].CreatedAt, "a later period": logs[2*used].CreatedAt} {
+			want := used
+			if name == "a later period" {
+				want = 0
+			}
+			search := LogSearch{All: true, Num: 20, Filter: LogFilter{Ip: ip, StartTimestamp: start, EndTimestamp: now}}
+			rows := func() (sum int64) {
+				var status []struct{ Value int64 }
+				require.NoError(t, db.Raw("SHOW SESSION STATUS LIKE 'Handler_read%'").Scan(&status).Error)
+				for _, counter := range status {
+					sum += counter.Value
+				}
+				require.NoError(t, db.Exec("FLUSH LOCAL STATUS").Error)
+				return sum
+			}
+			rows()
+			page, err := SearchLogs(t.Context(), search)
+			require.NoError(t, err)
+			require.Len(t, page.Logs, min(want, 20), name)
+			for i, log := range page.Logs {
+				assert.Equal(t, logs[newest-1-i].Id, log.Id)
+			}
+			assert.Less(t, rows(), int64(most), "page of %s, %s", ip, name)
+
+			total, atLeast, err := CountLogs(t.Context(), search)
+			require.NoError(t, err)
+			assert.Equal(t, []any{int64(want), false}, []any{total, atLeast}, "%s, %s", ip, name)
+			assert.Less(t, rows(), int64(most), "total of %s, %s", ip, name)
+
+			sum, err := SumLogs(t.Context(), search)
+			require.NoError(t, err)
+			assert.Equal(t, LogSum{Quota: int64(5 * want)}, sum, "%s, %s", ip, name)
+			assert.Less(t, rows(), int64(most), "sum of %s, %s", ip, name)
+		}
+	}
+}
+
 // The logs of frequent names are not searched name by name: a page has the
 // newest ones at once, and a total is known when some of the names reach it.
 func TestLogSearchOfFrequentNames(t *testing.T) {
@@ -611,20 +688,12 @@ func TestLogSearchLeavesTheFormerIndexWhenTheDiskIsBusy(t *testing.T) {
 	logs := searchTestLogs(now)
 	require.NoError(t, db.CreateInBatches(&logs, 100).Error)
 	useFormerLogIndexes(t)
-	var want []string
-	var quota int64
-	for _, log := range logs {
-		if log.TokenName == "token-2" {
-			want = append(want, log.RequestId)
-			if log.Type == LogTypeConsume {
-				quota += int64(log.Quota)
-			}
-		}
-	}
+	previousRare := logsOfRareValue
+	t.Cleanup(func() { logsOfRareValue = previousRare })
 
-	slowReads, tries := 0, 0
+	slowReads, tries, slowIndex := 0, 0, ""
 	slow := func(tx *gorm.DB) {
-		if query := tx.Statement.SQL.String(); !tx.DryRun && strings.Contains(query, "INDEX(logs idx_logs_token_name)") && strings.Contains(query, "created_at") {
+		if query := tx.Statement.SQL.String(); !tx.DryRun && strings.Contains(query, "INDEX(logs "+slowIndex) && strings.Contains(query, "created_at") {
 			if tries++; tries <= slowReads {
 				_ = tx.AddError(context.DeadlineExceeded)
 			}
@@ -632,45 +701,69 @@ func TestLogSearchLeavesTheFormerIndexWhenTheDiskIsBusy(t *testing.T) {
 	}
 	require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:slow", slow))
 	require.NoError(t, db.Callback().Row().After("gorm:row").Register("test:slow", slow))
-	for _, slowReads = range []int{2, 1000} {
-		search := LogSearch{All: true, Filter: LogFilter{TokenName: "token-2", StartTimestamp: now - 101*24*3600, EndTimestamp: now}, Num: 30}
-		var got []string
-		requests := 0
-		for tries = 0; ; {
-			page, err := SearchLogs(t.Context(), search)
-			require.NoError(t, err)
-			for _, log := range page.Logs {
-				got = append(got, log.RequestId)
-			}
-			requests++
-			if search.Position = page.Next; page.Next == "" {
-				break
+	for _, tc := range []struct {
+		index  string
+		rare   int
+		filter LogFilter
+	}{
+		{"idx_logs_token_name", previousRare, LogFilter{TokenName: "token-2"}},
+		{"idx_logs_ip", 0, LogFilter{Ip: "203.0.113.9"}},
+	} {
+		slowIndex, logsOfRareValue = tc.index, tc.rare
+		var want []string
+		var quota int64
+		for _, log := range logs {
+			if log.TokenName == tc.filter.TokenName || log.Ip == tc.filter.Ip && log.Ip != "" {
+				want = append(want, log.RequestId)
+				if log.Type == LogTypeConsume {
+					quota += int64(log.Quota)
+				}
 			}
 		}
-		assert.ElementsMatch(t, want, got)
-		if slowReads == 2 {
-			assert.Equal(t, 2+(len(want)+29)/30, requests, "the third request reads them all")
-		} else {
-			assert.Equal(t, 4, tries, "then it goes back by time, also for the next pages")
-		}
+		tc.filter.StartTimestamp, tc.filter.EndTimestamp = now-101*24*3600, now
+		for _, slowReads = range []int{2, 1000} {
+			search := LogSearch{All: true, Filter: tc.filter, Num: 30}
+			var got []string
+			requests := 0
+			for tries = 0; ; {
+				page, err := SearchLogs(t.Context(), search)
+				require.NoError(t, err)
+				for _, log := range page.Logs {
+					got = append(got, log.RequestId)
+				}
+				requests++
+				if search.Position = page.Next; page.Next == "" {
+					break
+				}
+			}
+			assert.ElementsMatch(t, want, got)
+			if slowReads == 1000 {
+				assert.Equal(t, 4, tries, "then it goes back by time, also for the next pages")
+			} else if tc.rare > 0 {
+				assert.Equal(t, 2+(len(want)+29)/30, requests, "the third request reads them all")
+			} else {
+				assert.Greater(t, tries, 2, "the third request tries again")
+			}
 
-		tries = 0
-		total, atLeast, err := CountLogs(t.Context(), search)
-		require.NoError(t, err)
-		assert.Zero(t, total)
-		assert.True(t, atLeast)
-
-		var sum int64
-		search.Position = ""
-		for tries = 0; ; {
-			part, err := SumLogs(t.Context(), search)
+			tries = 0
+			total, atLeast, err := CountLogs(t.Context(), search)
 			require.NoError(t, err)
-			sum += part.Quota
-			if search.Position = part.Next; part.Next == "" {
-				break
+			assert.Zero(t, total)
+			assert.True(t, atLeast)
+
+			var sum int64
+			search.Position = ""
+			for tries = 0; ; {
+				part, err := SumLogs(t.Context(), search)
+				require.NoError(t, err)
+				sum += part.Quota
+				if search.Position = part.Next; part.Next == "" {
+					break
+				}
 			}
+			assert.Equal(t, quota, sum)
+			assert.LessOrEqual(t, tries, 4)
 		}
-		assert.Equal(t, quota, sum)
 	}
 }
 

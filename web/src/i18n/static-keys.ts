@@ -2041,6 +2041,9 @@ export const STATIC_I18N_KEYS = [
   'This authorization was not started in this browser. Please start again from this browser.',
   // Usage logs: message of the backend
   'Searching the logs took too long. Choose a shorter period.',
+  // Addresses of API calls: messages of the backend
+  'Enter a valid IP address',
+  'The days to keep IP addresses must be a whole number between 1 and {{max}}',
   'Reading the usage data took too long. Choose a shorter period.',
   'The rankings are being prepared. Try again in a minute.',
   // Empty response refund: request states and what became of a refund, shown

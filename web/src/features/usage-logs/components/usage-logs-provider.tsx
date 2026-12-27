@@ -54,11 +54,16 @@ export function resolveLogsViewAccess(
     : 'admin'
 }
 
+type LogUser = { id: number; username: string }
+
 interface UsageLogsContextValue {
   selectedUserId: number | null
   setSelectedUserId: (userId: number | null) => void
   userInfoDialogOpen: boolean
   setUserInfoDialogOpen: (open: boolean) => void
+  /** Root only: the user whose addresses the dialog shows */
+  ipsUser: LogUser | null
+  setIpsUser: (user: LogUser | null) => void
   affinityTarget: ChannelAffinityInfo | null
   setAffinityTarget: (target: ChannelAffinityInfo | null) => void
   affinityDialogOpen: boolean
@@ -76,6 +81,7 @@ const UsageLogsContext = createContext<UsageLogsContextValue | undefined>(
 export function UsageLogsProvider({ children }: { children: ReactNode }) {
   const [selectedUserId, setSelectedUserId] = useState<number | null>(null)
   const [userInfoDialogOpen, setUserInfoDialogOpen] = useState(false)
+  const [ipsUser, setIpsUser] = useState<LogUser | null>(null)
   const [affinityTarget, setAffinityTarget] =
     useState<ChannelAffinityInfo | null>(null)
   const [affinityDialogOpen, setAffinityDialogOpen] = useState(false)
@@ -89,6 +95,8 @@ export function UsageLogsProvider({ children }: { children: ReactNode }) {
         setSelectedUserId,
         userInfoDialogOpen,
         setUserInfoDialogOpen,
+        ipsUser,
+        setIpsUser,
         affinityTarget,
         setAffinityTarget,
         affinityDialogOpen,
@@ -137,6 +145,9 @@ export function useLogsViewScope() {
       ADMIN_PERMISSION_RESOURCES.BILLING,
       ADMIN_PERMISSION_ACTIONS.READ
     )
+  // Addresses of other users' calls are for root alone, not for administrators
+  // who read the diagnostics of the root tier.
+  const canSeeUserIps = isAdminView && role === ROLE.SUPER_ADMIN
 
   return {
     canManageScope,
@@ -146,5 +157,6 @@ export function useLogsViewScope() {
     isRootView,
     viewAccess,
     hideRechargeTypes,
+    canSeeUserIps,
   }
 }
