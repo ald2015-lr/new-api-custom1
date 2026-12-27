@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -240,6 +241,74 @@ func TestEmptyRefund(t *testing.T) {
 				scan, err = ScanEmptyRefund(ctx, user.Id, 1)
 				require.NoError(t, err)
 				assert.Equal(t, int64(14), scan.Quota)
+			})
+
+			t.Run("the owner refunds all of a user without the limits", func(t *testing.T) {
+				user, other := setup(t, 100), createReserveTestUser(t, 1000)
+				setting := operation_setting.GetEmptyRefundSetting()
+				setting.StartTime, setting.RefundRefused = now-1000, false
+				operation_setting.SetEmptyRefundSetting(setting)
+				page, found, read := emptyRefundPageSize, emptyRefundScanLimit, emptyRefundReadLimit
+				t.Cleanup(func() { emptyRefundPageSize, emptyRefundScanLimit, emptyRefundReadLimit = page, found, read })
+				emptyRefundPageSize, emptyRefundScanLimit, emptyRefundReadLimit = 2, 2, 3
+				empty(t, user.Id, 400*24*60*60, 300)
+				for i := range int64(4) {
+					empty(t, user.Id, 500-i, 101)
+				}
+				empty(t, user.Id, 50, 7)
+				require.NoError(t, LOG_DB.Model(&Log{}).Where("quota = 7").Update("other", `{"billing_source":"wallet","request_path":"/v1/messages","admin_info":{"reject_reason":"claude_stop_reason=refusal"}}`).Error)
+				empty(t, other.Id, 90, 11)
+				require.NoError(t, DB.Create(&EmptyRefund{UserId: user.Id, Status: EmptyRefundStatusGranted, Quota: 5, LogCount: 1, CreatedAt: now - 2000, LegacyCode: common.GetPointer(strings.Repeat("a", 32))}).Error)
+				for i, code := range []Redemption{
+					{Key: strings.Repeat("a", 32), Name: user.Username + "-12251830", Status: common.RedemptionCodeStatusUsed},
+					{Key: strings.Repeat("b", 32), Name: user.Username + "-10010830", Status: common.RedemptionCodeStatusUsed},
+					{Key: strings.Repeat("c", 32), Name: user.Username + "-10010831", Status: common.RedemptionCodeStatusDisabled}, // never redeemed
+					{Key: strings.Repeat("d", 32), Name: user.Username + "-2-10010830", Status: common.RedemptionCodeStatusUsed},   // of another user
+				} {
+					code.Name, code.Quota = emptyRefundCodePrefix+code.Name, 20+i
+					require.NoError(t, DB.Create(&code).Error)
+				}
+
+				preview, err := RefundAllOfUser(user.Username, true, false)
+				require.NoError(t, err)
+				assert.Equal(t, EmptyRefundUser{
+					UserId: user.Id, Username: user.Username,
+					EmptyRefundSum: EmptyRefundSum{RefundCount: 3, LogCount: 5, Quota: 704},
+					BeforeStart:    EmptyRefundSum{LogCount: 1, Quota: 300},
+					FirstAt:        now - 400*24*60*60, LastAt: now - 497,
+					Models:       map[string]EmptyRefundSum{"chat-model": {LogCount: 5, Quota: 704}},
+					Skipped:      map[string]int{EmptyRefundSkipRefused: 1},
+					Earlier:      EmptyRefundTotals{UserCount: 1, EmptyRefundSum: EmptyRefundSum{RefundCount: 1, LogCount: 1, Quota: 5}},
+					UnknownCodes: EmptyRefundSum{RefundCount: 1, Quota: 21},
+				}, preview)
+				assert.Equal(t, 1000, getUserQuotaFromDB(t, user.Id), "a preview pays nothing")
+
+				paid, err := RefundAllOfUser(user.Username, false, true)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{4, 404, 0}, []int64{paid.LogCount, paid.Quota, paid.BeforeStart.LogCount})
+				assert.Equal(t, 1404, getUserQuotaFromDB(t, user.Id))
+				paid, err = RefundAllOfUser(user.Username, true, true)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{1, 300, 404 + 5}, []int64{paid.LogCount, paid.Quota, paid.Earlier.Quota}, "only what was left out before")
+				paid, err = RefundAllOfUser(user.Username, true, true)
+				require.NoError(t, err)
+				assert.Zero(t, paid.LogCount, "nothing twice")
+				assert.Equal(t, []int{1704, 1000}, []int{getUserQuotaFromDB(t, user.Id), getUserQuotaFromDB(t, other.Id)})
+
+				_, err = RefundAllOfUser("nobody of this name", true, true)
+				assert.ErrorContains(t, err, "nobody of this name")
+
+				// Older logs copied here later have higher ids.
+				empty(t, user.Id, 40, 9)
+				empty(t, user.Id, 500*24*60*60, 8)
+				require.NoError(t, LOG_DB.Create(slices.Repeat([]Log{{UserId: other.Id, CreatedAt: now - 500*24*60*60, Type: LogTypeConsume}}, 1000)).Error)
+				setting.StartTime = 0
+				operation_setting.SetEmptyRefundSetting(setting)
+				_, err = RefundAllOfUser(user.Username, false, true)
+				assert.ErrorContains(t, err, "start time", "it cannot leave out what was before")
+				paid, err = RefundAllOfUser(user.Username, true, true)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{2, 17, 2, now - 500*24*60*60, now - 40}, []int64{paid.LogCount, paid.Quota, paid.BeforeStart.LogCount, paid.FirstAt, paid.LastAt})
 			})
 
 			t.Run("logs copied to another database stay refunded", func(t *testing.T) {

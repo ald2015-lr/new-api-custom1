@@ -1,17 +1,23 @@
 package service
 
 import (
+	"cmp"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 )
 
-const emptyRefundCLIUsage = "usage: new-api empty-refund import|take-back <database of the old refund site> [--apply]"
+const emptyRefundCLIUsage = `usage: new-api empty-refund import|take-back <database of the old refund site> [--apply]
+       new-api empty-refund user <username> [--after-start-time] [--apply]`
 
 // mysqlDatabaseName is what the old refund site accepts as its database name.
 var mysqlDatabaseName = regexp.MustCompile(`^[A-Za-z0-9_$-]{1,64}$`)
@@ -19,9 +25,14 @@ var mysqlDatabaseName = regexp.MustCompile(`^[A-Za-z0-9_$-]{1,64}$`)
 // RunEmptyRefundCLI runs "new-api empty-refund import", which copies the
 // refunds of the old refund site (model.ImportEmptyRefunds), and "new-api
 // empty-refund take-back", which takes back what this site refunded for the
-// same requests (model.TakeBackTwicePaidEmptyRefunds). Without --apply they
-// only count. It returns the exit code.
+// same requests (model.TakeBackTwicePaidEmptyRefunds), and "new-api
+// empty-refund user", which refunds all requests of one user
+// (model.RefundAllOfUser). Without --apply they only count. It returns the exit
+// code.
 func RunEmptyRefundCLI(args []string, stdout, stderr io.Writer) int {
+	if len(args) >= 2 && args[0] == "user" {
+		return refundAllOfUser(args[1], args[2:], stdout, stderr)
+	}
 	apply := len(args) == 3 && args[2] == "--apply"
 	if len(args) < 2 || (args[0] != "import" && args[0] != "take-back") || !mysqlDatabaseName.MatchString(args[1]) || (len(args) != 2 && !apply) {
 		fmt.Fprintln(stderr, emptyRefundCLIUsage)
@@ -77,6 +88,93 @@ func RunEmptyRefundCLI(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, common.LogText("done: the refunds of the old site are imported; no balance was changed; reload the settings page before you turn refunds on"))
 	} else {
 		fmt.Fprintln(stdout, common.LogText("this is a preview, nothing was changed; stop the old site, then add --apply to import"))
+	}
+	return 0
+}
+
+func refundAllOfUser(username string, options []string, stdout, stderr io.Writer) int {
+	beforeStart, apply := true, false
+	for _, option := range options {
+		switch option {
+		case "--after-start-time":
+			beforeStart = false
+		case "--apply":
+			apply = true
+		default:
+			username = "" // a second name, or a typo in an option
+		}
+	}
+	if username == "" || strings.HasPrefix(username, "--") {
+		fmt.Fprintln(stderr, emptyRefundCLIUsage)
+		return 2
+	}
+	if err := openDatabasesForCLI(); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	const timeLayout = "2006-01-02 15:04 MST"
+	formatTime := func(unix int64) string { return time.Unix(unix, 0).Format(timeLayout) }
+	formatQuota := func(quota int64) string { return logger.FormatQuota(int(quota)) }
+	fmt.Fprintln(stdout, common.LogText("searching all usage logs of %s, this can take a few minutes", username))
+	result, err := model.RefundAllOfUser(username, beforeStart, apply)
+	fmt.Fprintln(stdout)
+	if result.UserId == 0 {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	fmt.Fprintln(stdout, common.LogText("user %d (%s), refunded before: %d requests, %s", result.UserId, result.Username, result.Earlier.LogCount, formatQuota(result.Earlier.Quota)))
+	if result.LogCount > 0 {
+		if apply {
+			fmt.Fprintln(stdout, common.LogText("refunded to the balance now: %d requests, %s, from %s to %s", result.LogCount, formatQuota(result.Quota), formatTime(result.FirstAt), formatTime(result.LastAt)))
+		} else {
+			fmt.Fprintln(stdout, common.LogText("can be refunded: %d requests, %s, from %s to %s", result.LogCount, formatQuota(result.Quota), formatTime(result.FirstAt), formatTime(result.LastAt)))
+		}
+		models := slices.SortedFunc(maps.Keys(result.Models), func(a, b string) int {
+			return cmp.Or(cmp.Compare(result.Models[b].Quota, result.Models[a].Quota), strings.Compare(a, b))
+		})
+		for _, name := range models {
+			fmt.Fprintln(stdout, common.LogText("  %s: %d requests, %s", name, result.Models[name].LogCount, formatQuota(result.Models[name].Quota)))
+		}
+	} else if err == nil {
+		fmt.Fprintln(stdout, common.LogText("there is nothing to refund"))
+	}
+	if early := result.BeforeStart; early.LogCount > 0 {
+		startTime := operation_setting.GetEmptyRefundSetting().StartTime
+		switch {
+		case startTime == 0:
+			fmt.Fprintln(stdout, common.LogText("no refund start time is set: if this site had another refund system before, it may have refunded some of these already"))
+		case apply:
+			fmt.Fprintln(stdout, common.LogText("of these, %d requests, %s, were made before the refund start time %s", early.LogCount, formatQuota(early.Quota), formatTime(startTime)))
+		default:
+			fmt.Fprintln(stdout, common.LogText("of these, %d requests, %s, were made before the refund start time %s: they may have been refunded already without a record here, for example by the old refund site; --after-start-time leaves them out",
+				early.LogCount, formatQuota(early.Quota), formatTime(startTime)))
+		}
+	}
+	if result.UnknownCodes.RefundCount > 0 {
+		fmt.Fprintln(stdout, common.LogText("the old refund site also gave this user %d codes, %s, and it is not known here for which requests", result.UnknownCodes.RefundCount, formatQuota(result.UnknownCodes.Quota)))
+	}
+	for _, skip := range []struct{ reason, text string }{
+		{model.EmptyRefundSkipAborted, "not refunded, closed by the client too early: %d requests"},
+		{model.EmptyRefundSkipRefused, "not refunded, refused by the model or stopped by a filter: %d requests"},
+		{model.EmptyRefundSkipAnswered, "not refunded, there was an answer (a tool call, an image or text without a token count): %d requests"},
+		{model.EmptyRefundSkipModel, "not refunded, no text model or an excluded model: %d requests"},
+		{model.EmptyRefundSkipSubscription, "not refunded, paid by a subscription: %d requests"},
+		{model.EmptyRefundSkipNotCharged, "not refunded, not charged (a free group or a channel test): %d requests"},
+	} {
+		if count := result.Skipped[skip.reason]; count > 0 {
+			fmt.Fprintln(stdout, common.LogText(skip.text, count))
+		}
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, common.LogText("stopped at an error: %s; run the same command again to go on", err.Error()))
+		return 1
+	}
+	switch {
+	case result.LogCount == 0:
+	case apply:
+		fmt.Fprintln(stdout, common.LogText("done: the balance was raised; none of these requests can be refunded again"))
+	default:
+		fmt.Fprintln(stdout, common.LogText("this is a preview, nothing was changed; add --apply to refund"))
 	}
 	return 0
 }
