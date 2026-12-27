@@ -520,6 +520,13 @@ type EmptyRefundUser struct {
 // come with what was paid until then.
 func RefundAllOfUser(username string, beforeStart bool, apply bool) (EmptyRefundUser, error) {
 	result := EmptyRefundUser{Models: map[string]EmptyRefundSum{}}
+	setting := operation_setting.GetEmptyRefundSetting()
+	startTime := setting.StartTime
+	if beforeStart {
+		setting.StartTime = 0
+	} else if startTime == 0 {
+		return result, errors.New(common.LogText("no refund start time is set, so --after-start-time has nothing to go by"))
+	}
 	var user User
 	if err := DB.Select("id", "username").Where("username = ?", username).Take(&user).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -528,13 +535,6 @@ func RefundAllOfUser(username string, beforeStart bool, apply bool) (EmptyRefund
 		return result, err
 	}
 	result.UserId, result.Username = user.Id, user.Username
-	setting := operation_setting.GetEmptyRefundSetting()
-	startTime := setting.StartTime
-	if beforeStart {
-		setting.StartTime = 0
-	} else if startTime == 0 {
-		return result, errors.New(common.LogText("no refund start time is set, so --after-start-time has nothing to go by"))
-	}
 	now := common.GetTimestamp()
 	setting.MaxDays, setting.DailyLimitQuota = int(now/(24*60*60)), common.MaxWalletQuota
 	scan, err := findEmptyRefundLogs(context.Background(), user.Id, 0, now, setting, true)
