@@ -36,7 +36,7 @@ import type { RefundScan } from '../types'
 import { ScanResult } from './scan-result'
 
 const DEFAULT_DAYS = 30
-const PERIODS = [1, 7, 30, 90]
+const PERIODS = [1, 7, 30, 90, 180]
 
 /** Search the last days for requests without output, and refund them. */
 export function ScanCard(props: { maxDays: number }) {

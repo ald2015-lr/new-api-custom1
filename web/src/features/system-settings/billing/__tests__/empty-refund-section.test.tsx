@@ -257,7 +257,9 @@ describe('Empty response refund settings', () => {
     })
     await user.clear(limit)
     await user.type(limit, '500000')
-    expect(limit).toHaveAccessibleDescription('$1 per user and Beijing day')
+    expect(limit).toHaveAccessibleDescription(
+      /^\$1 per user and Beijing day\s*Enter 500000 for \$1\./
+    )
     const wait = screen.getByRole('spinbutton', {
       name: 'Refund after a long wait (seconds)',
     })
@@ -320,6 +322,22 @@ describe('Empty response refund settings', () => {
     expect(api.put).not.toHaveBeenCalled()
   })
 
+  it('says when the start time makes the period shorter than the chosen days', async () => {
+    const tenDaysAgo = Math.floor(Date.now() / 1000) - 10 * 24 * 60 * 60 + 60
+    const user = await renderSection({ start_time: tenDaysAgo })
+    const days = await screen.findByRole('spinbutton', {
+      name: 'Longest period (days)',
+    })
+    expect(days).toHaveAccessibleDescription(
+      /users can only search the last 10 days/
+    )
+
+    await user.clear(days)
+    await user.type(days, '10')
+
+    expect(days).not.toHaveAccessibleDescription(/users can only search/)
+  })
+
   it('refuses a period beyond the server bound with the server message', async () => {
     const user = await renderSection()
 
@@ -327,12 +345,12 @@ describe('Empty response refund settings', () => {
       name: 'Longest period (days)',
     })
     await user.clear(days)
-    await user.type(days, '91')
+    await user.type(days, '366')
     await user.click(screen.getByRole('button', { name: 'Save Changes' }))
 
     expect(
       await screen.findByText(
-        'The refund period must be an integer between 1 and 90 days'
+        'The refund period must be an integer between 1 and 365 days'
       )
     ).toBeInTheDocument()
     expect(api.put).not.toHaveBeenCalled()

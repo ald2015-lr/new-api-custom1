@@ -16,7 +16,9 @@ const EmptyRefundOptionPrefix = "empty_refund_setting."
 
 const (
 	// EmptyRefundMaxDays bounds how far back a refund looks.
-	EmptyRefundMaxDays                 = 90
+	EmptyRefundMaxDays = 365
+	// EmptyRefundDefaultDays is how far back it looks unless that was set.
+	EmptyRefundDefaultDays             = 90
 	emptyRefundMaxAbortedWait          = 3600
 	emptyRefundMaxExcludedModelsLength = 2000
 )
@@ -39,7 +41,7 @@ type EmptyRefundSetting struct {
 var (
 	emptyRefundMu      sync.RWMutex
 	emptyRefundSetting = EmptyRefundSetting{
-		MaxDays:            EmptyRefundMaxDays,
+		MaxDays:            EmptyRefundDefaultDays,
 		DailyLimitQuota:    150_000_000, // $300 at the default quota per unit
 		RefundRefused:      true,
 		AbortedWaitSeconds: 30,
