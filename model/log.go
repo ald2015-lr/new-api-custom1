@@ -216,7 +216,7 @@ func assignDisplayLogIds(logs []*Log, startIdx int) {
 func formatUserLogs(logs []*Log, startIdx int) {
 	for i := range logs {
 		logs[i].ChannelName = ""
-		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityUser)
+		logs[i].format(logOtherVisibilityUser)
 	}
 	assignDisplayLogIds(logs, startIdx)
 }
@@ -225,15 +225,23 @@ func formatUserLogs(logs []*Log, startIdx int) {
 // admin_info. Root callers must not pass their results through this formatter.
 func FormatAdminLogs(logs []*Log) {
 	for i := range logs {
-		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityAdmin)
+		logs[i].format(logOtherVisibilityAdmin)
+	}
+}
+
+// FormatOpsLogs is FormatRootLogs for an administrator with ops:read, without
+// the addresses that the site records for root.
+func FormatOpsLogs(logs []*Log) {
+	for i := range logs {
+		logs[i].format(logOtherVisibilityOps)
 	}
 }
 
 // FormatRootLogs normalizes legacy metadata into the current scoped shape
-// without removing root-only diagnostics.
+// without removing root-only diagnostics. It is for root alone.
 func FormatRootLogs(logs []*Log) {
 	for i := range logs {
-		logs[i].Other = formatLogOtherJSON(logs[i].Other, logOtherVisibilityRoot)
+		logs[i].format(logOtherVisibilityRoot)
 	}
 }
 
@@ -407,36 +415,24 @@ func RecordErrorLog(c *gin.Context, userId int, channelId int, modelName string,
 	logger.LogInfo(c, common.LogText("record error log: userId=%d, channelId=%d, modelName=%s, tokenName=%s, content=%s", userId, channelId, modelName, tokenName, common.LocalLogPreview(content)))
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
-	otherStr := other.JSONString()
-	// 判断是否需要记录 IP
-	needRecordIp := false
-	if settingMap, err := GetUserSetting(userId, false); err == nil {
-		if settingMap.RecordIpLog {
-			needRecordIp = true
-		}
-	}
+	ip, otherStr := logAddress(c, userId, other)
 	log := &Log{
-		UserId:           userId,
-		Username:         username,
-		CreatedAt:        common.GetTimestamp(),
-		Type:             LogTypeError,
-		Content:          content,
-		PromptTokens:     0,
-		CompletionTokens: 0,
-		TokenName:        tokenName,
-		ModelName:        modelName,
-		Quota:            0,
-		ChannelId:        channelId,
-		TokenId:          tokenId,
-		UseTime:          useTimeSeconds,
-		IsStream:         isStream,
-		Group:            group,
-		Ip: func() string {
-			if needRecordIp {
-				return c.ClientIP()
-			}
-			return ""
-		}(),
+		UserId:            userId,
+		Username:          username,
+		CreatedAt:         common.GetTimestamp(),
+		Type:              LogTypeError,
+		Content:           content,
+		PromptTokens:      0,
+		CompletionTokens:  0,
+		TokenName:         tokenName,
+		ModelName:         modelName,
+		Quota:             0,
+		ChannelId:         channelId,
+		TokenId:           tokenId,
+		UseTime:           useTimeSeconds,
+		IsStream:          isStream,
+		Group:             group,
+		Ip:                ip,
 		RequestId:         requestId,
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
@@ -466,6 +462,9 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	// Request plugin report hooks read what the request settled, whether or
 	// not consume logs are kept.
 	common.SetContextKey(c, constant.ContextKeyConsumeLog, &params)
+	if call, ok := common.GetContextKeyType[*ApiCall](c, constant.ContextKeyApiCall); ok {
+		call.charge(params.Quota)
+	}
 	if !common.LogConsumeEnabled {
 		return
 	}
@@ -476,36 +475,24 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	createdAt := common.GetTimestamp()
 	other := params.Other
 	content := other.setContent(params.Content)
-	otherStr := other.JSONString()
-	// 判断是否需要记录 IP
-	needRecordIp := false
-	if settingMap, err := GetUserSetting(userId, false); err == nil {
-		if settingMap.RecordIpLog {
-			needRecordIp = true
-		}
-	}
+	ip, otherStr := logAddress(c, userId, other)
 	log := &Log{
-		UserId:           userId,
-		Username:         username,
-		CreatedAt:        createdAt,
-		Type:             LogTypeConsume,
-		Content:          content,
-		PromptTokens:     params.PromptTokens,
-		CompletionTokens: params.CompletionTokens,
-		TokenName:        params.TokenName,
-		ModelName:        params.ModelName,
-		Quota:            params.Quota,
-		ChannelId:        params.ChannelId,
-		TokenId:          params.TokenId,
-		UseTime:          params.UseTimeSeconds,
-		IsStream:         params.IsStream,
-		Group:            params.Group,
-		Ip: func() string {
-			if needRecordIp {
-				return c.ClientIP()
-			}
-			return ""
-		}(),
+		UserId:            userId,
+		Username:          username,
+		CreatedAt:         createdAt,
+		Type:              LogTypeConsume,
+		Content:           content,
+		PromptTokens:      params.PromptTokens,
+		CompletionTokens:  params.CompletionTokens,
+		TokenName:         params.TokenName,
+		ModelName:         params.ModelName,
+		Quota:             params.Quota,
+		ChannelId:         params.ChannelId,
+		TokenId:           params.TokenId,
+		UseTime:           params.UseTimeSeconds,
+		IsStream:          params.IsStream,
+		Group:             params.Group,
+		Ip:                ip,
 		RequestId:         requestId,
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
@@ -618,6 +605,9 @@ type LogFilter struct {
 	Group             string
 	RequestId         string
 	UpstreamRequestId string
+	// Ip is an address as RequestIP returns it. Only root may search for it: how
+	// many logs match would tell others where a user is.
+	Ip string
 
 	// The names ModelName and Username stand for when they are patterns, once
 	// they are known (logWalk.findNames).
@@ -651,6 +641,9 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	}
 	if f.UpstreamRequestId != "" {
 		tx = tx.Where("logs.upstream_request_id = ?", f.UpstreamRequestId)
+	}
+	if f.Ip != "" {
+		tx = tx.Where("logs.ip = ?", f.Ip)
 	}
 	if f.StartTimestamp != 0 {
 		tx = tx.Where("logs.created_at >= ?", f.StartTimestamp)
@@ -861,18 +854,13 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 	return logs, total, totalCapped, err
 }
 
-// StreamAllLogs calls fn with each log matching filter, newest first, as an
-// administrator sees it; upstreamDiagnostics adds root_info (root, or an
-// admin holding ops:read). An export never holds the whole result in memory
-// (streamLogs).
-func StreamAllLogs(ctx context.Context, filter LogFilter, upstreamDiagnostics bool, fn func(*Log) error) error {
+// StreamAllLogs calls fn with each log matching filter, newest first. format is
+// what shapes the lists of the reader (FormatAdminLogs, FormatOpsLogs or
+// FormatRootLogs). An export never holds the whole result in memory (streamLogs).
+func StreamAllLogs(ctx context.Context, filter LogFilter, format func([]*Log), fn func(*Log) error) error {
 	userId, err := logUserId(filter.Username)
 	if err != nil {
 		return err
-	}
-	visibility := logOtherVisibilityAdmin
-	if upstreamDiagnostics {
-		visibility = logOtherVisibilityRoot
 	}
 	channelNames := make(map[int]string)
 	return streamLogs(ctx, userId, filter, func(log *Log) error {
@@ -886,7 +874,7 @@ func StreamAllLogs(ctx context.Context, filter LogFilter, upstreamDiagnostics bo
 			}
 			log.ChannelName = name
 		}
-		log.Other = formatLogOtherJSON(log.Other, visibility)
+		format([]*Log{log})
 		return fn(log)
 	})
 }
@@ -902,7 +890,7 @@ func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*
 		count++
 		log.Id = count
 		log.ChannelName = ""
-		log.Other = formatLogOtherJSON(log.Other, logOtherVisibilityUser)
+		log.format(logOtherVisibilityUser)
 		return fn(log)
 	})
 }
@@ -996,10 +984,10 @@ type Stat struct {
 
 // SumUsedQuota sums the consumption the filters match and the requests and
 // tokens of the last minute. userId 0 takes every user.
-func SumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
-	filter := LogFilter{StartTimestamp: startTimestamp, EndTimestamp: endTimestamp, ModelName: modelName, Username: username, TokenName: tokenName, Channel: channel, Group: group}
+func SumUsedQuota(userId int, filter LogFilter) (stat Stat, err error) {
+	filter.Type = LogTypeUnknown // only consumption counts, whatever the list shows
 	if userId == 0 {
-		if userId, err = logUserId(username); err != nil {
+		if userId, err = logUserId(filter.Username); err != nil {
 			return stat, err
 		}
 	}

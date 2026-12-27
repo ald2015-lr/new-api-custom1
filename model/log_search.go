@@ -195,7 +195,7 @@ func (f LogFilter) searchIndexes(userId int) (indexes []string, whole bool) {
 		f.Username, f.usernames = "", nil
 	}
 	conditions := 0 // ExcludeTypes leaves out only a few logs
-	for _, set := range []bool{f.Type != LogTypeUnknown, f.ModelName != "", f.TokenName != "", f.Channel != 0, f.Group != "", f.Username != ""} {
+	for _, set := range []bool{f.Type != LogTypeUnknown, f.ModelName != "", f.TokenName != "", f.Channel != 0, f.Group != "", f.Username != "", f.Ip != ""} {
 		if set {
 			conditions++
 		}
@@ -358,15 +358,16 @@ func (w *logWalk) run(read func(db *gorm.DB, filter LogFilter, index string) (en
 		}
 		window := w.window
 		indexes, whole := w.filter.searchIndexes(w.userId)
-		if len(indexes) == 0 && !whole && w.named {
+		found := len(indexes) > 0 || whole
+		if (!found || w.filter.Ip != "") && w.named {
 			if window < logRareTries {
-				if err := w.rareIndex(); err != nil {
+				if err := w.rareIndex(found); err != nil {
 					return false, err
 				}
 			}
 			if w.rare != "" {
 				indexes, window = []string{w.rare}, logWindowMost
-			} else if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+			} else if !found && common.UsingLogDatabase(common.DatabaseTypeMySQL) {
 				// It would read all logs of the value for each period again.
 				indexes = []string{"idx_created_at_id"}
 			}
@@ -626,8 +627,9 @@ func (w *logWalk) namesInLogs(column string, value string, most int) (found foun
 // rareIndex finds a value of the filter that has only a few logs in all. Until
 // the indexes were built again with the times (BuildLargeIndexes) the newest of
 // them is found by reading them all, which is faster than going back through the
-// logs of everybody.
-func (w *logWalk) rareIndex() error {
+// logs of everybody. The index of the addresses never knows the times. With
+// addressOnly there is another index that finds the logs in their order.
+func (w *logWalk) rareIndex(addressOnly bool) error {
 	if w.rareRead || !common.UsingLogDatabase(common.DatabaseTypeMySQL) {
 		return nil // the other databases know that by themselves
 	}
@@ -640,8 +642,15 @@ func (w *logWalk) rareIndex() error {
 	if w.userId != 0 {
 		indexes = []string{"idx_logs_user_id"}
 	}
+	if addressOnly {
+		indexes = nil
+	}
+	if w.filter.Ip != "" {
+		indexes = append([]string{"idx_logs_ip"}, indexes...)
+	}
 	for _, index := range indexes {
 		var value LogFilter
+		userId := w.userId
 		switch index {
 		case "idx_logs_channel_id":
 			value.Channel = w.filter.Channel
@@ -653,9 +662,11 @@ func (w *logWalk) rareIndex() error {
 			value.TokenName = w.filter.TokenName
 		case "idx_logs_group":
 			value.Group = w.filter.Group
+		case "idx_logs_ip":
+			value.Ip, userId = w.filter.Ip, 0 // the index does not have the user
 		}
 		db, ended, cancel := w.database(logWindowTime)
-		tx, err := selectLogs(db.Model(&Log{}), w.userId, value)
+		tx, err := selectLogs(db.Model(&Log{}), userId, value)
 		if err == nil {
 			var found int64
 			found, err = countLogs(tx, logIndexHint(index), most+1)

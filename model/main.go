@@ -532,6 +532,7 @@ func mainTables() []any {
 		&FpRegistrationQueue{},
 		&NoticeImage{},
 		&NoticePopupAck{},
+		&UserIpUsage{},
 	}
 	if os.Getenv("LOG_SQL_DSN") == "" {
 		tables = append(tables, &AuditLog{})

@@ -76,6 +76,8 @@ func TestLogPagesKeepTheirResultsDatabaseMatrix(t *testing.T) {
 		"old username":  {Username: "former"},
 		"name pattern":  {Username: "%er-1"},
 		"user and type": {Username: "user-2", Type: LogTypeError},
+		"address":       {Ip: "203.0.113.9"},
+		"address, more": {Ip: "2001:db8::5", Type: LogTypeConsume, Username: "user-1"},
 		"many":          {Username: "user-1", Type: LogTypeConsume, ModelName: "chat%", TokenName: "token-1", StartTimestamp: begin + 10, Group: "default"},
 	}
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
@@ -100,6 +102,7 @@ func TestLogPagesKeepTheirResultsDatabaseMatrix(t *testing.T) {
 					Type: []int{LogTypeConsume, LogTypeConsume, LogTypeError, LogTypeTopup, LogTypeManage}[i%5], ModelName: []string{"chat-1", "chat-2", "image", ""}[i%4],
 					TokenName: fmt.Sprintf("token-%d", i%4), ChannelId: i % 6, Group: []string{"default", "vip"}[i/7%2], Quota: i,
 					RequestId: fmt.Sprintf("request-%d", i), UpstreamRequestId: fmt.Sprintf("upstream-%d", i/2), Content: "content", Other: `{"cache_tokens":1}`,
+					Ip: []string{"", "203.0.113.9", "2001:db8::5"}[i/4%3],
 				}
 				if i < 30 && user == 2 {
 					logs[i].Username = "former"
@@ -140,7 +143,7 @@ func TestLogPagesKeepTheirResultsDatabaseMatrix(t *testing.T) {
 						if userId > 0 {
 							require.NoError(t, StreamUserLogs(context.Background(), userId, filter, collect))
 						} else {
-							require.NoError(t, StreamAllLogs(context.Background(), filter, true, collect))
+							require.NoError(t, StreamAllLogs(context.Background(), filter, FormatRootLogs, collect))
 						}
 						require.Len(t, exported, len(want), message)
 						for i, log := range exported {
@@ -181,7 +184,7 @@ func TestLogPagesKeepTheirResultsDatabaseMatrix(t *testing.T) {
 			assert.Error(t, StreamUserLogs(context.Background(), 0, LogFilter{}, func(*Log) error { return nil }), "nobody is not everybody")
 			stop := errors.New("the page was closed")
 			seen := 0
-			err := StreamAllLogs(context.Background(), LogFilter{}, true, func(*Log) error {
+			err := StreamAllLogs(context.Background(), LogFilter{}, FormatRootLogs, func(*Log) error {
 				seen++
 				return stop
 			})
@@ -194,7 +197,7 @@ func TestLogPagesKeepTheirResultsDatabaseMatrix(t *testing.T) {
 				count := func(*gorm.DB) { queries++ }
 				require.NoError(t, LOG_DB.Callback().Query().Register("test:count", count))
 				require.NoError(t, LOG_DB.Callback().Row().Register("test:count", count))
-				require.NoError(t, StreamAllLogs(context.Background(), LogFilter{Channel: 3}, true, func(*Log) error { return nil }))
+				require.NoError(t, StreamAllLogs(context.Background(), LogFilter{Channel: 3}, FormatRootLogs, func(*Log) error { return nil }))
 				assert.Equal(t, 1, queries)
 			}
 		})
@@ -435,7 +438,7 @@ func TestLogExportEndsWhenAPageTakesTooLong(t *testing.T) {
 	seen := 0
 	export := func(filter LogFilter) error {
 		seen = 0
-		return StreamAllLogs(context.Background(), filter, true, func(*Log) error {
+		return StreamAllLogs(context.Background(), filter, FormatRootLogs, func(*Log) error {
 			if seen++; seen == logExportPage {
 				logPageTimeout = time.Millisecond // the next page takes longer
 			}
@@ -456,7 +459,7 @@ func TestLogExportEndsWhenAPageTakesTooLong(t *testing.T) {
 		}
 	}))
 	var times []int64
-	require.NoError(t, StreamAllLogs(context.Background(), LogFilter{ModelName: "chat-model"}, true, func(log *Log) error {
+	require.NoError(t, StreamAllLogs(context.Background(), LogFilter{ModelName: "chat-model"}, FormatRootLogs, func(log *Log) error {
 		times = append(times, log.CreatedAt)
 		return nil
 	}))

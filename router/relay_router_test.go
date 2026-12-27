@@ -22,6 +22,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/service/fingerprint"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
@@ -57,6 +59,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // TestMain runs the package with the passive usage observer registered at
@@ -7182,4 +7185,244 @@ func TestFingerprintAuditAccountTakesNoSpecialRelayBranch(t *testing.T) {
 			assert.NotContains(t, text, secret)
 		}
 	}
+}
+
+// The site records from which address every user calls the API. Only root gets to
+// see it, whichever way the logs are read; users who switched the recording on
+// themselves see theirs as before, and so do administrators.
+func TestUserIpsAreForRootOnly(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	common.IsMasterNode = true // setupRelayRouterTestDB sets it back
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.LogHour{}, &model.LogHourUsage{}, &model.UserSubscription{}, &model.UserIpUsage{},
+		&model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.Option{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, i18n.Init())
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
+	require.NoError(t, authz.Init(model.DB))
+	logConsume, errorLog, batchUpdate, retryTimes, recorded, secret := common.LogConsumeEnabled, constant.ErrorLogEnabled, common.BatchUpdateEnabled, common.RetryTimes, common.UserIpRecordEnabled, common.SessionSecret
+	savedPrices := ratio_setting.ModelPrice2JSONString()
+	idle := func() {
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, time.Millisecond)
+	}
+	t.Cleanup(func() {
+		idle()
+		common.LogConsumeEnabled, constant.ErrorLogEnabled, common.BatchUpdateEnabled, common.RetryTimes, common.UserIpRecordEnabled, common.SessionSecret = logConsume, errorLog, batchUpdate, retryTimes, recorded, secret
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+	})
+	common.LogConsumeEnabled, constant.ErrorLogEnabled, common.BatchUpdateEnabled, common.RetryTimes, common.UserIpRecordEnabled, common.SessionSecret = true, true, false, 0, true, "user-ip-test-secret"
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if bytes.Contains(body, []byte("uip-broken")) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"broken","type":"invalid_request_error"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"c","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	priority := int64(0)
+	channel := model.Channel{Name: "uip", Key: "sk-uip", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI, Group: "default", Models: "uip-model,uip-broken", BaseURL: &upstream.URL, Priority: &priority}
+	require.NoError(t, model.DB.Create(&channel).Error)
+	for _, name := range []string{"uip-model", "uip-broken"} {
+		require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: name, Group: "default", Enabled: true, Priority: &priority}).Error)
+	}
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"uip-model":0.01,"uip-broken":0.01}`))
+
+	// What other tests counted for the same ids.
+	model.SaveUserIps()
+	require.NoError(t, model.DB.Where("1 = 1").Delete(&model.UserIpUsage{}).Error)
+
+	// The site records alice's addresses, bob wants his in his logs.
+	alice, aliceToken := createRouterTokenUser(t, model.DB, "uip-alice", common.RoleCommonUser, "usage:read", "log:read", "user:read")
+	bob, bobToken := createRouterTokenUser(t, model.DB, "uip-bob", common.RoleCommonUser, "usage:read")
+	_, opsToken := createRouterTokenUser(t, model.DB, "uip-ops", common.RoleAdminUser, "log:read", "user:read")
+	admin, adminToken := createRouterTokenUser(t, model.DB, "uip-admin", common.RoleAdminUser, "log:read", "user:read")
+	require.NoError(t, authz.SetUserPermissions(admin, authz.PermissionsMap{authz.ResourceOps: {authz.ActionRead: false}}))
+	_, rootToken := createRouterTokenUser(t, model.DB, "uip-root", common.RoleRootUser, "log:read", "user:read")
+	_, rootLogsToken := createRouterTokenUser(t, model.DB, "uip-root-logs", common.RoleRootUser, "log:read")
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id IN ?", []int{alice, bob}).Update("quota", 10_000_000).Error)
+	require.NoError(t, model.DB.Model(&model.User{}).Where("id = ?", bob).Update("setting", `{"record_ip_log":true}`).Error)
+	aliceKey := model.Token{UserId: alice, Name: "laptop", Key: "uipalicekey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}
+	bobKey := model.Token{UserId: bob, Name: "phone", Key: "uipbobkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}
+	require.NoError(t, model.DB.Create(&aliceKey).Error)
+	require.NoError(t, model.DB.Create(&bobKey).Error)
+
+	engine := gin.New()
+	require.NoError(t, middleware.ConfigureTrustedProxies(engine))
+	engine.Use(middleware.RequestId())
+	engine.POST("/moderation-log/:id", func(c *gin.Context) {
+		id, _ := strconv.Atoi(c.Param("id"))
+		model.RecordModerationLog(c, model.ModerationLogParams{UserId: id, ModelName: "uip-model", Content: common.NewMessage("rejected")})
+	})
+	SetApiRouter(engine)
+	SetRelayRouter(engine)
+	send := func(method, path, credential, body, address string) *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("User-Agent", "client of "+address)
+		request.RemoteAddr = "127.0.0.1:1"
+		request.Header.Set("X-Forwarded-For", address)
+		if address == "203.0.113.9" { // it comes through Cloudflare
+			request.Header.Set("X-Forwarded-For", address+", 173.245.48.9")
+			request.Header.Set("CF-Connecting-IP", address)
+		}
+		if credential != "" {
+			request.Header.Set("Authorization", "Bearer "+credential)
+		}
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, request)
+		return recorder
+	}
+	chat := func(key, modelName, address string) int {
+		return send(http.MethodPost, "/v1/chat/completions", key, `{"model":"`+modelName+`","messages":[{"role":"user","content":"hi"}]}`, address).Code
+	}
+
+	// Recording costs a request no statement.
+	statements := atomic.Int64{}
+	count := func(*gorm.DB) { statements.Add(1) }
+	callbacks := model.DB.Callback()
+	require.NoError(t, callbacks.Query().After("gorm:query").Register("uip:count", count))
+	require.NoError(t, callbacks.Row().After("gorm:row").Register("uip:count", count))
+	require.NoError(t, callbacks.Raw().After("gorm:raw").Register("uip:count", count))
+	require.NoError(t, callbacks.Create().After("gorm:create").Register("uip:count", count))
+	require.NoError(t, callbacks.Update().After("gorm:update").Register("uip:count", count))
+	perRequest := map[bool]int64{}
+	for _, enabled := range []bool{true, false, true} { // the first one fills caches
+		common.UserIpRecordEnabled = enabled
+		statements.Store(0)
+		require.Equal(t, http.StatusOK, chat("uipalicekey", "uip-model", "192.0.2.1"))
+		idle()
+		perRequest[enabled] = statements.Load()
+	}
+	assert.Positive(t, perRequest[true])
+	assert.Equal(t, perRequest[false], perRequest[true])
+
+	require.Equal(t, http.StatusOK, chat("uipalicekey", "uip-model", "203.0.113.9"))
+	require.Equal(t, http.StatusBadRequest, chat("uipalicekey", "uip-broken", "203.0.113.9"))
+	require.Equal(t, http.StatusOK, chat("uipbobkey", "uip-model", "198.51.100.7"))
+	require.Equal(t, http.StatusOK, send(http.MethodPost, fmt.Sprintf("/moderation-log/%d", alice), "", "", "2001:db8:1:2::5").Code)
+	require.Equal(t, http.StatusOK, send(http.MethodPost, fmt.Sprintf("/moderation-log/%d", bob), "", "", "198.51.100.8").Code)
+	common.LogConsumeEnabled = false
+	require.Equal(t, http.StatusOK, chat("uipbobkey", "uip-model", "203.0.113.9"))
+	common.LogConsumeEnabled = true
+	require.Equal(t, http.StatusOK, send(http.MethodGet, "/v1/models", "uipalicekey", "", "2001:db8:1:2:3::7").Code)
+	session, err := service.CreateLoginSession(alice, "password", "192.0.2.1", "browser")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, send(http.MethodPost, "/pg/chat/completions", session.AccessToken, `{"model":"uip-model","messages":[{"role":"user","content":"hi"}]}`, "192.0.2.1").Code)
+	idle()
+
+	period := fmt.Sprintf("start_timestamp=%d", time.Now().Unix()-3600)
+	siteRecorded, chosen := []string{"192.0.2.1", "203.0.113.9", "2001:db8:1:2::5"}, []string{"198.51.100.7", "198.51.100.8"}
+	all := []string{"/api/log/?page_size=100", "/api/log/?page_size=100&username=uip-alice", "/api/log/?fast=1&page_size=100", "/api/log/?fast=1&type=5", "/api/log/?type=100", "/api/log/export?" + period}
+	own := []string{"/api/log/self?page_size=100", "/api/log/self?fast=1&page_size=100", "/api/log/self/export?" + period}
+	for _, reader := range []struct {
+		name, credential string
+		paths, sees      []string
+	}{
+		{"root", rootToken, []string{all[0], all[2], all[5]}, append(slices.Clone(siteRecorded), chosen...)},
+		{"an administrator with ops:read", opsToken, []string{all[0], all[2], all[5]}, chosen},
+		{"an administrator", adminToken, []string{all[0], all[2], all[5]}, chosen},
+		{"an administrator with ops:read who searches", opsToken, []string{all[1], all[3]}, nil},
+		{"an administrator who searches", adminToken, []string{all[1], all[3]}, nil},
+		{"an administrator, one type", opsToken, []string{all[4]}, []string{"198.51.100.8"}},
+		{"the user", aliceToken, own, nil},
+		{"the user, with an API key", "uipalicekey", []string{"/api/log/token"}, nil},
+		{"the user who wants it", bobToken, own, chosen},
+		{"the user who wants it, with an API key", "uipbobkey", []string{"/api/log/token"}, []string{"198.51.100.7"}},
+	} {
+		for _, path := range reader.paths {
+			answer := send(http.MethodGet, path, reader.credential, "", "198.51.100.200")
+			require.Equal(t, http.StatusOK, answer.Code, "%s %s: %s", reader.name, path, answer.Body)
+			body := answer.Body.String()
+			require.Contains(t, body, `"model_name":"uip-`, "%s %s", reader.name, path)
+			for _, address := range append(slices.Clone(siteRecorded), chosen...) {
+				assert.Equal(t, slices.Contains(reader.sees, address), strings.Contains(body, `"ip":"`+address+`"`), "%s %s %s", reader.name, path, address)
+				assert.Equal(t, slices.Contains(reader.sees, address), strings.Contains(body, address), "%s %s %s", reader.name, path, address)
+			}
+			assert.Equal(t, reader.name == "root", strings.Contains(body, "site_ip"), "%s %s", reader.name, path)
+		}
+	}
+
+	// How many logs match, and what they cost, must not tell others the address
+	// either.
+	number := func(credential, path string) any {
+		answer := send(http.MethodGet, path, credential, "", "198.51.100.200")
+		var response struct {
+			Data map[string]any `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(answer.Body.Bytes(), &response), answer.Body.String())
+		return cmp.Or(response.Data["total"], response.Data["quota"])
+	}
+	for _, search := range []struct {
+		path     string
+		root     float64
+		everyone float64
+	}{
+		{"/api/log/?page_size=100", 2, 9}, {"/api/log/?count=only", 2, 9}, {"/api/log/stat?type=2", 5000, 30000}, {"/api/log/stat?fast=1", 5000, 30000},
+	} {
+		for name, credential := range map[string]string{"ops": opsToken, "admin": adminToken} {
+			assert.EqualValues(t, search.everyone, number(credential, search.path+"&ip=203.0.113.9"), "%s %s", name, search.path)
+			assert.EqualValues(t, search.everyone, number(credential, search.path+"&ip=not-an-address"), "%s %s", name, search.path)
+		}
+		assert.EqualValues(t, search.everyone, number(rootToken, search.path), search.path)
+		assert.EqualValues(t, search.root, number(rootToken, search.path+"&ip=203.0.113.9"), search.path)
+		assert.Contains(t, send(http.MethodGet, search.path+"&ip=203.0.113", rootToken, "", "").Body.String(), `"message_key":"Enter a valid IP address"`)
+	}
+	for _, path := range own[:2] {
+		assert.Equal(t, number(aliceToken, path), number(aliceToken, path+"&ip=192.0.2.1"))
+	}
+	assert.EqualValues(t, 1, number(rootToken, "/api/log/?count=only&ip=2001:DB8:1:2:0::5"))
+	for name, credential := range map[string]string{"ops": opsToken, "admin": adminToken} {
+		assert.Contains(t, send(http.MethodGet, all[5]+"&ip=203.0.113.9", credential, "", "").Body.String(), `"count":9`, name)
+	}
+	assert.Contains(t, send(http.MethodGet, all[5]+"&ip=203.0.113.9", rootToken, "", "").Body.String(), `"count":2`)
+
+	// The reports.
+	model.SaveUserIps()
+	aliceReport, thiefReport := fmt.Sprintf("/api/user/%d/ips?days=7", alice), "/api/user_ips?ip=203.0.113.9&days=7"
+	for _, path := range []string{aliceReport, thiefReport} {
+		for credential, code := range map[string]int{"": 401, aliceToken: 403, opsToken: 403, adminToken: 403, "uipalicekey": 401, rootLogsToken: 403, rootToken: 200} {
+			answer := send(http.MethodGet, path, credential, "", "198.51.100.200")
+			assert.Equal(t, code, answer.Code, "%s %s", path, credential)
+			assert.Contains(t, answer.Header().Get("Cache-Control"), "no-store")
+			if code != http.StatusOK {
+				assert.NotContains(t, answer.Body.String(), "192.0.2.1")
+			}
+		}
+	}
+	report := func(path string, data any) {
+		answer := send(http.MethodGet, path, rootToken, "", "198.51.100.200")
+		require.NoError(t, common.Unmarshal(answer.Body.Bytes(), &struct {
+			Data any `json:"data"`
+		}{data}), answer.Body.String())
+	}
+	var ofAlice model.UserIpReport
+	report(aliceReport, &ofAlice)
+	assert.Equal(t, [4]int64{4, 5, 1, 20000}, [4]int64{ofAlice.Totals.Ips, ofAlice.Totals.Requests, ofAlice.Totals.Errors, ofAlice.Totals.Quota}, "one of alice's requests came while recording was off")
+	addresses := map[string]*model.UserIp{}
+	for _, ip := range ofAlice.Ips {
+		addresses[ip.Ip] = ip
+	}
+	require.Len(t, addresses, 4)
+	assert.Equal(t, [4]any{int64(2), int64(1), 1, "client of 203.0.113.9"}, [4]any{addresses["203.0.113.9"].Requests, addresses["203.0.113.9"].Errors, addresses["203.0.113.9"].OtherUsers, addresses["203.0.113.9"].UserAgent})
+	assert.Equal(t, "laptop", addresses["203.0.113.9"].Tokens[0].Name)
+	for ip, did := range map[string]string{"2001:db8:1:2::/64": "it only listed the models", "198.51.100.200": "it only read the logs with the key"} {
+		require.Contains(t, addresses, ip)
+		assert.Equal(t, [2]int64{0, 0}, [2]int64{addresses[ip].Requests, addresses[ip].Quota}, did)
+	}
+	home := addresses["192.0.2.1"].Tokens
+	require.Len(t, home, 2)
+	slices.SortFunc(home, func(a, b model.IpTokenUsage) int { return a.Id - b.Id })
+	assert.Equal(t, [5]int64{0, 1, 5000, 2, 10000}, [5]int64{int64(home[0].Id), home[0].Requests, home[0].Quota, home[1].Requests, home[1].Quota}, "the playground, and the key")
+	var ofThief model.IpUserReport
+	report(thiefReport, &ofThief)
+	require.Len(t, ofThief.Users, 2)
+	spent := map[string]int64{}
+	for _, user := range ofThief.Users {
+		spent[user.Username] = user.Quota
+	}
+	assert.Equal(t, map[string]int64{"uip-alice": 5000, "uip-bob": 5000}, spent, "also while consume logs are off")
+	assert.Contains(t, send(http.MethodGet, "/api/user_ips?ip=somewhere", rootToken, "", "").Body.String(), `"message_key":"Enter a valid IP address"`)
 }

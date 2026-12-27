@@ -241,6 +241,8 @@ git merge v1.0.0-rc.52        # 换成上游最新的 release tag，不要用 up
 | 新文件 `model/write_outcome.go`（`transact`、`RepeatFailedWrite`、`IsWriteResultUnknown`）和测试 `model/write_outcome_test.go`，以及 `model/topup.go`（`settleTopUpOrder`、`PaymentOrderRefused`；`GetTopUpByTradeNo` 多返回一个错误）、`controller/topup_{stripe,creem,waffo,waffo_pancake}.go`、`controller/subscription_payment_epay.go`、`service/waffo_pancake.go`（付款回调）、`model/subscription.go`（`RefundSubscriptionPreConsume` 和它用的 `postConsumeUserSubscriptionDeltaTx`）、`service/{billing,billing_session,funding_source,quota,text_quota,violation_fee}.go`（`SettleRequest`）、`model/task.go`（`ReturnQuota`、`RefundAll`、`FinishRefund`、`RefundDue`、`GetTasksWithRefundDue`、`AwaitInsertResult`，去掉了 `TaskBulkUpdateByID`）、测试用的 `internal/dbfault/dbfault.go`、`service/{task_billing,task_polling}.go`、`model/midjourney.go`（`FailWithRefund`：标记失败和退款是一个事务；`UpdateWithStatus` 不写计费的三列）、`service/midjourney.go`（`InsertMidjourneyTask`；`FailMidjourneyTask` 代替 `RefundMidjourneyQuota`）、`relay/mjproxy_handler.go`、`controller/midjourney.go`、`relay/channel/openai/relay_image.go`（写给用户失败时不减少张数）、`relay/channel/task/jsplugin/adaptor.go`（`service.DoTaskPollRequest`）、`controller/relay.go`（任务提交后的结算）、`model/redemption.go`（`CreateRedemptions`）、`common/email.go`、`model/user.go`（`NewAffCode`、`ExplainTakenAccountValue`）、`controller/user_quota.go`（`writeMoneyActionError`）、`relay/channel/openai/relay_realtime.go`（`realtimeMeter`）、`relay/websocket.go`、`service/quota.go`（`PreWssConsumeQuota`、`PostWssConsumeQuota`、`realtimeSessionQuota`）和测试 `controller/realtime_billing_test.go` | 见第四十五节。合并时注意：上游的 `PreWssConsumeQuota` 每个回答另外扣一次、`PostWssConsumeQuota` 再扣整个会话，不要合并回来，前者只能把预扣补到会话到现在的费用；改余额、订阅、任务额度的写入，只有一条语句的也一样，用 `repeatTransaction` 或 `transact`（只有它们分得清提交前后断开；批量更新为了快不开事务，结果不明时只记日志），数据库错误的判断只写在 `model/write_outcome.go` 一处，只有确定没写入的错误才能重试，**不要给它们加普通的重试**；付款回调里读订单出错不能当成「订单不存在」；上游新加的结算路径用 `SettleRequest` 而不是只记一行日志；任务失败要经过 `UpdateWithStatus`（它写退款标记，不写额度），退款要经过 `RefundAll` 或 `ReturnQuota`；轮询上游的请求要经过 `DoTaskPollRequest` |
 | `web/src/i18n/locales/*.json`、`web/src/i18n/static-keys.ts` | 充值活动的 96 条文案（界面 76 条，后端控制台消息 20 条：保存校验和充值日志里的活动说明） |
 | 新文件 `web/src/features/users/components/dialogs/user-email-dialog.tsx` 和它的测试，以及 `controller/user.go`（`AdminUpdateUserEmail`、`replaceUserEmail`；`AdminClearUserBinding` 解绑邮箱也走它）、`model/user.go`（`ReplaceUserEmail`；`UpdateWithTx` 不写 `email`；`ClearBinding` 不管邮箱；没有调用者的 `BindEmailToUser` 已删除）、`service/account_security.go`（管理员改邮箱的提醒用另一句建议）、`model/email_binding.go`（`validateEmailBindingAccountWithTx` 读邮箱时加行锁）、`service/security_verification.go`、`service/access_token_scope.go`、`middleware/access_token_routes.go`、`router/api-router.go`（`admin.user.email.update`、`PUT /api/user/:id/email`）、`controller/audit.go` 和 `usage-logs/lib/format.ts`（`user.email_change`）、`common/str.go`（`MaskEmailMiddle`）、`i18n/keys.go` 与三个 yaml（`email.security_event.email_{changed,removed}_by_admin`）、`users-mutate-drawer.tsx`、`user-binding-dialog.tsx`（解绑邮箱的确认文字）；测试 `controller/admin_user_verification_test.go` 的 `TestAdminUpdateUserEmail*` 和 `TestAdminUnbindingAnEmail*`（默认用 SQLite；设 `TEST_SECURITY_DIALECT=mysql` 或 `postgres`，加上 `TEST_MYSQL_DSN` / `TEST_POSTGRES_DSN`，在 MySQL、PostgreSQL 上跑。行锁只有在 MySQL 上才测得出来） | 管理员在编辑用户里更改或移除用户的邮箱（见第十九节）。上游的邮箱一栏是只读的。合并时注意：把整个用户写回数据库的地方（禁用、改角色等走 `UpdateWithTx`）不能带上 `email`，否则同时进行的操作会把旧邮箱写回来；要写邮箱就用自己的 `UPDATE` 并先取 `lockNormalizedEmail` |
+| 新文件 `model/user_ip.go`（表 `user_ip_usages`、内存里的计数 `userIpCounter`、`RequestIP`、`IPNetwork`、`logAddress`）、`model/user_ip_report.go`、`controller/user_ip.go`、`common/cloudflare.go`（Cloudflare 公布的地址段），以及 `model/log_other.go`（`Log.format`：所有返回日志的地方都经过它，网站记的 IP 在这里去掉；`logOtherVisibilityOps`；标记 `root_info.site_ip`）、`model/log.go`（`FormatOpsLogs`、`LogFilter.Ip`；三种日志用 `logAddress` 写 `Ip`；`RecordConsumeLog` 里在判断 `LogConsumeEnabled` 之前计入花费；`StreamAllLogs`、`SumUsedQuota` 的参数）、`model/log_moderation.go`、`model/log_search.go`（`rareIndex` 先看 `idx_logs_ip`）、`model/log_hours.go`、`model/shutdown_save.go`、`model/main.go`（`mainTables`）、`model/option.go`、`controller/log.go`（`allLogsFilter`、`allLogsFormat`）、`controller/option.go`（`optionAreaUserIp`）、`middleware/auth.go`（`RootAuth` 重新加回来，只给这两个接口用；`TokenAuth` 里的 `countApiCall`）、`router/{api,relay}-router.go`、`middleware/access_token_routes.go`、`main.go`（`StartUserIpSaving`）、`controller/channel-test.go`（渠道测试没有来源 IP，不记） | 记录每个用户从哪些 IP 调用，只有 root 能看到（见第四十九节）。合并上游时：上游新加的、会返回 `model.Log` 的接口，必须先经过 `FormatRootLogs` / `FormatOpsLogs` / `FormatAdminLogs` / `formatUserLogs` 之一，`FormatRootLogs` 只能给 root；上游新加的写日志的函数如果填 `Ip`，要改用 `logAddress`；上游新加的、不经过 `TokenAuth` 的调用入口要加 `middleware.CountApiCall()`。`router` 包的 `TestUserIpsAreForRootOnly` 会把每条路都走一遍 |
+| `web/src/features/users/components/dialogs/{user-ips,ip-users}-dialog.tsx`、`call-ip-list.tsx`、`lazy-user-ips-dialog.tsx`、`web/src/features/users/lib/call-ips.ts`，以及 `web/src/features/usage-logs/`（列表、详情、筛选里的 IP）、`web/src/features/system-settings/maintenance/user-ip-record-fields.tsx`、`web/src/features/security/components/privacy-card.tsx` | 「调用 IP」窗口、使用日志里的 IP 和设置，都只对 root 显示（见第四十九节） |
 
 rc.30 → rc.40 这次合并的经验：上游把重试判断从 `controller/relay.go` 挪到了 `service/relay_error.go`，重构了 `web/src/lib/http-client.ts` 和登录跳转 hook，`main.tsx` 里 `i18next` 的导入被上游删掉了（我们的 `ensureLocale(i18next.language)` 还要用，合并后要补回来）。解冲突时以上游为主体，把上表里的定制点重新加回去。
 
@@ -2208,7 +2210,8 @@ curl -s -D - -o /dev/null https://<域名>/api/notice | grep -iE '^(etag|cache-c
 - 改任何用户的角色：提升、降级、设为副管理员、设为管理员；
 - 编辑管理员的权限表；
 - 新建管理员或 root；编辑、禁用、删除其他管理员和 root，重置他们的密码、两步验证、Passkey；
-- 查看 root 的账号详情；root 自己操作产生的审计记录对管理员不可见。
+- 查看 root 的账号详情；root 自己操作产生的审计记录对管理员不可见；
+- 查看用户从哪些 IP 调用（见第四十九节），以及它的两个设置项：管理员在设置里看不到，权限表里也没有可以勾的格子。
 
 **登录设置复核（保护 root 和管理员账号）：** 管理员现在可以改 OIDC、自定义 OAuth、微信登录、邮件发送（SMTP / Resend）和服务器地址（`ServerAddress`）。OIDC 和自定义 OAuth 登录的身份就是所配置的用户信息接口返回的内容（不校验 ID Token 签名），微信登录信任 `WeChatServerAddress` 的回答，找回密码的链接靠邮件发送和 `ServerAddress`，改了这些就可能冒充 root 或被 root 单独授权过兑换码、支付网关的管理员登录，或者收到他们的重置链接。所以：
 
@@ -3381,3 +3384,88 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index --apply
 - `GET /api/log/stat`、`/api/log/self/stat` 的 `fast=1`：同样带 `next` 和 `searched_to`，`quota` 是这一次加上的那一段。
 
 `GET /api/task`、`/api/task/self`、`/api/mj/`、`/api/mj/self` 多了 `total_capped`，`total` 最多是 10000。
+
+---
+
+## 四十九、调用 IP：看密钥是不是被别人用了
+
+**做什么：** 网站记下每个用户每次调用是从哪个 IP 来的。只有 root 能看到，用户和其他管理员都看不到，也不会有任何提示。用户说「不是我用的」时，可以看他的密钥是不是突然出现在一个新 IP 上，而且花了很多钱。
+
+**在哪里看（都要用 root 账号）：**
+
+- **使用日志：** 每条日志都有 IP，可以按 IP 筛选；点 IP 就能看这个用户的全部 IP；
+- **用户管理：** 用户的菜单或编辑窗口里的「调用 IP」。可以看最近 7 / 30 / 90 天：每个 IP 用了哪些密钥、多少次、花了多少钱、第一次和最近一次使用的时间、用的什么客户端，还有多少别的用户也用过这个 IP。点 IP 能看还有谁用过。
+
+**怎么判断：** 手机、VPN、云服务器的 IP 本来就会变，IP 多不等于被盗。重点看这样的 IP：最近才出现、花费高、用户自己不认得。找到后让用户删掉那把密钥，重新建一把。次数是 0 的 IP 只查过模型列表、余额或任务，没有真正调用。拿偷来的密钥去试的人常常就是这样，这种新出现的 IP 也要留意。
+
+**更新后要注意：**
+
+- 从更新完开始记，以前的日志没有 IP；
+- **两台服务器要一起更新完。** 旧版本不认识「只给 root 看」的标记：一台已更新、另一台还没更新的这几分钟里，用户和管理员在旧的那台上能看到刚记下的 IP；
+- 请在网站的隐私政策里写上：为了安全，会记录调用的 IP 地址。
+
+**记在哪里、保留多久：**
+
+| | 存什么 | 保留多久 | 占多少（MySQL 8.0 实测） |
+|---|---|---|---|
+| 使用日志 `logs` 的 `ip` 列（这一列一直都有，不改表） | 每条消费、错误、审查日志的完整 IP | 和日志一样，清理日志时一起删 | 每条日志约多 80 字节，每 100 万条约 80 MB |
+| 新表 `user_ip_usages`（启动时自动建） | 每个用户每天（北京时间）每把密钥每个 IP 一行：次数、错误数、花费、首次和最近使用时间、最后一次的客户端名称 | 默认 90 天，过期的由主节点每天自动删 | 每行约 480 字节。每天有 2500 个用户在用时，一天约 5000 行，90 天约 230 MB |
+
+- 「调用 IP」窗口读的是新表，不翻日志，所以很快（48 万行时 10 到 120 毫秒）。关掉「记录消费日志」也照样记；
+- **IPv6 按前半段（/64）合并**，因为同一条宽带的后半段每天都在变。日志里是完整的地址；
+- 花费是请求结束时扣的数。画图、视频这类任务后来退回或补扣的钱，不会改到这里；
+- 一个用户一天用的「密钥 + IP」超过 300 个时（每台服务器分别算），多出来的合计成一行「其他 IP」。这样有人不停换 IP 也占不满数据库。
+
+**对速度的影响：** 每次调用只在内存里加一下数，约 0.002 毫秒，不多查一次数据库。每台服务器每 10 秒把攒下的数合并写入一次，停机和重启前也会写。两台服务器一起写，加出来的数是准的。数据库断开时留在内存里，下次再写；如果写到一半断线、不知道有没有写进去，就只补上这个 IP，次数和花费不重复加（可能少算这 10 秒的）。
+
+**设置（用 root 打开「系统设置 → 运维 → 日志维护」，其他管理员看不到这两项）：**
+
+- `UserIpRecordEnabled`：默认开。关掉后新的调用不再记，已经记下的还在，过期照样删；
+- `UserIpRecordDays`：新表保留几天，1 到 365，默认 90。改小以后，几分钟内开始删多出来的。日志里的 IP 不受它影响。
+
+**用户自己的「在我的日志里显示 IP」开关**（安全页，原来叫「记录 IP 地址」）照旧：用户自己打开的，他自己和管理员都能在他的日志里看到 IP，和以前一样；没打开的，只有 root 看得到。用户后来再打开，以前网站记下的那些仍然只给 root 看。
+
+**记的是哪个 IP：** 就是服务器认定的客户端 IP（和限流、审计日志用的一样）。只有一种情况不同：这个 IP 是 Cloudflare 自己的，而且请求带着 Cloudflare 的 `CF-Connecting-IP`，这时记的是它里面的真实访客 IP。不经过 Cloudflare 的人伪造这个请求头没有用。Cloudflare 的地址段写在 `common/cloudflare.go` 里（它公布的 2023-09-28 版），以后它加了新的地址段，要在这里补上。限流和审计日志用的 IP 没有变。
+
+**所有人的 IP 都一样，或者是 127.0.0.1、172 开头的，怎么办：** 说明前面的反向代理没有把用户的 IP 传过来。先看记到的都是什么：
+
+```sql
+SELECT ip, COUNT(DISTINCT user_id) AS users, SUM(requests) AS requests
+FROM user_ip_usages GROUP BY ip ORDER BY users DESC LIMIT 20;
+```
+
+1. **nginx** 转发给 new-api 的那一段要有这一行。有几层反向代理时，每一层都要有。改完运行 `nginx -t && nginx -s reload`：
+
+```nginx
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+```
+
+2. **反向代理在另一台机器、用的是公网 IP 时**，要把它的 IP 写进 compose 的 `TRUSTED_PROXIES`，例如 `TRUSTED_PROXIES=127.0.0.1,172.16.0.0/12,203.0.113.10`（填了就只认这些，本机和 docker 的网段也要写上）。不要写 `0.0.0.0/0`：那样任何人都能随便填自己的 IP；
+3. **前面有 Cloudflare、记到的却是 Cloudflare 的 IP**（多数是 `104.`、`162.158.`、`172.64.` 到 `172.71.` 开头）：看 nginx 配置里是不是有一行把 `CF-Connecting-IP` 清空或改掉了，删掉它。nginx 默认会原样传过来；
+4. 改好以后新的调用就对了，已经记下的不会变。
+
+**删除已经记下的 IP：** 新表随时可以删，删了不影响别的。三种数据库写法一样：
+
+```sql
+DELETE FROM user_ip_usages WHERE user_id = 123;   -- 只删某个用户的
+DELETE FROM user_ip_usages;                       -- 全部删掉
+```
+
+日志里由网站记下的 IP（不会动用户自己打开开关记的，也不动充值日志）。日志很多时一次改一部分，**反复运行，直到显示改了 0 行**：
+
+```sql
+-- MySQL
+UPDATE logs SET ip = '' WHERE ip <> '' AND other LIKE '%"site_ip":true%' LIMIT 20000;
+-- PostgreSQL、SQLite
+UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND other LIKE '%"site_ip":true%' LIMIT 20000);
+```
+
+不想再记的话，先关掉设置，等 10 秒，再运行上面的命令。
+
+**回滚：** 旧版本不认识新表，不受影响。但旧版本会把日志里由网站记下的 IP 显示给用户自己和管理员。在意的话，回滚前先关掉设置，再运行上面清日志的命令。
+
+**接口（只有 root，其他人返回 403；访问令牌要有「用户：查看」权限，而且是 root 的）：**
+
+- `GET /api/user/:id/ips?days=30`：这个用户的 IP，最近使用的在前，最多 500 个；`first_at` 是有记录以来第一次使用的时间，不限于所选的天数；`others` 是「其他 IP」那一行的合计；
+- `GET /api/user_ips?ip=…&days=30`：谁用过这个 IP。IPv6 填完整地址或 /64 都可以；
+- `GET /api/log/`、`/api/log/export`、`/api/log/stat` 多了参数 `ip`（完整地址）。只对 root 有效，其他人传了不起作用，看到的条数和不传时一样，所以也没法用它猜别人的 IP。

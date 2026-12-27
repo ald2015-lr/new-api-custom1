@@ -210,7 +210,7 @@ func addLogHourUsages(ctx context.Context, from int64, until int64) error {
 // summedByHour reports whether LogHour and LogHourUsage know what the
 // consumption logs of the filter add up to.
 func (f LogFilter) summedByHour(userId int) bool {
-	return userId == 0 && f.Username == "" && f.TokenName == "" && !common.UsingLogDatabase(common.DatabaseTypeClickHouse)
+	return userId == 0 && f.Username == "" && f.TokenName == "" && f.Ip == "" && !common.UsingLogDatabase(common.DatabaseTypeClickHouse)
 }
 
 // storedLogHours returns what the logs of the filter add up to in each hour

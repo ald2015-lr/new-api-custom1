@@ -152,6 +152,15 @@ var MemoryCacheEnabled bool
 
 var LogConsumeEnabled = true
 
+// UserIpRecordEnabled records from which addresses every user calls the API,
+// for root only: in the usage logs and, added up by day, for UserIpRecordDays
+// days in a table of its own (model/user_ip.go).
+var UserIpRecordEnabled = true
+var UserIpRecordDays = 90
+
+// MaxUserIpRecordDays is the largest UserIpRecordDays.
+const MaxUserIpRecordDays = 365
+
 // LogResponseModelEnabled exposes the upstream-declared response model in
 // usage-log APIs. The observation is always recorded; this only gates display.
 var LogResponseModelEnabled = false

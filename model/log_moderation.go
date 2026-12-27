@@ -34,20 +34,14 @@ func RecordModerationLog(c *gin.Context, params ModerationLogParams) {
 	if other == nil {
 		other = NewLogOther()
 	}
-	recordIP := false
-	if settings, err := GetUserSetting(params.UserId, false); err == nil {
-		recordIP = settings.RecordIpLog
-	}
-	ip := ""
-	if recordIP {
-		ip = c.ClientIP()
-	}
+	content := other.setContent([]*common.Message{params.Content})
+	ip, otherStr := logAddress(c, params.UserId, other)
 	log := &Log{
 		UserId:    params.UserId,
 		Username:  c.GetString("username"),
 		CreatedAt: common.GetTimestamp(),
 		Type:      LogTypeModeration,
-		Content:   other.setContent([]*common.Message{params.Content}),
+		Content:   content,
 		TokenName: params.TokenName,
 		ModelName: params.ModelName,
 		UseTime:   params.UseTimeSeconds,
@@ -57,8 +51,8 @@ func RecordModerationLog(c *gin.Context, params ModerationLogParams) {
 		Group:     params.Group,
 		Ip:        ip,
 		RequestId: c.GetString(common.RequestIdKey),
+		Other:     otherStr,
 	}
-	log.Other = other.JSONString()
 	if err := createLog(log); err != nil {
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
 	}

@@ -203,6 +203,12 @@ func SetApiRouter(router *gin.Engine) {
 			}
 		}
 
+		// From which addresses users call the API. This is for root alone and no
+		// permission of the console.
+		userIpRoute := apiRouter.Group("", middleware.DisableCache(), middleware.RootAuth())
+		userIpRoute.GET("/user/:id/ips", controller.GetUserIps)
+		userIpRoute.GET("/user_ips", controller.GetIpUsers)
+
 		// Subscription billing (plans, purchase, admin management)
 		subscriptionRoute := apiRouter.Group("/subscription")
 		subscriptionRoute.Use(middleware.UserAuth())

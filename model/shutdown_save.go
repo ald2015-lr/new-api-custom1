@@ -12,10 +12,11 @@ import (
 var shutdownSaveInterval = 2 * time.Second
 
 // SaveUsageDuringShutdown writes what exists only in this process, the batched
-// usage of users, tokens and channels, that of limited channels and the
-// dashboard data: at once, then every shutdownSaveInterval, because the last
-// answers can take longer than the time the process is given to stop. It also
-// looks up the charges nobody could look up yet (settleUnknownPreConsumes).
+// usage of users, tokens and channels, that of limited channels, the dashboard
+// data and the addresses of the users: at once, then every
+// shutdownSaveInterval, because the last answers can take longer than the time
+// the process is given to stop. It also looks up the charges nobody could look
+// up yet (settleUnknownPreConsumes).
 //
 // finish is called when no request runs any more. It saves the rest, for at
 // most limit, and logs every amount that did not reach the database. ended is
@@ -62,6 +63,7 @@ func saveUsageNow() {
 		SaveQuotaDataCache()
 	}
 	settleUnknownPreConsumes()
+	SaveUserIps()
 }
 
 func quotaDataUnsaved() bool {
@@ -82,7 +84,7 @@ func usageUnsaved() bool {
 	channelQuotaLimitMu.Lock()
 	limited := len(channelQuotaPending)
 	channelQuotaLimitMu.Unlock()
-	return limited > 0 || quotaDataUnsaved() || len(openUnknownPreConsumes()) > 0
+	return limited > 0 || quotaDataUnsaved() || len(openUnknownPreConsumes()) > 0 || userIpsUnsaved()
 }
 
 // errStoppedBeforeSave is the reason for which an amount was not saved at exit.
@@ -97,6 +99,7 @@ func logUnsavedUsage() {
 		charge.giveUp(errStoppedBeforeLookup)
 	}
 	logUnsavedQuotaData()
+	logUnsavedUserIps()
 	logUnsavedChannelQuotaUsage()
 	// Under one lock, so that a flush cannot put a row back in between, which
 	// would neither be written nor logged.

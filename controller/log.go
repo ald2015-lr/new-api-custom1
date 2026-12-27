@@ -3,7 +3,9 @@ package controller
 import (
 	"errors"
 	"net/http"
+	"net/netip"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -17,7 +19,9 @@ import (
 
 // logFilterFromQuery reads the log search shared by the log list and the log
 // export. Username and channel are read only for administrators; an
-// administrator without billing:read never sees recharge rows.
+// administrator without billing:read never sees recharge rows. The address is
+// read only for root: others would learn from the number of matches where a user
+// calls from, although they see no address.
 func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
@@ -38,8 +42,38 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 		if !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.BillingRead) {
 			filter.ExcludeTypes = model.RechargeLogTypes
 		}
+		if c.GetInt("role") >= common.RoleRootUser {
+			filter.Ip = c.Query("ip")
+		}
 	}
 	return filter
+}
+
+// allLogsFilter is logFilterFromQuery for the logs of all users. When ok is false
+// the request has been answered.
+func allLogsFilter(c *gin.Context) (filter model.LogFilter, ok bool) {
+	filter = logFilterFromQuery(c, true)
+	if filter.Ip != "" {
+		ip, err := netip.ParseAddr(strings.TrimSpace(filter.Ip))
+		if err != nil || ip.Zone() != "" {
+			common.ApiErrorT(c, "Enter a valid IP address")
+			return filter, false
+		}
+		filter.Ip = ip.Unmap().String()
+	}
+	return filter, true
+}
+
+// allLogsFormat returns what shapes the logs of all users for the caller.
+func allLogsFormat(c *gin.Context) func([]*model.Log) {
+	switch {
+	case c.GetInt("role") >= common.RoleRootUser:
+		return model.FormatRootLogs
+	case canViewUpstreamDiagnostics(c):
+		return model.FormatOpsLogs
+	default:
+		return model.FormatAdminLogs
+	}
 }
 
 // canViewUpstreamDiagnostics reports whether the caller sees the operational
@@ -153,11 +187,7 @@ func answerLogSearch(c *gin.Context, all bool, filter model.LogFilter) bool {
 		return true
 	}
 	if all {
-		if canViewUpstreamDiagnostics(c) {
-			model.FormatRootLogs(found.Logs)
-		} else {
-			model.FormatAdminLogs(found.Logs)
-		}
+		allLogsFormat(c)(found.Logs)
 	}
 	common.ApiSuccess(c, logSearchPage{
 		Page: pageInfo.Page, PageSize: pageInfo.PageSize, Items: found.Logs, Next: found.Next, SearchedTo: found.SearchedTo,
@@ -181,8 +211,8 @@ func answerLogSearchError(c *gin.Context, all bool, err error) {
 }
 
 func GetAllLogs(c *gin.Context) {
-	filter := logFilterFromQuery(c, true)
-	if answerLogSearch(c, true, filter) {
+	filter, ok := allLogsFilter(c)
+	if !ok || answerLogSearch(c, true, filter) {
 		return
 	}
 	pageInfo := logPageQuery(c)
@@ -191,11 +221,7 @@ func GetAllLogs(c *gin.Context) {
 		answerUsageError(c, err)
 		return
 	}
-	if canViewUpstreamDiagnostics(c) {
-		model.FormatRootLogs(logs)
-	} else {
-		model.FormatAdminLogs(logs)
-	}
+	allLogsFormat(c)(logs)
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(logs)
 	common.ApiSuccess(c, newLogPage(pageInfo, totalCapped))
@@ -247,7 +273,13 @@ func ExportUserLogs(c *gin.Context) {
 // one export at a time, and every export stays within the longest log time
 // range.
 func exportLogs(c *gin.Context, all bool) {
-	filter := logFilterFromQuery(c, all)
+	filter := logFilterFromQuery(c, false)
+	if all {
+		var ok bool
+		if filter, ok = allLogsFilter(c); !ok {
+			return
+		}
+	}
 	startTimestamp, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
 	if err != nil {
 		common.ApiError(c, err)
@@ -287,7 +319,7 @@ func exportLogs(c *gin.Context, all bool) {
 	}
 	ctx := c.Request.Context()
 	if all {
-		err = model.StreamAllLogs(ctx, filter, canViewUpstreamDiagnostics(c), writeLog)
+		err = model.StreamAllLogs(ctx, filter, allLogsFormat(c), writeLog)
 	} else {
 		err = model.StreamUserLogs(ctx, userId, filter, writeLog)
 	}
@@ -366,20 +398,15 @@ func answerLogSum(c *gin.Context, all bool, filter model.LogFilter) bool {
 }
 
 func GetLogsStat(c *gin.Context) {
-	filter := logFilterFromQuery(c, true)
-	filter.RequestId, filter.UpstreamRequestId = "", "" // as in the statistics below
+	filter, ok := allLogsFilter(c)
+	if !ok {
+		return
+	}
+	filter.RequestId, filter.UpstreamRequestId = "", "" // the statistics are not about one request
 	if answerLogSum(c, true, filter) {
 		return
 	}
-	logType, _ := strconv.Atoi(c.Query("type"))
-	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	tokenName := c.Query("token_name")
-	username := c.Query("username")
-	modelName := c.Query("model_name")
-	channel, _ := strconv.Atoi(c.Query("channel"))
-	group := c.Query("group")
-	stat, err := model.SumUsedQuota(0, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	stat, err := model.SumUsedQuota(0, filter)
 	if err != nil {
 		answerUsageError(c, err)
 		return
@@ -398,7 +425,6 @@ func GetLogsStat(c *gin.Context) {
 }
 
 func GetLogsSelfStat(c *gin.Context) {
-	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
 	if c.GetInt("role") < common.RoleAdminUser {
@@ -416,7 +442,7 @@ func GetLogsSelfStat(c *gin.Context) {
 	if answerLogSum(c, false, filter) {
 		return
 	}
-	quotaNum, err := model.SumUsedQuota(c.GetInt("id"), logType, startTimestamp, endTimestamp, modelName, "", tokenName, channel, group)
+	quotaNum, err := model.SumUsedQuota(c.GetInt("id"), filter)
 	if err != nil {
 		answerUsageError(c, err)
 		return

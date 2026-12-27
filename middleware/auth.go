@@ -156,6 +156,14 @@ func AdminAuth() func(c *gin.Context) {
 	}
 }
 
+// RootAuth is for what is about users and no administrator may see, not even
+// with every permission: from which addresses they call the API.
+func RootAuth() func(c *gin.Context) {
+	return func(c *gin.Context) {
+		authHelper(c, common.RoleRootUser, nil)
+	}
+}
+
 // AdminPermissionAuth is AdminAuth followed by RequirePermission in one
 // handler, for middlewares that choose the authentication per request (they
 // cannot append RequirePermission behind AdminAuth, which runs the rest of
@@ -587,6 +595,7 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 		c.Set("id", token.UserId)
 		c.Set("token_id", token.Id)
 		c.Set("token_key", token.Key)
+		defer countApiCall(c)()
 		c.Next()
 	}
 }
@@ -723,7 +732,29 @@ func TokenAuth() func(c *gin.Context) {
 		if err != nil {
 			return
 		}
+		defer countApiCall(c)()
 		c.Next()
+	}
+}
+
+// CountApiCall counts the addresses of requests that need no API key, those of
+// the playground. TokenAuth and TokenAuthReadOnly do it for the others.
+func CountApiCall() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		defer countApiCall(c)()
+		c.Next()
+	}
+}
+
+// countApiCall notes from which address a user calls, and ended counts the
+// request (model.ApiCall). It works in memory only.
+func countApiCall(c *gin.Context) (ended func()) {
+	call := model.BeginApiCall(c)
+	return func() {
+		if call != nil {
+			reads := c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead
+			call.End(!reads, !modelRequestSucceeded(c))
+		}
 	}
 }
 

@@ -133,6 +133,11 @@ const (
 	// ContextKeyConsumeLog holds the *model.RecordConsumeLogParams of the
 	// request's last consume log, which request plugin report hooks read.
 	ContextKeyConsumeLog ContextKey = "consume_log"
+	// ContextKeyRequestIP holds what model.RequestIP found for the request.
+	ContextKeyRequestIP ContextKey = "request_ip"
+	// ContextKeyApiCall holds the *model.ApiCall of a request with an API key
+	// or from the playground while the addresses of users are recorded.
+	ContextKeyApiCall ContextKey = "api_call"
 
 	// ContextKeyAuditLogged marks that the current request has already recorded
 	// a manage/operation audit log inside the handler. When set, the admin-audit

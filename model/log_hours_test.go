@@ -24,7 +24,7 @@ func TestSiteStatisticsUseTheLogHours(t *testing.T) {
 				initCol()
 			})
 			sum := func(start, end int64) int {
-				stat, err := SumUsedQuota(0, 0, start, end, "", "", "", 0, "")
+				stat, err := SumUsedQuota(0, LogFilter{StartTimestamp: start, EndTimestamp: end})
 				require.NoError(t, err)
 				return stat.Quota
 			}
@@ -100,7 +100,7 @@ func TestSiteStatisticsUseTheLogHours(t *testing.T) {
 			require.NoError(t, db.Migrator().DropTable(&LogHour{}))
 			assert.Equal(t, left, sum(0, 0))
 			// Other filters read the logs.
-			stat, err := SumUsedQuota(0, 0, 0, 0, "m", "", "", 0, "")
+			stat, err := SumUsedQuota(0, LogFilter{ModelName: "m"})
 			require.NoError(t, err)
 			assert.Equal(t, left, stat.Quota)
 		})

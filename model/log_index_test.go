@@ -190,7 +190,7 @@ func TestLogPagesEndSearchesThatTakeTooLong(t *testing.T) {
 	_, total, _, err := GetAllLogs(filter, 0, 10)
 	require.NoError(t, err)
 	assert.Zero(t, total)
-	stat, err := SumUsedQuota(1, 0, 0, 0, "", "", "", 0, "")
+	stat, err := SumUsedQuota(1, LogFilter{})
 	require.NoError(t, err)
 	assert.Equal(t, 20_000, stat.Quota)
 
@@ -206,6 +206,6 @@ func TestLogPagesEndSearchesThatTakeTooLong(t *testing.T) {
 	assert.ErrorIs(t, err, ErrLogSearchTooLong)
 	_, _, _, err = GetUserLogs(1, filter, 0, 10)
 	assert.ErrorIs(t, err, ErrLogSearchTooLong)
-	_, err = SumUsedQuota(1, 0, 0, 0, "%other%", "", "", 0, "")
+	_, err = SumUsedQuota(1, LogFilter{ModelName: "%other%"})
 	assert.ErrorIs(t, err, ErrLogSearchTooLong)
 }

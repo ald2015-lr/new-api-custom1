@@ -55,12 +55,13 @@ func searchTestLogs(now int64) []Log {
 			Type: []int{LogTypeConsume, LogTypeConsume, LogTypeError, LogTypeConsume, LogTypeTopup, LogTypeConsume, LogTypeManage}[i%7], ModelName: []string{"chat-1", "chat-2", "image", ""}[i%4],
 			TokenName: fmt.Sprintf("token-%d", i%4), ChannelId: i%3 + 1, Group: []string{"default", "vip"}[i/7%2], Quota: i + 1,
 			RequestId: fmt.Sprintf("request-%d", i), Content: "content", Other: `{"admin_info":{"use_channel":["1"]}}`,
+			Ip: []string{"192.0.2.1", "2001:db8::5", ""}[i%4%3],
 		}
 		if user == 3 {
 			log.Username = fmt.Sprintf("guest-%d", i%70)
 		}
 		if now-at > 80*24*3600 {
-			log.ChannelId, log.ModelName, log.Group, log.Username, log.TokenName = 9, "former-model", "former", "former", "former"
+			log.ChannelId, log.ModelName, log.Group, log.Username, log.TokenName, log.Ip = 9, "former-model", "former", "former", "former", "203.0.113.9"
 		}
 		logs = append(logs, log)
 	}
@@ -112,6 +113,13 @@ func TestLogSearchFindsEveryLogOnceDatabaseMatrix(t *testing.T) {
 		"names on channel":  {Username: "%uest%", Channel: 2, EndTimestamp: now - 20*day},
 		"many names, type":  {Username: "%uest%", Type: LogTypeError, EndTimestamp: now - 20*day},
 		"request id":        {RequestId: "request-77"},
+		"address":           {Ip: "192.0.2.1"},
+		"address, past":     {Ip: "203.0.113.9"},
+		"address, period":   {Ip: "203.0.113.9", StartTimestamp: now - 90*day, EndTimestamp: now - 85*day},
+		"no such address":   {Ip: "198.51.100.1"},
+		"address and type":  {Ip: "2001:db8::5", Type: LogTypeError},
+		"address and user":  {Ip: "2001:db8::5", Username: "user-2"},
+		"address, names":    {Ip: "203.0.113.9", Username: "%orme%", Channel: 9},
 	}
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
@@ -418,6 +426,7 @@ func TestLogSumsOfTheConsoleAddUp(t *testing.T) {
 			filters := []LogFilter{
 				{}, {Channel: 9}, {ModelName: "chat-1"}, {ModelName: "%mer-mod%"}, {Group: "vip"}, {Group: "vip", Channel: 2}, {Channel: 1, ModelName: "chat-%"}, {TokenName: "token-1"},
 				{Username: "former"}, {Username: "%orm%"}, {Username: "%uest%"}, {Channel: 2, ModelName: "%nothing%"}, {Group: "former", StartTimestamp: now - 90*24*3600 + 77, EndTimestamp: now - 81*24*3600 + 5},
+				{Ip: "192.0.2.1"}, {Ip: "203.0.113.9"}, {Ip: "2001:db8::5", ModelName: "chat-2", Username: "user-1"},
 			}
 			previousTime := logSearchTime
 			t.Cleanup(func() { logSearchTime = previousTime })
@@ -450,7 +459,7 @@ func TestLogSumsOfTheConsoleAddUp(t *testing.T) {
 						}
 						for _, log := range logs {
 							if log.Type == LogTypeConsume && matches(log.ModelName, filter.ModelName) && matches(log.Username, filter.Username) &&
-								(filter.Channel == 0 || filter.Channel == log.ChannelId) && matches(log.Group, filter.Group) && matches(log.TokenName, filter.TokenName) &&
+								(filter.Channel == 0 || filter.Channel == log.ChannelId) && matches(log.Group, filter.Group) && matches(log.TokenName, filter.TokenName) && matches(log.Ip, filter.Ip) &&
 								(userId == 0 || userId == log.UserId) && log.CreatedAt >= filter.StartTimestamp && (filter.EndTimestamp == 0 || log.CreatedAt <= filter.EndTimestamp) {
 								want += int64(log.Quota)
 							}
@@ -471,7 +480,7 @@ func TestLogSumsOfTheConsoleAddUp(t *testing.T) {
 							}
 							assert.Equal(t, want, total, message)
 						}
-						stat, err := SumUsedQuota(userId, 0, filter.StartTimestamp, filter.EndTimestamp, filter.ModelName, filter.Username, filter.TokenName, filter.Channel, filter.Group)
+						stat, err := SumUsedQuota(userId, filter)
 						require.NoError(t, err)
 						assert.EqualValues(t, want, stat.Quota, "%+v", filter)
 					}

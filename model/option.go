@@ -31,6 +31,12 @@ type Option struct {
 // PrivilegedSignInReviewOptionKey stores common.PrivilegedSignInReviewRequired.
 const PrivilegedSignInReviewOptionKey = "PrivilegedSignInReviewRequired"
 
+// The settings of the addresses recorded for root (common.UserIpRecordEnabled).
+const (
+	UserIpRecordEnabledOptionKey = "UserIpRecordEnabled"
+	UserIpRecordDaysOptionKey    = "UserIpRecordDays"
+)
+
 // Payment gateway option keys: the merchant identities, keys, certificates,
 // callback and return addresses, prices and amounts of the gateways that the
 // Payment Gateway settings section edits. Only root (or an admin root granted
@@ -128,6 +134,8 @@ func InitOptionMap() {
 	common.OptionMap["AutomaticEnableChannelEnabled"] = strconv.FormatBool(common.AutomaticEnableChannelEnabled)
 	common.OptionMap["LogConsumeEnabled"] = strconv.FormatBool(common.LogConsumeEnabled)
 	common.OptionMap["LogResponseModelEnabled"] = strconv.FormatBool(common.LogResponseModelEnabled)
+	common.OptionMap[UserIpRecordEnabledOptionKey] = strconv.FormatBool(common.UserIpRecordEnabled)
+	common.OptionMap[UserIpRecordDaysOptionKey] = strconv.Itoa(common.UserIpRecordDays)
 	common.OptionMap["DisplayInCurrencyEnabled"] = strconv.FormatBool(common.DisplayInCurrencyEnabled)
 	common.OptionMap["DisplayTokenStatEnabled"] = strconv.FormatBool(common.DisplayTokenStatEnabled)
 	common.OptionMap["DrawingEnabled"] = strconv.FormatBool(common.DrawingEnabled)
@@ -382,8 +390,13 @@ func validateOptionValue(key string, value string) error {
 	if key == "ResendKeyConfigured" {
 		return common.NewMessage("Resend key configuration status is read-only")
 	}
-	if (key == KeepLoginAcrossRestartOptionKey || key == PrivilegedSignInReviewOptionKey) && value != "true" && value != "false" {
+	if (key == KeepLoginAcrossRestartOptionKey || key == PrivilegedSignInReviewOptionKey || key == UserIpRecordEnabledOptionKey) && value != "true" && value != "false" {
 		return common.NewMessage("Value must be true or false")
+	}
+	if key == UserIpRecordDaysOptionKey {
+		if days, err := strconv.Atoi(value); err != nil || days < 1 || days > common.MaxUserIpRecordDays {
+			return common.NewMessage("The days to keep IP addresses must be a whole number between 1 and {{max}}", map[string]any{"max": common.MaxUserIpRecordDays})
+		}
 	}
 	if key == KeepLoginAcrossRestartSourceOptionKey {
 		return common.NewMessage("The source of the login signing key is read-only")
@@ -637,6 +650,8 @@ func updateOptionMap(key string, value string) (err error) {
 			common.LogConsumeEnabled = boolValue
 		case "LogResponseModelEnabled":
 			common.LogResponseModelEnabled = boolValue
+		case UserIpRecordEnabledOptionKey:
+			common.UserIpRecordEnabled = boolValue
 		case "DisplayInCurrencyEnabled":
 			// 兼容旧字段：同步到新配置 general_setting.quota_display_type（运行时生效）
 			// true -> USD, false -> TOKENS
@@ -857,6 +872,12 @@ func updateOptionMap(key string, value string) (err error) {
 		common.LoginEmailCodeTrustMinutes, _ = strconv.Atoi(value)
 	case PrivilegedSignInReviewOptionKey:
 		common.PrivilegedSignInReviewRequired = value == "true"
+	case UserIpRecordDaysOptionKey:
+		// A value that somebody wrote into the database by hand must not
+		// delete everything.
+		if days, err := strconv.Atoi(value); err == nil && days >= 1 && days <= common.MaxUserIpRecordDays {
+			common.UserIpRecordDays = days
+		}
 	case "QuotaForNewUser":
 		common.QuotaForNewUser, _ = strconv.Atoi(value)
 	case "QuotaForInviter":
