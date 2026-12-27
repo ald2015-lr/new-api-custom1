@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	netmail "net/mail"
 	"net/smtp"
 	"net/textproto"
 	"slices"
@@ -194,15 +195,18 @@ func (settings MailSettings) Send(subject string, receiver string, content strin
 	if settings.Server == "" && settings.Account == "" {
 		return NewMessage("SMTP server is not configured")
 	}
+	// Encodes a site name in Chinese and quotes one with a comma, which strict
+	// mail servers refuse as they are.
+	sender := (&netmail.Address{Name: SystemName, Address: from}).String()
 	encodedSubject := fmt.Sprintf("=?UTF-8?B?%s?=", base64.StdEncoding.EncodeToString([]byte(subject)))
 	mail := []byte(fmt.Sprintf("To: %s\r\n"+
-		"From: %s <%s>\r\n"+
+		"From: %s\r\n"+
 		"Subject: %s\r\n"+
 		"Date: %s\r\n"+
 		"Message-ID: %s\r\n"+ // 添加 Message-ID 头
 		"MIME-Version: 1.0\r\n"+ // RFC 2045: without it some clients ignore Content-Type and show the HTML as text
 		"Content-Type: text/html; charset=UTF-8\r\n\r\n%s\r\n",
-		receiver, SystemName, from, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
+		receiver, sender, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
 	addr := fmt.Sprintf("%s:%d", settings.Server, settings.Port)
 	to := strings.Split(receiver, ";")
 	var err error

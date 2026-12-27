@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/middleware"
@@ -544,10 +545,12 @@ func UpdateOption(c *gin.Context) {
 		defer announcementLimitMu.Unlock()
 	}
 	loginEmail := slices.ContainsFunc(updates, func(update OptionUpdate) bool { return slices.Contains(loginEmailSettingKeys, update.Key) })
+	release := func() {}
 	if loginEmail {
 		// Held until the save, which must follow the check of all of them.
 		loginEmailSettingsMutex.Lock()
-		defer loginEmailSettingsMutex.Unlock()
+		release = sync.OnceFunc(loginEmailSettingsMutex.Unlock)
+		defer release()
 	}
 	for _, update := range updates {
 		value, ok := checkOptionUpdate(c, update.Key, values)
@@ -556,7 +559,7 @@ func UpdateOption(c *gin.Context) {
 		}
 		values[update.Key] = value
 	}
-	if loginEmail && !checkLoginEmailSettings(c, values, request.MailTest) {
+	if loginEmail && !checkLoginEmailSettings(c, values, request.MailTest, release) {
 		return
 	}
 	saveOptionUpdates(c, updates, values)

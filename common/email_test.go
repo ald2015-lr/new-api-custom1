@@ -12,12 +12,14 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"net/mail"
 	"net/smtp"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -461,6 +463,32 @@ func TestSendEmailSkipsAuthWhenCredentialsAreEmpty(t *testing.T) {
 		require.Contains(t, message, "<p>123456</p>")
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for SMTP DATA")
+	}
+}
+
+// A strict mail server refuses a sender whose name is neither ASCII nor quoted.
+func TestSendEmailWritesTheSiteNameAsAValidSender(t *testing.T) {
+	withSMTPSettings(t)
+	SMTPFrom, SMTPSSLEnabled, SMTPStartTLSEnabled, SMTPAccount, SMTPToken = "sender@example.com", false, false, "", ""
+
+	for _, name := range []string{"New API", "示例站点", "Example, Inc.", ""} {
+		t.Run(name, func(t *testing.T) {
+			server := newFakeSMTPServerWithSTARTTLSAdvertisement(t, false)
+			defer server.close()
+			SMTPServer, SMTPPort, SystemName = server.host, server.port, name
+			require.NoError(t, SendEmail("Verification", "receiver@example.com", "<p>123456</p>"))
+			select {
+			case message := <-server.messages:
+				parsed, err := mail.ReadMessage(strings.NewReader(message))
+				require.NoError(t, err)
+				assert.NotContains(t, parsed.Header.Get("From"), "示")
+				from, err := parsed.Header.AddressList("From")
+				require.NoError(t, err)
+				assert.Equal(t, []*mail.Address{{Name: name, Address: "sender@example.com"}}, from)
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for SMTP DATA")
+			}
+		})
 	}
 }
 

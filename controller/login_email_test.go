@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -1119,6 +1120,37 @@ func storedOption(t *testing.T, key string) string {
 
 // Nobody can turn the switch on, or change the mail settings while it is on,
 // without having read a mail sent with exactly those settings.
+// A mail server that accepts the connection and then says nothing holds a test
+// email for the whole time limit. The way out, turning the switch off, must not
+// wait for it.
+func TestLoginEmailCodeCanBeTurnedOffWhileATestMailHangs(t *testing.T) {
+	env := setupLoginEmailTest(t)
+	root := createAuthGuardUser(t, env.db, "mail-root", "root@example.com", common.RoleRootUser)
+	env.allowSettings(t)
+	require.NoError(t, env.db.Save(&model.Option{Key: "LoginEmailCodeEnabled", Value: "true"}).Error)
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer silent.Close()
+	common.SMTPPort = silent.Addr().(*net.TCPAddr).Port
+
+	tested := make(chan loginEmailAnswer, 1)
+	go func() { tested <- env.put(t, root, `{"key":"SMTPFrom","value":"other@example.com"}`) }()
+	connection, err := silent.Accept()
+	require.NoError(t, err)
+
+	off := env.put(t, root, `{"key":"LoginEmailCodeEnabled","value":false}`)
+	assert.True(t, off.Success, off.raw)
+	assert.Equal(t, "false", storedOption(t, "LoginEmailCodeEnabled"))
+	select {
+	case answer := <-tested:
+		t.Fatalf("the test email should still hang: %s", answer.raw)
+	default:
+	}
+	require.NoError(t, connection.Close())
+	assert.Contains(t, (<-tested).Message, "could not be sent")
+	assert.Empty(t, storedOption(t, "SMTPFrom"))
+}
+
 func TestLoginEmailCodeSwitchNeedsWorkingMail(t *testing.T) {
 	env := setupLoginEmailTest(t)
 	common.LoginEmailCodeEnabled = false

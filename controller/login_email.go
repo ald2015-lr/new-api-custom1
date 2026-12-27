@@ -317,8 +317,11 @@ var loginEmailSettingKeys = slices.Concat([]string{operation_setting.LoginEmailC
 // would stop everybody without two-factor authentication or a Passkey, and so
 // would rules that no address meets. New mail settings are tried before they
 // are saved, so none that fail are ever in force. When ok is false the request
-// has been answered and nothing may be saved.
-func checkLoginEmailSettings(c *gin.Context, values map[string]string, confirmation *MailTestConfirmation) (ok bool) {
+// has been answered and nothing may be saved. release gives up
+// loginEmailSettingsMutex, which the caller holds: a test email can take as long
+// as a dead mail server lets it, nothing is saved after it, and meanwhile the
+// switch must be possible to turn off.
+func checkLoginEmailSettings(c *gin.Context, values map[string]string, confirmation *MailTestConfirmation, release func()) (ok bool) {
 	// First: nobody should have to enter a code for values that cannot be saved.
 	if err := model.ValidateOptions(values); err != nil {
 		common.ApiError(c, err)
@@ -361,7 +364,7 @@ func checkLoginEmailSettings(c *gin.Context, values map[string]string, confirmat
 			unsaved = append(unsaved, key)
 		}
 	}
-	return confirmMailSettings(c, account, mail, unsaved, wasOn, confirmation)
+	return confirmMailSettings(c, account, mail, unsaved, wasOn, confirmation, release)
 }
 
 // checkLoginEmailPolicy refuses rules that accept no address, and rules that
@@ -388,7 +391,7 @@ func checkLoginEmailPolicy(account *model.User, policy service.AccountEmailPolic
 // email that was sent with them. Otherwise it sends that email, to the address
 // of the acting administrator, and answers the request. unsaved are the options
 // of mail that only this request has.
-func confirmMailSettings(c *gin.Context, account *model.User, mail common.MailSettings, unsaved []string, isOn bool, confirmation *MailTestConfirmation) (ok bool) {
+func confirmMailSettings(c *gin.Context, account *model.User, mail common.MailSettings, unsaved []string, isOn bool, confirmation *MailTestConfirmation, release func()) (ok bool) {
 	if confirmation != nil {
 		err := service.FinishMailTest(account, mail, confirmation.FlowToken, confirmation.Code)
 		switch {
@@ -411,6 +414,7 @@ func confirmMailSettings(c *gin.Context, account *model.User, mail common.MailSe
 		common.ApiErrorT(c, "Add an email address to your own account first: a test email is sent to it.")
 		return false
 	}
+	release()
 	test, err := service.StartMailTest(account, mail, service.AccountMailLanguage(c, account.Id))
 	if len(unsaved) > 0 {
 		// They have been used now, although they are not saved: the account and
