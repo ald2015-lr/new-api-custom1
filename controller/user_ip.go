@@ -25,7 +25,11 @@ func GetUserIps(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	report, err := model.GetUserIps(c.Request.Context(), userId, userIpDays(c))
+	order := model.UserIpsByLastUse
+	if c.Query("sort") == "quota" {
+		order = model.UserIpsBySpending
+	}
+	report, err := model.GetUserIps(c.Request.Context(), userId, userIpDays(c), order)
 	if err != nil {
 		answerUsageError(c, err)
 		return

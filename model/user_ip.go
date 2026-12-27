@@ -3,8 +3,10 @@ package model
 import (
 	"cmp"
 	"context"
+	"errors"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,6 +62,8 @@ var (
 	userIpsInMemory = 100_000
 	// userIpBatch is how many rows one statement adds or deletes.
 	userIpBatch = 200
+	// siteIpsAtOnce is how many logs one statement of ClearSiteIps looks at.
+	siteIpsAtOnce = 5000
 )
 
 // RequestIP is the address to record for a request, in its usual notation: that
@@ -103,6 +107,45 @@ func IPNetwork(ip string) string {
 	}
 	network, _ := addr.Prefix(64)
 	return network.String()
+}
+
+// networkPatterns returns what LIKE finds the addresses of an IPv6 network in the
+// usage logs with, each with what they must not be like. It returns nothing when
+// network is not in the form of IPNetwork.
+//
+// "::" stands for the longest run of zeros in an address. When it is one that the
+// network begins with, the text does not tell where the run ends, but the number
+// of groups after it does.
+func networkPatterns(network string) (patterns [][2]string) {
+	prefix, err := netip.ParsePrefix(network)
+	if err != nil || prefix.Bits() != 64 || !prefix.Addr().Is6() {
+		return nil
+	}
+	address := prefix.Addr().As16()
+	groups := make([]string, 4)
+	for i := range groups {
+		groups[i] = strconv.FormatUint(uint64(address[2*i])<<8|uint64(address[2*i+1]), 16)
+	}
+	full := strings.Join(groups, ":") + ":"
+	patterns = [][2]string{{full + "%", full + "%:%:%:%:%"}}
+	for begin := 0; begin < len(groups); begin++ {
+		end := begin
+		for end < len(groups) && groups[end] == "0" {
+			end++
+		}
+		text := strings.Join(groups[:begin], ":") + "::"
+		switch {
+		case end == begin:
+			continue
+		case end == len(groups): // the zeros may go on
+			patterns = append(patterns, [2]string{text + "%", text + "%:%:%:%:%"})
+		case end-begin > 1: // a single one is written as it is
+			text += strings.Join(groups[end:], ":") + ":%:%:%:%"
+			patterns = append(patterns, [2]string{text, text + ":%"})
+		}
+		begin = end
+	}
+	return patterns
 }
 
 // logAddress returns the address for a usage log of a request, and the other
@@ -205,7 +248,7 @@ type userIpCounter struct {
 	sync.Mutex // guards the rest
 	entries    map[userIpKey]*userIpEntry
 	ofUser     map[userIpDay]int // how many addresses with a row of their own
-	day        int64             // the latest one
+	day        int64             // that of the latest request
 	unsaved    []*userIpEntry
 	writing    int   // how many rows a save has taken and not written yet
 	dropped    int64 // requests there was no room for
@@ -219,20 +262,24 @@ var userIps = newUserIpCounter()
 
 // add counts something that happened now.
 func (u *userIpCounter) add(key userIpKey, count userIpCount) {
-	now := common.GetTimestamp()
-	key.day = BeijingDayStart(now)
-	count.firstAt, count.lastAt = now, now
 	u.Lock()
 	defer u.Unlock()
+	u.addAtLocked(common.GetTimestamp(), key, count)
+}
+
+func (u *userIpCounter) addAtLocked(now int64, key userIpKey, count userIpCount) {
+	key.day = BeijingDayStart(now)
+	if key.day != u.day {
+		// It may also be an earlier one, once a clock that was wrong is right again.
+		u.beginDayLocked(key.day)
+	}
+	count.firstAt, count.lastAt = now, now
 	u.addLocked(key, count)
 }
 
 func (u *userIpCounter) addLocked(key userIpKey, count userIpCount) {
 	entry := u.entries[key]
 	if entry == nil {
-		if key.day > u.day {
-			u.beginDayLocked(key.day)
-		}
 		own := userIpDay{key.userId, key.day}
 		if key.ip != "" && (u.ofUser[own] >= userIpsPerDay || len(u.entries) >= userIpsInMemory) {
 			key.ip, key.tokenId = "", 0
@@ -269,17 +316,17 @@ func (u *userIpCounter) addLocked(key userIpKey, count userIpCount) {
 	}
 }
 
-// beginDayLocked forgets the addresses of the days before, except for what is
-// still to be written.
+// beginDayLocked forgets the addresses of all other days, except for what is still
+// to be written.
 func (u *userIpCounter) beginDayLocked(day int64) {
 	u.day = day
 	for key, entry := range u.entries {
-		if key.day < day && !entry.unsaved {
+		if key.day != day && !entry.unsaved {
 			delete(u.entries, key)
 		}
 	}
 	for own := range u.ofUser {
-		if own.day < day {
+		if own.day != day {
 			delete(u.ofUser, own)
 		}
 	}
@@ -491,4 +538,47 @@ func DeleteUserIpsBefore(day int64) error {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+}
+
+// CountLogIps returns how many usage logs have an address, whoever wanted it
+// recorded.
+func CountLogIps() (count int64, err error) {
+	err = LOG_DB.Model(&Log{}).Where("ip <> ''").Count(&count).Error
+	return count, err
+}
+
+// ClearSiteIps removes the addresses that the site recorded for root from the
+// usage logs, and leaves those that their users wanted. It goes from the newest
+// logs back, a few thousand at a time, so that nobody waits for it; progress is
+// told after each part. Run again after an error, it goes on.
+func ClearSiteIps(progress func(looked int64, cleared int64)) error {
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return errors.New("the usage logs are in ClickHouse, which this command cannot change")
+	}
+	var last int64
+	if err := LOG_DB.Model(&Log{}).Select("COALESCE(MAX(id), 0)").Scan(&last).Error; err != nil {
+		return err
+	}
+	var looked, cleared int64
+	for last > 0 {
+		var ids []int64
+		if err := LOG_DB.Model(&Log{}).Where("id <= ?", last).Order("id DESC").Limit(1).Offset(siteIpsAtOnce).Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		next := int64(0) // all that are left
+		if len(ids) > 0 {
+			next = ids[0]
+		}
+		err := RepeatFailedWrite(func() error {
+			result := autocommit(LOG_DB).Model(&Log{}).Where("id > ? AND id <= ? AND ip <> '' AND other LIKE ?", next, last, `%"`+logOtherSiteIpKey+`":true%`).Update("ip", "")
+			cleared += result.RowsAffected
+			return result.Error
+		})
+		if err != nil {
+			return err
+		}
+		last, looked = next, looked+int64(siteIpsAtOnce)
+		progress(looked, cleared)
+	}
+	return nil
 }

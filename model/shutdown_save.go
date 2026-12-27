@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -16,18 +17,18 @@ var shutdownSaveInterval = 2 * time.Second
 // data and the addresses of the users: at once, then every
 // shutdownSaveInterval, because the last answers can take longer than the time
 // the process is given to stop. It also looks up the charges nobody could look
-// up yet (settleUnknownPreConsumes).
+// up yet (settleUnknownPreConsumes). The addresses are written on their own:
+// what users paid does not wait for them.
 //
 // finish is called when no request runs any more. It saves the rest, for at
 // most limit, and logs every amount that did not reach the database. ended is
 // closed when nothing is written any more, which can be after that.
 func SaveUsageDuringShutdown() (finish func(limit time.Duration) (ended <-chan struct{})) {
 	interval, drained, givenUp, saved := shutdownSaveInterval, make(chan struct{}), make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(saved)
+	saveUntilTheEnd := func(save func(), unsaved func() bool) {
 		for last := false; ; {
-			saveUsageNow()
-			if last && !usageUnsaved() {
+			save()
+			if last && !unsaved() {
 				return
 			}
 			next := drained
@@ -43,6 +44,13 @@ func SaveUsageDuringShutdown() (finish func(limit time.Duration) (ended <-chan s
 			case <-time.After(interval):
 			}
 		}
+	}
+	var saves sync.WaitGroup
+	saves.Go(func() { saveUntilTheEnd(saveUsageNow, usageUnsaved) })
+	saves.Go(func() { saveUntilTheEnd(SaveUserIps, userIpsUnsaved) })
+	go func() {
+		saves.Wait()
+		close(saved)
 	}()
 	return func(limit time.Duration) <-chan struct{} {
 		close(drained)
@@ -63,7 +71,6 @@ func saveUsageNow() {
 		SaveQuotaDataCache()
 	}
 	settleUnknownPreConsumes()
-	SaveUserIps()
 }
 
 func quotaDataUnsaved() bool {
@@ -84,7 +91,7 @@ func usageUnsaved() bool {
 	channelQuotaLimitMu.Lock()
 	limited := len(channelQuotaPending)
 	channelQuotaLimitMu.Unlock()
-	return limited > 0 || quotaDataUnsaved() || len(openUnknownPreConsumes()) > 0 || userIpsUnsaved()
+	return limited > 0 || quotaDataUnsaved() || len(openUnknownPreConsumes()) > 0
 }
 
 // errStoppedBeforeSave is the reason for which an amount was not saved at exit.

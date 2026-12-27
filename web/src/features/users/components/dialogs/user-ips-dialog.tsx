@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Info } from 'lucide-react'
-import { useState } from 'react'
+import { useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -46,11 +46,22 @@ import {
 import { cn } from '@/lib/utils'
 
 import { getUserIps } from '../../api'
-import { CALL_IP_DAYS, DEFAULT_CALL_IP_DAYS, isNewIp } from '../../lib/call-ips'
-import type { UserIp, UserIpsReport, UserIpToken } from '../../types'
+import {
+  CALL_IP_DAYS,
+  DEFAULT_CALL_IP_DAYS,
+  isNewIp,
+  spentShare,
+} from '../../lib/call-ips'
+import type {
+  UserIp,
+  UserIpsOrder,
+  UserIpsReport,
+  UserIpToken,
+} from '../../types'
 import {
   CallIpList,
   CallIpUsageRows,
+  CallLogsLink,
   WRAP_BETWEEN_WORDS,
 } from '../call-ip-list'
 import { IpUsersDialog } from './ip-users-dialog'
@@ -78,19 +89,23 @@ export function UserIpsDialog(props: UserIpsDialogProps) {
       contentHeight='min(76dvh, 760px)'
       bodyClassName='space-y-4'
     >
-      <UserIps key={props.user.id} userId={props.user.id} />
+      <UserIps key={props.user.id} user={props.user} />
     </Dialog>
   )
 }
 
-function UserIps(props: { userId: number }) {
+function UserIps(props: { user: UserIpsDialogProps['user'] }) {
   const { t } = useTranslation()
   const [days, setDays] = useState<number>(DEFAULT_CALL_IP_DAYS)
+  // Who spent the most comes first: a thief who stopped a few days ago would
+  // stand below all the addresses that a phone had since.
+  const [order, setOrder] = useState<UserIpsOrder>('quota')
+  const userId = props.user.id
   const query = useQuery({
-    queryKey: ['user-ips', props.userId, days],
+    queryKey: ['user-ips', userId, days, order],
     queryFn: async ({ signal }) => {
       const { data } = requireServerSuccess(
-        await getUserIps(props.userId, days, signal)
+        await getUserIps(userId, days, order, signal)
       )
       if (!data) throw createServerError(null)
       return data
@@ -102,7 +117,14 @@ function UserIps(props: { userId: number }) {
 
   let content
   if (query.data) {
-    content = <UserIpsContent report={query.data} userId={props.userId} />
+    content = (
+      <UserIpsContent
+        report={query.data}
+        user={props.user}
+        order={order}
+        onOrderChange={setOrder}
+      />
+    )
   } else if (query.isLoading) {
     content = <LoadingState />
   } else {
@@ -145,7 +167,12 @@ function UserIps(props: { userId: number }) {
   )
 }
 
-function UserIpsContent(props: { report: UserIpsReport; userId: number }) {
+function UserIpsContent(props: {
+  report: UserIpsReport
+  user: UserIpsDialogProps['user']
+  order: UserIpsOrder
+  onOrderChange: (order: UserIpsOrder) => void
+}) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [now] = useState(() => Date.now() / 1000)
@@ -250,6 +277,21 @@ function UserIpsContent(props: { report: UserIpsReport; userId: number }) {
       {recordedSince && (
         <p className='text-muted-foreground text-xs'>{recordedSince}</p>
       )}
+      {report.ips.length > 1 && (
+        <Tabs
+          value={props.order}
+          onValueChange={(value) => props.onOrderChange(value as UserIpsOrder)}
+        >
+          <TabsList aria-label={t('Order')}>
+            <TabsTrigger value='quota' className='px-3'>
+              {t('Highest spending')}
+            </TabsTrigger>
+            <TabsTrigger value='last_at' className='px-3'>
+              {t('Latest use')}
+            </TabsTrigger>
+          </TabsList>
+        </Tabs>
+      )}
       <CallIpList
         label={t('IP addresses')}
         items={report.ips}
@@ -258,6 +300,23 @@ function UserIpsContent(props: { report: UserIpsReport; userId: number }) {
           <UserIpEntry
             ip={ip}
             isNew={isNewIp(ip, report, now)}
+            share={
+              ip.quota > 0 && (report.totals.ips > 1 || report.others)
+                ? spentShare(ip.quota, report.totals.quota)
+                : undefined
+            }
+            logsLink={
+              // The rest was no call to a model, and has no logs.
+              ip.requests > 0 && (
+                <CallLogsLink
+                  ip={ip.ip}
+                  username={props.user.username}
+                  usage={ip}
+                  days={report.days}
+                  now={now}
+                />
+              )
+            }
             onSelect={() => {
               setSelectedIp(ip.ip)
               setUsersOpen(true)
@@ -267,9 +326,16 @@ function UserIpsContent(props: { report: UserIpsReport; userId: number }) {
       />
       {report.truncated && (
         <p className='text-muted-foreground text-xs'>
-          {t('Only the {{count}} addresses used last are listed.', {
-            count: report.ips.length,
-          })}
+          {props.order === 'quota'
+            ? t(
+                'Only the {{count}} addresses that spent the most are listed.',
+                {
+                  count: report.ips.length,
+                }
+              )
+            : t('Only the {{count}} addresses used last are listed.', {
+                count: report.ips.length,
+              })}
         </p>
       )}
       {report.others && (
@@ -288,7 +354,7 @@ function UserIpsContent(props: { report: UserIpsReport; userId: number }) {
         onOpenChange={setUsersOpen}
         ip={selectedIp}
         days={report.days}
-        userId={props.userId}
+        userId={props.user.id}
       />
     </>
   )
@@ -297,6 +363,8 @@ function UserIpsContent(props: { report: UserIpsReport; userId: number }) {
 function UserIpEntry(props: {
   ip: UserIp
   isNew: boolean
+  share?: string
+  logsLink: ReactNode
   onSelect: () => void
 }) {
   const { t } = useTranslation()
@@ -341,8 +409,13 @@ function UserIpEntry(props: {
             className='bg-info/10'
           />
         )}
+        {props.logsLink}
       </div>
-      <CallIpUsageRows usage={ip} userAgent={ip.user_agent} />
+      <CallIpUsageRows
+        usage={ip}
+        share={props.share}
+        userAgent={ip.user_agent}
+      />
       {ip.tokens.length > 0 && (
         <DetailRow
           label={t('API Keys')}

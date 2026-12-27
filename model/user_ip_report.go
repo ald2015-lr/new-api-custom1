@@ -44,13 +44,12 @@ type UserIp struct {
 	Tokens     []IpTokenUsage `json:"tokens" gorm:"-"`
 }
 
-// UserIpReport tells from which addresses a user called the API, the one used
-// last first.
+// UserIpReport tells from which addresses a user called the API.
 type UserIpReport struct {
 	Enabled bool `json:"enabled"`
 	Days    int  `json:"days"`
-	// RecordedSince is when the first Beijing day with a record of any user
-	// began, 0 without any.
+	// RecordedSince is the first use on record of any user, 0 without any. The
+	// recording can have begun in the middle of a day.
 	RecordedSince int64 `json:"recorded_since"`
 	// FirstAt is the first use on record of this user.
 	FirstAt int64 `json:"first_at"`
@@ -108,17 +107,29 @@ func (r userIpReader) table(columns string, args ...any) *gorm.DB {
 // The rows are those of all days.
 const usageInPeriod = "SUM(CASE WHEN day >= ? THEN requests ELSE 0 END) AS requests, SUM(CASE WHEN day >= ? THEN errors ELSE 0 END) AS errors, SUM(CASE WHEN day >= ? THEN quota ELSE 0 END) AS quota, MIN(first_at) AS first_at, MAX(last_at) AS last_at"
 
+// UserIpOrder is what comes first in a report. The names are those of
+// usageInPeriod, not the columns.
+type UserIpOrder string
+
+const (
+	// UserIpsBySpending finds a thief among the many addresses of a phone, also
+	// when he is gone for days.
+	UserIpsBySpending UserIpOrder = "quota DESC, last_at DESC"
+	UserIpsByLastUse  UserIpOrder = "last_at DESC"
+)
+
 // grouped returns the usage of each value of columns, of which something was in
-// the period, used last first.
-func (r userIpReader) grouped(columns string, condition string, args ...any) *gorm.DB {
+// the period.
+func (r userIpReader) grouped(order UserIpOrder, columns string, condition string, args ...any) *gorm.DB {
 	return r.table(columns+", "+usageInPeriod, r.start, r.start, r.start).
 		Where(condition, args...).
 		Group(columns).Having("MAX(day) >= ?", r.start).
-		Order("MAX(last_at) DESC, " + columns)
+		Order(string(order) + ", " + columns)
 }
 
 func (r userIpReader) recordedSince(since *int64) error {
-	return r.table("COALESCE(MIN(day), 0)").Scan(since).Error
+	first := unprepared(r.ctx).Model(&UserIpUsage{}).Select("MIN(day)")
+	return r.table("COALESCE(MIN(first_at), 0)").Where("day = (?)", first).Scan(since).Error
 }
 
 // agents calls found with the user agent of each last use in lastAt.
@@ -131,8 +142,9 @@ func (r userIpReader) agents(lastAt []int64, found func(row UserIpUsage), condit
 	return err
 }
 
-// GetUserIps returns the report about a user for the last days.
-func GetUserIps(ctx context.Context, userId int, days int) (*UserIpReport, error) {
+// GetUserIps returns the report about a user for the last days, with the
+// addresses and the keys of each in order.
+func GetUserIps(ctx context.Context, userId int, days int, order UserIpOrder) (*UserIpReport, error) {
 	r, cancel := newUserIpReader(ctx, days)
 	defer cancel()
 	report := &UserIpReport{Enabled: common.UserIpRecordEnabled, Days: days, Ips: []*UserIp{}}
@@ -153,7 +165,7 @@ func GetUserIps(ctx context.Context, userId int, days int) (*UserIpReport, error
 			Where("user_id = ?", userId).Having("COUNT(*) > 0").Scan(&sums).Error
 	})
 	group.Go(func() error {
-		return r.grouped("ip", "user_id = ? AND ip <> ''", userId).Limit(userIpsListed + 1).Find(&report.Ips).Error
+		return r.grouped(order, "ip", "user_id = ? AND ip <> ''", userId).Limit(userIpsListed + 1).Find(&report.Ips).Error
 	})
 	if err := group.Wait(); err != nil {
 		return nil, quotaDataError(err)
@@ -205,7 +217,7 @@ func GetUserIps(ctx context.Context, userId int, days int) (*UserIpReport, error
 			Ip string
 			IpTokenUsage
 		}
-		err := r.grouped("ip, token_id", "user_id = ? AND ip IN ?", userId, ips).Find(&tokens).Error
+		err := r.grouped(order, "ip, token_id", "user_id = ? AND ip IN ?", userId, ips).Find(&tokens).Error
 		if err != nil {
 			return err
 		}
@@ -264,7 +276,7 @@ func GetIpUsers(ctx context.Context, ip string, days int) (*IpUserReport, error)
 	if len(ids) == 0 {
 		return report, nil
 	}
-	if err := r.grouped("user_id", "ip = ? AND user_id IN ?", ip, ids).Find(&report.Users).Error; err != nil {
+	if err := r.grouped(UserIpsByLastUse, "user_id", "ip = ? AND user_id IN ?", ip, ids).Find(&report.Users).Error; err != nil {
 		return nil, quotaDataError(err)
 	}
 	byId, lastAt := map[int]*IpUser{}, make([]int64, 0, len(report.Users))

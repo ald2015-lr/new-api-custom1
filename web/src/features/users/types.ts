@@ -255,16 +255,19 @@ export interface UserIp extends IpUsage {
   tokens: UserIpToken[]
 }
 
+/** The highest spending first, or the latest use */
+export type UserIpsOrder = 'quota' | 'last_at'
+
 export interface UserIpsReport {
   /** Whether addresses are recorded at present */
   enabled: boolean
   days: number
-  /** The oldest record of the whole site; 0 while there is none */
+  /** The first use on record of the whole site; 0 while there is none */
   recorded_since: number
   /** The first use on record of this user; 0 while there is none */
   first_at: number
   totals: Pick<IpUsage, 'requests' | 'errors' | 'quota'> & { ips: number }
-  /** Newest use first */
+  /** In the order that was asked for, the keys of each address too */
   ips: UserIp[]
   /** Uses whose addresses were too many in a day to be kept one by one */
   others: IpUsage | null

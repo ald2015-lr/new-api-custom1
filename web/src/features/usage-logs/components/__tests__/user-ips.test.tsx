@@ -221,6 +221,28 @@ describe('the filter by address', () => {
     expect(router.state.location.search).toMatchObject({ ip: '192.0.2.2' })
   })
 
+  it('takes an IPv6 network as the list of addresses shows it, and no other', async () => {
+    const { filters, user } = renderLogs(ROLE.SUPER_ADMIN)
+    await screen.findByText(ADDRESS)
+    await user.click(screen.getByRole('button', { name: 'Expand' }))
+    const field = screen.getByRole('textbox', { name: 'IP address' })
+    const refused = vi.spyOn(toast, 'error').mockReturnValue('toast')
+    for (const other of ['2001:db8:1:2::/48', '192.0.2.0/64', '/64']) {
+      await user.clear(field)
+      await user.type(field, `${other}{Enter}`)
+      expect(field).toHaveAttribute('aria-invalid', 'true')
+    }
+    expect(refused).toHaveBeenCalledTimes(3)
+    expect(filters('/api/log/')).toEqual([null])
+
+    await user.clear(field)
+    await user.type(field, '2001:db8:1:2::/64{Enter}')
+    await vi.waitFor(() =>
+      expect(filters('/api/log/').at(-1)).toBe('2001:db8:1:2::/64')
+    )
+    expect(refused).toHaveBeenCalledTimes(3)
+  })
+
   it('of a shared link does nothing for an administrator', async () => {
     const { filters, user } = renderLogs(ROLE.ADMIN, '?ip=192.0.2.2')
     await screen.findByText('customer')

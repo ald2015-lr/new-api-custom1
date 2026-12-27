@@ -16,7 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import type { UserIp, UserIpsReport } from '../types'
+import { formatPercent } from '@/lib/format'
+
+import type { IpUsage, UserIp, UserIpsReport } from '../types'
 
 /** The periods to choose from, in days. */
 export const CALL_IP_DAYS = [7, 30, 90] as const
@@ -37,4 +39,35 @@ export function isNewIp(
 ): boolean {
   const since = now - NEW_IP_SECONDS
   return ip.first_at > since && report.first_at < since
+}
+
+/** What part of the spending an address has. */
+export function spentShare(quota: number, total: number): string {
+  const percent = (quota / total) * 100
+  if (percent < 1) return `<${formatPercent(1)}`
+  return formatPercent(quota < total ? Math.min(Math.round(percent), 99) : 100)
+}
+
+const HOUR_MS = 3600 * 1000
+
+/**
+ * The filters of the usage logs for what a user called from an address. A long
+ * request can be logged well before it ends, which is when the use is counted.
+ */
+export function callLogsSearch(call: {
+  ip: string
+  username: string
+  usage: Pick<IpUsage, 'first_at' | 'last_at'>
+  /** The period of the report */
+  days: number
+  /** Unix seconds */
+  now: number
+}) {
+  const periodStart = (call.now - call.days * 24 * 3600) * 1000
+  return {
+    ip: call.ip,
+    username: call.username || undefined,
+    startTime: Math.max(call.usage.first_at * 1000 - HOUR_MS, periodStart),
+    endTime: call.usage.last_at * 1000 + HOUR_MS,
+  }
 }

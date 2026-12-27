@@ -34,6 +34,7 @@ import type {
   ManageUsersBatchPayload,
   ManageUsersBatchResult,
   IpUsersReport,
+  UserIpsOrder,
   UserIpsReport,
   ApiResponse,
 } from './types'
@@ -337,10 +338,11 @@ export async function adminUnbindCustomOAuth(
 export async function getUserIps(
   userId: number,
   days: number,
+  order: UserIpsOrder,
   signal?: AbortSignal
 ): Promise<ApiResponse<UserIpsReport>> {
   const res = await api.get(`/api/user/${userId}/ips`, {
-    params: { days },
+    params: { days, sort: order },
     signal,
     disableDuplicate: true,
   })

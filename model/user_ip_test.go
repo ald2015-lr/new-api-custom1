@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
@@ -37,7 +38,7 @@ func userIpRows(t *testing.T) (rows []UserIpUsage) {
 func (u *userIpCounter) countAt(at int64, userId, tokenId int, ip string, quota int, agent string) {
 	u.Lock()
 	defer u.Unlock()
-	u.addLocked(userIpKey{userId, tokenId, BeijingDayStart(at), ip}, userIpCount{1, 0, int64(quota), at, at, agent})
+	u.addAtLocked(at, userIpKey{userId: userId, tokenId: tokenId, ip: ip}, userIpCount{requests: 1, quota: int64(quota), agent: agent})
 }
 
 func TestRequestIP(t *testing.T) {
@@ -239,6 +240,38 @@ func TestUserIpsAreSavedDuringShutdown(t *testing.T) {
 	assert.Len(t, userIpRows(t), 1)
 }
 
+// The addresses must not cost money: when their table is locked, what users paid
+// is saved all the same.
+func TestLockedUserIpsDoNotHoldUpTheUsageDuringShutdown(t *testing.T) {
+	faults := useFaultyDB(t)
+	useUserIps(t)
+	previousInterval, previousBatch := shutdownSaveInterval, common.BatchUpdateEnabled
+	shutdownSaveInterval, common.BatchUpdateEnabled = time.Millisecond, true
+	t.Cleanup(func() { shutdownSaveInterval, common.BatchUpdateEnabled = previousInterval, previousBatch })
+	require.NoError(t, DB.Create(&User{Id: 1, Username: "alice", Quota: 1000}).Error)
+	waits, locked := make(chan struct{}, 1), make(chan struct{})
+	faults.set(func(step string, _ bool) error {
+		if strings.HasPrefix(step, "INSERT INTO `user_ip_usages`") {
+			waits <- struct{}{}
+			<-locked
+		}
+		return nil
+	})
+	userIps.countAt(common.GetTimestamp(), 1, 2, "192.0.2.1", 5, "client")
+	finish := SaveUsageDuringShutdown()
+	<-waits
+	addNewRecord(BatchUpdateTypeUsedQuota, 1, 777) // the last request
+	var ended <-chan struct{}
+	logs := captureSystemLog(t, func() { ended = finish(time.Second) })
+	assert.NotContains(t, logs, "please correct it")
+	assert.Contains(t, logs, "1 records were not saved before the exit")
+	var usedQuota int
+	require.NoError(t, DB.Model(&User{}).Where("id = 1").Select("used_quota").Scan(&usedQuota).Error)
+	assert.Equal(t, 777, usedQuota)
+	close(locked)
+	<-ended
+}
+
 // Somebody who sends each request from another address, and many who do so, fill
 // neither the memory nor the table; what they did still adds up.
 func TestUserIpsAreBounded(t *testing.T) {
@@ -274,6 +307,17 @@ func TestUserIpsAreBounded(t *testing.T) {
 	assert.Len(t, userIps.entries, 2)
 	SaveUserIps()
 	assert.Equal(t, int64(52), sumOfUserIps(t, 1))
+
+	// A clock that was once a month ahead does not keep every day in memory.
+	userIps.countAt(day+30*24*60*60, 1, 1, "203.0.113.1", 1, "client")
+	for i := range int64(20) {
+		userIps.countAt(day+(2+i)*24*60*60, 1, 1, "203.0.113.1", 1, "client")
+		SaveUserIps()
+		assert.LessOrEqual(t, len(userIps.entries), 2, "day %d", i)
+	}
+	var elsewhere int64
+	require.NoError(t, DB.Model(&UserIpUsage{}).Where("ip = '' AND day > ?", day).Count(&elsewhere).Error)
+	assert.Zero(t, elsewhere, "there was room for each address")
 }
 
 func sumOfUserIps(t *testing.T, userId int) (requests int64) {
@@ -328,7 +372,7 @@ func TestUserIpReportsDatabaseMatrix(t *testing.T) {
 			require.NoError(t, DB.Delete(&Token{}, 12).Error)
 			require.NoError(t, DB.Delete(&User{}, 3).Error)
 
-			empty, err := GetUserIps(t.Context(), 1, 7)
+			empty, err := GetUserIps(t.Context(), 1, 7, UserIpsByLastUse)
 			require.NoError(t, err)
 			assert.Equal(t, &UserIpReport{Enabled: true, Days: 7, Ips: []*UserIp{}}, empty)
 
@@ -343,14 +387,15 @@ func TestUserIpReportsDatabaseMatrix(t *testing.T) {
 			userIps.countAt(ago(0)+5, 1, 13, thief, 0, "script/2")
 			userIps.countAt(ago(2), 1, 0, "", 30, "many")
 			userIps.countAt(ago(2), 2, 21, thief, 7, "script")
-			userIps.countAt(ago(30), 3, 31, thief, 9, "script")
+			userIps.countAt(ago(30)+3600, 3, 31, thief, 9, "script") // in the middle of the day
+			userIps.countAt(ago(29), 3, 31, thief, 9, "script")
 			userIps.countAt(ago(1), 3, 31, home, 9, "script")
 			userIps.add(userIpKey{userId: 9, ip: home}, userIpCount{requests: 1, errors: 1})
 			SaveUserIps()
 
-			report, err := GetUserIps(t.Context(), 1, 7)
+			report, err := GetUserIps(t.Context(), 1, 7, UserIpsByLastUse)
 			require.NoError(t, err)
-			assert.Equal(t, []int64{ago(30), ago(20), 2, 5, 0, 5041}, []int64{report.RecordedSince, report.FirstAt, report.Totals.Ips, report.Totals.Requests, report.Totals.Errors, report.Totals.Quota})
+			assert.Equal(t, []int64{ago(30) + 3600, ago(20), 2, 5, 0, 5041}, []int64{report.RecordedSince, report.FirstAt, report.Totals.Ips, report.Totals.Requests, report.Totals.Errors, report.Totals.Quota})
 			assert.Equal(t, &IpUsage{1, 0, 30, ago(2), ago(2)}, report.Others)
 			assert.False(t, report.Truncated)
 			require.Len(t, report.Ips, 2)
@@ -363,25 +408,44 @@ func TestUserIpReportsDatabaseMatrix(t *testing.T) {
 				{Id: 11, Name: "laptop", IpUsage: IpUsage{1, 0, 10, ago(20), ago(3)}},
 			}}, *report.Ips[1], "the first use is older than the period")
 
+			// The thief was here a week ago. Since then the user had more addresses
+			// than the report lists.
+			userIps.countAt(ago(6), 4, 41, thief, 5000, "script")
+			userIps.countAt(ago(5), 4, 42, thief, 1, "script")
+			for i := range int64(3) {
+				userIps.countAt(ago(3)+i, 4, 41, fmt.Sprintf("2001:db8:1:%d::/64", i), 100, "phone")
+			}
+			SaveUserIps()
+			userIpsListed = 2
+			for order, want := range map[UserIpOrder][]string{
+				UserIpsByLastUse:  {"2001:db8:1:2::/64", "2001:db8:1:1::/64"},
+				UserIpsBySpending: {thief, "2001:db8:1:2::/64"},
+			} {
+				report, err = GetUserIps(t.Context(), 4, 30, order)
+				require.NoError(t, err)
+				assert.Equal(t, []any{true, 2, int64(4)}, []any{report.Truncated, len(report.Ips), report.Totals.Ips})
+				assert.Equal(t, want, []string{report.Ips[0].Ip, report.Ips[1].Ip}, order)
+				if order == UserIpsBySpending {
+					require.Len(t, report.Ips[0].Tokens, 2)
+					assert.Equal(t, 41, report.Ips[0].Tokens[0].Id, "the key that spent the most, not the one used last")
+				}
+			}
 			userIpsListed = 1
-			report, err = GetUserIps(t.Context(), 1, 365)
-			require.NoError(t, err)
-			assert.Equal(t, []any{true, 1, int64(3)}, []any{report.Truncated, len(report.Ips), report.Totals.Ips})
 			users, err := GetIpUsers(t.Context(), thief, 365)
 			require.NoError(t, err)
 			assert.Equal(t, []any{true, 1}, []any{users.Truncated, len(users.Users)})
 			userIpsListed = previousListed
 
-			users, err = GetIpUsers(t.Context(), thief, 7)
+			users, err = GetIpUsers(t.Context(), thief, 5)
 			require.NoError(t, err)
-			assert.Equal(t, &IpUserReport{Ip: thief, Days: 7, RecordedSince: ago(30), Users: []*IpUser{
+			assert.Equal(t, &IpUserReport{Ip: thief, Days: 5, RecordedSince: ago(30) + 3600, Users: []*IpUser{
 				{UserId: 1, Username: "alice", IpUsage: IpUsage{2, 0, 5000, ago(0), ago(0) + 5}, UserAgent: "script/2"},
 				{UserId: 2, Username: "bob", IpUsage: IpUsage{1, 0, 7, ago(2), ago(2)}, UserAgent: "script"},
 			}}, users)
 			users, err = GetIpUsers(t.Context(), thief, 365)
 			require.NoError(t, err)
-			require.Len(t, users.Users, 3)
-			assert.Equal(t, "carol", users.Users[2].Username, "a deleted account")
+			require.Len(t, users.Users, 4)
+			assert.Equal(t, "carol", users.Users[3].Username, "a deleted account")
 			users, err = GetIpUsers(t.Context(), "198.51.100.1", 365)
 			require.NoError(t, err)
 			assert.Equal(t, []*IpUser{}, users.Users)
@@ -441,4 +505,78 @@ func TestLogAddressIsHiddenInDoubt(t *testing.T) {
 	log := &Log{Ip: "192.0.2.1", Other: `{"root_info":{"site_ip":true,"up":"x"}}`}
 	FormatOpsLogs([]*Log{log})
 	assert.JSONEq(t, `{"root_info":{"up":"x"}}`, log.Other)
+}
+
+// The filter finds the logs of an IPv6 network by the texts of its addresses,
+// wherever the "::" is.
+func TestLogsOfNetworkDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			useLogPageDatabase(t, dialect, &Log{})
+			var logs []Log
+			networks := map[string][]string{}
+			for i := range 1 << 9 {
+				var address [16]byte
+				for group := range 8 {
+					address[2*group+1] = byte(i >> group & 1)
+				}
+				address[15] += byte(i >> 8) // 0, 1 and 2
+				if i>>7 == 2 {
+					continue // the same as others
+				}
+				ip := netip.AddrFrom16(address).String()
+				logs = append(logs, Log{Ip: ip, CreatedAt: int64(i + 1)})
+				networks[IPNetwork(ip)] = append(networks[IPNetwork(ip)], ip)
+			}
+			logs = append(logs, Log{Ip: "192.0.2.1", CreatedAt: 1}, Log{CreatedAt: 1})
+			require.NoError(t, LOG_DB.CreateInBatches(&logs, 100).Error)
+			require.Len(t, networks, 16)
+			for network, want := range networks {
+				query, err := selectLogs(LOG_DB.Model(&Log{}), 0, LogFilter{Ip: network})
+				require.NoError(t, err)
+				var got []string
+				require.NoError(t, query.Pluck("ip", &got).Error)
+				assert.ElementsMatch(t, want, got, network)
+			}
+		})
+	}
+}
+
+func TestClearSiteIpsDatabaseMatrix(t *testing.T) {
+	previousStep := siteIpsAtOnce
+	siteIpsAtOnce = 7
+	t.Cleanup(func() { siteIpsAtOnce = previousStep })
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			useLogPageDatabase(t, dialect, &Log{})
+			var logs []Log
+			for i := range 50 {
+				log := Log{Id: 3*i*i + 1, Type: LogTypeConsume, Ip: "192.0.2.1", Quota: i, Other: `{"a":1,"root_info":{"node_name":"n","site_ip":true}}`}
+				switch i % 5 {
+				case 1: // the user wanted it
+					log.Other = `{"root_info":{"node_name":"\"site_ip\":true"}}`
+				case 2:
+					log.Type, log.Other = LogTypeTopup, ""
+				case 3:
+					log.Ip = ""
+				}
+				logs = append(logs, log)
+			}
+			require.NoError(t, LOG_DB.Create(&logs).Error)
+			count, err := CountLogIps()
+			require.NoError(t, err)
+			assert.EqualValues(t, 40, count)
+			var cleared int64
+			require.NoError(t, ClearSiteIps(func(_, sum int64) { cleared = sum }))
+			assert.EqualValues(t, 20, cleared)
+			var after []Log
+			require.NoError(t, LOG_DB.Order("id").Find(&after).Error)
+			for i := range logs {
+				if i%5 == 0 || i%5 == 4 {
+					logs[i].Ip = ""
+				}
+			}
+			assert.Equal(t, logs, after, "nothing else changes")
+		})
+	}
 }

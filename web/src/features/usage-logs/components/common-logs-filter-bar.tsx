@@ -51,8 +51,7 @@ import {
   RECHARGE_LOG_TYPE_FILTER_VALUES,
 } from '../constants'
 import { searchLogsAgain, useIsReadingLogs } from '../hooks/use-log-search'
-import { isAuditIpFilter } from '../lib/auth-audit'
-import { buildSearchParams } from '../lib/filter'
+import { buildSearchParams, isLogIpFilter } from '../lib/filter'
 import { getDefaultTimeRange } from '../lib/utils'
 import type { CommonLogFilters } from '../types'
 import { CommonLogsStats } from './common-logs-stats'
@@ -245,7 +244,7 @@ export function CommonLogsFilterBar<TData>(
 
   const handleApply = useCallback(
     (nextFilters: CommonLogFilters = filters) => {
-      if (nextFilters.ip?.trim() && !isAuditIpFilter(nextFilters.ip)) {
+      if (nextFilters.ip?.trim() && !isLogIpFilter(nextFilters.ip)) {
         toast.error(t('Enter a valid IP address'))
         return
       }
@@ -508,7 +507,7 @@ export function CommonLogsFilterBar<TData>(
             placeholder={t('IP address')}
             className={sensitiveInputClass}
             value={filters.ip || ''}
-            aria-invalid={!!filters.ip?.trim() && !isAuditIpFilter(filters.ip)}
+            aria-invalid={!!filters.ip?.trim() && !isLogIpFilter(filters.ip)}
             onChange={(e) => handleChange('ip', e.target.value)}
             onKeyDown={handleKeyDown}
           />

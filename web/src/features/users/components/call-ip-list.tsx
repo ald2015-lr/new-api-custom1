@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { Link } from '@tanstack/react-router'
+import { ExternalLink } from 'lucide-react'
 import { useState, type Key, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -29,6 +31,7 @@ import {
 } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
+import { callLogsSearch } from '../lib/call-ips'
 import type { IpUsage } from '../types'
 
 const ITEMS_AT_ONCE = 50
@@ -70,8 +73,38 @@ export function CallIpList<T>(props: {
   )
 }
 
+/**
+ * Leads to the usage logs of a user's calls from an address. They open in a new
+ * tab: root goes through several addresses, or has the user's form open below.
+ */
+export function CallLogsLink(props: Parameters<typeof callLogsSearch>[0]) {
+  const { t } = useTranslation()
+  return (
+    <Button
+      variant='link'
+      className='ml-auto h-auto min-h-7 gap-1 px-0 py-0 text-xs'
+      render={
+        <Link
+          to='/usage-logs/$section'
+          params={{ section: 'common' }}
+          search={callLogsSearch(props)}
+          target='_blank'
+        />
+      }
+    >
+      {t('View logs')}
+      <ExternalLink aria-hidden='true' className='size-3' />
+    </Button>
+  )
+}
+
 /** What was called from an address, and when, as rows of a list entry. */
-export function CallIpUsageRows(props: { usage: IpUsage; userAgent?: string }) {
+export function CallIpUsageRows(props: {
+  usage: IpUsage
+  /** The part of all spending, when there is something to compare */
+  share?: string
+  userAgent?: string
+}) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const usage = props.usage
@@ -82,8 +115,16 @@ export function CallIpUsageRows(props: { usage: IpUsage; userAgent?: string }) {
         <DetailRow
           label={t('Spent')}
           value={
-            <span className='font-semibold tabular-nums'>
-              {formatLogQuota(usage.quota)}
+            <span className={cn(WRAP_BETWEEN_WORDS, 'tabular-nums')}>
+              <span className='font-semibold'>
+                {formatLogQuota(usage.quota)}
+              </span>
+              {props.share && (
+                <span className='text-muted-foreground'>
+                  {' · '}
+                  {t('{{percent}} of the total', { percent: props.share })}
+                </span>
+              )}
             </span>
           }
         />

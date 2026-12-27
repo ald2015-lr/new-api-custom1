@@ -605,8 +605,9 @@ type LogFilter struct {
 	Group             string
 	RequestId         string
 	UpstreamRequestId string
-	// Ip is an address as RequestIP returns it. Only root may search for it: how
-	// many logs match would tell others where a user is.
+	// Ip is an address as RequestIP returns it, or an IPv6 network as IPNetwork
+	// does. Only root may search for it: how many logs match would tell others
+	// where a user is.
 	Ip string
 
 	// The names ModelName and Username stand for when they are patterns, once
@@ -642,7 +643,15 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if f.UpstreamRequestId != "" {
 		tx = tx.Where("logs.upstream_request_id = ?", f.UpstreamRequestId)
 	}
-	if f.Ip != "" {
+	if patterns := networkPatterns(f.Ip); len(patterns) > 0 {
+		var conditions []string
+		var values []any
+		for _, pattern := range patterns {
+			conditions = append(conditions, "logs.ip LIKE ? AND logs.ip NOT LIKE ?")
+			values = append(values, pattern[0], pattern[1])
+		}
+		tx = tx.Where("("+strings.Join(conditions, " OR ")+")", values...)
+	} else if f.Ip != "" {
 		tx = tx.Where("logs.ip = ?", f.Ip)
 	}
 	if f.StartTimestamp != 0 {

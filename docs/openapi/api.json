@@ -2104,11 +2104,25 @@
               "maximum": 365,
               "default": 30
             }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "quota：花费最多的在前；last_at：最近使用的在前（默认）。每个 IP 的密钥也按这个顺序",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "quota",
+                "last_at"
+              ],
+              "default": "last_at"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "成功：enabled、days、recorded_since、first_at、totals、ips（最多 500 个，最近使用的在前）、others、truncated",
+            "description": "成功：enabled、days、recorded_since（全站最早一次有记录的使用时间）、first_at、totals、ips（最多 500 个，顺序由 sort 决定）、others、truncated",
             "headers": {}
           }
         },
@@ -4461,7 +4475,7 @@
           {
             "name": "ip",
             "in": "query",
-            "description": "只看从这个 IP 调用的日志（完整地址）。只有超级管理员（Root）可用，其他人传了也不起作用",
+            "description": "只看从这个 IP 调用的日志（完整地址，或以 /64 结尾的 IPv6 网段）。只有超级管理员（Root）可用，其他人传了也不起作用",
             "required": false,
             "schema": {
               "type": "string"

@@ -54,12 +54,17 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 func allLogsFilter(c *gin.Context) (filter model.LogFilter, ok bool) {
 	filter = logFilterFromQuery(c, true)
 	if filter.Ip != "" {
-		ip, err := netip.ParseAddr(strings.TrimSpace(filter.Ip))
-		if err != nil || ip.Zone() != "" {
+		// Root has the networks from the lists of a user's addresses.
+		network := model.IPNetwork(filter.Ip)
+		if network == "" {
 			common.ApiErrorT(c, "Enter a valid IP address")
 			return filter, false
 		}
-		filter.Ip = ip.Unmap().String()
+		if ip, err := netip.ParseAddr(strings.TrimSpace(filter.Ip)); err == nil {
+			filter.Ip = ip.Unmap().String()
+		} else {
+			filter.Ip = network
+		}
 	}
 	return filter, true
 }

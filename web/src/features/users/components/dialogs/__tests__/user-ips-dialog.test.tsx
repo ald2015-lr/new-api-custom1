@@ -29,6 +29,8 @@ import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import zhTW from '@/i18n/locales/zh-TW.json'
+import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
 import { formatLogQuota } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
@@ -82,7 +84,10 @@ function report(
   }
 }
 
-type Get = (url: string, params: { ip?: string; days?: number }) => unknown
+type Get = (
+  url: string,
+  params: { ip?: string; days?: number; sort?: string }
+) => unknown
 
 /** Answers GET requests; an Error thrown by `get` fails the request. */
 function serve(get: Get) {
@@ -182,7 +187,7 @@ describe('the addresses of the API calls of a user', () => {
     await screen.findByRole('list', { name: 'IP addresses' })
     expect(get).toHaveBeenCalledWith(
       '/api/user/7/ips',
-      expect.objectContaining({ params: { days: 30 } })
+      expect.objectContaining({ params: { days: 30, sort: 'quota' } })
     )
     const entry = entryOf('192.0.2.10')
     expect(entry.getByText(formatLogQuota(750_000))).toBeVisible()
@@ -298,8 +303,87 @@ describe('the addresses of the API calls of a user', () => {
     expect(await screen.findByText('192.0.2.7')).toBeVisible()
     expect(get).toHaveBeenLastCalledWith(
       '/api/user/7/ips',
-      expect.objectContaining({ params: { days: 7 } })
+      expect.objectContaining({ params: { days: 7, sort: 'quota' } })
     )
+  })
+
+  it('show the one that spent the most first, with its part of the total, and the last used on request', async () => {
+    const user = userEvent.setup()
+    const thief = address('198.51.100.77', { quota: 73_400, requests: 9 })
+    const phone = address('192.0.2.10', { quota: 26_500 })
+    const tried = address('192.0.2.11', { quota: 100 })
+    const get = serve((_url, params) =>
+      report(
+        params.sort === 'quota' ? [thief, phone, tried] : [tried, phone, thief],
+        {
+          totals: { ips: 3, requests: 29, errors: 0, quota: 100_000 },
+          truncated: true,
+        }
+      )
+    )
+    renderDialog()
+    await screen.findByRole('list', { name: 'IP addresses' })
+    expect(entries()[0]).toHaveTextContent('198.51.100.77')
+    expect(entries()[0]).toHaveTextContent('73% of the total')
+    // The translations of the tests, not those of the page, escape the "<".
+    expect(entries()[2]).toHaveTextContent(/(<|&lt;)1% of the total/)
+    expect(
+      screen.getByText('Only the 3 addresses that spent the most are listed.')
+    ).toBeVisible()
+
+    await user.click(screen.getByRole('tab', { name: 'Latest use' }))
+
+    await vi.waitFor(() => expect(entries()[0]).toHaveTextContent('192.0.2.11'))
+    expect(get).toHaveBeenLastCalledWith(
+      '/api/user/7/ips',
+      expect.objectContaining({ params: { days: 30, sort: 'last_at' } })
+    )
+    expect(
+      screen.getByText('Only the 3 addresses used last are listed.')
+    ).toBeVisible()
+  })
+
+  it('lead to the logs of the calls from there, unless there were none', async () => {
+    const network = '2001:db8:1:2::/64'
+    serve(() =>
+      report([
+        address(network, {
+          first_at: NOW - 40 * DAY,
+          last_at: NOW - 20 * DAY,
+        }),
+        address('192.0.2.10', { first_at: NOW - 3 * DAY }),
+        address('192.0.2.11', { requests: 0 }),
+      ])
+    )
+    renderDialog()
+    await screen.findByRole('list', { name: 'IP addresses' })
+    const logsOf = (ip: string) => {
+      const link = entryOf(ip).getByRole('button', { name: 'View logs' })
+      expect(link).toHaveAttribute('target', '_blank')
+      const { pathname, searchParams } = new URL(
+        link.getAttribute('href') ?? '',
+        'http://localhost'
+      )
+      expect(pathname).toBe('/usage-logs/common')
+      return Object.fromEntries(searchParams)
+    }
+
+    // A long request can be logged before it is counted.
+    expect(logsOf(network)).toEqual({
+      ip: network,
+      username: 'customer',
+      startTime: String((NOW - 30 * DAY) * 1000),
+      endTime: String((NOW - 20 * DAY + HOUR) * 1000),
+    })
+    expect(logsOf('192.0.2.10')).toEqual({
+      ip: '192.0.2.10',
+      username: 'customer',
+      startTime: String((NOW - 3 * DAY - HOUR) * 1000),
+      endTime: String(NOW * 1000),
+    })
+    expect(
+      entryOf('192.0.2.11').queryByRole('button', { name: 'View logs' })
+    ).toBeNull()
   })
 
   it('come 50 at a time, with a note when the server listed only a part', async () => {
@@ -327,7 +411,7 @@ describe('the addresses of the API calls of a user', () => {
     expect(entries()).toHaveLength(120)
     expect(screen.queryByRole('button', { name: /^Show more/ })).toBeNull()
     expect(
-      screen.getByText('Only the 120 addresses used last are listed.')
+      screen.getByText('Only the 120 addresses that spent the most are listed.')
     ).toBeVisible()
     expect(screen.getByText('Other addresses')).toBeVisible()
     expect(screen.getByText('77')).toBeVisible()
@@ -356,6 +440,13 @@ describe('the addresses of the API calls of a user', () => {
     await user.click(all)
     expect(screen.getByText('key 4')).toBeVisible()
   })
+})
+
+it('the mark of the user an address was opened from cannot be read as the one signed in', () => {
+  // 当前 and 目前 are also said of the account that is signed in.
+  for (const locale of [zh, zhTW]) {
+    expect(locale.translation['This user']).toMatch(/正在查看/)
+  }
 })
 
 describe('a user without recorded addresses', () => {

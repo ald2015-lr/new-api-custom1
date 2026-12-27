@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
@@ -31,7 +32,7 @@ import {
 } from '@/lib/server-error-message'
 
 import { getIpUsers } from '../../api'
-import { CallIpList, CallIpUsageRows } from '../call-ip-list'
+import { CallIpList, CallIpUsageRows, CallLogsLink } from '../call-ip-list'
 
 interface IpUsersDialogProps {
   open: boolean
@@ -45,6 +46,7 @@ interface IpUsersDialogProps {
 /** Who else called the API from an address. */
 export function IpUsersDialog(props: IpUsersDialogProps) {
   const { t } = useTranslation()
+  const [now] = useState(() => Date.now() / 1000)
   const query = useQuery({
     queryKey: ['ip-users', props.ip, props.days],
     queryFn: async ({ signal }) => {
@@ -111,6 +113,15 @@ export function IpUsersDialog(props: IpUsersDialogProps) {
                     label={t('This user')}
                     variant='neutral'
                     copyable={false}
+                  />
+                )}
+                {user.requests > 0 && (
+                  <CallLogsLink
+                    ip={props.ip}
+                    username={user.username}
+                    usage={user}
+                    days={props.days}
+                    now={now}
                   />
                 )}
               </div>
