@@ -7365,6 +7365,7 @@ func TestUserIpsAreForRootOnly(t *testing.T) {
 		for name, credential := range map[string]string{"ops": opsToken, "admin": adminToken} {
 			assert.EqualValues(t, search.everyone, number(credential, search.path+"&ip=203.0.113.9"), "%s %s", name, search.path)
 			assert.EqualValues(t, search.everyone, number(credential, search.path+"&ip=not-an-address"), "%s %s", name, search.path)
+			assert.EqualValues(t, search.everyone, number(credential, search.path+"&ip=2001:db8:1:2::/64"), "%s %s", name, search.path)
 		}
 		assert.EqualValues(t, search.everyone, number(rootToken, search.path), search.path)
 		assert.EqualValues(t, search.root, number(rootToken, search.path+"&ip=203.0.113.9"), search.path)
@@ -7374,6 +7375,7 @@ func TestUserIpsAreForRootOnly(t *testing.T) {
 		assert.Equal(t, number(aliceToken, path), number(aliceToken, path+"&ip=192.0.2.1"))
 	}
 	assert.EqualValues(t, 1, number(rootToken, "/api/log/?count=only&ip=2001:DB8:1:2:0::5"))
+	assert.EqualValues(t, 1, number(rootToken, "/api/log/?count=only&ip=2001:DB8:1:2::/64"), "as the report about a user has it")
 	for name, credential := range map[string]string{"ops": opsToken, "admin": adminToken} {
 		assert.Contains(t, send(http.MethodGet, all[5]+"&ip=203.0.113.9", credential, "", "").Body.String(), `"count":9`, name)
 	}
