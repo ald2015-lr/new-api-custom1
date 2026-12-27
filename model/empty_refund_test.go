@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -296,6 +297,18 @@ func TestEmptyRefund(t *testing.T) {
 
 				_, err = RefundAllOfUser("nobody of this name", true, true)
 				assert.ErrorContains(t, err, "nobody of this name")
+
+				// Older logs copied here later have higher ids.
+				empty(t, user.Id, 40, 9)
+				empty(t, user.Id, 500*24*60*60, 8)
+				require.NoError(t, LOG_DB.Create(slices.Repeat([]Log{{UserId: other.Id, CreatedAt: now - 500*24*60*60, Type: LogTypeConsume}}, 1000)).Error)
+				setting.StartTime = 0
+				operation_setting.SetEmptyRefundSetting(setting)
+				_, err = RefundAllOfUser(user.Username, false, true)
+				assert.ErrorContains(t, err, "start time", "it cannot leave out what was before")
+				paid, err = RefundAllOfUser(user.Username, true, true)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{2, 17, 2, now - 500*24*60*60, now - 40}, []int64{paid.LogCount, paid.Quota, paid.BeforeStart.LogCount, paid.FirstAt, paid.LastAt})
 			})
 
 			t.Run("logs copied to another database stay refunded", func(t *testing.T) {

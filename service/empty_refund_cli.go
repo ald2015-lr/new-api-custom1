@@ -118,9 +118,11 @@ func refundAllOfUser(username string, options []string, stdout, stderr io.Writer
 	fmt.Fprintln(stdout, common.LogText("searching all usage logs of %s, this can take a few minutes", username))
 	result, err := model.RefundAllOfUser(username, beforeStart, apply)
 	fmt.Fprintln(stdout)
-	if result.UserId > 0 {
-		fmt.Fprintln(stdout, common.LogText("user %d (%s), refunded before: %d requests, %s", result.UserId, result.Username, result.Earlier.LogCount, formatQuota(result.Earlier.Quota)))
+	if result.UserId == 0 {
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
+	fmt.Fprintln(stdout, common.LogText("user %d (%s), refunded before: %d requests, %s", result.UserId, result.Username, result.Earlier.LogCount, formatQuota(result.Earlier.Quota)))
 	if result.LogCount > 0 {
 		if apply {
 			fmt.Fprintln(stdout, common.LogText("refunded to the balance now: %d requests, %s, from %s to %s", result.LogCount, formatQuota(result.Quota), formatTime(result.FirstAt), formatTime(result.LastAt)))
@@ -136,9 +138,17 @@ func refundAllOfUser(username string, options []string, stdout, stderr io.Writer
 	} else if err == nil {
 		fmt.Fprintln(stdout, common.LogText("there is nothing to refund"))
 	}
-	if result.BeforeStart.LogCount > 0 {
-		fmt.Fprintln(stdout, common.LogText("of these, %d requests, %s, were made before the refund start time %s: the old refund site may have refunded them without a record here; --after-start-time leaves them out",
-			result.BeforeStart.LogCount, formatQuota(result.BeforeStart.Quota), formatTime(operation_setting.GetEmptyRefundSetting().StartTime)))
+	if early := result.BeforeStart; early.LogCount > 0 {
+		startTime := operation_setting.GetEmptyRefundSetting().StartTime
+		switch {
+		case startTime == 0:
+			fmt.Fprintln(stdout, common.LogText("no refund start time is set: if this site had another refund system before, it may have refunded some of these already"))
+		case apply:
+			fmt.Fprintln(stdout, common.LogText("of these, %d requests, %s, were made before the refund start time %s", early.LogCount, formatQuota(early.Quota), formatTime(startTime)))
+		default:
+			fmt.Fprintln(stdout, common.LogText("of these, %d requests, %s, were made before the refund start time %s: they may have been refunded already without a record here, for example by the old refund site; --after-start-time leaves them out",
+				early.LogCount, formatQuota(early.Quota), formatTime(startTime)))
+		}
 	}
 	if result.UnknownCodes.RefundCount > 0 {
 		fmt.Fprintln(stdout, common.LogText("the old refund site also gave this user %d codes, %s, and it is not known here for which requests", result.UnknownCodes.RefundCount, formatQuota(result.UnknownCodes.Quota)))

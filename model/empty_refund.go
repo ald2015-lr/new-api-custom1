@@ -284,6 +284,9 @@ func findEmptyRefundLogs(ctx context.Context, userId int, since int64, until int
 	order, after, position := "id", "id > ?", []any{}
 	if clickHouse {
 		order, after, position = "created_at, request_id", "(created_at, request_id) > (?, ?)", []any{scan.Since, ""}
+	} else if complete {
+		// Older logs that were copied here later can have higher ids.
+		position = []any{0}
 	} else {
 		// Without a first id, MySQL reads the user's logs from the beginning.
 		// The lowest of many: ids follow the time only roughly.
@@ -498,7 +501,7 @@ type EmptyRefundUser struct {
 	UserId         int
 	Username       string
 	EmptyRefundSum                // the refundable requests; RefundCount is how many refunds paid them
-	BeforeStart    EmptyRefundSum // of these, made before the refund start time
+	BeforeStart    EmptyRefundSum // of these, made before the refund start time; all of them when none is set
 	FirstAt        int64          // when the first and the last of them were made
 	LastAt         int64
 	Models         map[string]EmptyRefundSum
@@ -529,6 +532,8 @@ func RefundAllOfUser(username string, beforeStart bool, apply bool) (EmptyRefund
 	startTime := setting.StartTime
 	if beforeStart {
 		setting.StartTime = 0
+	} else if startTime == 0 {
+		return result, errors.New(common.LogText("no refund start time is set, so --after-start-time has nothing to go by"))
 	}
 	now := common.GetTimestamp()
 	setting.MaxDays, setting.DailyLimitQuota = int(now/(24*60*60)), common.MaxWalletQuota
@@ -570,7 +575,7 @@ func RefundAllOfUser(username string, beforeStart bool, apply bool) (EmptyRefund
 				return result, err
 			}
 			if refund == nil {
-				return result, errEmptyRefundChanged
+				return result, errors.New(common.LogText("some of the requests were just refunded, by the user or by another run of this command"))
 			}
 		}
 		result.RefundCount++
@@ -581,14 +586,14 @@ func RefundAllOfUser(username string, beforeStart bool, apply bool) (EmptyRefund
 			sum.LogCount++
 			sum.Quota += log.Quota
 			result.Models[log.ModelName] = sum
-			if log.LogTime < startTime {
+			if startTime == 0 || log.LogTime < startTime {
 				result.BeforeStart.LogCount++
 				result.BeforeStart.Quota += log.Quota
 			}
-			if result.FirstAt == 0 {
+			if result.FirstAt == 0 || log.LogTime < result.FirstAt {
 				result.FirstAt = log.LogTime
 			}
-			result.LastAt = log.LogTime
+			result.LastAt = max(result.LastAt, log.LogTime)
 		}
 	}
 	return result, nil
