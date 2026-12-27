@@ -65,6 +65,20 @@ func GetStoredOptionValue(key string) (string, error) {
 	return option.Value, nil
 }
 
+// GetStoredOptionValues returns the values that the options have in the
+// database; keys without one are missing.
+func GetStoredOptionValues(keys ...string) (map[string]string, error) {
+	var options []Option
+	if err := DB.Where(map[string]any{"key": keys}).Find(&options).Error; err != nil {
+		return nil, err
+	}
+	values := make(map[string]string, len(options))
+	for _, option := range options {
+		values[option.Key] = option.Value
+	}
+	return values, nil
+}
+
 func AllOption() ([]*Option, error) {
 	var options []*Option
 	var err error
@@ -105,6 +119,8 @@ func InitOptionMap() {
 	common.OptionMap["LoginLockoutEnabled"] = strconv.FormatBool(common.LoginLockoutEnabled)
 	common.OptionMap["LoginLockoutMaxFailures"] = strconv.Itoa(common.LoginLockoutMaxFailures)
 	common.OptionMap["LoginLockoutMinutes"] = strconv.Itoa(common.LoginLockoutMinutes)
+	common.OptionMap["LoginEmailCodeEnabled"] = strconv.FormatBool(common.LoginEmailCodeEnabled)
+	common.OptionMap["LoginEmailCodeTrustMinutes"] = strconv.Itoa(common.LoginEmailCodeTrustMinutes)
 	common.OptionMap[PrivilegedSignInReviewOptionKey] = strconv.FormatBool(common.PrivilegedSignInReviewRequired)
 	// Read at start by InitSessionSecret; the map only shows the saved value.
 	common.OptionMap[KeepLoginAcrossRestartOptionKey] = "true"
@@ -315,8 +331,9 @@ func SyncOptions(frequency int) {
 	}
 }
 
-// validateOptions checks settings that are saved together.
-func validateOptions(values map[string]string) error {
+// ValidateOptions checks settings that are saved together; saving them does it
+// too.
+func ValidateOptions(values map[string]string) error {
 	for _, key := range slices.Sorted(maps.Keys(values)) {
 		if err := validateOptionValue(key, values[key]); err != nil {
 			return err
@@ -463,7 +480,7 @@ func UpdateOption(key string, value string) error {
 	if IsModelPricingOption(key) {
 		return UpdateModelPricingOptions(map[string]string{key: value})
 	}
-	if err := validateOptions(map[string]string{key: value}); err != nil {
+	if err := ValidateOptions(map[string]string{key: value}); err != nil {
 		return err
 	}
 	// Save to database first
@@ -506,7 +523,7 @@ func UpdateOptionsBulk(values map[string]string) error {
 			return err
 		}
 	}
-	if err := validateOptions(values); err != nil {
+	if err := ValidateOptions(values); err != nil {
 		return err
 	}
 	for key := range values {
@@ -604,6 +621,8 @@ func updateOptionMap(key string, value string) (err error) {
 			common.LoginCaptchaEnabled = boolValue
 		case "LoginLockoutEnabled":
 			common.LoginLockoutEnabled = boolValue
+		case "LoginEmailCodeEnabled":
+			common.LoginEmailCodeEnabled = boolValue
 		case "EmailDomainRestrictionEnabled":
 			common.EmailDomainRestrictionEnabled = boolValue
 		case "EmailAliasRestrictionEnabled":
@@ -678,7 +697,7 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	switch key {
 	case "EmailDomainWhitelist":
-		common.EmailDomainWhitelist = strings.Split(value, ",")
+		common.EmailDomainWhitelist, _ = common.ParseEmailDomains(value)
 	case "SMTPServer":
 		common.SMTPServer = value
 	case "SMTPPort":
@@ -834,6 +853,8 @@ func updateOptionMap(key string, value string) (err error) {
 		common.LoginLockoutMaxFailures, _ = strconv.Atoi(value)
 	case "LoginLockoutMinutes":
 		common.LoginLockoutMinutes, _ = strconv.Atoi(value)
+	case "LoginEmailCodeTrustMinutes":
+		common.LoginEmailCodeTrustMinutes, _ = strconv.Atoi(value)
 	case PrivilegedSignInReviewOptionKey:
 		common.PrivilegedSignInReviewRequired = value == "true"
 	case "QuotaForNewUser":

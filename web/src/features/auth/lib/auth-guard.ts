@@ -20,6 +20,8 @@ import type { TFunction } from 'i18next'
 
 import { getServerErrorSources } from '@/lib/server-error-message'
 
+import type { LoginEmailOption } from '../secure-verification/types'
+
 // Codes of the refusals of the sign-in and forgot password protections.
 export const PASSWORD_RESET_EMAIL_COOLDOWN = 'PASSWORD_RESET_EMAIL_COOLDOWN'
 export const PASSWORD_RESET_EMAIL_DAILY_LIMIT =
@@ -27,6 +29,15 @@ export const PASSWORD_RESET_EMAIL_DAILY_LIMIT =
 export const LOGIN_LOCKED = 'LOGIN_LOCKED'
 export const CAPTCHA_REQUIRED = 'CAPTCHA_REQUIRED'
 export const CAPTCHA_INVALID = 'CAPTCHA_INVALID'
+// Codes of the refusals of the code mailed at sign-in.
+export const LOGIN_EMAIL_REQUIRED = 'LOGIN_EMAIL_REQUIRED'
+export const LOGIN_EMAIL_CHANGED = 'LOGIN_EMAIL_CHANGED'
+export const LOGIN_EMAIL_LIMIT = 'LOGIN_EMAIL_LIMIT'
+export const LOGIN_EMAIL_CODE_INVALID = 'LOGIN_EMAIL_CODE_INVALID'
+export const EMAIL_ADDRESS_REJECTED = 'EMAIL_ADDRESS_REJECTED'
+export const EMAIL_ALREADY_TAKEN = 'EMAIL_ALREADY_TAKEN'
+/** The pending sign-in expired, was used, or had too many wrong codes. */
+export const AUTH_FLOW_INVALID = 'AUTH_FLOW_INVALID'
 
 /**
  * A server message kept as its locale key and params, so a page shows it in
@@ -43,6 +54,8 @@ export type AuthGuardRefusal = {
   code: string
   /** Whole seconds the server asks to wait; 0 when it named none. */
   waitSeconds: number
+  /** What the mailed code of a sign-in needs now, when the refusal says so. */
+  emailOption?: LoginEmailOption
   message: ServerText
 }
 
@@ -53,12 +66,19 @@ export type AuthGuardRefusal = {
  */
 export function readAuthGuardRefusal(value: unknown): AuthGuardRefusal | null {
   for (const source of getServerErrorSources(value)) {
+    // The code of the HTTP client's own error is not the server's.
+    if (source.isAxiosError) continue
     if (typeof source.code !== 'string' || !source.code) continue
-    const wait = Number(source.wait_seconds)
+    const data = (source.data ?? {}) as Partial<LoginEmailOption> & {
+      retry_after?: unknown
+    }
+    const wait = Number(source.wait_seconds ?? data.retry_after)
     const params = source.message_params
     return {
       code: source.code,
       waitSeconds: Number.isFinite(wait) && wait > 0 ? Math.ceil(wait) : 0,
+      emailOption:
+        data.method === 'email' ? (data as LoginEmailOption) : undefined,
       message: {
         key:
           typeof source.message_key === 'string' && source.message_key

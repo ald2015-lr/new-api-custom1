@@ -5,8 +5,10 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/mail"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -65,6 +67,10 @@ func sendResendEmail(apiKey, from, subject, receiver, content string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	var handedOver atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(info httptrace.WroteRequestInfo) {
+		handedOver.Store(info.Err == nil)
+	}})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.resend.com/emails", bytes.NewReader(payload))
 	if err != nil {
 		return NewMessage("Resend request failed")
@@ -74,6 +80,9 @@ func sendResendEmail(apiKey, from, subject, receiver, content string) error {
 	resp, err := resendEmailClient.Do(req)
 	if err != nil {
 		SysError(LogText("Resend request failed: error=%q", err))
+		if handedOver.Load() {
+			return &MailUnconfirmedError{cause: NewMessage("Resend request failed")}
+		}
 		return NewMessage("Resend request failed")
 	}
 	defer resp.Body.Close()
@@ -92,7 +101,7 @@ func sendResendEmail(apiKey, from, subject, receiver, content string) error {
 		ID string `json:"id"`
 	}
 	if err := DecodeJson(io.LimitReader(resp.Body, 4096), &result); err != nil || strings.TrimSpace(result.ID) == "" {
-		return NewMessage("Invalid Resend delivery response")
+		return &MailUnconfirmedError{cause: NewMessage("Invalid Resend delivery response")}
 	}
 	return nil
 }

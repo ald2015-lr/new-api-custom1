@@ -43,6 +43,7 @@ import type { SystemStatus } from '../types'
 import type {
   SecurityProof,
   LoginChallenge,
+  LoginEmailOption,
   SecurityProofScope,
   VerificationInput,
   VerificationOperation,
@@ -110,9 +111,21 @@ export function isLoginChallenge(value: unknown): value is LoginChallenge {
     challenge.methods.every(
       (option) =>
         option &&
-        (option.method === '2fa' || option.method === 'passkey') &&
+        (option.method === '2fa' ||
+          option.method === 'passkey' ||
+          option.method === 'email') &&
         typeof option.available === 'boolean'
     )
+  )
+}
+
+/** The mailed code of a login challenge; it has a page step of its own. */
+export function getLoginEmailOption(
+  challenge: LoginChallenge
+): LoginEmailOption | undefined {
+  return challenge.methods.find(
+    (option): option is LoginEmailOption =>
+      option.method === 'email' && option.available
   )
 }
 
@@ -131,7 +144,7 @@ export async function getLoginVerificationRequirements(
   return withDeviceAvailability(
     {
       scope: 'auth.login',
-      methods: challenge.methods,
+      methods: challenge.methods.filter((option) => option.method !== 'email'),
       oauth_providers: [],
       password_encryption_enabled: false,
     },

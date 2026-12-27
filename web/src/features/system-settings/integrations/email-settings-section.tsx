@@ -48,8 +48,8 @@ import {
 } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
+import { useMailTestedUpdate } from '../hooks/use-mail-tested-update'
 import { useResetForm } from '../hooks/use-reset-form'
-import { useUpdateOption } from '../hooks/use-update-option'
 import {
   createEmailSchema,
   parseResendSender,
@@ -75,7 +75,7 @@ export function EmailSettingsSection({
   defaultValues,
 }: EmailSettingsSectionProps) {
   const { t } = useTranslation()
-  const updateOption = useUpdateOption()
+  const { updateOption, mailTestDialog } = useMailTestedUpdate()
   const emailSchema = createEmailSchema(t)
   const initialValues = useMemo(
     () => ({
@@ -232,6 +232,7 @@ export function EmailSettingsSection({
 
   return (
     <SettingsSection title={t('Email & Notifications')}>
+      {mailTestDialog}
       <Form {...form}>
         <SettingsForm onSubmit={form.handleSubmit(onSubmit)} autoComplete='off'>
           <SettingsPageFormActions

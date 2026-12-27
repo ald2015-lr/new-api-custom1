@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,21 +43,23 @@ const (
 // stores the values and expires idle keys. Tests replace it.
 var authGuardNow = time.Now
 
-// Two separate in-memory stores, so a flood of login attempts cannot evict
-// the reset email state. They serve while Redis is off or failing.
+// Separate in-memory stores, so a flood of login attempts cannot evict the
+// state of the emails. They serve while Redis is off or failing.
 var (
 	passwordResetMemory = newAuthGuardMemory(authGuardMemoryMaxEntries)
 	loginLockMemory     = newAuthGuardMemory(authGuardMemoryMaxEntries)
+	loginEmailMemory    = newAuthGuardMemory(authGuardMemoryMaxEntries)
 )
 
 // UseAuthGuardForTest gives tests in other packages empty in-memory stores
 // and the clock now. The returned function restores the previous state.
 func UseAuthGuardForTest(now func() time.Time) (restore func()) {
-	previousNow, previousReset, previousLogin := authGuardNow, passwordResetMemory, loginLockMemory
+	previousNow, previousReset, previousLogin, previousEmail := authGuardNow, passwordResetMemory, loginLockMemory, loginEmailMemory
 	authGuardNow = now
 	passwordResetMemory, loginLockMemory = newAuthGuardMemory(authGuardMemoryMaxEntries), newAuthGuardMemory(authGuardMemoryMaxEntries)
+	loginEmailMemory = newAuthGuardMemory(authGuardMemoryMaxEntries)
 	return func() {
-		authGuardNow, passwordResetMemory, loginLockMemory = previousNow, previousReset, previousLogin
+		authGuardNow, passwordResetMemory, loginLockMemory, loginEmailMemory = previousNow, previousReset, previousLogin, previousEmail
 	}
 }
 
@@ -447,6 +450,144 @@ func ClearLoginLockout(ctx context.Context, userID int, names ...string) (wasLoc
 	return loginLockMemory.clear(subjects, now) || wasLocked
 }
 
+// --- Sign-in email codes ---
+
+// How many sign-in codes may be mailed for one account, and to one address
+// that is not the account's yet, and how many different such addresses an
+// account may try. Rolling windows.
+const (
+	loginEmailHourlyMax    = 10
+	loginEmailDailyMax     = 30
+	loginEmailAddressesMax = 5
+)
+
+// loginEmailTakeScript adds the member ARGV[2] to the log of every subject
+// unless one of them is full: ARGV[3..4] and ARGV[5..6] are a window and its
+// maximum, the longer window first. A member that a log has already is not
+// counted again. Reply {status, wait_ms}: 0 admitted, 1 refused, nothing added.
+const loginEmailTakeScript = `
+local now, wait = tonumber(ARGV[1]), 0
+for i = 1, #KEYS do
+  redis.call('ZREMRANGEBYSCORE', KEYS[i], '-inf', now - tonumber(ARGV[3]))
+  if not redis.call('ZSCORE', KEYS[i], ARGV[2]) then
+    local count = redis.call('ZCARD', KEYS[i])
+    for j = 3, 5, 2 do
+      local window, max = tonumber(ARGV[j]), tonumber(ARGV[j+1])
+      if count >= max then
+        local freeing = redis.call('ZRANGE', KEYS[i], count - max, count - max, 'WITHSCORES')
+        wait = math.max(wait, tonumber(freeing[2]) + window - now)
+      end
+    end
+  end
+end
+if wait > 0 then return {1, wait} end
+for i = 1, #KEYS do
+  redis.call('ZADD', KEYS[i], 'NX', now, ARGV[2])
+  redis.call('PEXPIRE', KEYS[i], ARGV[3])
+end
+return {0, 0}
+`
+
+func loginEmailKeys(subjects []string) []string {
+	keys := make([]string, 0, len(subjects))
+	for _, subject := range subjects {
+		keys = append(keys, authGuardRedisPrefix+"login:mail:"+subject)
+	}
+	return keys
+}
+
+// loginEmailAccountSubjects are the counters of an account: codes mailed, and
+// different new addresses tried.
+func loginEmailAccountSubjects(userID int) (mails, addresses string) {
+	mails = "u:" + strconv.Itoa(userID)
+	return mails, mails + ":addresses"
+}
+
+func takeLoginEmail(ctx context.Context, subjects []string, member string, hourlyMax, dailyMax int) (inRedis bool, waitSeconds int64) {
+	now := authGuardNow().UnixMilli()
+	day, hour := (24 * time.Hour).Milliseconds(), time.Hour.Milliseconds()
+	if common.RedisEnabled && common.RDB != nil {
+		storeCtx, cancel := authGuardStoreContext(ctx)
+		values, err := common.RDB.Eval(storeCtx, loginEmailTakeScript, loginEmailKeys(subjects), strconv.FormatInt(now, 10), member,
+			strconv.FormatInt(day, 10), strconv.Itoa(dailyMax), strconv.FormatInt(hour, 10), strconv.Itoa(hourlyMax)).Slice()
+		cancel()
+		var waitMs int64
+		if err == nil {
+			_, waitMs, err = authGuardStatusReply(values)
+		}
+		if err == nil {
+			return true, authGuardWaitSeconds(waitMs)
+		}
+		authGuardRedisFailed(ctx, "login email take", err)
+	}
+	return false, authGuardWaitSeconds(loginEmailMemory.takeLoginEmail(subjects, member, now, day, dailyMax, hour, hourlyMax))
+}
+
+// LoginEmailSlot is a sign-in code that may be mailed. Release gives it back
+// when the mail could not be sent; it is nil-safe.
+type LoginEmailSlot struct {
+	subjects []string
+	member   string
+	inRedis  bool
+}
+
+// TakeLoginEmail counts one sign-in code for the account, and for the address
+// when it is not the account's own (newAddress, normalised, else ""). It
+// returns nil and the seconds to wait when either has had its codes for now; a
+// refusal is not counted.
+func TakeLoginEmail(ctx context.Context, userID int, newAddress string) (*LoginEmailSlot, int64) {
+	mails, _ := loginEmailAccountSubjects(userID)
+	slot := &LoginEmailSlot{subjects: []string{mails}, member: common.GetUUID()}
+	if newAddress != "" {
+		slot.subjects = append(slot.subjects, "e:"+authGuardHash(newAddress))
+	}
+	var wait int64
+	if slot.inRedis, wait = takeLoginEmail(ctx, slot.subjects, slot.member, loginEmailHourlyMax, loginEmailDailyMax); wait > 0 {
+		return nil, wait
+	}
+	return slot, 0
+}
+
+func (slot *LoginEmailSlot) Release(ctx context.Context) {
+	if slot == nil {
+		return
+	}
+	if !slot.inRedis {
+		loginEmailMemory.releaseLogin(slot.subjects, slot.member)
+		return
+	}
+	storeCtx, cancel := authGuardStoreContext(ctx)
+	err := common.RDB.Eval(storeCtx, loginReleaseScript, loginEmailKeys(slot.subjects), slot.member).Err()
+	cancel()
+	if err != nil {
+		authGuardRedisFailed(ctx, "login email release", err)
+	}
+}
+
+// TakeLoginEmailAddress counts an address the account wants to add at sign-in,
+// once however often it is tried, and returns the seconds to wait when the
+// account has tried too many different ones in the last 24 hours.
+func TakeLoginEmailAddress(ctx context.Context, userID int, newAddress string) int64 {
+	_, addresses := loginEmailAccountSubjects(userID)
+	_, wait := takeLoginEmail(ctx, []string{addresses}, authGuardHash(newAddress), loginEmailAddressesMax, loginEmailAddressesMax)
+	return wait
+}
+
+// ClearLoginEmailLimit forgets the sign-in codes and addresses of an account.
+func ClearLoginEmailLimit(ctx context.Context, userID int) {
+	mails, addresses := loginEmailAccountSubjects(userID)
+	subjects := []string{mails, addresses}
+	if common.RedisEnabled && common.RDB != nil {
+		storeCtx, cancel := authGuardStoreContext(ctx)
+		err := common.RDB.Del(storeCtx, loginEmailKeys(subjects)...).Err()
+		cancel()
+		if err != nil {
+			authGuardRedisFailed(ctx, "login email clear", err)
+		}
+	}
+	loginEmailMemory.clear(subjects, authGuardNow().UnixMilli())
+}
+
 // authGuardStatusReply reads the {status, wait_ms} reply of the scripts.
 func authGuardStatusReply(values []any) (int64, int64, error) {
 	if len(values) != 2 {
@@ -619,6 +760,35 @@ func (m *authGuardMemory) takeResetEmail(subject string, now, cooldown, window i
 		m.touched(entry, window)
 	}
 	return 0, 0
+}
+
+// takeLoginEmail is loginEmailTakeScript: it returns the wait in milliseconds
+// when a subject is full, else 0 after adding the member to every subject.
+func (m *authGuardMemory) takeLoginEmail(subjects []string, member string, now, longWindow int64, longMax int, shortWindow int64, shortMax int) int64 {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	has := func(entry *authGuardEntry) bool {
+		return slices.ContainsFunc(entry.marks, func(mark authGuardMark) bool { return mark.member == member })
+	}
+	var wait int64
+	for _, subject := range subjects {
+		if entry := m.lookup(subject); entry != nil {
+			entry.prune(now, longWindow)
+			if !has(entry) {
+				wait = max(wait, entry.freeingWait(now, longWindow, longMax), entry.freeingWait(now, shortWindow, shortMax))
+			}
+		}
+	}
+	if wait > 0 {
+		return wait
+	}
+	for _, subject := range subjects {
+		if entry := m.track(subject, now); entry != nil && !has(entry) {
+			entry.marks = append(entry.marks, authGuardMark{at: now, member: member})
+			m.touched(entry, longWindow)
+		}
+	}
+	return 0
 }
 
 // beginLogin returns the wait in milliseconds when a subject is locked or

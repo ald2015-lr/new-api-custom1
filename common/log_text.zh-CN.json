@@ -1198,5 +1198,11 @@
   "top-up promotion offer %s skipped: its bonus does not convert to wallet quota: %s": "充值活动优惠 %s 已跳过：赠送额度无法换算为钱包额度：%s",
   "top-up promotion applied trade_no=%s user_id=%d offer_id=%s kind=%s bonus_quota=%d": "充值活动已生效 trade_no=%s user_id=%d offer_id=%s kind=%s bonus_quota=%d",
   "top-up promotion not applied trade_no=%s user_id=%d offer_id=%s reason=%s": "充值活动未生效 trade_no=%s user_id=%d offer_id=%s reason=%s",
-  "failed to read the top-up promotion history of user %d: %s": "读取用户 %d 的充值活动记录失败：%s"
+  "failed to read the top-up promotion history of user %d: %s": "读取用户 %d 的充值活动记录失败：%s",
+  "sign-in email code: could not end the wait for a new code of user %d: %v": "登录邮箱验证码：无法让用户 %d 马上重新获取验证码：%v",
+  "sign-in email code: could not refresh the cached account of user %d: %v": "登录邮箱验证码：刷新用户 %d 的账号缓存失败：%v",
+  "sign-in email code: could not remember the browser of user %d: %v": "登录邮箱验证码：无法记住用户 %d 的浏览器，下次登录仍需要验证码：%v",
+  "sign-in email code: could not send the security notice to user %d: %v": "登录邮箱验证码：给用户 %d 发送账户安全提醒失败：%v",
+  "sign-in email code: the mail service did not confirm the mail to user %d, which may arrive all the same: %v": "登录邮箱验证码：邮件服务没有确认收下发给用户 %d 的邮件，邮件仍可能送达：%v",
+  "sign-in email code: the mail to user %d could not be sent: %v": "登录邮箱验证码：发给用户 %d 的邮件发送失败：%v"
 }

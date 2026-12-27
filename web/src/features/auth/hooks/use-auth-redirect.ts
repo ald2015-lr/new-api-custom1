@@ -30,7 +30,10 @@ import { applyAuthBundle, isAuthBundle } from '@/lib/api'
 import { AuthOperationError } from '@/lib/secure-verification'
 import { useAuthStore, type AuthBundle } from '@/stores/auth-store'
 
-import { isLoginChallenge } from '../secure-verification/api'
+import {
+  getLoginEmailOption,
+  isLoginChallenge,
+} from '../secure-verification/api'
 
 /**
  * Hook for handling authentication redirects and user data management
@@ -92,7 +95,12 @@ export function useAuthRedirect() {
       if (!isLoginChallenge(result)) {
         throw new AuthOperationError('Login failed')
       }
-      if (result.expires_at * 1000 <= Date.now()) {
+      // Every account can meet the mailed code, also on a device whose clock
+      // is wrong: for that step the server alone decides what has expired.
+      if (
+        !getLoginEmailOption(result) &&
+        result.expires_at * 1000 <= Date.now()
+      ) {
         throw new AuthOperationError(
           'Login flow expired. Please sign in again.'
         )

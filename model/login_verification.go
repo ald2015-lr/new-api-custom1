@@ -1,11 +1,16 @@
 package model
 
 import (
+	"errors"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
 )
+
+// ErrLoginEmailChanged reports that the address of the account changed after a
+// sign-in code was sent.
+var ErrLoginEmailChanged = errors.New("the email address of the account changed during sign-in")
 
 // UserVerificationState is an authoritative, credential-free projection for
 // choosing an authentication method. Loading it never fetches credential secrets.
@@ -48,14 +53,17 @@ func getUserVerificationState(tx *gorm.DB, userID int, forUpdate bool) (*UserVer
 // CreateUserSessionFromLoginFlow commits the one-time login authorization and
 // the resulting session together. The user lock serializes credential changes
 // and session issuance, including the per-user session limits. validate runs
-// inside the transaction and may write through tx.
-func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate func(*gorm.DB, *AuthFlow, *UserVerificationState) error) error {
+// inside the transaction and may write through tx; newEmail is the address it
+// writes, if any, and is locked against other accounts that claim it.
+func CreateUserSessionFromLoginFlow(token string, session *UserSession, newEmail string, validate func(*gorm.DB, *AuthFlow, *UserVerificationState) error) error {
 	if session == nil || validate == nil {
 		return ErrUserSessionInvalid
 	}
 	cacheDeadline := userSessionCacheDeadline()
-	_, err := ConsumeAuthFlowWithAction(token, AuthFlowMatch{
+	_, err := consumeAuthFlow(token, AuthFlowMatch{
 		Purpose: AuthFlowPurposeLoginVerification, UserId: session.UserID,
+	}, func(tx *gorm.DB) error {
+		return lockNormalizedEmail(tx, newEmail)
 	}, func(tx *gorm.DB, flow *AuthFlow) error {
 		state, err := getUserVerificationState(tx, session.UserID, true)
 		if err != nil {
@@ -87,4 +95,27 @@ func CreateUserSessionFromLoginFlow(token string, session *UserSession, validate
 		return err
 	}
 	return publishCreatedUserSession(session, cacheDeadline)
+}
+
+// ConfirmLoginEmailWithTx makes email, which a sign-in code went to, the address
+// of the account, in the transaction of CreateUserSessionFromLoginFlow, and
+// reports whether it was another one before. account is the address the account
+// had until now ("" for none): any other one ends the sign-in, except that an
+// account without one may have got email itself meanwhile.
+func ConfirmLoginEmailWithTx(tx *gorm.DB, userID int, email, account string) (written bool, err error) {
+	var user User
+	if err := lockForUpdate(tx).Select("email").First(&user, userID).Error; err != nil {
+		return false, err
+	}
+	current := NormalizeEmail(user.Email)
+	if current != account && (account != "" || current != email) {
+		return false, ErrLoginEmailChanged
+	}
+	if current == email {
+		return false, nil
+	}
+	if err := ensureEmailAvailableWithTx(tx, email, userID); err != nil {
+		return false, err
+	}
+	return true, tx.Model(&User{}).Where("id = ?", userID).Update("email", email).Error
 }

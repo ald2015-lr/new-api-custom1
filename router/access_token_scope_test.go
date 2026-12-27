@@ -71,6 +71,8 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/user/login",
 	"POST /api/user/login/2fa",
 	"POST /api/user/login/verify",
+	"POST /api/user/login/email/send",
+	"POST /api/user/login/email/verify",
 	"POST /api/user/login/passkey/begin",
 	"POST /api/user/login/passkey/finish",
 	"POST /api/user/passkey/login/begin",
@@ -526,6 +528,45 @@ func TestAuthRefreshRouteHasItsOwnRateLimit(t *testing.T) {
 		assert.NotEqual(t, http.StatusTooManyRequests, post("/api/user/auth/refresh"), "refresh %d", i+1)
 	}
 	assert.Equal(t, http.StatusTooManyRequests, post("/api/user/auth/refresh"), "refresh has a budget of its own")
+}
+
+// The email step of a sign-in counts in a budget of its own (LE), which has room
+// for every sign-in the critical budget (CT) admits from one address, with a
+// replaced email address and a mistake each. A right code must not fail because
+// others signed in from the same office.
+func TestLoginEmailRoutesHaveTheirOwnRateLimit(t *testing.T) {
+	previous := []any{common.RedisEnabled, common.GlobalApiRateLimitEnable, common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration}
+	t.Cleanup(func() {
+		common.RedisEnabled, common.GlobalApiRateLimitEnable = previous[0].(bool), previous[1].(bool)
+		common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = previous[2].(bool), previous[3].(int), previous[4].(int64)
+	})
+	common.RedisEnabled, common.GlobalApiRateLimitEnable = false, false
+	common.CriticalRateLimitEnable, common.CriticalRateLimitNum, common.CriticalRateLimitDuration = true, 2, 20*60
+
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	require.NoError(t, engine.SetTrustedProxies(nil))
+	SetApiRouter(engine)
+	post := func(path string) int {
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, path, nil)
+		request.RemoteAddr = "203.0.113.92:1234"
+		engine.ServeHTTP(recorder, request)
+		return recorder.Code
+	}
+
+	for range 2 {
+		post("/api/user/auth/logout")
+	}
+	assert.Equal(t, http.StatusTooManyRequests, post("/api/user/login"), "the first step stays in the critical budget")
+	assert.Equal(t, http.StatusTooManyRequests, post("/api/user/login/verify"), "so do the other second steps")
+	for signIn := range 2 {
+		for _, path := range []string{"send", "verify", "send", "verify", "verify"} {
+			assert.Equal(t, http.StatusOK, post("/api/user/login/email/"+path), "%s of sign-in %d", path, signIn+1)
+		}
+	}
+	assert.Equal(t, http.StatusTooManyRequests, post("/api/user/login/email/send"))
+	assert.Equal(t, http.StatusTooManyRequests, post("/api/user/login/email/verify"), "one budget for both")
 }
 
 // PUT /api/option/model_square needs option:write: admins hold it unless root

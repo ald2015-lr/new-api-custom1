@@ -34,6 +34,21 @@ export type UpdateOptionRequest = {
   value: string | boolean | number
 }
 
+/**
+ * A test email with a code, which the server sends before it saves settings that
+ * sign-ins with an email code depend on.
+ */
+export type MailTest = {
+  flow_token: string
+  email: string
+  expires_at: number
+}
+
+export type MailTestConfirmation = {
+  flow_token: string
+  code: string
+}
+
 export type UpdateOptionResponse = {
   success: boolean
   message: string
@@ -244,6 +259,10 @@ export type AuthSettings = {
   LoginLockoutMaxFailures: number
   /** Lock duration, also the window in which failures are counted */
   LoginLockoutMinutes: number
+  /** Every sign-in without a second factor needs a mailed code */
+  LoginEmailCodeEnabled: boolean
+  /** How long a browser needs no new code after a right one, 0 for never */
+  LoginEmailCodeTrustMinutes: number
   InviteAbuseBanEnabled: boolean
   InviteAbuseBanThreshold: number
   /** Raw quota of used redemption codes that counts as a recharge */

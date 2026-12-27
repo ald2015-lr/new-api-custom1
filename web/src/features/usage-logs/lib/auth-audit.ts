@@ -29,6 +29,19 @@ export const AUTH_AUDIT_EVENTS = [
     value: 'user.login_2fa_failed',
     labelKey: 'Failed two-factor verifications',
   },
+  { value: 'user.login_email_code', labelKey: 'Sign-in codes by email' },
+  {
+    value: 'user.login_email_failed',
+    labelKey: 'Failed email codes at sign-in',
+  },
+  {
+    value: 'user.login_email_bound',
+    labelKey: 'Email addresses added at sign-in',
+  },
+  {
+    value: 'user.login_email_changed',
+    labelKey: 'Email addresses changed at sign-in',
+  },
   {
     value: 'user.password_reset_request',
     labelKey: 'Password reset requests',
@@ -44,6 +57,8 @@ export const AUTH_AUDIT_EVENTS = [
 const AUTH_GUARD_ACTIONS = new Set<string>([
   'user.login_failed',
   'user.login_2fa_failed',
+  'user.login_email_code',
+  'user.login_email_failed',
   'user.password_reset_request',
   'user.password_reset',
   'user.password_reset_failed',
@@ -69,6 +84,8 @@ export function authAuditValueLabel(
     switch (value) {
       case 'sent':
         return t('email sent')
+      case 'unconfirmed':
+        return t('email sent, but not confirmed by the mail service')
       case 'not_registered':
         return t('no account uses this address')
       case 'send_failed':
@@ -77,6 +94,8 @@ export function authAuditValueLabel(
         return t('requested again too soon')
       case 'daily_limit':
         return t('daily limit reached')
+      case 'limit_reached':
+        return t('too many codes requested')
       case 'captcha_failed':
         return t('captcha missing or incorrect')
       case 'invalid_email':
@@ -141,6 +160,8 @@ export function authAuditValueLabel(
       return t('invalid request')
     case 'invalid_code':
       return t('wrong code')
+    case 'expired_code':
+      return t('code expired')
     case 'twofa_locked':
       return t('two-factor authentication temporarily locked')
     case 'invalid_link':

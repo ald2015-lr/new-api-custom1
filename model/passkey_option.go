@@ -106,7 +106,7 @@ func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirma
 	passkeyOptionMutex.Lock()
 	defer passkeyOptionMutex.Unlock()
 	values = maps.Clone(values)
-	if err := validateOptions(values); err != nil {
+	if err := ValidateOptions(values); err != nil {
 		return nil, err
 	}
 	policySnapshot, err := requestPolicyWith(values)

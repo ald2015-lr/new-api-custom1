@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -124,12 +125,26 @@ func TestResendRejectsMalformedSuccessAndSanitizesTransportErrors(t *testing.T) 
 			http.DefaultTransport = emailHTTPTransport(func(*http.Request) (*http.Response, error) {
 				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 			})
-			require.EqualError(t, common.SendEmail("verification", "one@example.com", "123456"), "Invalid Resend delivery response")
+			err := common.SendEmail("verification", "one@example.com", "123456")
+			require.EqualError(t, err, "Invalid Resend delivery response")
+			var unconfirmed *common.MailUnconfirmedError
+			assert.ErrorAs(t, err, &unconfirmed, "Resend took the email")
 		})
 	}
 	configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.com"})
-	http.DefaultTransport = emailHTTPTransport(func(*http.Request) (*http.Response, error) { return nil, errors.New("test-key 123456 reset-token") })
-	require.EqualError(t, common.SendEmail("verification", "one@example.com", "123456"), "Resend request failed")
+	// The email may arrive only if the request went out as a whole.
+	for _, handedOver := range []bool{false, true} {
+		http.DefaultTransport = emailHTTPTransport(func(request *http.Request) (*http.Response, error) {
+			if handedOver {
+				httptrace.ContextClientTrace(request.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+			}
+			return nil, errors.New("test-key 123456 reset-token")
+		})
+		err := common.SendEmail("verification", "one@example.com", "123456")
+		require.EqualError(t, err, "Resend request failed")
+		var unconfirmed *common.MailUnconfirmedError
+		assert.Equal(t, handedOver, errors.As(err, &unconfirmed))
+	}
 }
 
 func TestSMTPAndLegacyConfigurationNeverUseResend(t *testing.T) {

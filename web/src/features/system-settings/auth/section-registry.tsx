@@ -130,6 +130,8 @@ const AUTH_SECTIONS = [
           LoginLockoutEnabled: settings.LoginLockoutEnabled,
           LoginLockoutMaxFailures: settings.LoginLockoutMaxFailures,
           LoginLockoutMinutes: settings.LoginLockoutMinutes,
+          LoginEmailCodeEnabled: settings.LoginEmailCodeEnabled,
+          LoginEmailCodeTrustMinutes: settings.LoginEmailCodeTrustMinutes,
         }}
       />
     ),

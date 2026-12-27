@@ -134,8 +134,8 @@ func MaskEmail(email string) string {
 }
 
 // MaskEmailMiddle hides the middle of the part before the @, at least half of
-// it: "12***89@example.com". For records in which a reader who knows the
-// address recognizes it, where MaskEmail leaves only the domain.
+// it: "12***89@example.com". For records and sign-in pages, where somebody who
+// knows the address recognizes it; MaskEmail leaves only the domain.
 func MaskEmailMiddle(email string) string {
 	local, domain, ok := strings.Cut(email, "@")
 	if !ok {

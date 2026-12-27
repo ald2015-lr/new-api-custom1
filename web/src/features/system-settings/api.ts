@@ -26,6 +26,7 @@ import type {
   InviteAbusePreviewParams,
   InviteAbusePreviewResponse,
   LogCleanupTask,
+  MailTestConfirmation,
   PublishNoticePopupResponse,
   SystemOptionsResponse,
   SystemTaskListResponse,
@@ -45,15 +46,19 @@ export async function getSystemOptions() {
   return res.data
 }
 
-/** Several options are saved with one request, all of them or none. */
+/**
+ * Several options are saved with one request, all of them or none. `mailTest`
+ * is the code of the test email that the server answered the request with.
+ */
 export async function updateSystemOption(
-  request: UpdateOptionRequest | UpdateOptionRequest[]
+  request: UpdateOptionRequest | UpdateOptionRequest[],
+  mailTest?: MailTestConfirmation
 ) {
   const options = Array.isArray(request) ? request : [request]
-  const res = await api.put<UpdateOptionResponse>(
-    '/api/option/',
-    options.length === 1 ? options[0] : { options }
-  )
+  const res = await api.put<UpdateOptionResponse>('/api/option/', {
+    ...(options.length === 1 ? options[0] : { options }),
+    ...(mailTest ? { mail_test: mailTest } : {}),
+  })
   return res.data
 }
 

@@ -54,8 +54,13 @@ var auditContentTemplates = map[string]string{
 	"user.password_reset_failed":  model.PasswordResetFailedContent + "${email}: ${reason}",
 	"user.login_failed":           "Failed login via ${method} as ${identifier}: ${reason}",
 	"user.login_2fa_failed":       "Failed two-factor verification at login via ${method}: ${reason}",
+	"user.login_email_code":       "Sign-in code to ${email} via ${method}: ${outcome}",
+	"user.login_email_failed":     "Failed email code at login via ${method}: ${reason}",
+	"user.login_email_bound":      "Added the email address ${email} at sign-in via ${method}",
+	"user.login_email_changed":    "Changed the email address from ${from} to ${to} at sign-in via ${method}",
 	"user.login_unlock":           "Cleared the login lock of user ${username} (ID: ${id})",
 
+	"option.mail_test":                 "Tested mail settings that are not saved: ${key}",
 	"option.passkey_domains":           "Updated Passkey domains: removed ${domains}; affected ${known}; unknown ${unknown}",
 	"option.passkey_domains_confirmed": "Confirmed removal of Passkey domains: ${domains}; affected ${known}; unknown ${unknown}",
 	"option.passkey_domains_blocked":   "Passkey domain change blocked: ${domains}; affected ${known}; unknown ${unknown}",

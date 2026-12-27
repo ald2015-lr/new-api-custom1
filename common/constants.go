@@ -112,6 +112,15 @@ var LoginLockoutEnabled = true
 var LoginLockoutMaxFailures = 10
 var LoginLockoutMinutes = 15
 
+// LoginEmailCodeEnabled asks for a code sent by email on every sign-in of an
+// account without two-factor authentication or a Passkey; an account without
+// an address adds one there. A browser that finished a sign-in with a code is
+// not asked again for the same account for LoginEmailCodeTrustMinutes
+// (0 = a code on every sign-in). Off by default: turning it on needs a
+// working mail service (controller/login_email.go).
+var LoginEmailCodeEnabled = false
+var LoginEmailCodeTrustMinutes = 30
+
 // PrivilegedSignInReviewRequired pauses, for accounts with the admin role or
 // higher, OIDC, custom OAuth and WeChat sign-ins and password reset emails.
 // It turns on when an actor below root changes a setting those sign-ins or

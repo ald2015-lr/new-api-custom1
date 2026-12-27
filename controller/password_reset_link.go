@@ -234,6 +234,8 @@ func redeemPasswordResetLink(c *gin.Context) {
 		}
 	})
 	middleware.ClearLoginLockout(c.Request.Context(), user.Id, user.Username, user.Email)
+	// Whoever knew the old password can no longer use up the sign-in codes.
+	middleware.ClearLoginEmailLimit(c.Request.Context(), user.Id)
 	linkParams["age_seconds"] = now.Unix() - link.CreatedAt
 	if cleaned {
 		linkParams["cleaned"] = true

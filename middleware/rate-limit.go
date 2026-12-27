@@ -383,6 +383,23 @@ func AuthRefreshRateLimit() func(c *gin.Context) {
 	return defNext
 }
 
+// loginEmailRequestsPerSignIn is what one sign-in may take in its email step:
+// a code sent and checked, both again for another address, and a mistake.
+const loginEmailRequestsPerSignIn = 5
+
+// LoginEmailRateLimit limits the email step of sign-ins per IP in a budget of
+// its own (LE): enough for every first step that CriticalRateLimit admits. In
+// the critical budget itself, whoever shares an address with others (an office,
+// a mobile network) was refused with the right code in hand, and the code
+// expired meanwhile. Guessing does not get cheaper: the step needs a flow that
+// only a right first step starts, and has its limits per flow and account.
+func LoginEmailRateLimit() func(c *gin.Context) {
+	if common.CriticalRateLimitEnable {
+		return rateLimitFactory(loginEmailRequestsPerSignIn*common.CriticalRateLimitNum, common.CriticalRateLimitDuration, "LE")
+	}
+	return defNext
+}
+
 func UserCriticalRateLimit(scope string) func(c *gin.Context) {
 	if !common.CriticalRateLimitEnable {
 		return defNext

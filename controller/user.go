@@ -217,6 +217,9 @@ func recordRegisterAudit(c *gin.Context, user *model.User, method string) {
 // written only when the verification completes.
 func setupLogin(user *model.User, migration *service.LegacyGitHubMigration, c *gin.Context) {
 	challenge, err := service.StartLoginVerification(user, loginMethodFromContext(c), migration)
+	if err == nil && challenge == nil && common.LoginEmailCodeEnabled {
+		challenge, err = startLoginEmailStep(c, user)
+	}
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return
@@ -379,6 +382,10 @@ func Register(c *gin.Context) {
 	if err := model.DB.Where("username = ?", cleanUser.Username).First(&insertedUser).Error; err != nil {
 		common.ApiErrorT(c, "User registration failed or user ID retrieval failed")
 		return
+	}
+	if common.EmailVerificationEnabled {
+		// The first sign-in follows at once; its code would be the second mail.
+		trustLoginBrowser(c, insertedUser.Id, insertedUser.AuthVersion, insertedUser.Email)
 	}
 	// 生成默认令牌
 	if constant.GenerateDefaultToken {
@@ -1627,9 +1634,10 @@ func ManageUser(c *gin.Context) {
 	}
 	if req.Action == "unlock_login" {
 		// Clears the login lock and failure counts of the account and its
-		// names, and the reset email limit of its address. The account row and
-		// its sessions are not touched.
+		// names, its sign-in codes of the last day, and the reset email limit of
+		// its address. The account row and its sessions are not touched.
 		wasLocked := middleware.ClearLoginLockout(c.Request.Context(), user.Id, user.Username, user.Email)
+		middleware.ClearLoginEmailLimit(c.Request.Context(), user.Id)
 		if user.Email != "" {
 			middleware.ClearPasswordResetEmailLimit(c.Request.Context(), model.NormalizeEmail(user.Email))
 		}

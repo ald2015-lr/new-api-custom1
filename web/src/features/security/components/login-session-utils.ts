@@ -61,6 +61,10 @@ export function loginMethodLabel(method: string, t: TFunction): string {
       return t('OAuth')
     case 'session':
       return t('Recent verification')
+    case 'email':
+      return t('Email code')
+    case 'trusted_browser':
+      return t('Trusted browser')
     case 'unknown':
     case '':
       return t('Unknown')

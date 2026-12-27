@@ -247,6 +247,9 @@ func TestSecurityAccountDeletionConcurrentRequestsHaveOneWinner(t *testing.T) {
 type securityMailbox struct {
 	mutex sync.Mutex
 	mail  map[string][]string
+	// onMail, if set, runs with each mail before the server confirms it, which it
+	// does not when onMail returns false.
+	onMail func(receiver string) (confirm bool)
 }
 
 // Use a real local SMTP boundary so delivery, failure and code handling are
@@ -309,7 +312,11 @@ func (mailbox *securityMailbox) receive(connection net.Conn) {
 			}
 			mailbox.mutex.Lock()
 			mailbox.mail[receiver] = append(mailbox.mail[receiver], string(message))
+			onMail := mailbox.onMail
 			mailbox.mutex.Unlock()
+			if onMail != nil && !onMail(receiver) {
+				return
+			}
 		case line == "QUIT":
 			_ = client.PrintfLine("221 Goodbye")
 			return

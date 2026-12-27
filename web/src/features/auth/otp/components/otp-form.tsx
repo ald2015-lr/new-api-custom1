@@ -16,27 +16,76 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
-import { useAuthStore } from '@/stores/auth-store'
+import {
+  useAuthStore,
+  type PendingLoginVerification,
+} from '@/stores/auth-store'
 
 import { useAuthRedirect } from '../../hooks/use-auth-redirect'
 import {
+  getLoginEmailOption,
   SecureVerificationDialog,
   useSecureVerification,
 } from '../../secure-verification'
+import {
+  forgetLoginEmailStep,
+  readLoginEmailStep,
+  type SavedLoginEmailStep,
+} from '../lib/saved-login-email-step'
+import { LoginEmailStep } from './login-email-step'
+
+/** The email step as a sign-in begins it, null for another second step. */
+function beginLoginEmailStep(
+  pending: PendingLoginVerification
+): SavedLoginEmailStep | null {
+  const option = getLoginEmailOption(pending.challenge)
+  if (!option) return null
+  return {
+    startedAt: Date.now(),
+    flowToken: pending.challenge.flow_token,
+    redirectTo: pending.redirectTo,
+    option,
+    step: option.email_required ? 'address' : 'code',
+    address: '',
+    recipient: option.email ?? '',
+    codeSent: 'no',
+    nextMailAt: null,
+  }
+}
 
 export function OtpForm() {
-  const { t } = useTranslation()
   // Transfer the pending challenge from the navigation handoff into this page's
-  // lifetime. Reloading or leaving the page cannot resume it from browser storage.
-  const pending = useRef(
-    useAuthStore.getState().auth.pendingLoginVerification
-  ).current
+  // lifetime. After a reload only the email step can go on, from the storage of
+  // the tab; leaving the page ends every one.
+  const [pending] = useState(
+    () => useAuthStore.getState().auth.pendingLoginVerification
+  )
+  const [emailStep] = useState(() =>
+    pending ? beginLoginEmailStep(pending) : readLoginEmailStep()
+  )
+
+  if (emailStep && emailStep !== 'expired') {
+    return <LoginEmailStep start={emailStep} />
+  }
+  return (
+    <LoginFactorDialog pending={pending} expired={emailStep === 'expired'} />
+  )
+}
+
+/** Finishes a sign-in with the account's authenticator code or passkey. */
+function LoginFactorDialog(props: {
+  pending: PendingLoginVerification | null
+  /** The page was loaded again after the sign-in could be finished. */
+  expired: boolean
+}) {
+  const { t } = useTranslation()
+  const { pending, expired } = props
   const initialSessionID = useRef(
     useAuthStore.getState().auth.session?.sid
   ).current
@@ -49,6 +98,11 @@ export function OtpForm() {
   useEffect(() => {
     if (completed.current) return
     if (!pending) {
+      if (expired) {
+        forgetLoginEmailStep()
+        const ended = t('Login flow expired. Please sign in again.')
+        toast.error(ended, { id: ended })
+      }
       redirectToLogin()
       return
     }
@@ -88,6 +142,7 @@ export function OtpForm() {
     }
   }, [
     pending,
+    expired,
     initialSessionID,
     sessionID,
     requestLoginVerification,

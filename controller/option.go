@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/middleware"
@@ -93,13 +94,11 @@ var (
 	// the password reset link trust: the identity endpoints and their
 	// secrets, mail delivery and ServerAddress. A change by an actor below
 	// root turns the privileged sign-in review hold on (holdPrivilegedSignIns).
-	privilegedSignInTrustOptionKeys = []string{
+	privilegedSignInTrustOptionKeys = append([]string{
 		"oidc.client_id", "oidc.client_secret", "oidc.well_known", "oidc.authorization_endpoint", "oidc.token_endpoint", "oidc.user_info_endpoint",
 		"WeChatServerAddress", "WeChatServerToken",
-		"EmailProvider", "SMTPServer", "SMTPPort", "SMTPAccount", "SMTPFrom", "SMTPToken", "SMTPSSLEnabled", "SMTPStartTLSEnabled",
-		"SMTPInsecureSkipVerify", "SMTPForceAuthLogin", "ResendApiKey", "ResendFrom",
 		"ServerAddress",
-	}
+	}, common.MailOptionKeys...)
 )
 
 // optionKeyArea returns the area of an option key.
@@ -362,6 +361,9 @@ type OptionUpdateRequest struct {
 	Key     string         `json:"key"`
 	Value   any            `json:"value"`
 	Options []OptionUpdate `json:"options,omitempty"`
+	// MailTest is needed for some of the settings that sign-ins with an email
+	// code depend on (checkLoginEmailSettings).
+	MailTest *MailTestConfirmation `json:"mail_test,omitempty"`
 }
 
 type OptionUpdate struct {
@@ -542,12 +544,23 @@ func UpdateOption(c *gin.Context) {
 		announcementLimitMu.Lock()
 		defer announcementLimitMu.Unlock()
 	}
+	loginEmail := slices.ContainsFunc(updates, func(update OptionUpdate) bool { return slices.Contains(loginEmailSettingKeys, update.Key) })
+	release := func() {}
+	if loginEmail {
+		// Held until the save, which must follow the check of all of them.
+		loginEmailSettingsMutex.Lock()
+		release = sync.OnceFunc(loginEmailSettingsMutex.Unlock)
+		defer release()
+	}
 	for _, update := range updates {
 		value, ok := checkOptionUpdate(c, update.Key, values)
 		if !ok {
 			return
 		}
 		values[update.Key] = value
+	}
+	if loginEmail && !checkLoginEmailSettings(c, values, request.MailTest, release) {
+		return
 	}
 	saveOptionUpdates(c, updates, values)
 }
@@ -619,8 +632,19 @@ func checkOptionUpdate(c *gin.Context, key string, values map[string]string) (st
 			common.ApiErrorT(c, "Cannot enable {{provider}}. Enter the {{provider}} Client ID and Client Secret first.", map[string]any{"provider": "LinuxDO OAuth"})
 			return "", false
 		}
+	case "EmailDomainWhitelist":
+		// Addresses are compared with the domains exactly, so they are stored in
+		// one form, and what cannot be one is a mistake to correct.
+		domains, unusable := common.ParseEmailDomains(value)
+		if len(unusable) > 0 {
+			common.ApiErrorT(c, "These entries are not email domains: {{entries}}. Enter one domain per line, for example example.com.", map[string]any{"entries": strings.Join(unusable, ", ")})
+			return "", false
+		}
+		value = strings.Join(domains, ",")
 	case "EmailDomainRestrictionEnabled":
-		if value == "true" && len(common.EmailDomainWhitelist) == 0 && values["EmailDomainWhitelist"] == "" {
+		// Entries that are no domain have their own message, above.
+		domains, unusable := common.ParseEmailDomains(current("EmailDomainWhitelist", strings.Join(common.EmailDomainWhitelist, ",")))
+		if value == "true" && len(domains)+len(unusable) == 0 {
 			common.ApiErrorT(c, "Cannot enable the email domain restriction. Enter the allowed email domains first.")
 			return "", false
 		}
