@@ -534,7 +534,11 @@ func RefundAllOfUser(username string, beforeStart bool, apply bool) (EmptyRefund
 		}
 		return result, err
 	}
-	result.UserId, result.Username = user.Id, user.Username
+	earlier, err := GetEmptyRefundTotals(user.Id, 0)
+	if err != nil {
+		return result, err
+	}
+	result.UserId, result.Username, result.Earlier = user.Id, user.Username, earlier
 	now := common.GetTimestamp()
 	setting.MaxDays, setting.DailyLimitQuota = int(now/(24*60*60)), common.MaxWalletQuota
 	scan, err := findEmptyRefundLogs(context.Background(), user.Id, 0, now, setting, true)
@@ -542,9 +546,6 @@ func RefundAllOfUser(username string, beforeStart bool, apply bool) (EmptyRefund
 		return result, err
 	}
 	result.Skipped = scan.Skipped
-	if result.Earlier, err = GetEmptyRefundTotals(user.Id, 0); err != nil {
-		return result, err
-	}
 	var knownCodes []string
 	if err := DB.Model(&EmptyRefund{}).Where("user_id = ? AND legacy_code IS NOT NULL", user.Id).Pluck("legacy_code", &knownCodes).Error; err != nil {
 		return result, err
