@@ -266,9 +266,10 @@ type EmptyRefundScan struct {
 	found []EmptyRefundLog // refundable, oldest first
 }
 
-// findEmptyRefundLogs reads the refundable requests between two times.
-func findEmptyRefundLogs(ctx context.Context, userId int, since int64, until int64) (*EmptyRefundScan, error) {
-	setting := operation_setting.GetEmptyRefundSetting()
+// findEmptyRefundLogs reads the refundable requests between two times. Nobody
+// waits for a page when complete is set: it then reads all of them, however
+// long that takes.
+func findEmptyRefundLogs(ctx context.Context, userId int, since int64, until int64, setting operation_setting.EmptyRefundSetting, complete bool) (*EmptyRefundScan, error) {
 	now := common.GetTimestamp()
 	scan := &EmptyRefundScan{
 		Since:      max(since, setting.StartTime, now-int64(setting.MaxDays)*24*60*60-emptyRefundClockSkew),
@@ -283,6 +284,9 @@ func findEmptyRefundLogs(ctx context.Context, userId int, since int64, until int
 	order, after, position := "id", "id > ?", []any{}
 	if clickHouse {
 		order, after, position = "created_at, request_id", "(created_at, request_id) > (?, ?)", []any{scan.Since, ""}
+	} else if complete {
+		// Older logs that were copied here later can have higher ids.
+		position = []any{0}
 	} else {
 		// Without a first id, MySQL reads the user's logs from the beginning.
 		// The lowest of many: ids follow the time only roughly.
@@ -293,7 +297,7 @@ func findEmptyRefundLogs(ctx context.Context, userId int, since int64, until int
 		position = []any{first - 1}
 	}
 	idColumn := "id"
-	if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+	if !complete && common.UsingLogDatabase(common.DatabaseTypeMySQL) {
 		// MySQL goes on with a query whose connection was closed. The limit is
 		// a little above the controller's.
 		idColumn = "/*+ MAX_EXECUTION_TIME(31000) */ id"
@@ -331,7 +335,7 @@ func findEmptyRefundLogs(ctx context.Context, userId int, since int64, until int
 		if len(logs) < emptyRefundPageSize {
 			return scan, nil
 		}
-		if read += len(logs); read >= emptyRefundReadLimit || len(scan.found) >= emptyRefundScanLimit {
+		if read += len(logs); !complete && (read >= emptyRefundReadLimit || len(scan.found) >= emptyRefundScanLimit) {
 			scan.Truncated = true
 			return scan, nil
 		}
@@ -406,7 +410,7 @@ func (scan *EmptyRefundScan) plan(db *gorm.DB, userId int, now int64) ([]EmptyRe
 // days.
 func ScanEmptyRefund(ctx context.Context, userId int, days int) (*EmptyRefundScan, error) {
 	now := common.GetTimestamp()
-	scan, err := findEmptyRefundLogs(ctx, userId, now-int64(days)*24*60*60, now)
+	scan, err := findEmptyRefundLogs(ctx, userId, now-int64(days)*24*60*60, now, operation_setting.GetEmptyRefundSetting(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -421,12 +425,23 @@ var errEmptyRefundChanged = errors.New("the refundable quota changed")
 // worth expectedQuota, the sum the user confirmed. When they are not, it
 // changes nothing and returns only the new scan.
 func RefundEmptyResponses(ctx context.Context, userId int, since int64, until int64, expectedQuota int64) (*EmptyRefund, *EmptyRefundScan, error) {
-	scan, err := findEmptyRefundLogs(ctx, userId, since, until)
+	scan, err := findEmptyRefundLogs(ctx, userId, since, until, operation_setting.GetEmptyRefundSetting(), false)
 	if err != nil {
 		return nil, nil, err
 	}
+	refund, err := scan.pay(userId, expectedQuota)
+	if refund != nil || err != nil {
+		return refund, nil, err
+	}
+	return nil, scan, nil
+}
+
+// pay credits the user's wallet with the requests found, within the day's limit
+// of the scan. When they are not worth expectedQuota any more it changes
+// nothing, returns nil and leaves the new sums in scan.
+func (scan *EmptyRefundScan) pay(userId int, expectedQuota int64) (*EmptyRefund, error) {
 	var refund *EmptyRefund
-	err = DB.Transaction(func(tx *gorm.DB) error {
+	err := DB.Transaction(func(tx *gorm.DB) error {
 		// First: no plain SELECT may run before this lock (bonus.go). It makes
 		// the refunds of one user wait for each other on every node.
 		acct, err := lockBonusAccount(tx, userId)
@@ -463,10 +478,10 @@ func RefundEmptyResponses(ctx context.Context, userId int, since int64, until in
 		return addEmptyRefundQuotaTx(tx, userId, refund.Quota)
 	})
 	if errors.Is(err, errEmptyRefundChanged) {
-		return nil, scan, nil
+		return nil, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if err := cacheIncrUserQuota(userId, refund.Quota); err != nil {
 		common.SysError(common.LogText("failed to sync the empty response refund of user %d to the quota cache: %s", userId, err.Error()))
@@ -478,7 +493,111 @@ func RefundEmptyResponses(ctx context.Context, userId int, since int64, until in
 		Quota:   int(refund.Quota),
 		Other:   NewLogOther(),
 	})
-	return refund, nil, nil
+	return refund, nil
+}
+
+// EmptyRefundUser is what RefundAllOfUser refunded, or would refund.
+type EmptyRefundUser struct {
+	UserId         int
+	Username       string
+	EmptyRefundSum                // the refundable requests; RefundCount is how many refunds paid them
+	BeforeStart    EmptyRefundSum // of these, made before the refund start time; all of them when none is set
+	FirstAt        int64          // when the first and the last of them were made
+	LastAt         int64
+	Models         map[string]EmptyRefundSum
+	Skipped        map[string]int    // by EmptyRefundSkip*
+	Earlier        EmptyRefundTotals // refunded before, by this site or the old one
+	// UnknownCodes are the codes the old refund site gave the user for requests
+	// that are not known here: it may have paid for some of BeforeStart.
+	UnknownCodes EmptyRefundSum
+}
+
+// RefundAllOfUser credits the wallet of the user of that name with every
+// refundable request in the usage logs, for the site's owner: neither the
+// refund period nor the daily limit applies, and with beforeStart not even the
+// start time. What is refunded and what is not stays the same as for the user,
+// and no request is refunded twice. Without apply it only counts. An error may
+// come with what was paid until then.
+func RefundAllOfUser(username string, beforeStart bool, apply bool) (EmptyRefundUser, error) {
+	result := EmptyRefundUser{Models: map[string]EmptyRefundSum{}}
+	setting := operation_setting.GetEmptyRefundSetting()
+	startTime := setting.StartTime
+	if beforeStart {
+		setting.StartTime = 0
+	} else if startTime == 0 {
+		return result, errors.New(common.LogText("no refund start time is set, so --after-start-time has nothing to go by"))
+	}
+	var user User
+	if err := DB.Select("id", "username").Where("username = ?", username).Take(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return result, errors.New(common.LogText("there is no user named %s", username))
+		}
+		return result, err
+	}
+	earlier, err := GetEmptyRefundTotals(user.Id, 0)
+	if err != nil {
+		return result, err
+	}
+	result.UserId, result.Username, result.Earlier = user.Id, user.Username, earlier
+	now := common.GetTimestamp()
+	setting.MaxDays, setting.DailyLimitQuota = int(now/(24*60*60)), common.MaxWalletQuota
+	scan, err := findEmptyRefundLogs(context.Background(), user.Id, 0, now, setting, true)
+	if err != nil {
+		return result, err
+	}
+	result.Skipped = scan.Skipped
+	var knownCodes []string
+	if err := DB.Model(&EmptyRefund{}).Where("user_id = ? AND legacy_code IS NOT NULL", user.Id).Pluck("legacy_code", &knownCodes).Error; err != nil {
+		return result, err
+	}
+	var codes []Redemption
+	namePrefix := emptyRefundCodePrefix + user.Username + "-"
+	if err := DB.Unscoped().Where("name LIKE ? ESCAPE '!'", escapeLikeLiteral(namePrefix, "!")+"%").Find(&codes).Error; err != nil {
+		return result, err
+	}
+	for i := range codes {
+		code := &codes[i]
+		// The time follows, unless the code is of a user with a longer name.
+		ofUser := !strings.Contains(strings.TrimPrefix(code.Name, namePrefix), "-")
+		paid := code.Status == common.RedemptionCodeStatusUsed || isUsableRedemption(code)
+		if ofUser && paid && !slices.Contains(knownCodes, code.Key) {
+			result.UnknownCodes.RefundCount++
+			result.UnknownCodes.Quota += int64(code.Quota)
+		}
+	}
+	// Billing waits for each transaction.
+	for logs := range slices.Chunk(scan.found, emptyRefundScanLimit) {
+		part := *scan
+		part.found = logs
+		quota := sumEmptyRefundQuota(logs)
+		if apply {
+			refund, err := part.pay(user.Id, quota)
+			if err != nil {
+				return result, err
+			}
+			if refund == nil {
+				return result, errors.New(common.LogText("some of the requests were just refunded, by the user or by another run of this command"))
+			}
+		}
+		result.RefundCount++
+		for _, log := range logs {
+			result.LogCount++
+			result.Quota += log.Quota
+			sum := result.Models[log.ModelName]
+			sum.LogCount++
+			sum.Quota += log.Quota
+			result.Models[log.ModelName] = sum
+			if startTime == 0 || log.LogTime < startTime {
+				result.BeforeStart.LogCount++
+				result.BeforeStart.Quota += log.Quota
+			}
+			if result.FirstAt == 0 || log.LogTime < result.FirstAt {
+				result.FirstAt = log.LogTime
+			}
+			result.LastAt = max(result.LastAt, log.LogTime)
+		}
+	}
+	return result, nil
 }
 
 // addEmptyRefundQuotaTx moves a refund (negative: a refund taken back) between
