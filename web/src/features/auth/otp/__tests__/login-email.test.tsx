@@ -50,7 +50,7 @@ import { OtpForm } from '../components/otp-form'
 
 const SEND = '/api/user/login/email/send'
 const VERIFY = '/api/user/login/email/verify'
-const MASKED = '***@example.com'
+const MASKED = 'a***a@example.com'
 
 const bundle: AuthBundle = {
   access_token: 'completed-login',
@@ -765,7 +765,7 @@ describe('Email code of an account without an address', () => {
 
 describe('Email code of an account whose address the site refuses', () => {
   const refused: Partial<LoginEmailOption> = {
-    email: '***@qq.com',
+    email: 'l***s@qq.com',
     email_change_required: true,
     email_change_reason: 'qq_number',
   }
@@ -780,11 +780,6 @@ describe('Email code of an account whose address the site refuses', () => {
       email_change_required: true,
       ...option,
     })
-  const pastTheWait = () =>
-    act(() => {
-      vi.setSystemTime(Date.now() + 60_000)
-      document.dispatchEvent(new Event('visibilitychange'))
-    })
 
   beforeEach(() => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
@@ -792,7 +787,7 @@ describe('Email code of an account whose address the site refuses', () => {
 
   it('takes the code to the old address, then a QQ number address and its code, and signs in only then', async () => {
     const post = mockServer({
-      send: [sent('***@qq.com'), sent('123456789@qq.com')],
+      send: [sent('l***s@qq.com'), sent('123456789@qq.com')],
       verify: [{ success: true, data: needsAnother() }, signedIn],
     })
     const { router } = renderStep({ challenge: emailChallenge(refused) })
@@ -814,11 +809,8 @@ describe('Email code of an account whose address the site refuses', () => {
     expect(router.state.location.pathname).toBe('/otp')
     expect(useAuthStore.getState().auth.user).toBeNull()
 
-    // The wait for the next mail goes on from the first code.
-    expect(
-      screen.getByRole('button', { name: /^Send code in (1:00|0:5\d)$/ })
-    ).toBeDisabled()
-    pastTheWait()
+    // The first mail to another address need not wait.
+    expect(screen.getByRole('button', { name: 'Send code' })).toBeEnabled()
     await user.type(field, 'letters@qq.com{Enter}')
     expect(
       await screen.findByText(
@@ -891,7 +883,7 @@ describe('Email code of an account whose address the site refuses', () => {
 
   it('asks for the new address when the answer to the first code got lost', async () => {
     mockServer({
-      send: [sent('***@qq.com')],
+      send: [sent('l***s@qq.com')],
       verify: [
         new AxiosError('Network Error', 'ERR_NETWORK'),
         refusal('LOGIN_EMAIL_REQUIRED', 'Enter your email address.', {

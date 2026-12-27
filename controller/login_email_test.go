@@ -262,7 +262,7 @@ func TestLoginEmailCodeChallenge(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		common.LoginEmailCodeEnabled = enabled
 		for name, methods := range map[string]string{
-			"with-address": `[{"method":"email","available":true,"email":"***@example.com"}]`,
+			"with-address": `[{"method":"email","available":true,"email":"w***h@example.com"}]`,
 			"no-address":   `[{"method":"email","available":true,"email_required":true}]`,
 			"two-factor":   `[{"method":"2fa","available":true}]`,
 			"passkey":      `[{"method":"passkey"`,
@@ -315,7 +315,7 @@ func TestLoginEmailCodeSignIn(t *testing.T) {
 	assert.Equal(t, 5, expired.Data.AttemptsLeft)
 	sent := browser.send(flow, "attacker@example.com")
 	require.True(t, sent.Success, sent.raw)
-	assert.Equal(t, "***@example.com", sent.Data.Email)
+	assert.Equal(t, "a***a@example.com", sent.Data.Email)
 	assert.InDelta(t, time.Now().Add(10*time.Minute).Unix(), sent.Data.ExpiresAt, 5)
 	assert.InDelta(t, time.Now().Add(time.Minute).Unix(), sent.Data.ResendAt, 5)
 	assert.Zero(t, mailCount(env.mailbox, "attacker@example.com"), "the account's address counts, not the request's")
@@ -517,7 +517,7 @@ func TestLoginEmailCodeAddsTheMissingAddress(t *testing.T) {
 	require.NoError(t, env.db.Model(user).Update("email", "dora@example.com").Error)
 	changed := browser.verify(flow, env.mailbox.code(t, "dora-old@example.com"))
 	assert.Equal(t, "LOGIN_EMAIL_CHANGED", changed.Code)
-	assert.Equal(t, "***@example.com", changed.Data.Email)
+	assert.Equal(t, "d***a@example.com", changed.Data.Email)
 	assert.Equal(t, "dora@example.com", address(user.Id))
 	assert.Zero(t, sessionCount(t, user.Id))
 	require.True(t, browser.send(flow, "dora-old@example.com").Success)
@@ -592,7 +592,7 @@ func TestLoginEmailCodeReplacesARefusedAddress(t *testing.T) {
 
 	// No rule, or one that no address could meet: nothing is asked.
 	browser := env.browser(t, 0, authGuardTestIP)
-	assert.Contains(t, browser.login("mail-jana").raw, `"methods":[{"method":"email","available":true,"email":"***@qq.com"}]`)
+	assert.Contains(t, browser.login("mail-jana").raw, `"methods":[{"method":"email","available":true,"email":"l***s@qq.com"}]`)
 	browser.signIn("mail-jana", "letters@qq.com")
 	assert.NotEmpty(t, browser.login("mail-jana").Data.AccessToken, "a trusted browser")
 	common.EmailDomainRestrictionEnabled, common.EmailDomainWhitelist = true, nil
@@ -602,12 +602,12 @@ func TestLoginEmailCodeReplacesARefusedAddress(t *testing.T) {
 	// Part one: the code goes to the address of the account only.
 	common.EmailQQNumericOnlyEnabled = true
 	challenge := browser.login("mail-jana")
-	assert.Contains(t, challenge.raw, `"methods":[{"method":"email","available":true,"email":"***@qq.com","email_change_required":true,"email_change_reason":"qq_number"}]`,
+	assert.Contains(t, challenge.raw, `"methods":[{"method":"email","available":true,"email":"l***s@qq.com","email_change_required":true,"email_change_reason":"qq_number"}]`,
 		"also in a trusted browser")
 	flow := challenge.Data.FlowToken
 	sent := browser.send(flow, "123456789@qq.com")
 	require.True(t, sent.Success, sent.raw)
-	assert.Equal(t, "***@qq.com", sent.Data.Email)
+	assert.Equal(t, "l***s@qq.com", sent.Data.Email)
 	assert.Zero(t, mailCount(env.mailbox, "123456789@qq.com"), "nothing replaces an address that is not proved")
 	old := env.mailbox.code(t, "letters@qq.com")
 	for left := 4; left > 0; left-- {
@@ -630,10 +630,8 @@ func TestLoginEmailCodeReplacesARefusedAddress(t *testing.T) {
 		assert.True(t, again.Data.EmailRequired && again.Data.EmailChangeRequired, "%s: %s", name, again.raw)
 	}
 
-	// Part two: an address the site accepts and nobody else has. The wait for
-	// the next mail is that of the first part, the attempts are not.
-	assert.Equal(t, "LOGIN_EMAIL_WAIT", browserFor().send(flow, "123456789@qq.com").Code)
-	env.endResendWait(t)
+	// Part two: an address the site accepts and nobody else has. Its first mail
+	// need not wait for the one of part one, and its attempts are its own.
 	for _, refused := range []string{"letters@qq.com", "other-letters@qq.com"} {
 		answer := browserFor().send(flow, refused)
 		assert.Equal(t, "EMAIL_ADDRESS_REJECTED", answer.Code, refused)

@@ -159,6 +159,8 @@ export function useLoginEmailCode(options: LoginEmailCodeOptions) {
 
   /** The next code goes to an address that the user has to type. */
   const askForAddress = (next?: LoginEmailOption) => {
+    // The first mail to another address need not wait.
+    wait.stop()
     setOption(next ?? { ...option, email_required: true })
     setCode('')
     setCodeSent('no')

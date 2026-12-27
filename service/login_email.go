@@ -111,7 +111,7 @@ func LoginEmailMethod(account *model.User, proved bool) VerificationMethodOption
 		option.EmailChangeRequired, option.EmailChangeReason = true, reason
 	}
 	if email != "" && !proved {
-		option.Email = common.MaskEmail(email)
+		option.Email = common.MaskEmailMiddle(email)
 		return option
 	}
 	option.EmailRequired, option.EmailRules = true, CurrentAccountEmailRules()
@@ -261,7 +261,7 @@ func (login *LoginEmailVerification) SendCode(email string, isNew bool, lang str
 	}
 	sent := &LoginEmailSent{Email: email}
 	if !isNew {
-		sent.Email = common.MaskEmail(email)
+		sent.Email = common.MaskEmailMiddle(email)
 	}
 	if err := login.mailCode(email, isNew, codes.New, lang); err != nil {
 		var unconfirmed *common.MailUnconfirmedError
@@ -453,14 +453,14 @@ func (login *LoginEmailVerification) Complete(ip, userAgent string) (*LoginEmail
 
 // requireAnotherAddress turns the step of an account with a refused address, on
 // the right code to that address, into the step that replaces it. It is the
-// only way there. The new address has its own attempts; the wait for the next
-// mail goes on.
+// only way there. The new address has its own attempts and its first mail need
+// not wait; the mail limits of the account count both.
 func (login *LoginEmailVerification) requireAnotherAddress(right loginEmailCode) (*LoginChallenge, error) {
 	if err := login.update(func(code *loginEmailCode) error {
 		if code.Proved || code.New || code.Hash != right.Hash || code.Account != right.Email {
 			return ErrLoginEmailCodeExpired
 		}
-		*code = loginEmailCode{Account: code.Account, Proved: true, ResendAt: code.ResendAt}
+		*code = loginEmailCode{Account: code.Account, Proved: true}
 		return nil
 	}); err != nil {
 		return nil, err
