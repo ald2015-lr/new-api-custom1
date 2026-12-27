@@ -245,7 +245,7 @@ func ImportEmptyRefunds(database string, apply bool, progress func(step EmptyRef
 
 	// Emptying the old site's database moved its start time forward: what it
 	// refunded before is not known any more. Without any start time the
-	// refund stays off, and no user can search further back than this one.
+	// refund stays off; this one is as far back as users can search by default.
 	var oldStart string
 	if err := DB.Raw("SELECT v FROM `" + database + "`.`system_settings` WHERE k = 'log_start_time'").Scan(&oldStart).Error; err != nil {
 		return result, err
@@ -253,7 +253,7 @@ func ImportEmptyRefunds(database string, apply bool, progress func(step EmptyRef
 	current := operation_setting.GetEmptyRefundSetting().StartTime
 	start, _ := strconv.ParseInt(oldStart, 10, 64)
 	if start = max(start, current); start == 0 {
-		start = common.GetTimestamp() - operation_setting.EmptyRefundMaxDays*24*60*60
+		start = common.GetTimestamp() - operation_setting.EmptyRefundDefaultDays*24*60*60
 	}
 	if start == current {
 		return result, nil

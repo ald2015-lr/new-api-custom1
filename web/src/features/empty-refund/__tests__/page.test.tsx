@@ -223,6 +223,20 @@ describe('empty response refund page', () => {
     expect(period).toHaveValue('14')
   })
 
+  it('offers half a year and a whole one when the longest period is 365 days', async () => {
+    mockReads({ summary: { max_days: 365 } })
+    renderPage()
+
+    const period = await screen.findByRole('combobox', { name: 'Period' })
+    expect(
+      within(period)
+        .getAllByRole('option')
+        .slice(-3)
+        .map((option) => option.textContent)
+    ).toEqual(['Last 90 days', 'Last 180 days', 'Last 365 days'])
+    expect(period).toHaveValue('30')
+  })
+
   it('refunds the times and the sum of the shown result', async () => {
     const get = mockReads({ scans: [foundScan] })
     const post = vi
