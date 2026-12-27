@@ -32,8 +32,8 @@ import (
 // The row with the empty address and token 0 has the rest of the day, when a
 // user's addresses were too many to keep each (userIpsPerDay).
 type UserIpUsage struct {
-	UserId    int    `gorm:"primaryKey;autoIncrement:false;index:idx_user_ip_usages_ip,priority:3"`
-	Day       int64  `gorm:"primaryKey;autoIncrement:false;index:idx_user_ip_usages_ip,priority:2;index:idx_user_ip_usages_day"` // when it began
+	UserId    int    `gorm:"primaryKey;autoIncrement:false;index:idx_user_ip_usages_ip,priority:2"`
+	Day       int64  `gorm:"primaryKey;autoIncrement:false;index:idx_user_ip_usages_ip,priority:3;index:idx_user_ip_usages_day"` // when it began
 	TokenId   int    `gorm:"primaryKey;autoIncrement:false"`
 	Ip        string `gorm:"primaryKey;type:varchar(45);index:idx_user_ip_usages_ip,priority:1"`
 	Requests  int64  `gorm:"not null"`

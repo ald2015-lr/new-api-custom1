@@ -188,7 +188,13 @@ func GetUserIps(ctx context.Context, userId int, days int) (*UserIpReport, error
 			Ip    string
 			Users int
 		}
-		err := r.table("ip, COUNT(DISTINCT user_id) AS users").Where("ip IN ? AND day >= ? AND user_id <> ?", ips, r.start, userId).Group("ip").Find(&others).Error
+		// MySQL finds the users of an address in the index without reading each
+		// of their days. With COUNT(DISTINCT user_id) it reads them all, which
+		// are very many when a proxy does not pass on the addresses of the users.
+		users := unprepared(r.ctx).Model(&UserIpUsage{}).Select("ip, user_id").Where("ip IN ? AND user_id <> ?", ips, userId).
+			Group("ip, user_id").Having("MAX(day) >= ?", r.start)
+		db := unprepared(r.ctx)
+		err := db.Table("(?) AS used", users).Select(quotaDataColumns(db, "ip, COUNT(*) AS users", "")).Group("ip").Find(&others).Error
 		for _, other := range others {
 			byIp[other.Ip].OtherUsers = other.Users
 		}
