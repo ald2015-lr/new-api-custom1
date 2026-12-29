@@ -61,7 +61,9 @@ type OutageRefundResult struct {
 	Quota             int64
 	SubscriptionQuota int64
 	Bonus             int64
+	CompensatedBefore int // users with a compensation for a time that overlaps, whatever the models
 	RefundedBefore    int // requests refunded before, by whichever way
+	Tasks             int // requests for videos and the like: the gateway refunds failed ones itself
 	SubscriptionOver  int // requests of a subscription that ended or was reset since
 	Blocked           int // users who are disabled or deleted: they get nothing
 	FailedOnly        int // users whose requests all failed, unless IncludeFailed
@@ -83,7 +85,7 @@ type outageCharge struct {
 // gets something. An error may come with what was paid until then.
 func RefundOutage(spec OutageRefundSpec, apply bool, report func(OutageRefundUser)) (OutageRefundResult, error) {
 	result := OutageRefundResult{Models: map[string]int{}}
-	charges, err := findOutageCharges(spec, result.Models)
+	charges, err := findOutageCharges(spec, &result)
 	if err != nil {
 		return result, err
 	}
@@ -142,6 +144,9 @@ func RefundOutage(spec OutageRefundSpec, apply bool, report func(OutageRefundUse
 			paid.Quota += refund.Quota
 			paid.SubscriptionQuota += refund.SubscriptionQuota
 			paid.Bonus += refund.Bonus
+			if left.compensatedBefore {
+				result.CompensatedBefore++
+			}
 			result.RefundedBefore += left.refundedBefore
 			result.SubscriptionOver += left.subscriptionOver
 		}
@@ -164,9 +169,9 @@ func RefundOutage(spec OutageRefundSpec, apply bool, report func(OutageRefundUse
 }
 
 // findOutageCharges returns the charged requests of each user who called the
-// models of spec, and counts them by model. Who called them for free, or only
-// had requests that cannot be told apart, is there without a charge.
-func findOutageCharges(spec OutageRefundSpec, models map[string]int) (map[int][]outageCharge, error) {
+// models of spec, and counts them in result. Who called them for free, or only
+// had requests that are not refunded, is there without a charge.
+func findOutageCharges(spec OutageRefundSpec, result *OutageRefundResult) (map[int][]outageCharge, error) {
 	condition, pattern, err := buildLogLikeCondition("model_name", spec.ModelPrefix+"%")
 	if err != nil {
 		return nil, err
@@ -183,6 +188,7 @@ func findOutageCharges(spec OutageRefundSpec, models map[string]int) (map[int][]
 		for i := range logs {
 			log := &logs[i]
 			var other struct {
+				IsTask               bool   `json:"is_task"`
 				BillingSource        string `json:"billing_source"`
 				WalletQuotaDeducted  int64  `json:"wallet_quota_deducted"`
 				SubscriptionId       int    `json:"subscription_id"`
@@ -194,9 +200,12 @@ func findOutageCharges(spec OutageRefundSpec, models map[string]int) (map[int][]
 			}
 			charge := outageCharge{log: EmptyRefundLog{UserId: log.UserId, LogKey: emptyRefundLogKey(log.Id, log.RequestId), RequestId: log.RequestId,
 				LogTime: log.CreatedAt, ModelName: log.ModelName, PromptTokens: log.PromptTokens}}
-			switch quota := int64(max(log.Quota, 0)); other.BillingSource {
-			case "free_group":
-			case "subscription":
+			switch quota := int64(max(log.Quota, 0)); {
+			case other.IsTask:
+				// Its log says neither who paid nor whether it was refunded.
+				result.Tasks++
+			case other.BillingSource == "free_group":
+			case other.BillingSource == "subscription":
 				charge.wallet = min(quota, max(other.WalletQuotaDeducted, 0))
 				charge.subscription = min(quota-charge.wallet, max(other.SubscriptionConsumed, 0))
 				charge.subscriptionId = other.SubscriptionId
@@ -207,7 +216,7 @@ func findOutageCharges(spec OutageRefundSpec, models map[string]int) (map[int][]
 			_, copied := seen[charge.log.LogKey]
 			if charge.log.LogKey != "" && !copied && charge.wallet+charge.subscription > 0 {
 				seen[charge.log.LogKey] = struct{}{}
-				models[log.ModelName]++
+				result.Models[log.ModelName]++
 				userCharges = append(userCharges, charge)
 			}
 			charges[log.UserId] = userCharges
@@ -218,8 +227,9 @@ func findOutageCharges(spec OutageRefundSpec, models map[string]int) (map[int][]
 
 // outageLeftOut counts requests that payOutageRefund did not refund.
 type outageLeftOut struct {
-	refundedBefore   int
-	subscriptionOver int
+	compensatedBefore bool
+	refundedBefore    int
+	subscriptionOver  int
 }
 
 // payOutageRefund refunds charges to one user and adds the compensation, unless
@@ -249,7 +259,7 @@ func payOutageRefund(spec OutageRefundSpec, userId int, charges []outageCharge, 
 				Count(&before).Error; err != nil {
 				return err
 			}
-			if before == 0 {
+			if left.compensatedBefore = before > 0; !left.compensatedBefore {
 				refund.Bonus = spec.Bonus
 			}
 		}

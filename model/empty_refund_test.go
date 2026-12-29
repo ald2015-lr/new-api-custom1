@@ -339,6 +339,7 @@ func TestEmptyRefund(t *testing.T) {
 				call(subscriber, "[Key]claude-a", 1600, 50, fmt.Sprintf(`{"billing_source":"subscription","subscription_id":%d,"subscription_consumed":50,"wallet_quota_deducted":0}`, subs[1].Id))
 				call(subscriber, "[Key]claude-a", 1600, 80, `{"billing_source":"free_group"}`)
 				call(banned, "[Key]claude-a", 1600, 70, wallet)
+				call(payer, "[Key]claude-video", 1600, 500, `{"is_task":true,"task_id":"t"}`)
 				require.NoError(t, LOG_DB.Create(&Log{UserId: failedOnly.Id, CreatedAt: now - 1200, Type: LogTypeError, ModelName: "[Key]claude-a"}).Error)
 				require.NoError(t, LOG_DB.Create(&Log{UserId: other.Id, CreatedAt: now - 1200, Type: LogTypeConsume, ModelName: "[Key]claude-a", Quota: 60}).Error) // a channel test
 				operation_setting.SetEmptyRefundSetting(operation_setting.EmptyRefundSetting{Enabled: true, MaxDays: 90, DailyLimitQuota: 100})
@@ -367,7 +368,7 @@ func TestEmptyRefund(t *testing.T) {
 					require.NoError(t, err)
 					assert.Equal(t, want, paid)
 					assert.Equal(t, OutageRefundResult{Models: map[string]int{"[Key]claude-a": 5, "[Key]claude-b": 1}, Users: 2, Compensated: 2, LogCount: 3, Quota: 360, SubscriptionQuota: 70, Bonus: 50,
-						RefundedBefore: 1, SubscriptionOver: 1, Blocked: 1, FailedOnly: 1}, result)
+						RefundedBefore: 1, Tasks: 1, SubscriptionOver: 1, Blocked: 1, FailedOnly: 1}, result)
 					if !apply {
 						assert.Equal(t, before, quotas(), "a preview pays nothing")
 					}
@@ -387,7 +388,7 @@ func TestEmptyRefund(t *testing.T) {
 				spec.Since, spec.IncludeFailed = now-1700, true
 				result, err := RefundOutage(spec, true, func(OutageRefundUser) {})
 				require.NoError(t, err)
-				assert.Equal(t, []int64{2, 1, 1, 7, 25}, []int64{int64(result.Users), int64(result.Compensated), int64(result.LogCount), result.Quota, result.Bonus})
+				assert.Equal(t, []int64{2, 1, 2, 1, 7, 25}, []int64{int64(result.Users), int64(result.Compensated), int64(result.CompensatedBefore), int64(result.LogCount), result.Quota, result.Bonus})
 				after[0], after[1], after[4] = after[0]+7, after[1]-7, 1025
 				assert.Equal(t, after, quotas())
 
@@ -396,7 +397,7 @@ func TestEmptyRefund(t *testing.T) {
 				require.NoError(t, LOG_DB.Model(&Log{}).Where("user_id = ? AND type = ?", payer.Id, LogTypeConsume).Update("completion_tokens", 0).Error)
 				scan, err := ScanEmptyRefund(ctx, payer.Id, 1)
 				require.NoError(t, err)
-				assert.Equal(t, []int64{4, 20, 89}, []int64{int64(scan.Count), scan.Quota, scan.Remaining}, "only the four requests outside of it")
+				assert.Equal(t, []int64{4, 20, 89, 1}, []int64{int64(scan.Count), scan.Quota, scan.Remaining, int64(scan.TooLargeCount)}, "only the five requests outside of it")
 			})
 
 			t.Run("parallel refunds of a service failure pay once", func(t *testing.T) {

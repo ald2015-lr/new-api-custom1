@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 
@@ -80,7 +81,9 @@ func RunOutageRefundCLI(args []string, stdout, stderr io.Writer) int {
 		count int
 		text  string
 	}{
+		{result.CompensatedBefore, "no compensation: %d users had one for a time that overlaps, for whichever models"},
 		{result.RefundedBefore, "left out: %d requests that were refunded before"},
+		{result.Tasks, "left out: %d requests for videos, images or music that run as tasks"},
 		{result.SubscriptionOver, "left out: %d requests paid by a subscription that ended or was reset since"},
 		{result.Blocked, "left out: %d users who are disabled or deleted"},
 		{result.FailedOnly, "%d more users only had failed requests, which cost nothing; --include-failed compensates them too"},
@@ -88,6 +91,9 @@ func RunOutageRefundCLI(args []string, stdout, stderr io.Writer) int {
 		if note.count > 0 {
 			fmt.Fprintln(stdout, common.LogText(note.text, note.count))
 		}
+	}
+	if !constant.ErrorLogEnabled {
+		fmt.Fprintln(stdout, common.LogText("failed requests are not logged here (ERROR_LOG_ENABLED is off), so users who only had failed requests are not known"))
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, common.LogText("stopped at an error: %s; run the same command again to go on", err.Error()))
