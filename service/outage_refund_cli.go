@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -29,6 +30,7 @@ const maxOutageWindow = 7 * 24 * time.Hour
 // (model.RefundOutage). Without --apply it only lists them. It returns the exit
 // code.
 func RunOutageRefundCLI(args []string, stdout, stderr io.Writer) int {
+	common.SetLogLanguage(os.Getenv("DEFAULT_LANGUAGE")) // the server does it in InitEnv
 	flags := flag.NewFlagSet("outage-refund", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	modelPrefix := flags.String("model", "", "")

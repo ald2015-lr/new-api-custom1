@@ -134,6 +134,7 @@ func RefundOutage(spec OutageRefundSpec, apply bool, report func(OutageRefundUse
 			parts = [][]outageCharge{nil}
 		}
 		var payErr error
+		compensatedBefore := false
 		for _, part := range parts {
 			var refund OutageRefund
 			var left outageLeftOut
@@ -144,11 +145,12 @@ func RefundOutage(spec OutageRefundSpec, apply bool, report func(OutageRefundUse
 			paid.Quota += refund.Quota
 			paid.SubscriptionQuota += refund.SubscriptionQuota
 			paid.Bonus += refund.Bonus
-			if left.compensatedBefore {
-				result.CompensatedBefore++
-			}
+			compensatedBefore = compensatedBefore || left.compensatedBefore
 			result.RefundedBefore += left.refundedBefore
 			result.SubscriptionOver += left.subscriptionOver
+		}
+		if compensatedBefore {
+			result.CompensatedBefore++
 		}
 		if paid.LogCount > 0 || paid.Bonus > 0 {
 			result.Users++
@@ -349,13 +351,13 @@ func payOutageRefund(spec OutageRefundSpec, userId int, charges []outageCharge, 
 	}
 	var content []*common.Message
 	if refund.LogCount > 0 {
-		content = append(content, common.NewMessage("Service failure: refunded {{count}} requests in full", map[string]any{"count": refund.LogCount}))
+		content = append(content, common.NewMessage("Service problem: refunded the cost of {{count}} requests", map[string]any{"count": refund.LogCount}))
 	}
 	if refund.SubscriptionQuota > 0 {
-		content = append(content, common.NewMessage("{{quota}} of it went back to the subscription", map[string]any{"quota": logger.FormatQuota(int(refund.SubscriptionQuota))}))
+		content = append(content, common.NewMessage("another {{quota}} went back to the subscription", map[string]any{"quota": logger.FormatQuota(int(refund.SubscriptionQuota))}))
 	}
 	if refund.Bonus > 0 {
-		content = append(content, common.NewMessage("Compensation for the service failure: {{quota}}", map[string]any{"quota": logger.FormatQuota(int(refund.Bonus))}))
+		content = append(content, common.NewMessage("Compensation for the service problem: {{quota}}", map[string]any{"quota": logger.FormatQuota(int(refund.Bonus))}))
 	}
 	RecordTaskBillingLog(RecordTaskBillingLogParams{UserId: userId, LogType: LogTypeRefund, Content: content, Quota: int(refund.Quota + refund.Bonus), Other: NewLogOther()})
 	return refund, left, nil
