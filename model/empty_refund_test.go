@@ -99,7 +99,7 @@ func TestBeijingDayStart(t *testing.T) {
 }
 
 func TestEmptyRefund(t *testing.T) {
-	models := []any{&User{}, &TopUp{}, &Redemption{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}, &Option{}, &SystemTask{}, &EmptyRefund{}, &EmptyRefundLog{}}
+	models := []any{&User{}, &TopUp{}, &Redemption{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}, &Option{}, &SystemTask{}, &UserSubscription{}, &EmptyRefund{}, &EmptyRefundLog{}, &OutageRefund{}}
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
 		t.Run(dialect, func(t *testing.T) {
 			setupBonusTest(t)
@@ -309,6 +309,114 @@ func TestEmptyRefund(t *testing.T) {
 				paid, err = RefundAllOfUser(user.Username, true, true)
 				require.NoError(t, err)
 				assert.Equal(t, []int64{2, 17, 2, now - 500*24*60*60, now - 40}, []int64{paid.LogCount, paid.Quota, paid.BeforeStart.LogCount, paid.FirstAt, paid.LastAt})
+			})
+
+			t.Run("a service failure is refunded in full and compensated once", func(t *testing.T) {
+				payer, subscriber := setup(t, 100), createReserveTestUser(t, 1000)
+				failedOnly, banned, other := createReserveTestUser(t, 1000), createReserveTestUser(t, 1000), createReserveTestUser(t, 1000)
+				require.NoError(t, DB.Model(&User{}).Where("id = ?", banned.Id).Update("status", common.UserStatusDisabled).Error)
+				require.NoError(t, DB.Model(&User{}).Where("id IN ?", []int{payer.Id, subscriber.Id}).Update("used_quota", 9000).Error)
+				subs := []UserSubscription{
+					{UserId: subscriber.Id, Status: "active", EndTime: now + 1000, AmountTotal: 5000, AmountUsed: 700, LastResetTime: now - 5000},
+					{UserId: subscriber.Id, Status: "active", EndTime: now + 1000, AmountTotal: 5000, AmountUsed: 60, LastResetTime: now - 100},
+				}
+				require.NoError(t, DB.Create(&subs).Error)
+				call := func(user User, name string, age int64, quota int, other string) {
+					t.Helper()
+					require.NoError(t, LOG_DB.Create(&Log{UserId: user.Id, CreatedAt: now - age, Type: LogTypeConsume, ModelName: name, PromptTokens: 10, CompletionTokens: 5, Quota: quota,
+						TokenId: 1, RequestId: common.GetRandomString(12), Other: other}).Error)
+				}
+				const wallet = `{"billing_source":"wallet","request_path":"/v1/messages"}`
+				call(payer, "[Key]claude-a", 2000, 300, wallet)
+				call(payer, "[Key]claude-b", 1000, 40, wallet) // the last second
+				empty(t, payer.Id, 1500, 11)
+				require.NoError(t, LOG_DB.Model(&Log{}).Where("quota = 11").Update("model_name", "[Key]claude-a").Error)
+				call(payer, "[Key]claude-a", 999, 5, wallet)
+				call(payer, "[Key]claude-a", 2001, 5, wallet)
+				call(payer, "[Key]gemini", 1500, 5, wallet)
+				call(payer, "claude-a", 1500, 5, wallet)
+				call(subscriber, "[Key]claude-a", 1600, 90, fmt.Sprintf(`{"billing_source":"subscription","subscription_id":%d,"subscription_consumed":70,"wallet_quota_deducted":20}`, subs[0].Id))
+				call(subscriber, "[Key]claude-a", 1600, 50, fmt.Sprintf(`{"billing_source":"subscription","subscription_id":%d,"subscription_consumed":50,"wallet_quota_deducted":0}`, subs[1].Id))
+				call(subscriber, "[Key]claude-a", 1600, 80, `{"billing_source":"free_group"}`)
+				call(banned, "[Key]claude-a", 1600, 70, wallet)
+				require.NoError(t, LOG_DB.Create(&Log{UserId: failedOnly.Id, CreatedAt: now - 1200, Type: LogTypeError, ModelName: "[Key]claude-a"}).Error)
+				require.NoError(t, LOG_DB.Create(&Log{UserId: other.Id, CreatedAt: now - 1200, Type: LogTypeConsume, ModelName: "[Key]claude-a", Quota: 60}).Error) // a channel test
+				operation_setting.SetEmptyRefundSetting(operation_setting.EmptyRefundSetting{Enabled: true, MaxDays: 90, DailyLimitQuota: 100})
+				self, _, err := RefundEmptyResponses(ctx, payer.Id, now-1501, now-1499, 11)
+				require.NoError(t, err)
+				require.NotNil(t, self)
+
+				quotas := func() []int {
+					var users []User
+					require.NoError(t, DB.Order("id").Find(&users).Error)
+					list := []int{}
+					for _, user := range users {
+						list = append(list, user.Quota, user.UsedQuota)
+					}
+					return list
+				}
+				spec := OutageRefundSpec{ModelPrefix: "[Key]claude", Since: now - 2000, Until: now - 1000, Bonus: 25}
+				want := []OutageRefundUser{
+					{UserId: payer.Id, Username: payer.Username, LogCount: 2, Quota: 340, Bonus: 25},
+					{UserId: subscriber.Id, Username: subscriber.Username, LogCount: 1, Quota: 20, SubscriptionQuota: 70, Bonus: 25},
+				}
+				before := quotas()
+				for _, apply := range []bool{false, true} {
+					var paid []OutageRefundUser
+					result, err := RefundOutage(spec, apply, func(user OutageRefundUser) { paid = append(paid, user) })
+					require.NoError(t, err)
+					assert.Equal(t, want, paid)
+					assert.Equal(t, OutageRefundResult{Models: map[string]int{"[Key]claude-a": 5, "[Key]claude-b": 1}, Users: 2, Compensated: 2, LogCount: 3, Quota: 360, SubscriptionQuota: 70, Bonus: 50,
+						RefundedBefore: 1, SubscriptionOver: 1, Blocked: 1, FailedOnly: 1}, result)
+					if !apply {
+						assert.Equal(t, before, quotas(), "a preview pays nothing")
+					}
+				}
+				after := []int{1011 + 365, 8989 - 340, 1045, 9000 - 90, 1000, 0, 1000, 0, 1000, 0}
+				assert.Equal(t, after, quotas())
+				var used []int64
+				require.NoError(t, DB.Model(&UserSubscription{}).Order("id").Pluck("amount_used", &used).Error)
+				assert.Equal(t, []int64{630, 60}, used)
+				var log Log
+				require.NoError(t, LOG_DB.Where("user_id = ? AND type = ?", subscriber.Id, LogTypeRefund).Take(&log).Error)
+				assert.Equal(t, 45, log.Quota)
+
+				// Another run, also with other times that overlap, pays only what
+				// is new, and whoever only failed when asked to.
+				call(payer, "[Key]claude-a", 1300, 7, wallet)
+				spec.Since, spec.IncludeFailed = now-1700, true
+				result, err := RefundOutage(spec, true, func(OutageRefundUser) {})
+				require.NoError(t, err)
+				assert.Equal(t, []int64{2, 1, 1, 7, 25}, []int64{int64(result.Users), int64(result.Compensated), int64(result.LogCount), result.Quota, result.Bonus})
+				after[0], after[1], after[4] = after[0]+7, after[1]-7, 1025
+				assert.Equal(t, after, quotas())
+
+				// The user cannot have them refunded again, and the page's limit of
+				// the day does not count them.
+				require.NoError(t, LOG_DB.Model(&Log{}).Where("user_id = ? AND type = ?", payer.Id, LogTypeConsume).Update("completion_tokens", 0).Error)
+				scan, err := ScanEmptyRefund(ctx, payer.Id, 1)
+				require.NoError(t, err)
+				assert.Equal(t, []int64{4, 20, 89}, []int64{int64(scan.Count), scan.Quota, scan.Remaining}, "only the four requests outside of it")
+			})
+
+			t.Run("parallel refunds of a service failure pay once", func(t *testing.T) {
+				user := setup(t, 1000)
+				for i := range int64(5) {
+					empty(t, user.Id, 100+i, 10)
+				}
+				var wait sync.WaitGroup
+				for range 6 {
+					wait.Go(func() {
+						_, err := RefundOutage(OutageRefundSpec{ModelPrefix: "chat", Since: now - 1000, Until: now, Bonus: 30}, true, func(OutageRefundUser) {})
+						assert.NoError(t, err)
+					})
+					wait.Go(func() {
+						_, _, err := RefundEmptyResponses(ctx, user.Id, now-1000, now, 50)
+						assert.NoError(t, err)
+					})
+				}
+				wait.Wait()
+				assert.Equal(t, 1000+50+30, getUserQuotaFromDB(t, user.Id))
 			})
 
 			t.Run("logs copied to another database stay refunded", func(t *testing.T) {

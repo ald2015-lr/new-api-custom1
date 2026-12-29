@@ -634,7 +634,7 @@ func takeBackEmptyRefundLogs(userId int, logs []EmptyRefundLog) ([]EmptyRefundLo
 			Updates(map[string]any{"status": EmptyRefundStatusRevoked, "revoked_at": common.GetTimestamp()}).Error; err != nil {
 			return err
 		}
-		return addEmptyRefundQuotaTx(tx, userId, -quota)
+		return addRefundQuotaTx(tx, userId, -quota, -quota)
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil // the user is gone
