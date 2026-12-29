@@ -499,6 +499,7 @@ func mainTables() []any {
 		&InviteAbuseBan{},
 		&EmptyRefund{},
 		&EmptyRefundLog{},
+		&OutageRefund{},
 		&ServerSecret{},
 		&PasswordResetToken{},
 		&FpMethodVersion{},

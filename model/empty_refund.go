@@ -82,7 +82,8 @@ func (EmptyRefund) TableName() string {
 // ever refunded twice. The rest is copied from the usage log, which may be
 // cleaned up later.
 type EmptyRefundLog struct {
-	Id           int    `json:"-" gorm:"primaryKey;autoIncrement"`
+	Id int `json:"-" gorm:"primaryKey;autoIncrement"`
+	// RefundId is the EmptyRefund, or minus the id of an OutageRefund.
 	RefundId     int    `json:"-" gorm:"not null;index:idx_empty_refund_logs_refund"`
 	UserId       int    `json:"-" gorm:"not null;index:idx_empty_refund_logs_user_time,priority:1"`
 	LogKey       string `json:"-" gorm:"type:varchar(80);not null;uniqueIndex:idx_empty_refund_logs_key"`
@@ -475,7 +476,7 @@ func (scan *EmptyRefundScan) pay(userId int, expectedQuota int64) (*EmptyRefund,
 		// The refund is ordinary balance: wallet_spent_quota stays, so an
 		// expiring bonus the requests used up does not come back, and no paid
 		// money can expire with it (bookWalletRefundTx).
-		return addEmptyRefundQuotaTx(tx, userId, refund.Quota)
+		return addRefundQuotaTx(tx, userId, refund.Quota, refund.Quota)
 	})
 	if errors.Is(err, errEmptyRefundChanged) {
 		return nil, nil
@@ -600,12 +601,12 @@ func RefundAllOfUser(username string, beforeStart bool, apply bool) (EmptyRefund
 	return result, nil
 }
 
-// addEmptyRefundQuotaTx moves a refund (negative: a refund taken back) between
-// the wallet and the used quota. One UPDATE by primary key, Unscoped: a
-// soft-delete condition can deadlock with relay debits on MySQL.
-func addEmptyRefundQuotaTx(tx *gorm.DB, userId int, quota int64) error {
-	result := tx.Unscoped().Model(&User{}).Where("id = ? AND quota <= ?", userId, common.MaxWalletQuota-max(quota, 0)).
-		Updates(map[string]any{"quota": gorm.Expr("quota + ?", quota), "used_quota": gorm.Expr("used_quota - ?", quota)})
+// addRefundQuotaTx adds credit to the wallet and takes used off the used quota;
+// both are negative for a refund taken back. One UPDATE by primary key,
+// Unscoped: a soft-delete condition can deadlock with relay debits on MySQL.
+func addRefundQuotaTx(tx *gorm.DB, userId int, credit int64, used int64) error {
+	result := tx.Unscoped().Model(&User{}).Where("id = ? AND quota <= ?", userId, common.MaxWalletQuota-max(credit, 0)).
+		Updates(map[string]any{"quota": gorm.Expr("quota + ?", credit), "used_quota": gorm.Expr("used_quota - ?", used)})
 	if result.Error != nil {
 		return result.Error
 	}
@@ -663,7 +664,7 @@ func RevokeEmptyRefund(id int, operatorId int, operatorRole int) (*EmptyRefund, 
 		if refund.LegacyCode != nil {
 			return nil
 		}
-		return addEmptyRefundQuotaTx(tx, refund.UserId, -refund.Quota)
+		return addRefundQuotaTx(tx, refund.UserId, -refund.Quota, -refund.Quota)
 	})
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, common.NewMessage("User does not exist")
