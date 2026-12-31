@@ -3,11 +3,13 @@ package relay
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -15,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/cloudflare"
+	"github.com/QuantumNous/new-api/relay/channel/cohere"
 	"github.com/QuantumNous/new-api/relay/channel/coze"
 	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
@@ -188,6 +191,60 @@ func TestChannelHandlersWhenClientLeaves(t *testing.T) {
 			assert.Positive(t, billed.CompletionTokens, "the delivered text is billed")
 			assert.Equal(t, billed.PromptTokens+billed.CompletionTokens, billed.TotalTokens)
 			assert.Contains(t, client.Body.String(), "forty-two.")
+		})
+	}
+}
+
+// clientLeavingOnWrite closes its connection as soon as the first bytes of the
+// answer reach it.
+type clientLeavingOnWrite struct {
+	*httptest.ResponseRecorder
+	leave  context.CancelFunc
+	closed chan bool
+	once   sync.Once
+}
+
+func (w *clientLeavingOnWrite) Write(p []byte) (int, error) {
+	w.once.Do(func() {
+		w.leave()
+		close(w.closed)
+	})
+	return w.ResponseRecorder.Write(p)
+}
+
+func (w *clientLeavingOnWrite) CloseNotify() <-chan bool { return w.closed }
+
+// A handler that reads the upstream in a goroutine stops it when the client
+// leaves with lines still to send: synctest fails on a goroutine left blocked.
+func TestChannelReadersStopWhenClientLeaves(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name     string
+		adaptor  channel.Adaptor
+		received string
+	}{
+		{"cohere", &cohere.Adaptor{}, strings.Repeat(`{"event_type":"text-generation","text":"word "}`+"\n", 3)},
+		{"zhipu text", &zhipu.Adaptor{}, strings.Repeat("data:word \n", 3)},
+		{"zhipu meta", &zhipu.Adaptor{}, "data:word \nmeta:{\"usage\":{\"total_tokens\":3}}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clientContext, leave := context.WithCancel(context.Background())
+				client := &clientLeavingOnWrite{ResponseRecorder: httptest.NewRecorder(), leave: leave, closed: make(chan bool)}
+				c, _ := gin.CreateTestContext(client)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(clientContext)
+				info := &relaycommon.RelayInfo{
+					RelayMode: relayconstant.RelayModeChatCompletions, IsStream: true,
+					ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gpt-4o"},
+				}
+				_, apiErr := tc.adaptor.DoResponse(c, &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(tc.received)),
+				}, info)
+				require.Nil(t, apiErr)
+				assert.Contains(t, client.Body.String(), "word ")
+			})
 		})
 	}
 }

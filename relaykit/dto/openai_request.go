@@ -1000,7 +1000,13 @@ func (m *Message) parseContent(includeRefusal bool) []MediaContent {
 				}
 			}
 		case ContentTypeVideoUrl:
-			if videoUrl, ok := contentItem["video_url"].(string); ok {
+			// Clients send the object of image_url or the URL alone.
+			videoUrl, ok := contentItem["video_url"].(string)
+			if !ok {
+				object, _ := contentItem["video_url"].(map[string]any)
+				videoUrl, ok = object["url"].(string)
+			}
+			if ok {
 				contentList = append(contentList, MediaContent{
 					Type: ContentTypeVideoUrl,
 					VideoUrl: &MessageVideoUrl{

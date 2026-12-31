@@ -72,3 +72,22 @@ func TestChannelErrorClassificationRequiresLocalConstruction(t *testing.T) {
 		})
 	}
 }
+
+// Anthropic errors carry no code, and the type is what Claude clients branch on.
+func TestToClaudeErrorTypeOfAnUpstreamErrorWithoutCode(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  OpenAIError
+		want string
+	}{
+		{"no code", OpenAIError{Type: "overloaded_error", Message: "Overloaded"}, "overloaded_error"},
+		{"empty code", OpenAIError{Type: "rate_limit_error", Message: "slow down", Code: ""}, "rate_limit_error"},
+		{"neither", OpenAIError{Message: "failed"}, "upstream_error"},
+		{"code", OpenAIError{Type: "invalid_request_error", Message: "too long", Code: "context_length_exceeded"}, "context_length_exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := WithOpenAIError(tc.err, http.StatusServiceUnavailable).ToClaudeError()
+			assert.Equal(t, ClaudeError{Type: tc.want, Message: tc.err.Message}, got)
+		})
+	}
+}

@@ -584,7 +584,52 @@ func decodeClaudeDefinition(raw json.RawMessage) (Definition, error) {
 	}, nil
 }
 
+// geminiToolFieldNames maps the original names of the Tool and
+// FunctionDeclaration fields, which Google accepts too, to the JSON names.
+var geminiToolFieldNames = map[string]string{
+	"function_declarations":   "functionDeclarations",
+	"google_search":           "googleSearch",
+	"google_search_retrieval": "googleSearchRetrieval",
+	"enterprise_web_search":   "enterpriseWebSearch",
+	"google_maps":             "googleMaps",
+	"code_execution":          "codeExecution",
+	"url_context":             "urlContext",
+	"file_search":             "fileSearch",
+	"computer_use":            "computerUse",
+	"parameters_json_schema":  "parametersJsonSchema",
+	"response_json_schema":    "responseJsonSchema",
+}
+
+// geminiToolJSONNames returns the object with its own fields under their JSON
+// names. Nested values, such as schema property names, keep their bytes.
+func geminiToolJSONNames(raw json.RawMessage) (json.RawMessage, error) {
+	var fields map[string]json.RawMessage
+	if err := kitutil.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	renamed := false
+	for original, name := range geminiToolFieldNames {
+		value, ok := fields[original]
+		if !ok {
+			continue
+		}
+		delete(fields, original)
+		if _, ok := fields[name]; !ok {
+			fields[name] = value
+		}
+		renamed = true
+	}
+	if !renamed {
+		return raw, nil
+	}
+	return rawJSON(fields)
+}
+
 func decodeGeminiDefinitions(raw json.RawMessage) ([]Definition, error) {
+	raw, err := geminiToolJSONNames(raw)
+	if err != nil {
+		return nil, err
+	}
 	var tool map[string]any
 	if err := kitutil.Unmarshal(raw, &tool); err != nil {
 		return nil, err
@@ -598,6 +643,10 @@ func decodeGeminiDefinitions(raw json.RawMessage) ([]Definition, error) {
 			return nil, err
 		}
 		for _, declaration := range declarations.FunctionDeclarations {
+			declaration, err := geminiToolJSONNames(declaration)
+			if err != nil {
+				continue
+			}
 			var function map[string]any
 			if err := kitutil.Unmarshal(declaration, &function); err != nil || function == nil {
 				continue

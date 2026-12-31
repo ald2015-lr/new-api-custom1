@@ -3,6 +3,7 @@ package relayconvert
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -1120,6 +1121,63 @@ func TestConvertRequestOpenAIChatToGeminiImageConfig(t *testing.T) {
 	}
 }
 
+func TestConvertRequestOpenAIChatToGeminiKeepsTextAroundMarkdownImages(t *testing.T) {
+	const image = "![image](data:image/png;base64,aGVsbG8=)"
+	for _, tc := range []struct {
+		name string
+		text string
+		want []string
+	}{
+		{"text after the last image", "Look: " + image + " and " + image + "\nWhat is it?", []string{"Look: ", "<image>", " and ", "<image>", "\nWhat is it?"}},
+		{"image ends the text", image, []string{"<image>"}},
+		{"linked image before the inline one", "![logo](https://example.com/logo.png) is mine, this is not: " + image, []string{"![logo](https://example.com/logo.png) is mine, this is not: ", "<image>"}},
+		{"no inline image", "![logo](https://example.com/logo.png)", []string{"![logo](https://example.com/logo.png)"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := ConvertRequest(context.Background(), nil, types.RelayFormatGemini, &dto.GeneralOpenAIRequest{
+				Model: "gemini-test", Messages: []dto.Message{{Role: "user", Content: tc.text}},
+			})
+			require.NoError(t, err)
+			contents := result.Value.(*dto.GeminiChatRequest).Contents
+			require.Len(t, contents, 1)
+			var got []string
+			for _, part := range contents[0].Parts {
+				if part.InlineData != nil {
+					part.Text += "<image>"
+				}
+				got = append(got, part.Text)
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestConvertRequestOpenAIChatKeepsVideo(t *testing.T) {
+	for name, video := range map[string]string{
+		"object": `{"url":"https://example.com/cat.mp4"}`,
+		"string": `"https://example.com/cat.mp4"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw := `{"model":"test","messages":[{"role":"user","content":[{"type":"text","text":"What happens?"},{"type":"video_url","video_url":` + video + `}]}]}`
+			for _, target := range []types.RelayFormat{types.RelayFormatGemini, types.RelayFormatOpenAIResponses} {
+				var request dto.GeneralOpenAIRequest
+				require.NoError(t, kitutil.Unmarshal([]byte(raw), &request))
+				result, err := ConvertRequest(context.Background(), nil, target, &request)
+				require.NoError(t, err)
+				if target == types.RelayFormatGemini {
+					contents := result.Value.(*dto.GeminiChatRequest).Contents
+					require.Len(t, contents, 1)
+					require.Len(t, contents[0].Parts, 2)
+					assert.NotNil(t, contents[0].Parts[1].InlineData)
+					continue
+				}
+				assert.JSONEq(t, `[{"role":"user","content":[{"type":"input_text","text":"What happens?"},{"type":"input_video","video_url":{"url":"https://example.com/cat.mp4"}}]}]`,
+					string(result.Value.(*dto.OpenAIResponsesRequest).Input))
+			}
+		})
+	}
+}
+
 func TestConvertRequestOpenAIChatToGeminiAddsThoughtSignatureForAdvancedCustom(t *testing.T) {
 	assistantMessage := dto.Message{Role: "assistant", Content: ""}
 	assistantMessage.SetToolCalls([]dto.ToolCallRequest{
@@ -1338,6 +1396,44 @@ func mustMarshalRequestJSON(t *testing.T, value any) []byte {
 	raw, err := kitutil.Marshal(value)
 	require.NoError(t, err)
 	return raw
+}
+
+// Google's API reads both spellings of its field names, and so do its clients.
+func TestConvertRequestGeminiSnakeCaseTools(t *testing.T) {
+	const function = `{"name":"get_weather","description":"Weather","%s":{"type":"object","properties":{"city_name":{"type":"string"}}}}`
+	for _, tc := range []struct {
+		name, snake, camel, want string
+		targets                  []types.RelayFormat
+	}{
+		{
+			name:    "functions",
+			snake:   `{"function_declarations":[` + fmt.Sprintf(function, "parameters_json_schema") + `]}`,
+			camel:   `{"functionDeclarations":[` + fmt.Sprintf(function, "parametersJsonSchema") + `]}`,
+			want:    `"city_name"`,
+			targets: []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude, types.RelayFormatOpenAIResponses},
+		},
+		{
+			name: "web search", snake: `{"google_search":{}}`, camel: `{"googleSearch":{}}`, want: `"web_search`,
+			targets: []types.RelayFormat{types.RelayFormatClaude, types.RelayFormatOpenAIResponses},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			convert := func(tool string, target types.RelayFormat) string {
+				var request dto.GeminiChatRequest
+				require.NoError(t, kitutil.Unmarshal([]byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":100},"tools":[`+tool+`]}`), &request))
+				result, err := ConvertRequest(context.Background(), &convmeta.Values{ChannelMetaAttached: true, UpstreamModelName: "test"}, target, &request)
+				require.NoError(t, err)
+				body, err := kitutil.Marshal(result.Value)
+				require.NoError(t, err)
+				return string(body)
+			}
+			for _, target := range tc.targets {
+				snake := convert(tc.snake, target)
+				assert.Contains(t, snake, tc.want, target)
+				assert.JSONEq(t, convert(tc.camel, target), snake, target)
+			}
+		})
+	}
 }
 
 func TestGeminiToOpenAIChatPreservesTextAlongsideToolCalls(t *testing.T) {

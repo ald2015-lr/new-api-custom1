@@ -1,6 +1,7 @@
 package cohere
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -32,8 +33,14 @@ func requestOpenAI2Cohere(textRequest dto.GeneralOpenAIRequest) *CohereRequest {
 	if cohereReq.MaxTokens == 0 {
 		cohereReq.MaxTokens = 4000
 	}
-	for _, msg := range textRequest.Messages {
+	lastUser := -1
+	for i, msg := range textRequest.Messages {
 		if msg.Role == "user" {
+			lastUser = i
+		}
+	}
+	for i, msg := range textRequest.Messages {
+		if i == lastUser {
 			cohereReq.Message = msg.StringContent()
 		} else {
 			var role string
@@ -126,16 +133,22 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		return 0, nil, nil
 	})
 	dataChan := make(chan string)
-	stopChan := make(chan bool)
+	stopChan := make(chan bool, 1)
+	// Nobody receives after the client left, so the reader stops with the handler.
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
 	go func() {
+		defer func() { stopChan <- true }()
 		for scanner.Scan() {
-			data := scanner.Text()
-			dataChan <- data
+			select {
+			case dataChan <- scanner.Text():
+			case <-ctx.Done():
+				return
+			}
 		}
 		if err := scanner.Err(); err != nil {
 			common.SysLog(common.LogText("error reading stream: %s", err.Error()))
 		}
-		stopChan <- true
 	}()
 	helper.SetEventStreamHeaders(c)
 	isFirst := true

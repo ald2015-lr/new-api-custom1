@@ -1,6 +1,7 @@
 package types
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -315,9 +316,13 @@ func (e *NewAPIError) ToClaudeError(upstreamURLs ...string) ClaudeError {
 	switch e.errorType {
 	case ErrorTypeOpenAIError:
 		if openAIError, ok := e.RelayError.(OpenAIError); ok {
+			var code string
+			if openAIError.Code != nil {
+				code = fmt.Sprint(openAIError.Code)
+			}
 			result = ClaudeError{
 				Message: e.Error(),
-				Type:    fmt.Sprintf("%v", openAIError.Code),
+				Type:    cmp.Or(code, openAIError.Type),
 			}
 			if containsNetworkErrorDetail(openAIError.Code) {
 				result.Type = string(ErrorTypeUpstreamError)

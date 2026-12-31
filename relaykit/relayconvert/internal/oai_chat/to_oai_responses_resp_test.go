@@ -606,3 +606,71 @@ func TestChatCompletionsStreamToResponsesDoneEventsFollowOutputIndexOrder(t *tes
 	assert.Equal(t, []int{0, 0, 1, 1}, outputIndexes)
 	assert.Equal(t, `{"q":1}{"q":2}`, state.UsageText())
 }
+
+// Some OpenAI-compatible servers omit the index of parallel tool calls or send
+// 0 for each of them; the call ID then tells the calls apart.
+func TestChatCompletionsStreamToResponsesParallelCallsWithoutDistinctIndexes(t *testing.T) {
+	zero := lo.ToPtr(0)
+	call := func(index *int, id, name, arguments string) dto.ToolCallResponse {
+		return dto.ToolCallResponse{Index: index, ID: id, Function: dto.FunctionResponse{Name: name, Arguments: arguments}}
+	}
+	for _, tc := range []struct {
+		name   string
+		chunks [][]dto.ToolCallResponse
+	}{
+		{"index 0, one call per chunk", [][]dto.ToolCallResponse{
+			{call(zero, "call_a", "lookup", `{"q":1}`)},
+			{call(zero, "call_b", "lookup", "")}, {call(zero, "", "", `{"q":`)}, {call(zero, "call_b", "", `2}`)},
+		}},
+		{"index 0, one chunk", [][]dto.ToolCallResponse{
+			{call(zero, "call_a", "lookup", `{"q":1}`), call(zero, "call_b", "lookup", `{"q":2}`)},
+		}},
+		{"no index, one chunk per fragment", [][]dto.ToolCallResponse{
+			{call(nil, "call_a", "lookup", `{"q":`), call(nil, "call_b", "lookup", `{"q":`)},
+			{call(nil, "", "", `1}`), call(nil, "", "", `2}`)},
+		}},
+		{"no index, fragments by id", [][]dto.ToolCallResponse{
+			{call(nil, "call_a", "lookup", `{"q":1}`)}, {call(nil, "call_b", "lookup", `{"q":`)}, {call(nil, "call_b", "", `2`)}, {call(nil, "", "", `}`)},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := NewChatToResponsesStreamState("resp_1", "gpt-test")
+			var events []ChatToResponsesStreamEvent
+			for _, calls := range tc.chunks {
+				events = append(events, mustResponsesEventsFromChatChunk(t, state, &dto.ChatCompletionsStreamResponse{
+					Choices: []dto.ChatCompletionsStreamResponseChoice{{Delta: dto.ChatCompletionsStreamResponseChoiceDelta{ToolCalls: calls}}},
+				})...)
+			}
+			events = append(events, FinalizeChatCompletionsStreamToResponses(state)...)
+
+			var added, done []string
+			streamed := map[string]string{}
+			for _, event := range events {
+				switch event.Type {
+				case responsesEventOutputItemAdded:
+					added = append(added, event.Payload.Item.CallId)
+				case responsesEventFunctionArgsDelta:
+					streamed[event.Payload.ItemID] += event.Payload.Delta
+				case responsesEventOutputItemDone:
+					done = append(done, event.Payload.Item.CallId)
+				}
+			}
+			assert.Equal(t, []string{"call_a", "call_b"}, added)
+			assert.Equal(t, added, done)
+			assert.Equal(t, map[string]string{"call_a": `{"q":1}`, "call_b": `{"q":2}`}, streamed)
+			output := events[len(events)-1].Payload.Response.Output
+			require.Len(t, output, 2)
+			assert.Equal(t, `"{\"q\":1}"`, string(output[0].Arguments))
+			assert.Equal(t, `"{\"q\":2}"`, string(output[1].Arguments))
+		})
+	}
+
+	// A call whose ID changes halfway is broken, not two calls.
+	state := NewChatToResponsesStreamState("resp_1", "gpt-test")
+	_, err := ChatCompletionsStreamChunkToResponsesEvents(&dto.ChatCompletionsStreamResponse{
+		Choices: []dto.ChatCompletionsStreamResponseChoice{{Delta: dto.ChatCompletionsStreamResponseChoiceDelta{ToolCalls: []dto.ToolCallResponse{
+			call(zero, "call_a", "lookup", `{"q":`), call(zero, "call_b", "lookup", `1}`),
+		}}}},
+	}, state)
+	require.ErrorContains(t, err, "changed id")
+}
