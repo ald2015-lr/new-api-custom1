@@ -87,10 +87,10 @@ import type {
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
+  canSeeSiteTotals,
   holdsAdminPermission,
 } from '@/lib/admin-permissions'
 import { formatQuota } from '@/lib/format'
-import { ROLE } from '@/lib/roles'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useThemeColor } from '@/lib/theme-color'
 import { computeTimeRange } from '@/lib/time'
@@ -271,13 +271,9 @@ export function FlowCharts(props: FlowChartsProps) {
     ADMIN_PERMISSION_RESOURCES.OPS,
     ADMIN_PERMISSION_ACTIONS.READ
   )
-  const isAdmin = Boolean(user?.role && user.role >= ROLE.ADMIN)
+  const allUsers = canSeeSiteTotals(user)
   let flowRole: FlowRole = 'user'
-  if (seesNodeBreakdown) {
-    flowRole = 'root'
-  } else if (isAdmin) {
-    flowRole = 'admin'
-  }
+  if (allUsers) flowRole = seesNodeBreakdown ? 'root' : 'admin'
   const [metric, setMetric] = useState<FlowMetric>('quota')
   const [topNodeLimit, setTopNodeLimit] = useState(DEFAULT_FLOW_TOP_NODE_LIMIT)
   const [overflowMode, setOverflowMode] =
@@ -350,7 +346,7 @@ export function FlowCharts(props: FlowChartsProps) {
   } = useQuery({
     queryKey: ['dashboard', 'flow', flowQueryParams, flowRole],
     queryFn: async () =>
-      requireServerSuccess(await getFlowQuotaDates(flowQueryParams, isAdmin)),
+      requireServerSuccess(await getFlowQuotaDates(flowQueryParams, allUsers)),
     select: (res) =>
       requireSuccessfulFlowRows(res, t('Please try again later.')),
     staleTime: 60_000,
@@ -663,7 +659,7 @@ export function FlowCharts(props: FlowChartsProps) {
         </div>
 
         <div className='flex min-w-0 items-center gap-2 xl:justify-end'>
-          {isAdmin && (
+          {allUsers && (
             <div className='flex min-w-0 flex-col gap-2 sm:flex-row xl:w-[min(24rem,34vw)]'>
               <MultiSelect
                 options={userFilterOptions}

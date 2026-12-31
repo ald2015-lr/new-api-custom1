@@ -22,6 +22,7 @@ import { createContext, useContext, useState, type ReactNode } from 'react'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
+  canSeeSiteTotals,
   hasPermission,
   holdsAdminPermission,
 } from '@/lib/admin-permissions'
@@ -148,6 +149,8 @@ export function useLogsViewScope() {
   // Addresses of other users' calls are for root alone, not for administrators
   // who read the diagnostics of the root tier.
   const canSeeUserIps = isAdminView && role === ROLE.SUPER_ADMIN
+  // The viewer's own logs always have their totals.
+  const canSeeTotals = !isAdminView || canSeeSiteTotals(user)
 
   return {
     canManageScope,
@@ -158,5 +161,6 @@ export function useLogsViewScope() {
     viewAccess,
     hideRechargeTypes,
     canSeeUserIps,
+    canSeeTotals,
   }
 }

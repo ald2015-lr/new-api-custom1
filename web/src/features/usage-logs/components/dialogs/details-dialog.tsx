@@ -49,6 +49,7 @@ import {
   UserCog,
   Info,
   LogIn,
+  ScrollText,
   Workflow,
 } from 'lucide-react'
 import { useRef, useState } from 'react'
@@ -67,6 +68,8 @@ import {
   getCachePricingMode,
 } from '@/features/pricing/lib/cache-pricing'
 import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
+import { LazyRequestDetailDialog } from '@/features/request-details/components/lazy-request-detail-dialogs'
+import { useCanViewRequestDetails } from '@/features/request-details/hooks/use-request-detail-user'
 import { PolicyDecisionRecord } from '@/features/system-settings/request-policies/decision-record'
 import { LazyUserIpsDialog } from '@/features/users/components/lazy-user-ips-dialog'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
@@ -572,7 +575,13 @@ export function DetailsDialog(props: DetailsDialogProps) {
     useAuthStore((state) => state.auth.user?.role === ROLE.SUPER_ADMIN) &&
     props.isAdmin
   const [ipsOpen, setIpsOpen] = useState(false)
+  const [requestOpen, setRequestOpen] = useState(false)
   const other = getLogOther(props.log)
+  // Not rootInfo: the mark has a permission of its own.
+  const hasRequestDetail =
+    useCanViewRequestDetails() &&
+    other?.root_info?.request_detail === true &&
+    !!props.log.request_id
   const typeConfig = getLogTypeConfig(props.log.type)
 
   const isViolation = isViolationFeeLog(other)
@@ -763,6 +772,19 @@ export function DetailsDialog(props: DetailsDialogProps) {
         tabIndex={-1}
         className='w-full max-w-full min-w-0 space-y-2.5 overflow-x-hidden py-1 outline-none sm:space-y-3'
       >
+        {hasRequestDetail && (
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            aria-haspopup='dialog'
+            onClick={() => setRequestOpen(true)}
+          >
+            <ScrollText aria-hidden='true' />
+            {t('View request and response')}
+          </Button>
+        )}
+
         {/* Overview section - key identifiers */}
         <div className='min-w-0 space-y-1'>
           {props.log.request_id && (
@@ -1634,6 +1656,13 @@ export function DetailsDialog(props: DetailsDialogProps) {
           }
           onClose={() => setIpsOpen(false)}
         />
+        {hasRequestDetail && (
+          <LazyRequestDetailDialog
+            open={requestOpen}
+            onOpenChange={setRequestOpen}
+            source={{ requestId: props.log.request_id }}
+          />
+        )}
       </div>
     </Dialog>
   )

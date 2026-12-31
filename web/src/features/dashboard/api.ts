@@ -32,8 +32,8 @@ import type {
 // Quota & Usage Data
 // ----------------------------------------------------------------------------
 
-// Get user quota data within a time range
-// Admin users get all users' data by default.
+// Get user quota data within a time range: the viewer's own, or that of all
+// users for viewers who may see the totals of the site.
 export async function getUserQuotaDates(
   params: {
     start_timestamp: number
@@ -41,9 +41,9 @@ export async function getUserQuotaDates(
     default_time?: string
     username?: string
   },
-  isAdmin = false
+  allUsers = false
 ) {
-  const endpoint = isAdmin ? '/api/data/' : '/api/data/self'
+  const endpoint = allUsers ? '/api/data/' : '/api/data/self'
   const res = await api.get<{ success: boolean; data: QuotaDataItem[] }>(
     endpoint,
     { params }
@@ -73,9 +73,9 @@ export async function getFlowQuotaDates(
     default_time?: string
     username?: string
   },
-  isAdmin = false
+  allUsers = false
 ) {
-  const endpoint = isAdmin ? '/api/data/flow' : '/api/data/flow/self'
+  const endpoint = allUsers ? '/api/data/flow' : '/api/data/flow/self'
   const res = await api.get<{
     success: boolean
     data?: FlowQuotaDataItem[]

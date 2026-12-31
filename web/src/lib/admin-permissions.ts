@@ -38,6 +38,11 @@ export const ADMIN_PERMISSION_RESOURCES = {
   // System info, system tasks, performance and log maintenance.
   OPS: 'ops',
   MODEL_AUDIT: 'model_audit',
+  // The saved requests and answers of users whose detailed logs are on.
+  REQUEST_DETAIL: 'request_detail',
+  // What all users used together, in the usage logs and the dashboard; no
+  // default role.
+  LOG_TOTALS: 'log_totals',
   // A recharge resource: root only unless root grants it to one admin.
   PAYMENT_GATEWAY: 'payment_gateway',
 } as const
@@ -120,6 +125,15 @@ export function holdsAdminPermission(
   return (
     (user?.role ?? ROLE.GUEST) >= ROLE.ADMIN &&
     hasPermission(user, resource, action)
+  )
+}
+
+/** Whether `user` may see what all users of the site used together. */
+export function canSeeSiteTotals(user: AuthUser | null | undefined): boolean {
+  return holdsAdminPermission(
+    user,
+    ADMIN_PERMISSION_RESOURCES.LOG_TOTALS,
+    ADMIN_PERMISSION_ACTIONS.READ
   )
 }
 

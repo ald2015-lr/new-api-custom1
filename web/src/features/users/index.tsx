@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
+import { LazyUserRequestDetailsDialog } from '@/features/request-details/components/lazy-request-detail-dialogs'
 
 import { LazyUserIpsDialog } from './components/lazy-user-ips-dialog'
 import { UsersBatchDialog } from './components/users-batch-dialog'
@@ -53,6 +54,10 @@ function UsersContent() {
       <UsersBatchDialog />
       <LazyUserIpsDialog
         user={open === 'ips' ? currentRow : null}
+        onClose={() => setOpen(null)}
+      />
+      <LazyUserRequestDetailsDialog
+        user={open === 'request-details' ? currentRow : null}
         onClose={() => setOpen(null)}
       />
     </>

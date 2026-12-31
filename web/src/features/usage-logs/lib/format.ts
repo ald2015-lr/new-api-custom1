@@ -539,6 +539,12 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'user.binding_clear': 'Cleared {{bindingType}} binding for user {{username}}',
   'user.email_change':
     'Changed the email address of user {{username}} (ID: {{id}}): {{from}} → {{to}}',
+  'user.request_detail_on':
+    'Turned on detailed logs of user {{username}} (ID: {{id}})',
+  'user.request_detail_off':
+    'Turned off detailed logs of user {{username}} (ID: {{id}})',
+  'user.request_detail_delete':
+    'Deleted {{count}} detailed logs of user {{username}} (ID: {{id}})',
   'user.2fa_disable': 'Force-disabled two-factor authentication for the user',
   'user.passkey_register': 'Registered a passkey',
   'user.passkey_delete': 'Deleted a passkey',

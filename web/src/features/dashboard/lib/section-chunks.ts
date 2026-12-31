@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { canSeeSiteTotals } from '@/lib/admin-permissions'
 import { prefetchWhenIdle } from '@/lib/idle-prefetch'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
@@ -62,9 +63,12 @@ const SECTION_CHUNKS: Partial<
 export function prefetchDashboardSection(section: string): void {
   const chunks = SECTION_CHUNKS[section as DashboardSectionId]
   if (!chunks) return
-  const role = useAuthStore.getState().auth.user?.role ?? 0
+  const { user } = useAuthStore.getState().auth
+  if (section === 'users' && !canSeeSiteTotals(user)) return
   const loaders =
-    role >= ROLE.ADMIN ? [...chunks.all, ...chunks.admin] : chunks.all
+    (user?.role ?? ROLE.GUEST) >= ROLE.ADMIN
+      ? [...chunks.all, ...chunks.admin]
+      : chunks.all
   for (const load of loaders) load().catch(() => undefined)
 }
 

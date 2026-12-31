@@ -86,6 +86,7 @@ function renderLogs(role: number, search = '', phone = false) {
       admin_permissions: {
         ops: { read: true },
         billing: { read: true, write: true },
+        log_totals: { read: true },
       },
     },
   })

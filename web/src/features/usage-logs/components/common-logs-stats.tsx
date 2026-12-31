@@ -60,12 +60,14 @@ function StatBadge(props: {
   )
 }
 
+/** The totals of the logs that are searched, for those who may see them. */
 export function CommonLogsStats() {
   const { t } = useTranslation()
   const {
     isAdminView: isAdmin,
     hideRechargeTypes,
     canSeeUserIps,
+    canSeeTotals,
   } = useLogsViewScope()
   // The page shown does not matter.
   const { page: _page, pageSize: _size, ...filters } = route.useSearch()
@@ -101,6 +103,7 @@ export function CommonLogsStats() {
       return result.data || DEFAULT_LOG_STATS
     },
     getNextPageParam: (last: LogStatsPart) => last.next || undefined,
+    enabled: canSeeTotals,
     placeholderData: (previousData) => previousData,
   })
   const answers = query.data?.pages ?? []
@@ -134,6 +137,7 @@ export function CommonLogsStats() {
       : t('since {{time}}', { time: formatTimestampToDate(searchedTo) })
   }
 
+  if (!canSeeTotals) return null
   if (query.isLoading) {
     return (
       <div className='flex items-center gap-2'>

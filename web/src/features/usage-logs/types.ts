@@ -254,6 +254,9 @@ export interface LogOtherData {
     // The site recorded the address, so nobody but root sees it. Without the
     // mark the user switched recording on and sees the address too.
     site_ip?: boolean
+    // The request was recorded with its answer. Only root and administrators
+    // who may see detailed logs get the mark.
+    request_detail?: boolean
   }
   // Structured log content: English source keys plus params, rendered in the
   // viewer's language. `content` keeps the English text for older clients.
