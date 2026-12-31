@@ -1753,20 +1753,23 @@ func TestRefundsOfAUserTheDatabaseDoesNotServeWait(t *testing.T) {
 	assert.EqualValues(t, 4, countLogs(t))
 }
 
-// accountPollingAdaptor polls in batches and records whose tasks it asked for.
+// accountPollingAdaptor polls in batches and records whose tasks it asked for
+// and with which key.
 type accountPollingAdaptor struct {
 	batchPollingAdaptor
 	accounts []string
+	keys     []string
 }
 
 func (a *accountPollingAdaptor) FetchBatchTasks(baseURL, key string, tasks []*model.Task, proxy string) (*http.Response, error) {
 	a.accounts = append(a.accounts, tasks[0].PrivateData.CredentialAccount)
+	a.keys = append(a.keys, key)
 	return a.batchPollingAdaptor.FetchBatchTasks(baseURL, key, tasks, proxy)
 }
 
 // A pass leaves a channel after its time is over. The next one, on whichever
-// server, goes on where it stopped, so every task and every credential account
-// has its turn.
+// server, goes on where it stopped, so every task, every credential account and
+// every key has its turn.
 func TestPassesShareTheTasksOfASlowChannel(t *testing.T) {
 	previousFactory, previousLimit, previousTime := GetTaskAdaptorFunc, constant.TaskQueryLimit, taskPollChannelTime
 	constant.TaskQueryLimit, taskPollChannelTime = 1000, 0 // over after the first query
@@ -1774,7 +1777,7 @@ func TestPassesShareTheTasksOfASlowChannel(t *testing.T) {
 		GetTaskAdaptorFunc, constant.TaskQueryLimit, taskPollChannelTime = previousFactory, previousLimit, previousTime
 		taskPollResumeAfter.Clear()
 	})
-	for _, mode := range []string{"per_task", "batch"} {
+	for _, mode := range []string{"per_task", "batch by account", "batch by key"} {
 		t.Run(mode, func(t *testing.T) {
 			truncate(t)
 			taskPollResumeAfter.Clear()
@@ -1783,28 +1786,39 @@ func TestPassesShareTheTasksOfASlowChannel(t *testing.T) {
 			// The task ids do not follow the account names.
 			for _, name := range []string{"c", "a", "b"} {
 				task := seedPollingTask(t, channelID, "public_"+name, name)
-				task.PrivateData.CredentialAccount = name
+				if mode == "batch by key" {
+					task.PrivateData.Key = "sk-" + name
+				} else {
+					task.PrivateData.CredentialAccount = name
+				}
 				require.NoError(t, model.DB.Save(task).Error)
 			}
 			single, batch := &taskPollingFetchAdaptor{}, &accountPollingAdaptor{}
 			GetTaskAdaptorFunc = func(constant.TaskPlatform) TaskPollingAdaptor {
-				if mode == "batch" {
-					return batch
+				if mode == "per_task" {
+					return single
 				}
-				return single
+				return batch
 			}
 
 			for range 6 {
 				result, err := common.Marshal(RunTaskPollingOnce(context.Background(), nil))
 				require.NoError(t, err)
+				assert.NotContains(t, string(result), "sk-", "administrators can read the result of a pass")
 				require.NoError(t, model.DB.Create(&model.SystemTask{TaskID: common.GetUUID(), Type: model.SystemTaskTypeAsyncTaskPoll, Status: model.SystemTaskStatusSucceeded, Result: string(result)}).Error)
 				// Another server takes the next pass.
 				taskPollResumeAfter.Clear()
 			}
-			if mode == "batch" {
-				assert.Equal(t, []string{"a", "b", "c", "a", "b", "c"}, batch.accounts)
-			} else {
+			switch mode {
+			case "per_task":
 				assert.Equal(t, []string{"c", "a", "b", "c", "a", "b"}, single.fetchedTaskIDs())
+			case "batch by account":
+				assert.Equal(t, []string{"a", "b", "c", "a", "b", "c"}, batch.accounts)
+			default:
+				// In no particular order of the keys, but the same every time.
+				require.Len(t, batch.keys, 6)
+				assert.ElementsMatch(t, []string{"sk-a", "sk-b", "sk-c"}, batch.keys[:3])
+				assert.Equal(t, batch.keys[:3], batch.keys[3:])
 			}
 		})
 	}
