@@ -880,6 +880,14 @@ func readResponsesWSTestEvent(t *testing.T, client *websocket.Conn) map[string]a
 	return event
 }
 
+// recordRequestDetails switches the detailed logs of a user on for the test.
+func recordRequestDetails(t *testing.T, userId int) {
+	t.Helper()
+	require.NoError(t, model.DB.AutoMigrate(&model.RequestDetailUser{}, &model.RequestDetail{}, &model.SystemTask{}, &model.SystemTaskLock{}))
+	require.NoError(t, model.SetRequestDetail(userId, true))
+	t.Cleanup(func() { assert.NoError(t, model.SetRequestDetail(userId, false)) })
+}
+
 func assertResponsesWSAccounting(t *testing.T, fixture *responsesWSBillingTest, expectedQuotas []int) {
 	t.Helper()
 	var logs []model.Log
@@ -946,7 +954,11 @@ func testResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T, o
 		}
 	})
 	client, user, token := fixture.client, fixture.user, fixture.token
+	if observed { // nothing below changes with the detailed logs of the user on
+		recordRequestDetails(t, user.Id)
+	}
 
+	var exchanged [][2]string
 	for index, payload := range []string{
 		`{"type":"response.create","model":"ws-billing","input":"first","service_tier":"default"}`,
 		`{"type":"response.create","model":"ws-billing","input":[{"type":"custom_tool_call_output","call_id":"call_0","output":"ok"}],"previous_response_id":"resp_1","service_tier":"priority"}`,
@@ -964,6 +976,7 @@ func testResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T, o
 		require.NoError(t, common.Unmarshal(data, &terminal))
 		require.Equal(t, "response.completed", terminal.Type, "unexpected response: %s", data)
 		assert.Equal(t, fmt.Sprintf("resp_%d", index+1), terminal.Response.ID)
+		exchanged = append(exchanged, [2]string{payload, "data: " + string(data) + "\n\n"})
 		observed := <-received
 		assert.Equal(t, "Bearer upstream-first", observed.Authorization)
 		assert.Equal(t, "gpt-4o", observed.Model)
@@ -974,6 +987,17 @@ func testResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T, o
 		} else {
 			assert.Equal(t, "resp_1", observed.PreviousResponseID)
 			assert.Equal(t, "priority", observed.ServiceTier)
+		}
+	}
+
+	if observed {
+		service.WaitForRequestDetails(5 * time.Second)
+		for index, want := range exchanged {
+			record, err := model.GetRequestDetail(t.Context(), common.RoleRootUser, 0, fmt.Sprintf("responses-ws-billing-ws-%d", index))
+			require.NoError(t, err)
+			require.NotNil(t, record, index)
+			assert.Equal(t, want, [2]string{*record.Request, *record.Response})
+			assert.Equal(t, [4]any{int64(1000 * (index + 1)), 200, "text/event-stream", true}, [4]any{record.Quota, record.StatusCode, record.ResponseType, record.IsStream})
 		}
 	}
 
@@ -1245,6 +1269,7 @@ func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing
 				_, _, _ = ws.ReadMessage()
 			})
 			tokenID <- fixture.token.Id
+			recordRequestDetails(t, fixture.user.Id)
 			if tc.hideBalanceErrors {
 				fixture.channel.SetOtherSettings(dto.ChannelOtherSettings{AllowServiceTier: true, UpstreamQuotaErrorMaskEnabled: true})
 				require.NoError(t, model.DB.Model(fixture.channel).Update("settings", fixture.channel.OtherSettings).Error)
@@ -1268,6 +1293,14 @@ func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing
 			assert.Equal(t, tc.wantType, rejectionError["type"])
 			assert.Equal(t, tc.wantCode, rejectionError["code"])
 			assert.Equal(t, tc.wantMessage, rejectionError["message"])
+			service.WaitForRequestDetails(5 * time.Second)
+			record, err := model.GetRequestDetail(t.Context(), common.RoleRootUser, 0, "responses-ws-billing-ws-0")
+			require.NoError(t, err)
+			require.NotNil(t, record)
+			assert.Equal(t, tc.status, record.StatusCode)
+			sent, err := common.Marshal(rejection)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(sent), strings.TrimPrefix(*record.Response, "data: "))
 			assert.Equal(t, 2000, <-preConsumed, "the rejected request reserved quota before contacting upstream")
 			deadline := time.NewTimer(3 * time.Second)
 			defer deadline.Stop()

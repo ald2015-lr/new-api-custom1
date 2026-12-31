@@ -67,7 +67,7 @@ func TestTaskPluginLogVisibilityIsRoleSeparated(t *testing.T) {
 
 	t.Run("admin", func(t *testing.T) {
 		logs := []*Log{{Other: other}}
-		FormatAdminLogs(logs)
+		AdminLogFormat(false, false)(logs)
 
 		parsed, err := common.StrToMap(logs[0].Other)
 		require.NoError(t, err)
@@ -144,7 +144,7 @@ func TestLegacyLogOtherVisibilityIsRoleSeparated(t *testing.T) {
 	t.Run("admin", func(t *testing.T) {
 		logs := []*Log{{Other: other}}
 
-		FormatAdminLogs(logs)
+		AdminLogFormat(false, false)(logs)
 
 		parsed, err := common.StrToMap(logs[0].Other)
 		require.NoError(t, err)
@@ -202,7 +202,7 @@ func TestLegacyRejectReasonDoesNotOverrideScopedValue(t *testing.T) {
 func TestLegacyRejectReasonHandlesNullAdminInfo(t *testing.T) {
 	logs := []*Log{{Other: `{"reject_reason":"legacy-value","admin_info":null}`}}
 
-	FormatAdminLogs(logs)
+	AdminLogFormat(false, false)(logs)
 
 	parsed, err := common.StrToMap(logs[0].Other)
 	require.NoError(t, err)
@@ -219,7 +219,7 @@ func TestLegacyRejectReasonHandlesNullAdminInfo(t *testing.T) {
 func TestRejectCodeIsDerivedFromTheRawRejectReason(t *testing.T) {
 	formatters := map[string]func([]*Log){
 		"user":  func(logs []*Log) { formatUserLogs(logs, 0) },
-		"admin": FormatAdminLogs,
+		"admin": AdminLogFormat(false, false),
 		"root":  FormatRootLogs,
 	}
 	scoped := func(reason string) map[string]any {
@@ -317,7 +317,7 @@ func TestLogFormattingPreservesLargeIntegerLexemes(t *testing.T) {
 	t.Run("admin", func(t *testing.T) {
 		logs := []*Log{{Other: other}}
 
-		FormatAdminLogs(logs)
+		AdminLogFormat(false, false)(logs)
 
 		assert.Contains(t, logs[0].Other, `"public_id":9007199254740993`)
 		assert.Contains(t, logs[0].Other, `"admin_id":9007199254740995`)
@@ -340,7 +340,7 @@ func TestLogFormattingPreservesLargeIntegerLexemes(t *testing.T) {
 		assert.Equal(t, unprivileged, userLogs[0].Other)
 
 		adminLogs := []*Log{{Other: unprivileged}}
-		FormatAdminLogs(adminLogs)
+		AdminLogFormat(false, false)(adminLogs)
 		assert.Equal(t, unprivileged, adminLogs[0].Other)
 	})
 }
@@ -359,7 +359,7 @@ func TestResponseModelVisibilityFollowsOption(t *testing.T) {
 	})
 	formatters := map[string]func([]*Log){
 		"user":  func(logs []*Log) { formatUserLogs(logs, 0) },
-		"admin": FormatAdminLogs,
+		"admin": AdminLogFormat(false, false),
 		"root":  FormatRootLogs,
 	}
 
@@ -402,7 +402,7 @@ func TestModerationLogVisibilityIsRoleSeparated(t *testing.T) {
 	}
 	for name, format := range map[string]func([]*Log){
 		"user":  func(logs []*Log) { formatUserLogs(logs, 0) },
-		"admin": FormatAdminLogs,
+		"admin": AdminLogFormat(false, false),
 		"root":  FormatRootLogs,
 	} {
 		t.Run(name, func(t *testing.T) {

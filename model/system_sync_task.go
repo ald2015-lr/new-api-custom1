@@ -22,6 +22,7 @@ const (
 	SyncTopicOAuthProviders    = "oauth_providers"
 	SyncTopicModels            = "models"
 	SyncTopicSubscriptionPlans = "subscription_plans"
+	SyncTopicRequestDetails    = "request_details" // the users whose requests are recorded
 )
 
 // syncTaskTypePrefix starts the type of every sync task; the topic follows.

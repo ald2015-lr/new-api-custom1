@@ -59,6 +59,9 @@ var auditContentTemplates = map[string]string{
 	"user.login_email_bound":      "Added the email address ${email} at sign-in via ${method}",
 	"user.login_email_changed":    "Changed the email address from ${from} to ${to} at sign-in via ${method}",
 	"user.login_unlock":           "Cleared the login lock of user ${username} (ID: ${id})",
+	"user.request_detail_on":      "Turned on detailed logs of user ${username} (ID: ${id})",
+	"user.request_detail_off":     "Turned off detailed logs of user ${username} (ID: ${id})",
+	"user.request_detail_delete":  "Deleted ${count} detailed logs of user ${username} (ID: ${id})",
 
 	"option.mail_test":                 "Tested mail settings that are not saved: ${key}",
 	"option.passkey_domains":           "Updated Passkey domains: removed ${domains}; affected ${known}; unknown ${unknown}",

@@ -28,6 +28,70 @@ import (
 	"gorm.io/gorm"
 )
 
+// The detailed logs of many requests at once stay below a limit together. What does
+// not fit is cut off or left out, and the client gets all of his answer.
+func TestRequestDetailsStayWithinTheirMemory(t *testing.T) {
+	const userId = 4711
+	require.NoError(t, model.DB.AutoMigrate(&model.RequestDetailUser{}, &model.RequestDetail{}))
+	require.NoError(t, model.DB.Create(&model.RequestDetailUser{UserId: userId, EnabledAt: 1}).Error)
+	require.NoError(t, model.LoadRequestDetailUsers())
+	previousLimit := requestDetailMemoryLimit
+	requestDetailMemoryLimit = 100
+	t.Cleanup(func() {
+		requestDetailMemoryLimit = previousLimit
+		assert.NoError(t, model.DB.Where("user_id = ?", userId).Delete(&model.RequestDetailUser{}).Error)
+		assert.NoError(t, model.LoadRequestDetailUsers())
+	})
+	request, answer := `{"content":"`+strings.Repeat("what? ", 5)+`"}`, `{"content":"`+strings.Repeat("this! ", 5)+`"}`
+	begin := func(id string) (end func()) {
+		client := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(client)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(request))
+		c.Set("id", userId)
+		c.Set(common.RequestIdKey, id)
+		recorder := BeginRequestDetail(c)
+		require.NotNil(t, recorder)
+		require.Eventually(t, func() bool { return len(recorder.request) == 1 }, 5*time.Second, time.Millisecond, "the body is read")
+		_, err := c.Writer.WriteString(answer)
+		require.NoError(t, err)
+		assert.Equal(t, answer, client.Body.String())
+		return func() { recorder.End(c, "", false) }
+	}
+	saved := func(id string) *model.RequestDetail {
+		WaitForRequestDetails(5 * time.Second)
+		require.Eventually(t, func() bool { return requestDetailMemory.Load() == 0 }, 5*time.Second, time.Millisecond, "nothing is held any more")
+		record, err := model.GetRequestDetail(t.Context(), common.RoleRootUser, 0, id)
+		require.NoError(t, err)
+		return record
+	}
+	complete := func(id string) {
+		record := saved(id)
+		require.NotNil(t, record)
+		assert.Equal(t, [2]string{request, answer}, [2]string{*record.Request, *record.Response})
+		assert.False(t, record.RequestTruncated || record.ResponseTruncated)
+	}
+	require.NoError(t, model.DB.Create(&model.User{Id: userId, Username: "detail-memory", AffCode: "detail-memory"}).Error)
+	t.Cleanup(func() { assert.NoError(t, model.DB.Unscoped().Delete(&model.User{}, userId).Error) })
+
+	first, second := begin("memory-1"), begin("memory-2")
+	first()
+	second()
+	complete("memory-1")
+	cut := saved("memory-2")
+	assert.True(t, cut.RequestTruncated && cut.ResponseTruncated)
+	begin("memory-3")()
+	complete("memory-3")
+
+	for range maxPendingRequestDetails {
+		pendingRequestDetails <- struct{}{}
+	}
+	begin("memory-4")()
+	for range maxPendingRequestDetails {
+		<-pendingRequestDetails
+	}
+	assert.Nil(t, saved("memory-4"), "too many wait for the database")
+}
+
 func TestShouldRetryRelayErrorHonorsChannelPinOnChannelError(t *testing.T) {
 	err := types.NewError(errors.New("channel failed"), types.ErrorCodeChannelNoAvailableKey)
 	for _, test := range []struct {

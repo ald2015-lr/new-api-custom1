@@ -209,6 +209,17 @@ func SetApiRouter(router *gin.Engine) {
 		userIpRoute.GET("/user/:id/ips", controller.GetUserIps)
 		userIpRoute.GET("/user_ips", controller.GetIpUsers)
 
+		// What the users whom root switched the detailed logs on for sent, and the
+		// answers. Administrators read them with request_detail:read; whose
+		// requests are recorded, and the deletion, are for root alone.
+		requestDetailRoute := apiRouter.Group("/request_details", middleware.DisableCache(), middleware.AdminAuth())
+		for _, route := range requestDetailPermissionRoutes {
+			handlePermissionRoute(requestDetailRoute, route.method, route.path, route.permission, route.handler)
+		}
+		requestDetailRootRoute := apiRouter.Group("/request_details/users", middleware.DisableCache(), middleware.RootAuth())
+		requestDetailRootRoute.PUT("/:id", controller.UpdateRequestDetailUser)
+		requestDetailRootRoute.DELETE("/:id/records", controller.DeleteRequestDetails)
+
 		// Subscription billing (plans, purchase, admin management)
 		subscriptionRoute := apiRouter.Group("/subscription")
 		subscriptionRoute.Use(middleware.UserAuth())
@@ -337,7 +348,9 @@ func SetApiRouter(router *gin.Engine) {
 		apiRouter.GET("/audit/self", middleware.DisableCache(), middleware.UserAuth(), controller.GetAuditLogs)
 		logRoute := apiRouter.Group("/log")
 		logRoute.GET("/", middleware.AdminAuth(), controller.GetAllLogs)
-		logRoute.GET("/stat", middleware.AdminAuth(), controller.GetLogsStat)
+		// The totals of all users need log_totals:read here and in the dashboard
+		// (Casbin only, the token scope stays log:read).
+		logRoute.GET("/stat", middleware.AdminPermissionAuth(authz.LogTotalsRead), controller.GetLogsStat)
 		logRoute.GET("/self/stat", middleware.UserAuth(), controller.GetLogsSelfStat)
 		logRoute.GET("/channel_affinity_usage_cache", middleware.AdminAuth(), controller.GetChannelAffinityUsageCacheStats)
 		logRoute.GET("/search", middleware.AdminAuth(), controller.SearchAllLogs)
@@ -393,10 +406,10 @@ func SetApiRouter(router *gin.Engine) {
 
 		dataRoute := apiRouter.Group("/data")
 		dataRoute.GET("/perf-metrics/summary", middleware.DisableCache(), middleware.AdminAuth(), controller.GetDashboardPerfMetricsSummary)
-		dataRoute.GET("/", middleware.AdminAuth(), controller.GetAllQuotaDates)
-		dataRoute.GET("/users", middleware.AdminAuth(), controller.GetQuotaDatesByUser)
+		dataRoute.GET("/", middleware.AdminPermissionAuth(authz.LogTotalsRead), controller.GetAllQuotaDates)
+		dataRoute.GET("/users", middleware.AdminPermissionAuth(authz.LogTotalsRead), controller.GetQuotaDatesByUser)
 		dataRoute.GET("/self", middleware.UserAuth(), controller.GetUserQuotaDates)
-		dataRoute.GET("/flow", middleware.AdminAuth(), controller.GetAllFlowQuotaDates)
+		dataRoute.GET("/flow", middleware.AdminPermissionAuth(authz.LogTotalsRead), controller.GetAllFlowQuotaDates)
 		dataRoute.GET("/flow/self", middleware.UserAuth(), controller.GetUserFlowQuotaDates)
 
 		logRoute.Use(middleware.CORS(), middleware.CriticalRateLimit())
@@ -513,6 +526,14 @@ var redemptionPermissionRoutes = []permissionRoute{
 	{method: http.MethodPut, path: "/", permission: authz.RedemptionWrite, handler: controller.UpdateRedemption},
 	{method: http.MethodDelete, path: "/invalid", permission: authz.RedemptionWrite, handler: controller.DeleteInvalidRedemption},
 	{method: http.MethodDelete, path: "/:id", permission: authz.RedemptionWrite, handler: controller.DeleteRedemption},
+}
+
+// requestDetailPermissionRoutes read the recorded requests of users.
+var requestDetailPermissionRoutes = []permissionRoute{
+	{method: http.MethodGet, path: "", permission: authz.RequestDetailRead, handler: controller.ListRequestDetails},
+	{method: http.MethodGet, path: "/users", permission: authz.RequestDetailRead, handler: controller.ListRequestDetailUsers},
+	{method: http.MethodGet, path: "/by_request/:request_id", permission: authz.RequestDetailRead, handler: controller.GetRequestDetailByRequest},
+	{method: http.MethodGet, path: "/:id", permission: authz.RequestDetailRead, handler: controller.GetRequestDetail},
 }
 
 // emptyRefundPermissionRoutes show and take back the refunds of requests

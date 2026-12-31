@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -156,8 +157,9 @@ func AdminAuth() func(c *gin.Context) {
 	}
 }
 
-// RootAuth is for what is about users and no administrator may see, not even
-// with every permission: from which addresses they call the API.
+// RootAuth is for what is about users and no administrator may see or decide, not
+// even with every permission: from which addresses they call the API, and whose
+// requests are recorded.
 func RootAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		authHelper(c, common.RoleRootUser, nil)
@@ -595,8 +597,7 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 		c.Set("id", token.UserId)
 		c.Set("token_id", token.Id)
 		c.Set("token_key", token.Key)
-		defer countApiCall(c)()
-		c.Next()
+		countApiCall(c)
 	}
 }
 
@@ -732,30 +733,37 @@ func TokenAuth() func(c *gin.Context) {
 		if err != nil {
 			return
 		}
-		defer countApiCall(c)()
-		c.Next()
+		countApiCall(c)
 	}
 }
 
 // CountApiCall counts the addresses of requests that need no API key, those of
 // the playground. TokenAuth and TokenAuthReadOnly do it for the others.
 func CountApiCall() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		defer countApiCall(c)()
-		c.Next()
-	}
+	return countApiCall
 }
 
-// countApiCall notes from which address a user calls, and ended counts the
-// request (model.ApiCall). It works in memory only.
-func countApiCall(c *gin.Context) (ended func()) {
+// countApiCall runs the rest of the chain and counts the request, with the
+// address from which its user calls (model.ApiCall). That works in memory only.
+// When root switched the detailed logs of the user on, the request is recorded
+// too (service.RequestDetailRecorder).
+func countApiCall(c *gin.Context) {
 	call := model.BeginApiCall(c)
-	return func() {
+	recorder := service.BeginRequestDetail(c)
+	panicked := true
+	defer func() {
 		if call != nil {
 			reads := c.Request.Method == http.MethodGet || c.Request.Method == http.MethodHead
 			call.End(!reads, !modelRequestSucceeded(c))
 		}
-	}
+		if recorder != nil {
+			// A request refused before the channel selection has no model yet.
+			modelName := cmp.Or(common.GetContextKeyString(c, constant.ContextKeyOriginalModel), extractModelNameFromGeminiPath(c.Request.URL.Path))
+			recorder.End(c, modelName, panicked)
+		}
+	}()
+	c.Next()
+	panicked = false
 }
 
 func applyWebSocketSubprotocolAuthorization(header http.Header) bool {

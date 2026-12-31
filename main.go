@@ -167,6 +167,12 @@ func main() {
 		// With Redis every node shares the plan cache.
 		service.RegisterSyncTopic(model.SyncTopicSubscriptionPlans, func(context.Context) error { return model.PurgeSubscriptionPlanCache() })
 	}
+	// The users whose detailed logs root switched on
+	if err := model.LoadRequestDetailUsers(); err != nil {
+		common.SysError(common.LogText("detailed logs: failed to read whose requests are recorded, trying again in a few seconds: %v", err))
+		service.SyncTopicLoadFailed(model.SyncTopicRequestDetails, err)
+	}
+	service.RegisterSyncTopic(model.SyncTopicRequestDetails, func(context.Context) error { return model.LoadRequestDetailUsers() })
 	service.StartNodeSync()
 
 	// 热更新配置
@@ -182,6 +188,7 @@ func main() {
 
 	// The addresses from which users call the API, added up in memory
 	model.StartUserIpSaving()
+	model.StartRequestDetailCleanup()
 
 	// CHANNEL_UPDATE_FREQUENCY schedules the update of all balances, a system
 	// task registered below.
@@ -321,6 +328,8 @@ func main() {
 	service.WaitForBilling(15 * time.Second)
 	common.SysLog(common.LogText("flushing batched quota updates before exit"))
 	finishSaving(time.Until(deadline))
+	// Within the 5 seconds that are left of those 30
+	service.WaitForRequestDetails(3 * time.Second)
 	common.SysLog(common.LogText("server exited"))
 }
 

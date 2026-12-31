@@ -138,6 +138,9 @@ const (
 	// ContextKeyApiCall holds the *model.ApiCall of a request with an API key
 	// or from the playground while the addresses of users are recorded.
 	ContextKeyApiCall ContextKey = "api_call"
+	// ContextKeyRequestDetail holds the *service.RequestDetailRecorder of a
+	// request that is recorded for the detailed logs of its user.
+	ContextKeyRequestDetail ContextKey = "request_detail"
 
 	// ContextKeyAuditLogged marks that the current request has already recorded
 	// a manage/operation audit log inside the handler. When set, the admin-audit

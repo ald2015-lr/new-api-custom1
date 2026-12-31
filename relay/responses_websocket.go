@@ -197,6 +197,23 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 	create, parseErr := normalizeResponsesWSCreateEvent(message, envelope, streamID)
 	var apiErr *types.NewAPIError
 	var upstreamURLs []string
+	// lastEvent is what ends the request for the client: the error, or else the
+	// terminal event of the response.
+	lastEvent := func(apiErr *types.NewAPIError) *responsesWSMessage {
+		if apiErr != nil {
+			if body, err := buildResponsesWSErrorPayload(envelope.EventID, streamID, apiErr, upstreamURLs...); err == nil {
+				return &responsesWSMessage{kind: websocket.TextMessage, body: body}
+			}
+		}
+		return state.terminal
+	}
+	// noteLastEvent keeps it for the detailed log of the request, which ends with
+	// the middleware and so before the event goes out.
+	noteLastEvent := func(c *gin.Context, apiErr *types.NewAPIError) {
+		if last := lastEvent(apiErr); last != nil {
+			service.NoteRequestDetailEvent(c, last.body)
+		}
+	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			apiErr = types.NewError(fmt.Errorf("responses websocket request panic: %v", recovered), types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
@@ -207,12 +224,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 		// the current request's release. A failing request also shuts down
 		// before that release, so a concurrent upstream close cannot report it
 		// as a normal closure; shutdown itself takes neither lock.
-		outgoing := state.terminal
-		if apiErr != nil {
-			if body, err := buildResponsesWSErrorPayload(envelope.EventID, streamID, apiErr, upstreamURLs...); err == nil {
-				outgoing = &responsesWSMessage{kind: websocket.TextMessage, body: body}
-			}
-		}
+		outgoing := lastEvent(apiErr)
 		s.clientWriteMu.Lock()
 		s.stateMu.Lock()
 		if outgoing != nil {
@@ -235,15 +247,22 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 	request.ContentLength = int64(len(message))
 	request.Header.Set("Content-Type", "application/json")
 	apiErr = s.runner(request, requestID, func(c *gin.Context) *types.NewAPIError {
+		var admitErr *types.NewAPIError
 		if parseErr != nil {
-			return newResponsesWSInvalidRequestError(parseErr)
+			admitErr = newResponsesWSInvalidRequestError(parseErr)
+		} else {
+			admitErr = s.admitModel(c, create.Request.Model)
 		}
-		return s.admitModel(c, create.Request.Model)
+		noteLastEvent(c, admitErr)
+		return admitErr
 	}, func(c *gin.Context) *types.NewAPIError {
+		// The detailed log of the request has read the event as the client sent it.
+		common.CleanupBodyStorage(c)
 		c.Request.Body = io.NopCloser(bytes.NewReader(create.Body))
 		c.Request.ContentLength = int64(len(create.Body))
 		callErr := s.runCall(c, state, create)
 		upstreamURLs = common.UpstreamAddresses(c)
+		noteLastEvent(c, callErr)
 		return callErr
 	})
 	if apiErr != nil && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden) {
@@ -479,13 +498,20 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		}
 	}
 
+	// toClient sends an event of the response and keeps it for the detailed log
+	// of the request.
+	toClient := func(kind int, message []byte) {
+		if err := s.writeClient(kind, message); err != nil {
+			s.shutdown(websocket.CloseInternalServerErr, "")
+			return
+		}
+		service.NoteRequestDetailEvent(c, message)
+	}
 	// The request plugins' reply check reads the text of the response before
 	// the client gets it; without a reply or report instance the events go
 	// out untouched.
 	socket := requestplugin.ResponsesSocket(c, info, func(message []byte) {
-		if err := s.writeClient(websocket.TextMessage, message); err != nil {
-			s.shutdown(websocket.CloseInternalServerErr, "")
-		}
+		toClient(websocket.TextMessage, message)
 	})
 	// terminalOf is the event that ends the response for the client: the
 	// reply check reads the rest of the text first, and a response it
@@ -553,9 +579,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				info.StreamStatus.RecordError("invalid upstream websocket event")
 			} else {
 				if event.Type != "error" && event.StreamID != "" && event.StreamID != create.StreamID {
-					if err := s.writeClient(incoming.kind, incoming.body); err != nil {
-						s.shutdown(websocket.CloseInternalServerErr, "")
-					}
+					toClient(incoming.kind, incoming.body)
 					continue
 				}
 				// A repeated terminal from the previous response must never finish
@@ -578,9 +602,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 							}
 							continue
 						}
-						if err := s.writeClient(incoming.kind, incoming.body); err != nil {
-							s.shutdown(websocket.CloseInternalServerErr, "")
-						}
+						toClient(incoming.kind, incoming.body)
 						// Only a control error in this stream resolves its pending control.
 						if controlError {
 							sentControl = nil
@@ -645,8 +667,8 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				if socket != nil && incoming.kind == websocket.TextMessage {
 					socket.Event(incoming.body)
 					stopErr = socket.Stopped()
-				} else if err := s.writeClient(incoming.kind, incoming.body); err != nil {
-					s.shutdown(websocket.CloseInternalServerErr, "")
+				} else {
+					toClient(incoming.kind, incoming.body)
 				}
 			}
 			if accepted && pendingControl != nil {

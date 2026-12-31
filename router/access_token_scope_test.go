@@ -135,6 +135,7 @@ var accessTokenHelperRoutes = map[string]authz.Permission{
 var delegatedPermissionTables = map[string][]permissionRoute{
 	"/api/option":                optionPermissionRoutes,
 	"/api/empty_refund":          emptyRefundPermissionRoutes,
+	"/api/request_details":       requestDetailPermissionRoutes,
 	"/api/custom-oauth-provider": customOAuthPermissionRoutes,
 	"/api/performance":           performancePermissionRoutes,
 	"/api/plugin/task":           taskPluginPermissionRoutes,
@@ -319,7 +320,8 @@ func TestAccessTokenCatalogCoversEveryPermission(t *testing.T) {
 		}
 	}
 	for _, permission := range authz.AllPermissions() {
-		assert.True(t, scopes[service.AccessTokenScopeOf(permission)], "root catalog lacks %s", service.AccessTokenScopeOf(permission))
+		// The site-wide usage totals keep the scope log:read.
+		assert.Equal(t, permission != authz.LogTotalsRead, scopes[service.AccessTokenScopeOf(permission)], "root catalog: %s", service.AccessTokenScopeOf(permission))
 	}
 	for resource, count := range resources {
 		assert.Equal(t, 1, count, "resource %s appears in more than one catalog entry", resource)

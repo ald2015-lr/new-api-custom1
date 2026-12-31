@@ -2183,6 +2183,275 @@
         ]
       }
     },
+    "/api/request_details": {
+      "get": {
+        "summary": "查看一个用户的详细日志列表",
+        "deprecated": false,
+        "description": "👨‍💼 需要管理员权限（Admin）和「详细日志：查看」（request_detail:read，管理员默认有）。超级管理员（Root）能看所有人的，其他管理员只能看普通用户的。最新的在前，不含请求和回答的内容。",
+        "tags": [
+          "日志"
+        ],
+        "parameters": [
+          {
+            "name": "user_id",
+            "in": "query",
+            "description": "用户 ID",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "上一页的 next，第一页为 0 或不传",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "每页几条，1 到 100，默认 50",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "description": "模型名包含的文字，不分大小写",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "ok：状态码小于 400；error：400 及以上；不传：全部",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "ok",
+                "error"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功：items（记录，没有 request 和 response）、next（下一页的 before，没有更多时为 0）",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "Combination343": []
+          },
+          {
+            "Combination1243": []
+          }
+        ]
+      }
+    },
+    "/api/request_details/users": {
+      "get": {
+        "summary": "查看哪些用户有详细日志",
+        "deprecated": false,
+        "description": "👨‍💼 需要管理员权限（Admin）和「详细日志：查看」（request_detail:read，管理员默认有）。超级管理员（Root）能看所有人的，其他管理员只能看普通用户的。返回正在记录的，以及已关闭但还有记录的用户。",
+        "tags": [
+          "日志"
+        ],
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "成功：数组，每个用户有 user_id、username、enabled、enabled_at（没开启为 0）、records（条数）、latest_at（最新一条的时间，没有为 0）",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "Combination343": []
+          },
+          {
+            "Combination1243": []
+          }
+        ]
+      }
+    },
+    "/api/request_details/users/{id}": {
+      "put": {
+        "summary": "开启或关闭一个用户的详细日志",
+        "deprecated": false,
+        "description": "👑 需要超级管理员权限（Root）。从开启时起记录这个用户的每次 API 请求和回答；已经开启时再开启不变。关闭后已有的记录还在。",
+        "tags": [
+          "日志"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "用户 ID",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "enabled": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "enabled"
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功：user_id、username、enabled、enabled_at（没开启为 0）、records（条数）、latest_at（最新一条的时间，没有为 0）",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "Combination343": []
+          },
+          {
+            "Combination1243": []
+          }
+        ]
+      }
+    },
+    "/api/request_details/users/{id}/records": {
+      "delete": {
+        "summary": "删除一个用户的详细日志",
+        "deprecated": false,
+        "description": "👑 需要超级管理员权限（Root）。删除现有的全部记录，不改变开关。",
+        "tags": [
+          "日志"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "用户 ID",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功：deleted（删除的条数）",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "Combination343": []
+          },
+          {
+            "Combination1243": []
+          }
+        ]
+      }
+    },
+    "/api/request_details/{id}": {
+      "get": {
+        "summary": "查看一条详细日志",
+        "deprecated": false,
+        "description": "👨‍💼 需要管理员权限（Admin）和「详细日志：查看」（request_detail:read，管理员默认有）。超级管理员（Root）能看所有人的，其他管理员只能看普通用户的。含请求和回答的内容，图片、音频和文件只留大小。",
+        "tags": [
+          "日志"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "记录 ID",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功：记录，含 request 和 response",
+            "headers": {}
+          },
+          "404": {
+            "description": "没有这条记录：已过期、已删除、没有记录过，或者不允许这位管理员看",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "Combination343": []
+          },
+          {
+            "Combination1243": []
+          }
+        ]
+      }
+    },
+    "/api/request_details/by_request/{request_id}": {
+      "get": {
+        "summary": "按请求 ID 查看一条详细日志",
+        "deprecated": false,
+        "description": "👨‍💼 需要管理员权限（Admin）和「详细日志：查看」（request_detail:read，管理员默认有）。超级管理员（Root）能看所有人的，其他管理员只能看普通用户的。使用日志里 other.root_info.request_detail 为 true 的请求有详细日志。",
+        "tags": [
+          "日志"
+        ],
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "description": "使用日志里的请求 ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功：记录，含 request 和 response",
+            "headers": {}
+          },
+          "404": {
+            "description": "没有这条记录：已过期、已删除、没有记录过，或者不允许这位管理员看",
+            "headers": {}
+          }
+        },
+        "security": [
+          {
+            "Combination343": []
+          },
+          {
+            "Combination1243": []
+          }
+        ]
+      }
+    },
     "/api/user/{id}/reset_passkey": {
       "delete": {
         "summary": "管理员重置用户Passkey",
@@ -4537,7 +4806,7 @@
       "get": {
         "summary": "获取日志统计",
         "deprecated": false,
-        "description": "👨‍💼 需要管理员权限（Admin）",
+        "description": "👨‍💼 需要管理员权限（Admin）和权限 log_totals:read。只有超级管理员（Root）和他单独允许的管理员有，其他人返回 403",
         "tags": [
           "日志"
         ],
@@ -4717,7 +4986,7 @@
       "get": {
         "summary": "获取所有额度数据",
         "deprecated": false,
-        "description": "👨‍💼 需要管理员权限（Admin）",
+        "description": "👨‍💼 需要管理员权限（Admin）和权限 log_totals:read。只有超级管理员（Root）和他单独允许的管理员有，其他人返回 403。/api/data/users 和 /api/data/flow 也一样",
         "tags": [
           "数据统计"
         ],
