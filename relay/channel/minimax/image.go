@@ -1,6 +1,7 @@
 package minimax
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -198,6 +199,11 @@ func miniMaxImageHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
+	images := relaycommon.DeliveredImageCount(openAIResponse.Data)
+	if images == 0 {
+		return nil, types.NewOpenAIError(errors.New("no images generated"), types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	}
+	info.UpdateImageCount(images)
 	jsonResponse, err := common.Marshal(openAIResponse)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)

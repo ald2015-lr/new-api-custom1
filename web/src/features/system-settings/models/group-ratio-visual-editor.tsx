@@ -33,6 +33,7 @@ import {
   useCallback,
   memo,
   type ReactNode,
+  type Ref,
 } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -62,6 +63,7 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import { Combobox } from '@/components/ui/combobox'
+import { Field, FieldError } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import {
   InputGroup,
@@ -92,6 +94,7 @@ export type GroupSettingsSection =
   | 'auto'
 
 type GroupRatioVisualEditorProps = {
+  ref?: Ref<HTMLDivElement>
   section: GroupSettingsSection
   onSectionChange: (section: GroupSettingsSection) => void
   defaultUseAutoGroupField: ReactNode
@@ -116,7 +119,8 @@ type GroupPricingRow = {
 
 type RegistryEntry = {
   name: string
-  ratio: number
+  /** Undefined while the group's ratio is blank or no number. */
+  ratio: number | undefined
 }
 
 const sectionCardClassName = 'min-w-0 shadow-none'
@@ -128,13 +132,26 @@ function createGroupPricingId() {
   return `gpr_${groupPricingIdCounter}`
 }
 
-function normalizeRatio(value: unknown): number {
-  const parsed = Number(value)
-  return Number.isFinite(parsed) ? parsed : 1
+/** A group's entry in the ratio map; a group without one is billed at 1. */
+function normalizeRatio(value: unknown): number | undefined {
+  if (value === undefined) return 1
+  return typeof value === 'number' ? value : undefined
 }
 
-function parseRatioMap(value: string): Record<string, number> {
-  return safeJsonParse<Record<string, number>>(value, {
+/** NaN for a blank field, not 0: that would make the group free. */
+function parseRatio(value: string): number {
+  return value.trim() === '' ? Number.NaN : Number(value)
+}
+
+/** The message key for a ratio that must not be saved. */
+function ratioErrorKey(value: string): string | undefined {
+  const ratio = parseRatio(value)
+  if (!Number.isFinite(ratio)) return 'Please enter a valid number'
+  return ratio < 0 ? 'Must be greater than or equal to 0' : undefined
+}
+
+function parseRatioMap(value: string): Record<string, number | null> {
+  return safeJsonParse<Record<string, number | null>>(value, {
     fallback: {},
     silent: true,
   })
@@ -173,7 +190,7 @@ function buildGroupPricingRows(
   return [...names].map((name) => ({
     _id: createGroupPricingId(),
     name,
-    ratio: String(normalizeRatio(ratioMap[name])),
+    ratio: String(normalizeRatio(ratioMap[name]) ?? ''),
     topupRatio: Object.hasOwn(topupMap, name) ? String(topupMap[name]) : '',
     selectable: Object.hasOwn(usableMap, name),
     description: String(usableMap[name] ?? ''),
@@ -188,7 +205,8 @@ function serializeGroupPricingRows(rows: GroupPricingRow[]) {
   for (const row of rows) {
     const name = row.name.trim()
     if (!name) continue
-    groupRatio[name] = normalizeRatio(row.ratio)
+    // JSON.stringify writes NaN as null, which the form refuses to save.
+    groupRatio[name] = parseRatio(row.ratio)
     if (row.selectable) {
       userUsableGroups[name] = row.description
     }
@@ -267,6 +285,7 @@ function GroupNameSelect(props: GroupNameSelectProps) {
 }
 
 export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
+  ref,
   section,
   onSectionChange,
   defaultUseAutoGroupField,
@@ -345,6 +364,7 @@ export const GroupRatioVisualEditor = memo(function GroupRatioVisualEditor({
 
   return (
     <Tabs
+      ref={ref}
       value={section}
       onValueChange={(value) => onSectionChange(value as GroupSettingsSection)}
       className='min-w-0 gap-5'
@@ -488,6 +508,12 @@ function GroupPricingTable({
 }: GroupPricingTableProps) {
   const { t } = useTranslation()
   const [search, setSearch] = useState('')
+  // The rows edited since the search text last changed. They stay in the list:
+  // the first digit of a blank ratio would otherwise hide the row, and the
+  // field with it, before the rest is typed.
+  const [editedRowIds, setEditedRowIds] = useState<ReadonlySet<string>>(
+    () => new Set()
+  )
   const [rows, setRows] = useState<GroupPricingRow[]>(() =>
     buildGroupPricingRows(groupRatio, userUsableGroups, topupGroupRatio)
   )
@@ -521,12 +547,18 @@ function GroupPricingTable({
     [onChange]
   )
 
+  const changeSearch = useCallback((value: string) => {
+    setSearch(value)
+    setEditedRowIds(new Set())
+  }, [])
+
   const updateRow = useCallback(
     (
       id: string,
       field: Exclude<keyof GroupPricingRow, '_id'>,
       value: string | number | boolean
     ) => {
+      setEditedRowIds((ids) => new Set(ids).add(id))
       emitRows(
         rows.map((row) => (row._id === id ? { ...row, [field]: value } : row))
       )
@@ -535,7 +567,7 @@ function GroupPricingTable({
   )
 
   const addRow = useCallback(() => {
-    setSearch('')
+    changeSearch('')
     const existingNames = new Set(rows.map((row) => row.name))
     let index = 1
     let name = `group_${index}`
@@ -554,7 +586,7 @@ function GroupPricingTable({
       },
       ...rows,
     ])
-  }, [emitRows, rows])
+  }, [changeSearch, emitRows, rows])
 
   const removeRow = useCallback(
     (id: string) => {
@@ -580,7 +612,10 @@ function GroupPricingTable({
     (row) =>
       !query ||
       row.name.toLowerCase().includes(query) ||
-      row.description.toLowerCase().includes(query)
+      row.description.toLowerCase().includes(query) ||
+      editedRowIds.has(row._id) ||
+      // It keeps the settings from being saved, so it must not be hidden.
+      ratioErrorKey(row.ratio) !== undefined
   )
 
   return (
@@ -609,7 +644,7 @@ function GroupPricingTable({
             </InputGroupAddon>
             <InputGroupInput
               value={search}
-              onChange={(event) => setSearch(event.target.value)}
+              onChange={(event) => changeSearch(event.target.value)}
               aria-label={t('Search groups by name or description')}
               placeholder={t('Search groups by name or description')}
             />
@@ -618,7 +653,7 @@ function GroupPricingTable({
                 <InputGroupButton
                   size='icon-xs'
                   aria-label={t('Clear search')}
-                  onClick={() => setSearch('')}
+                  onClick={() => changeSearch('')}
                 >
                   <X aria-hidden='true' />
                 </InputGroupButton>
@@ -644,7 +679,7 @@ function GroupPricingTable({
                     <Button
                       variant='outline'
                       size='sm'
-                      onClick={() => setSearch('')}
+                      onClick={() => changeSearch('')}
                     >
                       {t('Clear search')}
                     </Button>
@@ -672,18 +707,26 @@ function GroupPricingTable({
                 id: 'ratio',
                 header: t('Ratio'),
                 className: 'w-28',
-                cell: (row) => (
-                  <Input
-                    type='number'
-                    min={0}
-                    step={0.0001}
-                    value={row.ratio}
-                    aria-label={t('Ratio')}
-                    onChange={(event) =>
-                      updateRow(row._id, 'ratio', event.target.value)
-                    }
-                  />
-                ),
+                cell: (row) => {
+                  const errorKey = ratioErrorKey(row.ratio)
+                  return (
+                    <Field data-invalid={errorKey !== undefined}>
+                      <Input
+                        type='number'
+                        min={0}
+                        step={0.0001}
+                        value={row.ratio}
+                        data-group-ratio
+                        aria-label={t('Ratio')}
+                        aria-invalid={errorKey !== undefined}
+                        onChange={(event) =>
+                          updateRow(row._id, 'ratio', event.target.value)
+                        }
+                      />
+                      {errorKey && <FieldError>{t(errorKey)}</FieldError>}
+                    </Field>
+                  )
+                },
               },
               {
                 id: 'topup-ratio',
@@ -814,7 +857,7 @@ function GroupOverrideRules({
   )
 
   const baseRatioByName = useMemo(() => {
-    const map = new Map<string, number>()
+    const map = new Map<string, number | undefined>()
     for (const entry of registry) map.set(entry.name, entry.ratio)
     return map
   }, [registry])
@@ -1144,7 +1187,7 @@ type GroupOverrideDialogProps = {
   editData: GroupOverride | null
   userGroup: string | null
   groupOptions: string[]
-  baseRatioByName: Map<string, number>
+  baseRatioByName: Map<string, number | undefined>
 }
 
 function GroupOverrideDialog({
@@ -1159,8 +1202,10 @@ function GroupOverrideDialog({
   const { t } = useTranslation()
   const [targetGroup, setTargetGroup] = useState<string | null>(null)
   const [ratio, setRatio] = useState('')
+  const [submitted, setSubmitted] = useState(false)
 
   useEffect(() => {
+    setSubmitted(false)
     if (!open) {
       setTargetGroup(null)
       setRatio('')
@@ -1173,12 +1218,15 @@ function GroupOverrideDialog({
 
   const baseRatio = targetGroup ? baseRatioByName.get(targetGroup) : undefined
 
-  const handleSave = () => {
-    if (!targetGroup || !ratio.trim()) return
-    const parsedRatio = Number.parseFloat(ratio)
-    if (Number.isNaN(parsedRatio)) return
+  const ratioError = ratioErrorKey(ratio)
+  // A new rule starts with a blank ratio, which is no mistake yet.
+  const showRatioError = ratioError !== undefined && (submitted || ratio !== '')
 
-    onSave(targetGroup, parsedRatio, editData?.targetGroup)
+  const handleSave = () => {
+    setSubmitted(true)
+    if (!targetGroup || ratioError) return
+
+    onSave(targetGroup, parseRatio(ratio), editData?.targetGroup)
     setTargetGroup(null)
     setRatio('')
   }
@@ -1229,6 +1277,8 @@ function GroupOverrideDialog({
           <Label>{t('Ratio')}</Label>
           <Input
             value={ratio}
+            aria-label={t('Ratio')}
+            aria-invalid={showRatioError}
             onChange={(e) => {
               const val = e.target.value
               if (val === '' || !Number.isNaN(Number.parseFloat(val))) {
@@ -1237,6 +1287,7 @@ function GroupOverrideDialog({
             }}
             placeholder={baseRatio === undefined ? '0.9' : String(baseRatio)}
           />
+          {showRatioError && <FieldError>{t(ratioError)}</FieldError>}
           <p className='text-muted-foreground text-xs'>
             {baseRatio !== undefined
               ? t('(instead of {{ratio}})', { ratio: baseRatio })

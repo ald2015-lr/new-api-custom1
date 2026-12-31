@@ -205,10 +205,7 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.relayInfo != nil {
-		_, imageRequest := s.relayInfo.Request.(*dto.ImageRequest)
-		requireAvailableQuota = requireAvailableQuota || imageRequest || s.relayInfo.ImageRequestCount > 0
-	}
+	requireAvailableQuota = requireAvailableQuota || s.buysImages()
 	if s.settled || s.refunded || s.trusted && !requireAvailableQuota || targetQuota <= s.preConsumedQuota {
 		return nil
 	}
@@ -238,6 +235,16 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 	}
 	s.syncRelayInfo()
 	return nil
+}
+
+// buysImages reports whether the request, a chat too, is for images, whose number
+// is known before they are generated.
+func (s *BillingSession) buysImages() bool {
+	if s.relayInfo == nil {
+		return false
+	}
+	_, imageRequest := s.relayInfo.Request.(*dto.ImageRequest)
+	return imageRequest || s.relayInfo.ImageRequestCount > 0
 }
 
 // startReservation makes the exit of the process wait until ended is called, and
@@ -364,7 +371,12 @@ func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) e
 		err := model.RepeatFailedWrite(func() error {
 			return model.PostConsumeUserSubscriptionDelta(funding.subscriptionId, int64(delta))
 		})
-		if errors.Is(err, model.ErrSubscriptionTotalExceeded) && s.answersAreOut() {
+		// A chat learns only from the channel how many images it pays for. The
+		// wallet may add to the subscription then, as it may pay for an image
+		// request (NewBillingSession).
+		walletMayAdd := s.answersAreOut() ||
+			s.buysImages() && common.NormalizeBillingPreference(s.relayInfo.UserSetting.BillingPreference) != "subscription_only"
+		if errors.Is(err, model.ErrSubscriptionTotalExceeded) && walletMayAdd {
 			err = s.reserveWithOverflow(funding, delta)
 		}
 		if err != nil {
@@ -386,12 +398,13 @@ func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) e
 	}
 }
 
-// reserveWithOverflow reserves delta for answers that are out when the
-// subscription has no room for all of it: what is left of the subscription and,
+// reserveWithOverflow reserves delta for answers that are out, or for images, when
+// the subscription has no room for all of it: what is left of the subscription and,
 // when its plan allows that, the rest from the wallet, which has to cover it. Each
-// of the two is a charge of its own: when only its result is unknown, it counts as
-// reserved and the log names it with its payer. An error means that nothing is
-// reserved.
+// of the two is a charge of its own: when only its result is unknown, the log names
+// it with its payer. It counts as reserved then for answers that are out; a request
+// for images was not sent yet and is refused. An error means that nothing is
+// reserved, apart from what the log names.
 func (s *BillingSession) reserveWithOverflow(funding *SubscriptionFunding, delta int) error {
 	allowed, err := model.UserActiveSubscriptionsAllowWalletOverflow(funding.userId)
 	if err != nil {
@@ -405,12 +418,18 @@ func (s *BillingSession) reserveWithOverflow(funding *SubscriptionFunding, delta
 		charged, err = model.ConsumeUserSubscriptionUpTo(funding.subscriptionId, int64(delta))
 		return err
 	})
-	if err != nil && !s.logUnknownReserve(BillingSourceSubscription, int(charged), err) {
-		return err
+	if err != nil {
+		if !s.logUnknownReserve(BillingSourceSubscription, int(charged), err) {
+			return err
+		}
+		if !s.answersAreOut() {
+			return errors.New(err.Error()) // no unknown result any more, which the caller would log again
+		}
 	}
 	overflow := delta - int(charged)
 	reserved, err := model.TryReserveUserQuota(funding.userId, overflow)
-	if reserved || s.logUnknownReserve(BillingSourceWallet, overflow, err) {
+	unknown := !reserved && s.logUnknownReserve(BillingSourceWallet, overflow, err)
+	if reserved || unknown && s.answersAreOut() {
 		funding.reservedFromWallet += int64(overflow)
 		return nil
 	}
@@ -418,6 +437,9 @@ func (s *BillingSession) reserveWithOverflow(funding *SubscriptionFunding, delta
 		if returnErr := returnSubscriptionQuota(funding.subscriptionId, charged); returnErr != nil {
 			s.logNotGivenBack(unreturnedQuota{BillingSourceSubscription, charged, returnErr})
 		}
+	}
+	if unknown {
+		return errors.New(err.Error())
 	}
 	if err == nil {
 		err = ErrInsufficientWalletQuota

@@ -14,12 +14,12 @@ import (
 
 // PrepareChatImageBilling reserves, before each attempt, the images a chat
 // completion asks for from a channel that answers chat with generated
-// images (NovelAI). Per-call prices and image_count expressions reserve
-// count images as image requests do, and settle through UpdateImageCount; a
-// price that does not depend on the quantity keeps the chat's reservation,
-// and the count only reaches the consume log. count 1 turns a later attempt
-// on another channel back into a plain chat call. An attempt the NovelAI
-// price table prices reserves its bill in every case.
+// images (NovelAI, Imagen on Vertex). Per-call prices and image_count
+// expressions reserve count images as image requests do, and settle through
+// UpdateImageCount; a price that does not depend on the quantity keeps the
+// chat's reservation, and the count only reaches the consume log. count 1
+// turns a later attempt on another channel back into a plain chat call. An
+// attempt the NovelAI price table prices reserves its bill in every case.
 func PrepareChatImageBilling(c *gin.Context, info *relaycommon.RelayInfo, count int) *types.NewAPIError {
 	if snap := info.TieredBillingSnapshot; info.PriceData.UsePrice || snap != nil && snap.BillingMode == "tiered_expr" {
 		return PrepareImageBillingForRequest(c, info, count)

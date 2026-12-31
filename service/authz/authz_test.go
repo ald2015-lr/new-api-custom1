@@ -206,7 +206,7 @@ func TestLegacyScopedPoliciesDoNotExpandPermissions(t *testing.T) {
 }
 
 // adminBaseline is the admin matrix after Init: everything but redemption
-// codes and the payment gateway.
+// codes, the payment gateway and the site-wide usage totals.
 func adminBaseline() PermissionsMap {
 	return PermissionsMap{
 		ResourceAudit:          {ActionRead: true},
@@ -219,6 +219,8 @@ func adminBaseline() PermissionsMap {
 		ResourceModelAudit:     {ActionRead: true, ActionWrite: true},
 		ResourcePaymentGateway: {ActionRead: false, ActionWrite: false},
 		ResourceTaskPlugin:     {ActionBind: true},
+		ResourceRequestDetail:  {ActionRead: true},
+		ResourceLogTotals:      {ActionRead: false},
 	}
 }
 
@@ -358,20 +360,20 @@ func TestCapabilitiesUseCatalogShape(t *testing.T) {
 	}
 }
 
-// Admins hold everything in the console except redemption codes and the
-// payment gateway; root holds everything; a deputy holds the admin set minus
-// every recharge resource (billing too).
-func TestAdminBaselineDelegatesAllButRedemptionAndPaymentGateway(t *testing.T) {
+// Admins hold everything in the console except redemption codes, the payment
+// gateway and the site-wide usage totals; root holds everything; a deputy
+// holds the admin set minus every recharge resource (billing too).
+func TestAdminBaselineDelegatesAllButRedemptionPaymentGatewayAndLogTotals(t *testing.T) {
 	db := newAuthzTestDB(t)
 	require.NoError(t, Init(db))
 	const admin, deputy = 2, 3
 	assignDeputy(t, db, deputy)
 
-	withheld := []Permission{RedemptionRead, RedemptionWrite, PaymentGatewayRead, PaymentGatewayWrite}
+	withheld := []Permission{RedemptionRead, RedemptionWrite, PaymentGatewayRead, PaymentGatewayWrite, LogTotalsRead}
 	delegated := []Permission{
 		OptionRead, OptionWrite, PluginRead, PluginWrite, OpsRead, OpsWrite, ModelAuditRead, ModelAuditWrite,
 		ChannelRead, ChannelOperate, ChannelWrite, ChannelSensitiveWrite, ChannelSecretView,
-		TaskPluginBind, AuditRead, BillingRead, BillingWrite,
+		TaskPluginBind, AuditRead, BillingRead, BillingWrite, RequestDetailRead,
 	}
 	assert.Len(t, append(slices.Clone(withheld), delegated...), len(AllPermissions()), "every permission is classified")
 	for _, permission := range delegated {
@@ -391,7 +393,7 @@ func TestAdminBaselineDelegatesAllButRedemptionAndPaymentGateway(t *testing.T) {
 		expected = append(expected, permission.Resource+":"+permission.Action)
 	}
 	assert.ElementsMatch(t, expected, stored)
-	assert.Len(t, stored, 17)
+	assert.Len(t, stored, 18)
 
 	for _, resource := range Catalog() {
 		if resource.Resource == ResourcePaymentGateway {
@@ -443,7 +445,7 @@ func TestUpgradeReseedKeepsPerAdminOverrides(t *testing.T) {
 	for start := range 2 {
 		require.NoError(t, Init(db), "start %d", start+1)
 		adminRows := adminRoleRows(t, db)
-		assert.Len(t, adminRows, 17)
+		assert.Len(t, adminRows, 18)
 		assert.NotContains(t, adminRows, "redemption:read")
 		assert.NotContains(t, adminRows, "redemption:write")
 		assert.Equal(t, before, userRows(), "per-user rows and deputy assignments are kept")
@@ -533,6 +535,26 @@ func TestPaymentGatewayIsRefusedForDeputies(t *testing.T) {
 	assert.False(t, Can(admin, common.RoleAdminUser, PaymentGatewayWrite))
 }
 
+// Root takes the detailed logs from one admin and lets another, or a deputy, see
+// the site-wide usage totals. Nobody else gets them.
+func TestDetailedLogsAndLogTotalsFollowTheMatrix(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+	const admin, chosen, deputy, chosenDeputy = 50, 51, 52, 53
+	assignDeputy(t, db, deputy)
+	assignDeputy(t, db, chosenDeputy)
+	for _, userID := range []int{chosen, chosenDeputy} {
+		require.NoError(t, SetUserPermissions(userID, PermissionsMap{ResourceRequestDetail: {ActionRead: false}, ResourceLogTotals: {ActionRead: true}}))
+		assert.Equal(t, []string{"p log_totals read allow", "p request_detail read deny"}, userRules(t, db, userID)[len(userRules(t, db, userID))-2:])
+	}
+	require.NoError(t, Init(db), "the next start")
+	for userID, want := range map[int][2]bool{admin: {true, false}, deputy: {true, false}, chosen: {false, true}, chosenDeputy: {false, true}} {
+		assert.Equal(t, want, [2]bool{Can(userID, common.RoleAdminUser, RequestDetailRead), Can(userID, common.RoleAdminUser, LogTotalsRead)}, "admin %d", userID)
+		assert.Equal(t, [2]bool{true, true}, [2]bool{Can(userID, common.RoleRootUser, RequestDetailRead), Can(userID, common.RoleRootUser, LogTotalsRead)})
+		assert.Equal(t, [2]bool{}, [2]bool{Can(userID, common.RoleCommonUser, RequestDetailRead), Can(userID, common.RoleCommonUser, LogTotalsRead)})
+	}
+}
+
 func assignDeputy(t *testing.T, db *gorm.DB, userID int) {
 	t.Helper()
 	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
@@ -589,6 +611,7 @@ func TestDeputyAdminBaseline(t *testing.T) {
 	assert.Equal(t, map[string]bool{
 		ResourceAudit: false, ResourceChannel: false, ResourceBilling: true, ResourceRedemption: true, ResourceTaskPlugin: false,
 		ResourceOption: false, ResourcePlugin: false, ResourceOps: false, ResourceModelAudit: false, ResourcePaymentGateway: true,
+		ResourceRequestDetail: false, ResourceLogTotals: false,
 	}, recharge)
 	assert.True(t, Can(deputy, common.RoleAdminUser, ChannelSensitiveWrite))
 	assert.False(t, Can(deputy, common.RoleAdminUser, AuditRead))
@@ -754,7 +777,7 @@ func TestDeputyAssignmentDatabaseMatrix(t *testing.T) {
 			const deputy, other, admin = 60, 61, 62
 			var adminRows []model.CasbinRule
 			require.NoError(t, db.Where("ptype = ? AND v0 = ?", "p", RoleSubject(BuiltInRoleAdmin)).Find(&adminRows).Error)
-			assert.Len(t, adminRows, 17, "the admin baseline after two starts")
+			assert.Len(t, adminRows, 18, "the admin baseline after two starts")
 			for _, row := range adminRows {
 				assert.NotEqual(t, ResourceRedemption, row.V1)
 				assert.NotEqual(t, ResourcePaymentGateway, row.V1)

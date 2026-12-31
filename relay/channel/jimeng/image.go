@@ -1,11 +1,15 @@
 package jimeng
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -48,6 +52,22 @@ func responseJimeng2OpenAIImage(_ *gin.Context, response *ImageResponse, info *r
 	return &imageResponse
 }
 
+// jimengImageEditHandler sends the client Jimeng's own answer to an image edit
+// and settles on the images in it.
+func jimengImageEditHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
+	responseBody, err := io.ReadAll(resp.Body)
+	service.CloseResponseBodyGracefully(resp)
+	if err != nil {
+		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
+	}
+	var jimengResponse ImageResponse
+	if err := common.Unmarshal(responseBody, &jimengResponse); err == nil {
+		info.UpdateImageCount(relaycommon.DeliveredImageCount(responseJimeng2OpenAIImage(c, &jimengResponse, info).Data))
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(responseBody))
+	return openai.OpenaiHandler(c, info, resp)
+}
+
 // jimengImageHandler handles the Jimeng image generation response
 func jimengImageHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	var jimengResponse ImageResponse
@@ -74,6 +94,13 @@ func jimengImageHandler(c *gin.Context, resp *http.Response, info *relaycommon.R
 
 	// Convert Jimeng response to OpenAI format
 	fullTextResponse := responseJimeng2OpenAIImage(c, &jimengResponse, info)
+	// Jimeng is not told n, so only its answer says how many images there are.
+	// One image can be in both lists.
+	images := relaycommon.DeliveredImageCount(fullTextResponse.Data)
+	if images == 0 {
+		return nil, types.NewOpenAIError(errors.New("no images generated"), types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	}
+	info.UpdateImageCount(images)
 	jsonResponse, err := json.Marshal(fullTextResponse)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)

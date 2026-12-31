@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -519,12 +520,17 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 	info.ApiKey = ch.Key
 	adaptor.Init(info)
 	// A batch query carries one credential, so it holds only the tasks one
-	// credential account submitted: another account's answer could report a
-	// finished task missing and refund it.
+	// credential account, or one key of a multi-key channel, submitted: another
+	// account's answer could report a finished task missing and refund it.
 	var accounts []string
 	batches := make(map[string][]*model.Task)
 	for _, task := range tasks {
 		account := task.PrivateData.CredentialAccount
+		if key := task.PrivateData.Key; key != "" {
+			// The name of the last batch is stored with the pass, where
+			// administrators can read it, so it is not the key itself.
+			account = common.GenerateHMAC(key)
+		}
 		if _, ok := batches[account]; !ok {
 			accounts = append(accounts, account)
 		}
@@ -541,7 +547,9 @@ func updateBatchTasks(ctx context.Context, adaptor BatchTaskPollingAdaptor, chan
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if err := pollTaskBatch(ctx, adaptor, channelId, baseURL, ch.Key, proxy, batches[account]); err != nil {
+		batch := batches[account]
+		key := cmp.Or(batch[0].PrivateData.Key, ch.Key)
+		if err := pollTaskBatch(ctx, adaptor, channelId, baseURL, key, proxy, batch); err != nil {
 			errs = append(errs, err)
 		}
 		if i < len(accounts)-1 && time.Since(started) >= taskPollChannelTime {
@@ -768,8 +776,9 @@ func updateVideoTasks(ctx context.Context, platform constant.TaskPlatform, chann
 }
 
 // taskPollResumeAfter holds, per taskPollKey, where a pass stopped that did not
-// get through the channel: the id of the last task it polled, or the last
-// credential account of a channel that is polled in batches.
+// get through the channel: the id of the last task it polled, or, on a channel
+// that is polled in batches, the last credential account or the HMAC of the
+// last key.
 var taskPollResumeAfter sync.Map
 
 // loadTaskPollResume replaces taskPollResumeAfter by what the last pass has

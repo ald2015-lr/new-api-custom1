@@ -208,7 +208,12 @@ export interface ManageUserQuotaPayload {
 // Dialog Types
 // ============================================================================
 
-export type UsersDialogType = 'create' | 'update' | 'delete' | 'ips'
+export type UsersDialogType =
+  | 'create'
+  | 'update'
+  | 'delete'
+  | 'ips'
+  | 'request-details'
 
 /** What the batch dialog asks to confirm. */
 export interface UsersBatchRequest {

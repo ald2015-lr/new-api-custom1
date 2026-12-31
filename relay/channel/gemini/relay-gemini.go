@@ -726,24 +726,41 @@ func GeminiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		return nil, types.NewOpenAIError(jsonErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
-	if len(geminiResponse.Predictions) == 0 {
-		return nil, types.NewOpenAIError(errors.New("no images generated"), types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
-	}
-
 	// convert to openai format response
 	openAIResponse := dto.ImageResponse{
 		Created: common.GetTimestamp(),
 		Data:    make([]dto.ImageData, 0, len(geminiResponse.Predictions)),
 	}
 
+	filteredReason := ""
 	for _, prediction := range geminiResponse.Predictions {
 		if prediction.RaiFilteredReason != "" {
+			filteredReason = prediction.RaiFilteredReason
 			continue // skip filtered image
 		}
 		openAIResponse.Data = append(openAIResponse.Data, dto.ImageData{
 			B64Json: prediction.BytesBase64Encoded,
 		})
 	}
+
+	images := relaycommon.DeliveredImageCount(openAIResponse.Data)
+	if images == 0 {
+		// The client gets an error, so the request is refunded. A filtered
+		// prompt is reported as GeminiChatHandler reports a blocked one, and
+		// is not tried on another channel.
+		if filteredReason != "" {
+			info.PerformanceBusinessRejection = true
+			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_rai_filtered_reason="+filteredReason)
+			return nil, types.NewOpenAIError(
+				errors.New("request blocked by Gemini API: "+filteredReason),
+				types.ErrorCodePromptBlocked,
+				http.StatusBadRequest,
+				types.ErrOptionWithSkipRetry(),
+			)
+		}
+		return nil, types.NewOpenAIError(errors.New("no images generated"), types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	}
+	info.UpdateImageCount(images)
 
 	jsonResponse, jsonErr := common.Marshal(openAIResponse)
 	if jsonErr != nil {

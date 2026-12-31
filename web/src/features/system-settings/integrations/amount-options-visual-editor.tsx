@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
+import { FieldError } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 
@@ -54,9 +55,13 @@ export function AmountOptionsVisualEditor({
       .sort((a, b) => a - b)
   }, [value, t])
 
+  const amount = Number(newAmount)
+  // An order has a whole amount, so the server does not offer another one.
+  const isWholeAmount = Number.isInteger(amount)
+  const canAdd = isWholeAmount && amount > 0
+
   const handleAdd = () => {
-    const amount = parseFloat(newAmount)
-    if (isNaN(amount) || amount <= 0) {
+    if (!canAdd) {
       return
     }
 
@@ -133,22 +138,29 @@ export function AmountOptionsVisualEditor({
         )}
       </div>
 
-      <div className='flex flex-col gap-2 sm:flex-row sm:items-end'>
-        <div className='flex-1'>
+      <div className='grid gap-2 sm:grid-cols-[1fr_auto] sm:items-end'>
+        <div>
           <Label htmlFor='new-amount' className='mb-2 block'>
             {t('Add new amount')}
           </Label>
           <Input
             id='new-amount'
             type='number'
-            step='0.01'
-            min='0'
+            step='1'
+            min='1'
+            aria-invalid={!isWholeAmount}
+            aria-describedby={isWholeAmount ? undefined : 'new-amount-error'}
             placeholder={t('e.g., 100')}
             value={newAmount}
             onChange={(e) => setNewAmount(e.target.value)}
             onKeyDown={handleKeyDown}
           />
         </div>
+        {!isWholeAmount && (
+          <FieldError id='new-amount-error' className='sm:row-start-2'>
+            {t('Amount must be a whole number')}
+          </FieldError>
+        )}
         <Button
           type='button'
           onClick={(e) => {
@@ -156,8 +168,8 @@ export function AmountOptionsVisualEditor({
             e.stopPropagation()
             handleAdd()
           }}
-          disabled={!newAmount || parseFloat(newAmount) <= 0}
-          className='w-full sm:w-auto'
+          disabled={!canAdd}
+          className='w-full sm:col-start-2 sm:row-start-1 sm:w-auto'
         >
           <Plus className='h-4 w-4 sm:mr-2' />
           <span className='sm:inline'>{t('Add')}</span>

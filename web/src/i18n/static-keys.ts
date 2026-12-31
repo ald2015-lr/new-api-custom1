@@ -383,6 +383,7 @@ export const STATIC_I18N_KEYS = [
   'Failed to delete API keys',
   'Failed to update API key status',
   'Expected a JSON array of group identifiers',
+  'Every group needs a ratio of 0 or more',
   'Successfully created {{count}} API Key(s)',
   'Successfully deleted {{count}} API key(s)',
   'Enter API key for this channel',
@@ -1033,6 +1034,10 @@ export const STATIC_I18N_KEYS = [
   'Install, configure, test and remove task plugins, and change request processing.',
   'View performance, system tasks, system information and upstream diagnostics in logs.',
   'Run maintenance tasks and performance actions. Log cleanup also needs Recharge users and manage plans.',
+  'Detailed logs',
+  'View the saved requests and answers of users whose detailed logs root turned on.',
+  'Site-wide usage totals',
+  'View the total usage, RPM and TPM above the usage logs of all users, and the dashboard of all users.',
   'Model audit',
   'View model audit status, runs, references, settings and the private transparency log.',
   'Run model audits and change their references, vendor keys, targets and settings.',
@@ -2041,6 +2046,12 @@ export const STATIC_I18N_KEYS = [
   'This authorization was not started in this browser. Please start again from this browser.',
   // Usage logs: message of the backend
   'Searching the logs took too long. Choose a shorter period.',
+  // Detailed logs of a user: messages of the backend and audit templates
+  'This request has no detailed log. It may have been deleted',
+  'User does not exist',
+  'Turned on detailed logs of user {{username}} (ID: {{id}})',
+  'Turned off detailed logs of user {{username}} (ID: {{id}})',
+  'Deleted {{count}} detailed logs of user {{username}} (ID: {{id}})',
   // Addresses of API calls: messages of the backend
   'Enter a valid IP address',
   'The days to keep IP addresses must be a whole number between 1 and {{max}}',

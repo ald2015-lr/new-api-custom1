@@ -115,6 +115,9 @@ func AccessTokenCatalog(userID, role int) []AccessTokenCatalogGroup {
 	if role >= common.RoleAdminUser {
 		allowed := authz.Capabilities(userID, role)
 		for _, definition := range authz.Catalog() {
+			if definition.Resource == authz.ResourceLogTotals {
+				continue // its routes take the scope log:read
+			}
 			resource := AccessTokenResource{Resource: definition.Resource, LabelKey: definition.LabelKey}
 			for _, action := range definition.Actions {
 				if allowed[definition.Resource][action.Action] {

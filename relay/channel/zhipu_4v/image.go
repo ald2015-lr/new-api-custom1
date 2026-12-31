@@ -1,6 +1,7 @@
 package zhipu_4v
 
 import (
+	"errors"
 	"io"
 	"net/http"
 
@@ -115,6 +116,11 @@ func zhipu4vImageHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		}
 		payload.Data = append(payload.Data, imageData)
 	}
+	// Entries skipped above never reach the client, so they are not billed.
+	if len(payload.Data) == 0 {
+		return nil, types.NewOpenAIError(errors.New("no images generated"), types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	}
+	info.UpdateImageCount(int64(len(payload.Data)))
 
 	jsonResp, err := common.Marshal(payload)
 	if err != nil {

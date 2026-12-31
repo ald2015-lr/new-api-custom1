@@ -24,8 +24,10 @@ func isStripeWebhookConfigured() bool {
 	return strings.TrimSpace(setting.StripeWebhookSecret) != ""
 }
 
+// isStripeWebhookEnabled does not ask whether top-ups are for sale: Stripe also
+// reports subscriptions, and keeps charging those that have been sold.
 func isStripeWebhookEnabled() bool {
-	return isStripeTopUpEnabled()
+	return isPaymentComplianceConfirmed() && isStripeWebhookConfigured()
 }
 
 func isCreemTopUpEnabled() bool {

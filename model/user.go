@@ -1198,10 +1198,15 @@ func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
 		if err != nil {
 			return err
 		}
-		return tx.Delete(user).Error
+		if err := tx.Delete(user).Error; err != nil {
+			return err
+		}
+		return endRequestDetailWithTx(tx, user.Id)
 	}); err != nil {
 		return 0, err
 	}
+	// Last: there may be many, and the user must be locked out first.
+	defer dropRequestDetailsOfDeletedUser(user.Id)
 	if err := publishCommittedUserAuthVersion(user.Id, nextAuthVersion); err != nil {
 		return revokedAccessTokens, err
 	}
@@ -1243,13 +1248,16 @@ func (user *User) HardDelete(alsoInTx func(tx *gorm.DB) error) (int64, error) {
 			return err
 		}
 		if alsoInTx != nil {
-			return alsoInTx(tx)
+			if err := alsoInTx(tx); err != nil {
+				return err
+			}
 		}
-		return nil
+		return endRequestDetailWithTx(tx, user.Id)
 	})
 	if err != nil {
 		return 0, err
 	}
+	defer dropRequestDetailsOfDeletedUser(user.Id) // as in delete
 	if err := publishCommittedUserAuthVersion(user.Id, deletedAuthVersion); err != nil {
 		common.SysError(common.LogText("failed to publish auth tombstone after hard deleting user %d: %v", user.Id, err))
 	}

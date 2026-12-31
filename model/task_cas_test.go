@@ -71,6 +71,8 @@ func TestMain(m *testing.M) {
 		&InviteCommission{},
 		&InviteAbuseBan{},
 		&AuditLog{},
+		&RequestDetailUser{},
+		&RequestDetail{},
 	); err != nil {
 		panic("failed to migrate: " + err.Error())
 	}

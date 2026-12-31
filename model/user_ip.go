@@ -150,8 +150,15 @@ func networkPatterns(network string) (patterns [][2]string) {
 
 // logAddress returns the address for a usage log of a request, and the other
 // column of the log. An address that the user did not ask to record is marked
-// there as one for root only.
+// there as one for root only, and a log whose request is recorded as one with a
+// detailed log.
 func logAddress(c *gin.Context, userId int, other *LogOther) (ip string, encodedOther string) {
+	if _, recorded := common.GetContextKey(c, constant.ContextKeyRequestDetail); recorded {
+		if other == nil {
+			other = NewLogOther()
+		}
+		other.SetRoot(logOtherRequestDetailKey, true)
+	}
 	settings, err := GetUserSetting(userId, false)
 	chosen := err == nil && settings.RecordIpLog
 	if chosen || common.UserIpRecordEnabled {

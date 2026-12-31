@@ -7,6 +7,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 
 	"github.com/gin-gonic/gin"
 )
@@ -76,7 +77,13 @@ func ListSystemTasks(c *gin.Context) {
 		return
 	}
 
-	tasks, total, err := model.ListSystemTasks(query.SystemTaskFilter, query.Offset, query.Limit)
+	// Each of these says that root just switched the detailed logs of a user on or
+	// off.
+	var hidden []string
+	if !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.RequestDetailRead) {
+		hidden = []string{model.SyncTaskType(model.SyncTopicRequestDetails)}
+	}
+	tasks, total, err := model.ListSystemTasks(query.SystemTaskFilter, query.Offset, query.Limit, hidden...)
 	if err != nil {
 		common.ApiError(c, err)
 		return

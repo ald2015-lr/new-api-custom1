@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   flexRender,
   getCoreRowModel,
@@ -79,9 +80,11 @@ function StatusTable(props: { users: User[] }) {
 
 function renderStatus(users: User[]) {
   render(
-    <TooltipProvider>
-      <StatusTable users={users} />
-    </TooltipProvider>
+    <QueryClientProvider client={new QueryClient()}>
+      <TooltipProvider>
+        <StatusTable users={users} />
+      </TooltipProvider>
+    </QueryClientProvider>
   )
 }
 

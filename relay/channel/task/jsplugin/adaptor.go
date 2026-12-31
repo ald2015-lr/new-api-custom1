@@ -657,8 +657,8 @@ func (a *TaskAdaptor) GetChannelName() string { return a.plugin.Meta.Name }
 func (a *TaskAdaptor) FetchMode() string      { return a.plugin.Meta.FetchMode }
 
 func (a *TaskAdaptor) FetchBatchTasks(baseURL, key string, tasks []*model.Task, proxy string) (*http.Response, error) {
-	// The host batches only tasks one credential account submitted, so the
-	// first task's account polls them all.
+	// The host batches only tasks one key or one credential account submitted:
+	// key is theirs, or the first task's account polls them all.
 	var first *model.Task
 	if len(tasks) > 0 {
 		first = tasks[0]

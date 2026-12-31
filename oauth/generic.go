@@ -1,12 +1,14 @@
 package oauth
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -488,13 +490,17 @@ func evaluateAccessCondition(body string, cond accessCondition) (bool, *accessPo
 	case "ne":
 		return compareAny(current, cond.Value) != 0, failure
 	case "gt":
-		return compareAny(current, cond.Value) > 0, failure
+		order, ordered := compareOrdered(current, cond.Value)
+		return ordered && order > 0, failure
 	case "gte":
-		return compareAny(current, cond.Value) >= 0, failure
+		order, ordered := compareOrdered(current, cond.Value)
+		return ordered && order >= 0, failure
 	case "lt":
-		return compareAny(current, cond.Value) < 0, failure
+		order, ordered := compareOrdered(current, cond.Value)
+		return ordered && order < 0, failure
 	case "lte":
-		return compareAny(current, cond.Value) <= 0, failure
+		order, ordered := compareOrdered(current, cond.Value)
+		return ordered && order <= 0, failure
 	case "in":
 		return valueInSlice(current, cond.Value), failure
 	case "not_in":
@@ -570,6 +576,35 @@ func compareAny(left any, right any) int {
 	default:
 		return 0
 	}
+}
+
+// leadingYear matches a year and the dates that start with one.
+var leadingYear = regexp.MustCompile(`^\d{4}(-|$)`)
+
+// compareOrdered compares the two sides of gt, gte, lt and lte. ordered is
+// false when they have no common order, and the condition is then not met: a
+// policy must refuse a field that is missing, null or of another type than
+// its value, not compare the text it prints as.
+func compareOrdered(left any, right any) (order int, ordered bool) {
+	ls, leftIsText := left.(string)
+	rs, rightIsText := right.(string)
+	ls, rs = strings.TrimSpace(ls), strings.TrimSpace(rs)
+	// A bare year written as text, such as "2024", also parses as a number,
+	// but it orders with the dates that start with a year.
+	if leadingYear.MatchString(ls) && leadingYear.MatchString(rs) {
+		return strings.Compare(ls, rs), true
+	}
+	lf, leftIsNumber := toFloat(left)
+	rf, rightIsNumber := toFloat(right)
+	if leftIsNumber && rightIsNumber {
+		// The texts "NaN" and "Infinity" parse as well, but name no number.
+		difference := lf - rf
+		return cmp.Compare(lf, rf), !math.IsNaN(difference) && !math.IsInf(difference, 0)
+	}
+	if leftIsNumber || rightIsNumber || !leftIsText || !rightIsText {
+		return 0, false
+	}
+	return strings.Compare(ls, rs), ls != "" && rs != ""
 }
 
 func toFloat(v any) (float64, bool) {

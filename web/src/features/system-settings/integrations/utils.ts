@@ -16,6 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { safeJsonParseWithValidation } from '../utils/json-parser'
+import { isArray } from '../utils/json-validators'
+
 export function removeTrailingSlash(value: string) {
   const trimmed = value.trim()
   if (!trimmed) return ''
@@ -56,7 +59,7 @@ function extractErrorPosition(
     const lines = jsonString.substring(0, position).split('\n')
     return {
       line: lines.length,
-      column: lines[lines.length - 1].length + 1,
+      column: (lines.at(-1)?.length ?? 0) + 1,
     }
   }
 
@@ -125,4 +128,16 @@ export function getJsonError(
   } catch (error) {
     return formatJsonError(error, trimmed)
   }
+}
+
+/** The decimal numbers in a JSON list of top-up amounts. */
+export function getDecimalAmounts(value: string): number[] {
+  return safeJsonParseWithValidation<unknown[]>(value, {
+    fallback: [],
+    validator: isArray,
+    silent: true,
+  }).filter(
+    (amount): amount is number =>
+      typeof amount === 'number' && !Number.isInteger(amount)
+  )
 }

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -117,7 +118,9 @@ func getWaffoPancakeBuyerEmail(user *model.User) string {
 
 // The admin config endpoints below accept typed-but-not-yet-saved creds in
 // the body and fall back to persisted creds when the body is blank (see
-// resolveWaffoPancakeAdminCreds). Only SaveWaffoPancake writes to OptionMap.
+// resolveWaffoPancakeAdminCreds). Whether there is a body shows only when it is
+// read (io.EOF): a chunked request has no Content-Length. Only SaveWaffoPancake
+// writes to OptionMap.
 
 type saveWaffoPancakeRequest struct {
 	MerchantID string `json:"merchant_id"`
@@ -139,6 +142,10 @@ func SaveWaffoPancake(c *gin.Context) {
 	var req saveWaffoPancakeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		paymentError(c, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if err := setting.CheckWaffoPancakeMerchantID(strings.TrimSpace(req.MerchantID)); err != nil {
+		paymentError(c, err)
 		return
 	}
 	if err := service.SaveWaffoPancakeConfig(
@@ -183,15 +190,17 @@ func resolveWaffoPancakeAdminCreds(bodyMerchantID, bodyPrivateKey string) (strin
 // frontend can preselect / retry without losing context.
 func CreateWaffoPancakePair(c *gin.Context) {
 	var req createWaffoPancakePairRequest
-	if c.Request.ContentLength > 0 {
-		if err := c.ShouldBindJSON(&req); err != nil {
-			paymentError(c, common.NewMessage("Invalid parameters"))
-			return
-		}
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		paymentError(c, common.NewMessage("Invalid parameters"))
+		return
 	}
 	merchantID, privateKey := resolveWaffoPancakeAdminCreds(req.MerchantID, req.PrivateKey)
 	if merchantID == "" || privateKey == "" {
 		paymentError(c, common.NewMessage("Waffo Pancake credentials are not configured"))
+		return
+	}
+	if err := service.CheckWaffoPancakeCredentials(merchantID, privateKey); err != nil {
+		paymentError(c, err)
 		return
 	}
 	result, err := service.CreateWaffoPancakePrimaryPair(
@@ -228,17 +237,29 @@ func CreateWaffoPancakePair(c *gin.Context) {
 	})
 }
 
+type listWaffoPancakeCatalogRequest struct {
+	MerchantID string `json:"merchant_id"`
+	PrivateKey string `json:"private_key"`
+}
+
 // ListWaffoPancakeCatalog returns the merchant's Stores + OnetimeProducts.
 // Doubles as a credential probe (a successful 200 proves the resolved creds
 // authenticate). See resolveWaffoPancakeAdminCreds for credential resolution.
+// It only reads, but is a POST: the private key must not be in the URL, which
+// access logs and proxies record.
 func ListWaffoPancakeCatalog(c *gin.Context) {
-	// Missing query creds mean "use persisted creds".
-	merchantID, privateKey := resolveWaffoPancakeAdminCreds(
-		strings.TrimSpace(c.Query("merchant_id")),
-		strings.TrimSpace(c.Query("private_key")),
-	)
+	var req listWaffoPancakeCatalogRequest
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		paymentError(c, common.NewMessage("Invalid parameters"))
+		return
+	}
+	merchantID, privateKey := resolveWaffoPancakeAdminCreds(req.MerchantID, req.PrivateKey)
 	if merchantID == "" || privateKey == "" {
 		paymentError(c, common.NewMessage("Waffo Pancake credentials are not configured"))
+		return
+	}
+	if err := service.CheckWaffoPancakeCredentials(merchantID, privateKey); err != nil {
+		paymentError(c, err)
 		return
 	}
 	catalog, err := service.ListWaffoPancakeCatalog(c.Request.Context(), merchantID, privateKey)
@@ -264,11 +285,9 @@ type createWaffoPancakeSubscriptionProductRequest struct {
 // plans can mint a product too.
 func CreateWaffoPancakeSubscriptionProduct(c *gin.Context) {
 	var req createWaffoPancakeSubscriptionProductRequest
-	if c.Request.ContentLength > 0 {
-		if err := c.ShouldBindJSON(&req); err != nil {
-			paymentError(c, common.NewMessage("Invalid parameters"))
-			return
-		}
+	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
+		paymentError(c, common.NewMessage("Invalid parameters"))
+		return
 	}
 	if strings.TrimSpace(req.Name) == "" {
 		paymentError(c, common.NewMessage("Plan name cannot be empty"))

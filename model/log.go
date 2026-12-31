@@ -216,24 +216,25 @@ func assignDisplayLogIds(logs []*Log, startIdx int) {
 func formatUserLogs(logs []*Log, startIdx int) {
 	for i := range logs {
 		logs[i].ChannelName = ""
-		logs[i].format(logOtherVisibilityUser)
+		logs[i].format(logOtherVisibilityUser, false)
 	}
 	assignDisplayLogIds(logs, startIdx)
 }
 
-// FormatAdminLogs removes root-only diagnostics while retaining operational
-// admin_info. Root callers must not pass their results through this formatter.
-func FormatAdminLogs(logs []*Log) {
-	for i := range logs {
-		logs[i].format(logOtherVisibilityAdmin)
+// AdminLogFormat returns what shapes the logs of all users for an administrator:
+// it removes root-only diagnostics while retaining operational admin_info. With
+// ops, for ops:read, the diagnostics stay, but for what is for root alone. With
+// requestDetails, for request_detail:read, a log shows that its request has a
+// detailed log.
+func AdminLogFormat(ops bool, requestDetails bool) func([]*Log) {
+	visibility := logOtherVisibilityAdmin
+	if ops {
+		visibility = logOtherVisibilityOps
 	}
-}
-
-// FormatOpsLogs is FormatRootLogs for an administrator with ops:read, without
-// the addresses that the site records for root.
-func FormatOpsLogs(logs []*Log) {
-	for i := range logs {
-		logs[i].format(logOtherVisibilityOps)
+	return func(logs []*Log) {
+		for i := range logs {
+			logs[i].format(visibility, requestDetails)
+		}
 	}
 }
 
@@ -241,7 +242,7 @@ func FormatOpsLogs(logs []*Log) {
 // without removing root-only diagnostics. It is for root alone.
 func FormatRootLogs(logs []*Log) {
 	for i := range logs {
-		logs[i].format(logOtherVisibilityRoot)
+		logs[i].format(logOtherVisibilityRoot, true)
 	}
 }
 
@@ -864,8 +865,8 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 }
 
 // StreamAllLogs calls fn with each log matching filter, newest first. format is
-// what shapes the lists of the reader (FormatAdminLogs, FormatOpsLogs or
-// FormatRootLogs). An export never holds the whole result in memory (streamLogs).
+// what shapes the lists of the reader (AdminLogFormat or FormatRootLogs). An
+// export never holds the whole result in memory (streamLogs).
 func StreamAllLogs(ctx context.Context, filter LogFilter, format func([]*Log), fn func(*Log) error) error {
 	userId, err := logUserId(filter.Username)
 	if err != nil {
@@ -899,7 +900,7 @@ func StreamUserLogs(ctx context.Context, userId int, filter LogFilter, fn func(*
 		count++
 		log.Id = count
 		log.ChannelName = ""
-		log.format(logOtherVisibilityUser)
+		log.format(logOtherVisibilityUser, false)
 		return fn(log)
 	})
 }

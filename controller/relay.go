@@ -256,6 +256,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		resultErr := newAPIError
 		if recovered != nil {
 			resultErr = types.NewError(fmt.Errorf("relay panic: %v", recovered), types.ErrorCodeBadResponse)
+			// The refund below goes by newAPIError, which a panic does not set.
+			// A session that has settled or refunded ignores this one.
+			if relayInfo.Billing != nil {
+				relayInfo.Billing.Refund(c)
+			}
 		}
 		if relayFormat != types.RelayFormatOpenAIRealtime {
 			perfmetrics.RecordRelayResult(c.Request.Context(), relayInfo, resultErr)

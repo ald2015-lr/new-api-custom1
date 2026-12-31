@@ -17,6 +17,7 @@ import (
 	"github.com/samber/hot"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Subscription duration units
@@ -40,6 +41,23 @@ const (
 // subscriptionSourceAdmin is the source of a subscription that an
 // administrator assigned.
 const subscriptionSourceAdmin = "admin"
+
+// subscriptionSourceStripe is the source of a subscription bought through
+// Stripe, and subscriptionSourceRenewal of one for a later period that Stripe
+// charged without the buyer buying again.
+const (
+	subscriptionSourceStripe  = "stripe"
+	subscriptionSourceRenewal = "renewal"
+)
+
+var stripeSubscriptionSources = []string{subscriptionSourceStripe, subscriptionSourceRenewal}
+
+// stripeChargeGrace is how many seconds a subscription that Stripe renews runs
+// on after the period it was paid for. Stripe charges the next period about an
+// hour after this one ends, and until then the buyer would have no plan. The
+// end times of stored subscriptions include it (see quotaResetEnd), so another
+// value also moves the last quota reset of those.
+const stripeChargeGrace = 6 * 60 * 60
 
 var (
 	ErrSubscriptionOrderNotFound      = errors.New("subscription order not found")
@@ -278,7 +296,7 @@ type UserSubscription struct {
 	EndTime   int64  `json:"end_time" gorm:"bigint;index;index:idx_user_sub_active,priority:3"`
 	Status    string `json:"status" gorm:"type:varchar(32);index;index:idx_user_sub_active,priority:2"` // active/expired/cancelled
 
-	Source string `json:"source" gorm:"type:varchar(32);default:'order'"` // order/admin
+	Source string `json:"source" gorm:"type:varchar(32);default:'order'"` // order/stripe/renewal/admin/balance
 
 	LastResetTime int64 `json:"last_reset_time" gorm:"type:bigint;default:0"`
 	NextResetTime int64 `json:"next_reset_time" gorm:"type:bigint;default:0;index"`
@@ -308,6 +326,17 @@ func (s *UserSubscription) BeforeCreate(tx *gorm.DB) error {
 func (s *UserSubscription) BeforeUpdate(tx *gorm.DB) error {
 	s.UpdatedAt = common.GetTimestamp()
 	return nil
+}
+
+// quotaResetEnd is the last time at which s may get its quota anew. The grace
+// after a period that Stripe charged only lets the buyer use what is left: a
+// reset in it, or at the very end of the period, would give the quota of
+// another period away.
+func (s *UserSubscription) quotaResetEnd() int64 {
+	if slices.Contains(stripeSubscriptionSources, s.Source) {
+		return s.EndTime - stripeChargeGrace - 1
+	}
+	return s.EndTime
 }
 
 // saveUserSubscriptionColumnsTx persists only the given columns of sub (plus updated_at).
@@ -441,8 +470,9 @@ func CountUserSubscriptionsByPlan(userId int, planId int) (int64, error) {
 		return 0, errors.New("invalid userId or planId")
 	}
 	var count int64
+	// A renewal is not another purchase.
 	if err := DB.Model(&UserSubscription{}).
-		Where("user_id = ? AND plan_id = ?", userId, planId).
+		Where("user_id = ? AND plan_id = ? AND source <> ?", userId, planId, subscriptionSourceRenewal).
 		Count(&count).Error; err != nil {
 		return 0, err
 	}
@@ -481,11 +511,11 @@ func downgradeUserGroupForSubscriptionTx(tx *gorm.DB, sub *UserSubscription, now
 	var activeSub UserSubscription
 	activeQuery := tx.Where("user_id = ? AND status = ? AND end_time > ? AND id <> ? AND upgrade_group <> ''",
 		sub.UserId, "active", now, sub.Id).
-		Order("end_time desc, id desc").
+		Order("id desc").
 		Limit(1).
 		Find(&activeSub)
 	if activeQuery.Error == nil && activeQuery.RowsAffected > 0 {
-		return "", nil
+		return passGroupOnTx(tx, sub.UserId, currentGroup, []string{upgradeGroup}, now, sub.Id)
 	}
 	// Determine the downgrade target: an explicit downgrade group takes precedence,
 	// otherwise revert to the group held before purchase (legacy behavior).
@@ -507,7 +537,32 @@ func downgradeUserGroupForSubscriptionTx(tx *gorm.DB, sub *UserSubscription, now
 	return target, nil
 }
 
+// passGroupOnTx gives a user whose group came from a subscription that ended,
+// one of ended, the group of the newest one that still runs. "" when the group
+// stays.
+func passGroupOnTx(tx *gorm.DB, userId int, currentGroup string, ended []string, now int64, endedId int) (string, error) {
+	if !slices.Contains(ended, currentGroup) {
+		return "", nil
+	}
+	var groups []string
+	if err := tx.Model(&UserSubscription{}).Where("user_id = ? AND status = ? AND end_time > ? AND id <> ? AND upgrade_group <> ''", userId, "active", now, endedId).
+		Order("id desc").Pluck("upgrade_group", &groups).Error; err != nil {
+		return "", err
+	}
+	if len(groups) == 0 || slices.Contains(groups, currentGroup) {
+		return "", nil
+	}
+	return groups[0], tx.Model(&User{}).Where("id = ?", userId).Update("group", groups[0]).Error
+}
+
 func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *SubscriptionPlan, source string) (*UserSubscription, error) {
+	return createUserSubscriptionTx(tx, userId, plan, source, 0)
+}
+
+// createUserSubscriptionTx gives the user a subscription to plan until
+// periodEnd, the end of the period that was charged. 0 or a time that is over
+// stands for the plan's duration from now.
+func createUserSubscriptionTx(tx *gorm.DB, userId int, plan *SubscriptionPlan, source string, periodEnd int64) (*UserSubscription, error) {
 	if tx == nil {
 		return nil, errors.New("tx is nil")
 	}
@@ -517,11 +572,12 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 	if userId <= 0 {
 		return nil, errors.New("invalid user id")
 	}
-	// The purchase limit is for buyers; an administrator may assign more.
-	if plan.MaxPurchasePerUser > 0 && source != subscriptionSourceAdmin {
+	// The purchase limit is for buyers; an administrator may assign more, and a
+	// renewal has already been charged.
+	if plan.MaxPurchasePerUser > 0 && source != subscriptionSourceAdmin && source != subscriptionSourceRenewal {
 		var count int64
 		if err := tx.Model(&UserSubscription{}).
-			Where("user_id = ? AND plan_id = ?", userId, plan.Id).
+			Where("user_id = ? AND plan_id = ? AND source <> ?", userId, plan.Id, subscriptionSourceRenewal).
 			Count(&count).Error; err != nil {
 			return nil, err
 		}
@@ -531,15 +587,15 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 	}
 	nowUnix := GetDBTimestamp()
 	now := time.Unix(nowUnix, 0)
-	endUnix, err := calcPlanEndTime(now, plan)
-	if err != nil {
-		return nil, err
+	endUnix := periodEnd
+	if endUnix <= nowUnix {
+		var err error
+		if endUnix, err = calcPlanEndTime(now, plan); err != nil {
+			return nil, err
+		}
 	}
-	resetBase := now
-	nextReset := calcNextResetTime(resetBase, plan, endUnix)
-	lastReset := int64(0)
-	if nextReset > 0 {
-		lastReset = now.Unix()
+	if slices.Contains(stripeSubscriptionSources, source) {
+		endUnix += stripeChargeGrace
 	}
 	upgradeGroup := strings.TrimSpace(plan.UpgradeGroup)
 	prevGroup := ""
@@ -548,21 +604,35 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 		if err != nil {
 			return nil, err
 		}
-		if currentGroup != upgradeGroup {
-			prevGroup = currentGroup
+		// Bought or renewed while an earlier subscription, perhaps to another
+		// plan, holds the group: the last one to end must know the group to go
+		// back to.
+		var earlier UserSubscription
+		if err := tx.Where("user_id = ? AND status = ? AND upgrade_group = ? AND prev_user_group <> ''", userId, "active", currentGroup).
+			Order("id desc").Limit(1).Find(&earlier).Error; err != nil {
+			return nil, err
+		}
+		prevGroup = earlier.PrevUserGroup
+		// A renewal goes on with the period before it, which still runs in its
+		// grace: a group that another plan or an administrator has given the user
+		// since stays.
+		var before UserSubscription
+		if source == subscriptionSourceRenewal && currentGroup != upgradeGroup {
+			if err := tx.Where("user_id = ? AND status = ? AND upgrade_group = ?", userId, "active", upgradeGroup).
+				Order("id desc").Limit(1).Find(&before).Error; err != nil {
+				return nil, err
+			}
+		}
+		if before.Id != 0 {
+			prevGroup = before.PrevUserGroup
+		} else if currentGroup != upgradeGroup {
+			if prevGroup == "" {
+				prevGroup = currentGroup
+			}
 			if err := tx.Model(&User{}).Where("id = ?", userId).
 				Update("group", upgradeGroup).Error; err != nil {
 				return nil, err
 			}
-		} else {
-			// Renewed while an earlier subscription holds the group: the last one
-			// to end must know the group to go back to.
-			var earlier UserSubscription
-			if err := tx.Where("user_id = ? AND status = ? AND upgrade_group = ? AND prev_user_group <> ''", userId, "active", upgradeGroup).
-				Order("id desc").Limit(1).Find(&earlier).Error; err != nil {
-				return nil, err
-			}
-			prevGroup = earlier.PrevUserGroup
 		}
 	}
 	allowWalletOverflow := true
@@ -578,14 +648,15 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 		EndTime:             endUnix,
 		Status:              "active",
 		Source:              source,
-		LastResetTime:       lastReset,
-		NextResetTime:       nextReset,
 		UpgradeGroup:        upgradeGroup,
 		PrevUserGroup:       prevGroup,
 		DowngradeGroup:      strings.TrimSpace(plan.DowngradeGroup),
 		AllowWalletOverflow: allowWalletOverflow,
 		CreatedAt:           common.GetTimestamp(),
 		UpdatedAt:           common.GetTimestamp(),
+	}
+	if sub.NextResetTime = calcNextResetTime(now, plan, sub.quotaResetEnd()); sub.NextResetTime > 0 {
+		sub.LastResetTime = nowUnix
 	}
 	if err := tx.Create(sub).Error; err != nil {
 		return nil, err
@@ -603,6 +674,63 @@ func refreshSubscriptionUserGroupCache(userId int, operation string) {
 // expectedPaymentProvider guards against cross-gateway callback attacks (empty skips the check).
 // actualPaymentMethod updates the order's PaymentMethod to reflect the real payment type used (empty skips update).
 func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedPaymentProvider string, actualPaymentMethod string) error {
+	source := "order"
+	if expectedPaymentProvider == PaymentProviderStripe {
+		source = subscriptionSourceStripe
+	}
+	return completeSubscriptionOrder(tradeNo, providerPayload, expectedPaymentProvider, actualPaymentMethod, source, 0)
+}
+
+// FindStripePricePlan returns the plan that a Stripe price belongs to, nil when
+// none has it. Of several it is the plan boughtId, or else the newest on sale.
+func FindStripePricePlan(priceId string, boughtId int) (*SubscriptionPlan, error) {
+	if priceId == "" {
+		return nil, nil // the price of every plan that is not sold through Stripe
+	}
+	var plans []SubscriptionPlan
+	err := DB.Where("stripe_price_id = ?", priceId).
+		Order(clause.OrderBy{Expression: clause.Expr{SQL: "(id = ?) DESC, enabled DESC, id DESC", Vars: []any{boughtId}}}).
+		Limit(1).Find(&plans).Error
+	if err != nil || len(plans) == 0 {
+		return nil, err
+	}
+	return &plans[0], nil
+}
+
+// StripeRenewal is an invoice with which Stripe charged another period of a
+// plan.
+type StripeRenewal struct {
+	InvoiceId       string
+	PlanId          int     // the plan charged, which may not be the one first bought
+	Money           float64 // what was paid
+	PeriodEnd       int64   // of the period charged, 0 when the invoice names none
+	ProviderPayload string
+}
+
+// RenewStripeSubscription credits a renewal of the subscription that order
+// started. The renewal is an order of its own, completed like the first one;
+// the invoice is its trade_no, so an invoice is credited once however often and
+// to however many nodes it is reported.
+func RenewStripeSubscription(order *SubscriptionOrder, charged StripeRenewal) error {
+	// Stored before it is completed: a renewal that is cut short in between is
+	// completed when Stripe reports the invoice again.
+	renewal := &SubscriptionOrder{
+		UserId:          order.UserId,
+		PlanId:          charged.PlanId,
+		Money:           charged.Money,
+		TradeNo:         charged.InvoiceId,
+		PaymentMethod:   order.PaymentMethod,
+		PaymentProvider: PaymentProviderStripe,
+		CreateTime:      common.GetTimestamp(),
+		Status:          common.TopUpStatusPending,
+	}
+	if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(renewal).Error; err != nil {
+		return err
+	}
+	return completeSubscriptionOrder(charged.InvoiceId, charged.ProviderPayload, PaymentProviderStripe, "", subscriptionSourceRenewal, charged.PeriodEnd)
+}
+
+func completeSubscriptionOrder(tradeNo string, providerPayload string, expectedPaymentProvider string, actualPaymentMethod string, source string, periodEnd int64) error {
 	if tradeNo == "" {
 		return errors.New("tradeNo is empty")
 	}
@@ -644,7 +772,7 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		if err := lockForUpdate(tx).Select("id").Where("id = ?", order.UserId).First(&userRow).Error; err != nil {
 			return err
 		}
-		subscription, err := CreateUserSubscriptionFromPlanTx(tx, order.UserId, plan, "order")
+		subscription, err := createUserSubscriptionTx(tx, order.UserId, plan, source, periodEnd)
 		if err != nil {
 			return err
 		}
@@ -1122,7 +1250,7 @@ func resetUserSubscriptionTx(tx *gorm.DB, sub *UserSubscription, plan *Subscript
 	sub.AmountUsed = 0
 	columns := []string{"amount_used"}
 	if advanceResetTime {
-		nextReset := calcNextResetTime(time.Unix(now, 0), plan, sub.EndTime)
+		nextReset := calcNextResetTime(time.Unix(now, 0), plan, sub.quotaResetEnd())
 		sub.NextResetTime = nextReset
 		if nextReset > 0 {
 			sub.LastResetTime = now
@@ -1194,14 +1322,15 @@ func adminResetPlanSubscriptionsTx(tx *gorm.DB, plan *SubscriptionPlan, now int6
 	updates := map[string]any{"amount_used": 0}
 	if advanceResetTime {
 		// The next reset is the same for all of them, except that there is
-		// none after the end of a subscription.
+		// none after the end of a subscription (quotaResetEnd).
 		next := calcNextResetTime(time.Unix(now, 0), plan, 0)
 		last := now
 		if next == 0 {
 			last = 0
 		}
-		updates["next_reset_time"] = gorm.Expr("CASE WHEN end_time < ? THEN 0 ELSE ? END", next, next)
-		updates["last_reset_time"] = gorm.Expr("CASE WHEN end_time < ? THEN 0 ELSE ? END", next, last)
+		const unlessOver = "CASE WHEN end_time - (CASE WHEN source IN ? THEN ? ELSE 0 END) < ? THEN 0 ELSE ? END"
+		updates["next_reset_time"] = gorm.Expr(unlessOver, stripeSubscriptionSources, stripeChargeGrace+1, next, next)
+		updates["last_reset_time"] = gorm.Expr(unlessOver, stripeSubscriptionSources, stripeChargeGrace+1, next, last)
 	}
 	if err := active().Updates(updates).Error; err != nil {
 		return nil, err
@@ -1288,6 +1417,12 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 	for userId := range userIds {
 		cacheGroup := ""
 		err := DB.Transaction(func(tx *gorm.DB) error {
+			var ended []string
+			if err := tx.Model(&UserSubscription{}).
+				Where("user_id = ? AND status = ? AND end_time > 0 AND end_time <= ? AND upgrade_group <> ''", userId, "active", now).
+				Pluck("upgrade_group", &ended).Error; err != nil {
+				return err
+			}
 			res := tx.Model(&UserSubscription{}).
 				Where("user_id = ? AND status = ? AND end_time > 0 AND end_time <= ?", userId, "active", now).
 				Updates(map[string]any{
@@ -1307,7 +1442,12 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 				Limit(1).
 				Find(&activeSub)
 			if activeQuery.Error == nil && activeQuery.RowsAffected > 0 {
-				return nil
+				currentGroup, err := getUserGroupByIdTx(tx, userId)
+				if err != nil {
+					return err
+				}
+				cacheGroup, err = passGroupOnTx(tx, userId, currentGroup, ended, now, 0)
+				return err
 			}
 
 			// Find the most recently expired subscription that defines a group transition
@@ -1335,7 +1475,8 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 				if upgradeGroup == "" || prevGroup == "" {
 					return nil
 				}
-				if currentGroup != upgradeGroup {
+				// The group may also be that of another plan that ended just now.
+				if currentGroup != upgradeGroup && !slices.Contains(ended, currentGroup) {
 					return nil
 				}
 				target = prevGroup
@@ -1410,12 +1551,12 @@ func advanceSubscriptionPeriod(sub *UserSubscription, plan *SubscriptionPlan, no
 		baseUnix = sub.StartTime
 	}
 	base := time.Unix(baseUnix, 0)
-	next := calcNextResetTime(base, plan, sub.EndTime)
+	next := calcNextResetTime(base, plan, sub.quotaResetEnd())
 	advanced := false
 	for next > 0 && next <= now {
 		advanced = true
 		base = time.Unix(next, 0)
-		next = calcNextResetTime(base, plan, sub.EndTime)
+		next = calcNextResetTime(base, plan, sub.quotaResetEnd())
 	}
 	if !advanced {
 		if sub.NextResetTime == 0 && next > 0 {

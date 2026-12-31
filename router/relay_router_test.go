@@ -53,6 +53,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
@@ -6244,6 +6245,352 @@ func TestGeminiEmptyCandidatesRejectReasonStaysWithItsAttempt(t *testing.T) {
 	}
 }
 
+// A channel that rebuilds an upstream image answer, and a chat Imagen answers
+// with images, are settled on the images delivered, per call or by an
+// image_count expression: fewer images than requested cost less, and an answer
+// without one is an error whose reservation is refunded. A token price does not
+// depend on the count.
+func TestRebuiltImageAnswersAreBilledByDeliveredImages(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}))
+	require.NoError(t, i18n.Init())
+	service.InitHttpClient()
+	logConsume, batchUpdate, retryTimes, quotaRemind := common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes, common.QuotaRemindEnabled
+	streamingTimeout, maxDownload := constant.StreamingTimeout, constant.MaxFileDownloadMB
+	retryCodes := operation_setting.AutomaticRetryStatusCodesToString()
+	fetchSetting := *system_setting.GetFetchSetting()
+	savedPrices, savedRatios := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString()
+	savedOptions := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		savedOptions[key] = value
+		return nil
+	}))
+	t.Cleanup(func() {
+		// Refunds finish on gopool workers.
+		assert.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+		common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes, common.QuotaRemindEnabled = logConsume, batchUpdate, retryTimes, quotaRemind
+		constant.StreamingTimeout, constant.MaxFileDownloadMB = streamingTimeout, maxDownload
+		require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString(retryCodes))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(savedOptions))
+		*system_setting.GetFetchSetting() = fetchSetting
+	})
+	common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes, common.QuotaRemindEnabled = true, false, 1, false
+	constant.StreamingTimeout, constant.MaxFileDownloadMB = 30, 20
+	// A site may retry 400s: a filtered prompt is not sent again even there.
+	require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("400-599"))
+	// Zhipu's images are downloaded, here from the test's own server.
+	system_setting.GetFetchSetting().AllowPrivateIp = true
+	system_setting.GetFetchSetting().AllowedPorts = []string{"1-65535"}
+
+	// Every upstream answers with the case's answer; {server} is its address.
+	var mu sync.Mutex
+	var answer string
+	var bodies []string
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/image.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = io.WriteString(w, "png")
+		case "/missing.png":
+			w.WriteHeader(http.StatusNotFound)
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"retried","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"done"}}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}`)
+		default:
+			bodies = append(bodies, string(body))
+			w.Header().Set("Content-Type", "application/json")
+			if answer == "" {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}}`)
+				return
+			}
+			_, _ = io.WriteString(w, strings.ReplaceAll(answer, "{server}", server.URL))
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	user := model.User{Id: 6800000 + int(relayRouterTestUsers.Add(1)), Username: "rebuilt-images", Status: common.UserStatusEnabled, Group: "default", Quota: 1_000_000}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "rebuiltimageskey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+	// Each channel serves the models <name>-fixed, <name>-expr and
+	// <name>-token, priced at $0.02 per image, the same as an image_count
+	// expression, and one quota per token.
+	prices, ratios, modes, exprs := map[string]float64{}, map[string]float64{}, map[string]string{}, map[string]string{}
+	addChannel := func(name string, channelType int, upstreamModel string, priority int64, change func(*model.Channel)) {
+		mapping, models := map[string]string{}, []string{}
+		for _, pricing := range []string{"fixed", "expr", "token"} {
+			modelName := name + "-" + pricing
+			mapping[modelName] = upstreamModel
+			models = append(models, modelName)
+			switch pricing {
+			case "fixed":
+				prices[modelName] = 0.02
+			case "expr":
+				modes[modelName] = billing_setting.BillingModeTieredExpr
+				exprs[modelName] = `tier("image", fixed(0.02)) * image_count`
+			case "token":
+				ratios[modelName] = 1
+			}
+		}
+		encoded, err := common.Marshal(mapping)
+		require.NoError(t, err)
+		channel := model.Channel{Name: name, Key: "key|secret", Status: common.ChannelStatusEnabled, Type: channelType, Group: "default", Models: strings.Join(models, ","),
+			ModelMapping: common.GetPointer(string(encoded)), BaseURL: &server.URL, Priority: &priority, AutoBan: common.GetPointer(0)}
+		if change != nil {
+			change(&channel)
+		}
+		require.NoError(t, model.DB.Create(&channel).Error)
+		for _, modelName := range models {
+			require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: modelName, Group: "default", Enabled: true, Priority: &priority}).Error)
+		}
+	}
+	vertex := func(channel *model.Channel) {
+		channel.Other, channel.OtherSettings = "global", `{"vertex_key_type":"api_key"}`
+	}
+	addChannel("gemini", constant.ChannelTypeGemini, "imagen-4.0-generate-001", 0, nil)
+	addChannel("jimeng", constant.ChannelTypeJimeng, "jimeng_high_aes_general_v21_L", 0, nil)
+	addChannel("zhipu", constant.ChannelTypeZhipu_v4, "cogview-4", 0, nil)
+	addChannel("minimax", constant.ChannelTypeMiniMax, "image-01", 0, nil)
+	addChannel("replicate", constant.ChannelTypeReplicate, "flux", 0, nil)
+	addChannel("vertex", constant.ChannelTypeVertexAi, "imagen-4.0-generate-001", 0, vertex)
+	addChannel("vertex-override", constant.ChannelTypeVertexAi, "imagen-4.0-generate-001", 0, func(channel *model.Channel) {
+		vertex(channel)
+		channel.ParamOverride = common.GetPointer(`{"operations":[{"path":"parameters.sampleCount","mode":"set","value":3}]}`)
+	})
+	addChannel("vertex-pass", constant.ChannelTypeVertexAi, "imagen-4.0-generate-001", 0, func(channel *model.Channel) {
+		vertex(channel)
+		channel.Setting = common.GetPointer(`{"pass_through_body_enabled":true}`)
+	})
+	addChannel("retried", constant.ChannelTypeVertexAi, "imagen-4.0-generate-001", 10, vertex)
+	addChannel("retried", constant.ChannelTypeOpenAI, "gpt-chat", 0, nil)
+	encode := func(value any) string {
+		encoded, err := common.Marshal(value)
+		require.NoError(t, err)
+		return string(encoded)
+	}
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(encode(prices)))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(encode(ratios)))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode": encode(modes),
+		"billing_setting.billing_expr": encode(exprs),
+		"perf_metrics_setting.enabled": "false",
+	}))
+
+	engine := gin.New()
+	engine.Use(middleware.RequestId())
+	SetRelayRouter(engine)
+	// /v1/images/generations is a host protocol route.
+	SetTaskPluginProtocolRouter(engine)
+
+	const (
+		images = "/v1/images/generations"
+		chat   = "/v1/chat/completions"
+		edits  = "/v1/images/edits"
+
+		oneOfFour   = `{"predictions":[{"mimeType":"image/png","bytesBase64Encoded":"AAAA"},{"raiFilteredReason":"violates the policy"},{"raiFilteredReason":"violates the policy"},{"raiFilteredReason":"violates the policy"}]}`
+		allFiltered = `{"predictions":[{"raiFilteredReason":"violates the policy"},{"raiFilteredReason":"violates the policy"}]}`
+		four        = `{"predictions":[{"bytesBase64Encoded":"AAAA"},{"bytesBase64Encoded":"AAAB"},{"bytesBase64Encoded":"AAAC"},{"bytesBase64Encoded":"AAAD"}]}`
+		fourImages  = `"data":[{"url":"","b64_json":"AAAA","revised_prompt":""},{"url":"","b64_json":"AAAB","revised_prompt":""},{"url":"","b64_json":"AAAC","revised_prompt":""},{"url":"","b64_json":"AAAD","revised_prompt":""}]`
+		jimengOne   = `{"code":10000,"message":"Success","data":{"binary_data_base64":["AAAA"],"image_urls":["https://jimeng.example/1.png"]}}`
+		filtered    = `"message":"request blocked by Gemini API: violates the policy`
+		noImages    = `"message":"no images generated`
+	)
+	for _, tc := range []struct {
+		name string
+		// model is the channel; the case runs under each of pricings, by
+		// default "fixed" and "expr".
+		model    string
+		pricings []string
+		path     string
+		// request holds the members after model.
+		request string
+		answer  string
+		quota   int
+		status  int
+		// contains is part of the client's answer.
+		contains string
+		charged  int
+		// count is the image count of the consume log, 0 for none.
+		count int
+		// unsent: nothing reaches the image upstream.
+		unsent bool
+	}{
+		{name: "imagen filters three of four", model: "gemini", path: images, request: `"prompt":"p","n":4`, answer: oneOfFour, charged: 10_000, count: 1},
+		{name: "imagen filters three of four", model: "gemini", pricings: []string{"token"}, path: images, request: `"prompt":"p","n":4`, answer: oneOfFour, charged: 258, count: 1},
+		{name: "imagen prediction without a payload", model: "gemini", path: images, request: `"prompt":"p","n":2`, answer: `{"predictions":[{"bytesBase64Encoded":"AAAA"},{"mimeType":"image/png"}]}`, charged: 10_000, count: 1},
+		{name: "imagen filters every image", model: "gemini", path: images, request: `"prompt":"p","n":2`, answer: allFiltered, status: http.StatusBadRequest, contains: filtered},
+		{name: "imagen answers without a payload", model: "gemini", path: images, request: `"prompt":"p","n":2`, answer: `{"predictions":[{"mimeType":"image/png"}]}`, status: http.StatusInternalServerError, contains: noImages},
+		{name: "jimeng delivers one of four", model: "jimeng", path: images, request: `"prompt":"p","n":4`, answer: `{"code":10000,"data":{"image_urls":["https://jimeng.example/1.png"]}}`, charged: 10_000, count: 1},
+		{name: "jimeng delivers one image as base64 and as a URL", model: "jimeng", path: images, request: `"prompt":"p","n":4`, answer: `{"code":10000,"data":{"binary_data_base64":["AAAA"],"image_urls":["https://jimeng.example/1.png"]}}`, charged: 10_000, count: 1},
+		{name: "jimeng delivers nothing", model: "jimeng", path: images, request: `"prompt":"p"`, answer: `{"code":10000,"data":{"binary_data_base64":[""],"image_urls":[]}}`, status: http.StatusInternalServerError, contains: noImages},
+		// An edit is answered with Jimeng's own JSON, which is never a stream.
+		{name: "jimeng edit asked to stream", model: "jimeng", path: edits, request: `"prompt":"p","image":"https://client.example/0.png","n":4,"stream":true`, answer: jimengOne, contains: jimengOne, charged: 10_000, count: 1},
+		{name: "jimeng edit delivers one of four", model: "jimeng", path: edits, request: `"prompt":"p","image":"https://client.example/0.png","n":4`, answer: jimengOne, contains: jimengOne, charged: 10_000, count: 1},
+		{name: "jimeng edit delivers two for one", model: "jimeng", path: edits, request: `"prompt":"p","image":"https://client.example/0.png"`, answer: `{"code":10000,"data":{"binary_data_base64":["AAAA","AAAB"]}}`, contains: `{"code":10000,"data":{"binary_data_base64":["AAAA","AAAB"]}}`, charged: 20_000, count: 2},
+		{name: "zhipu loses one of two downloads", model: "zhipu", path: images, request: `"prompt":"p","n":2`, answer: `{"created":1,"data":[{"url":"{server}/image.png"},{"url":"{server}/missing.png"}]}`, contains: `{"created":1,"data":[{"b64_json":"cG5n"}]}`, charged: 10_000, count: 1},
+		{name: "zhipu loses its only download", model: "zhipu", path: images, request: `"prompt":"p"`, answer: `{"created":1,"data":[{"url":"{server}/missing.png"}]}`, status: http.StatusInternalServerError, contains: noImages},
+		{name: "zhipu names no URL", model: "zhipu", path: images, request: `"prompt":"p"`, answer: `{"created":1,"data":[{}]}`, status: http.StatusInternalServerError, contains: noImages},
+		{name: "minimax delivers one of four", model: "minimax", path: images, request: `"prompt":"p","n":4`, answer: `{"data":{"image_urls":["https://minimax.example/1.png"]},"base_resp":{"status_code":0}}`, charged: 10_000, count: 1},
+		{name: "minimax delivers nothing", model: "minimax", path: images, request: `"prompt":"p","n":4`, answer: `{"data":{"image_urls":[]},"metadata":{"failed_count":"4"},"base_resp":{"status_code":0}}`, status: http.StatusInternalServerError, contains: noImages},
+		{name: "replicate delivers one of four", model: "replicate", path: images, request: `"prompt":"p","n":4`, answer: `{"status":"succeeded","output":"https://replicate.example/1.png"}`, charged: 10_000, count: 1},
+
+		{name: "imagen chat", model: "vertex", path: chat, request: `"n":4`, answer: four, contains: fourImages, charged: 40_000, count: 4},
+		{name: "imagen chat", model: "vertex", pricings: []string{"token"}, path: chat, request: `"n":4`, answer: four, contains: fourImages, charged: 4 * 258, count: 4},
+		{name: "imagen chat filters three of four", model: "vertex", path: chat, request: `"extra_body":{"n":4}`, answer: oneOfFour, charged: 10_000, count: 1},
+		{name: "imagen chat filters every image", model: "vertex", path: chat, request: `"n":4`, answer: allFiltered, status: http.StatusBadRequest, contains: filtered},
+		{name: "imagen chat without a count", model: "vertex", path: chat, request: `"user":"u"`, answer: `{"predictions":[{"bytesBase64Encoded":"AAAA"}]}`, charged: 10_000, count: 1},
+		{name: "imagen chat out of range", model: "vertex", path: chat, request: `"n":129`, status: http.StatusBadRequest, unsent: true},
+		{name: "imagen chat out of range in extra_body", model: "vertex", path: chat, request: `"extra_body":{"n":129}`, status: http.StatusBadRequest, unsent: true},
+		{name: "imagen chat beyond every integer", model: "vertex", path: chat, request: `"extra_body":{"n":1e30}`, status: http.StatusBadRequest, unsent: true},
+		{name: "imagen chat below one image", model: "vertex", path: chat, request: `"extra_body":{"n":0.5}`, status: http.StatusBadRequest, unsent: true},
+		{name: "imagen chat the wallet cannot pay", model: "vertex", path: chat, request: `"n":4`, quota: 25_000, status: http.StatusForbidden, unsent: true},
+		{name: "imagen chat with an overridden count the wallet cannot pay", model: "vertex-override", path: chat, request: `"n":1`, quota: 25_000, status: http.StatusForbidden, unsent: true},
+		{name: "imagen chat passed through", model: "vertex-pass", path: chat, request: `"instances":[{"prompt":"p"}],"parameters":{"sampleCount":4}`, answer: four, contains: fourImages, charged: 40_000, count: 4},
+		{name: "imagen chat passed through out of range", model: "vertex-pass", path: chat, request: `"instances":[{"prompt":"p"}],"parameters":{"sampleCount":129}`, status: http.StatusBadRequest, unsent: true},
+		{name: "imagen chat retried on a chat channel", model: "retried", path: chat, request: `"n":4`, contains: `"content":"done"`, charged: 10_000},
+		// Imagen has no stream: a client that asks for one gets the images
+		// it pays for in the same answer.
+		{name: "imagen chat asked to stream", model: "vertex", path: chat, request: `"n":4,"stream":true`, answer: four, contains: fourImages, charged: 40_000, count: 4},
+		{name: "vertex images asked to stream", model: "vertex", path: images, request: `"prompt":"p","n":4,"stream":true`, answer: four, contains: fourImages, charged: 40_000, count: 4},
+	} {
+		if tc.pricings == nil {
+			tc.pricings = []string{"fixed", "expr"}
+		}
+		for _, pricing := range tc.pricings {
+			t.Run(tc.name+"/"+pricing, func(t *testing.T) {
+				quota := cmp.Or(tc.quota, 1_000_000)
+				require.NoError(t, model.DB.Model(&user).Update("quota", quota).Error)
+				mu.Lock()
+				answer, bodies = tc.answer, nil
+				mu.Unlock()
+				body := `{"model":"` + tc.model + "-" + pricing + `",` + tc.request + `}`
+				if tc.path == chat {
+					body = `{"model":"` + tc.model + "-" + pricing + `","messages":[{"role":"user","content":"a cat"}],` + tc.request + `}`
+				}
+				recorder := httptest.NewRecorder()
+				request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("Authorization", "Bearer rebuiltimageskey")
+				engine.ServeHTTP(recorder, request)
+
+				assert.Equal(t, cmp.Or(tc.status, http.StatusOK), recorder.Code, recorder.Body.String())
+				assert.Contains(t, recorder.Body.String(), tc.contains)
+				mu.Lock()
+				sent := len(bodies)
+				mu.Unlock()
+				if tc.unsent {
+					assert.Zero(t, sent)
+				} else {
+					assert.Equal(t, 1, sent, "the image upstream is asked once")
+				}
+				require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+				left, err := model.GetUserQuota(user.Id, true)
+				require.NoError(t, err)
+				assert.Equal(t, tc.charged, quota-left)
+
+				var rows []model.Log
+				require.NoError(t, model.LOG_DB.Where("request_id = ? AND type = ?", recorder.Header().Get(common.RequestIdKey), model.LogTypeConsume).Find(&rows).Error)
+				if tc.charged == 0 {
+					assert.Empty(t, rows)
+					return
+				}
+				require.Len(t, rows, 1)
+				assert.Equal(t, tc.charged, rows[0].Quota)
+				if tc.count == 0 {
+					assert.NotContains(t, rows[0].Content, "Image count")
+				} else {
+					assert.Contains(t, rows[0].Content, fmt.Sprintf("Image count %d", tc.count))
+				}
+			})
+		}
+	}
+
+	// A chat reserves one image before a channel is chosen, and the others when
+	// Imagen is to generate them. What the subscription cannot cover then is the
+	// wallet's, when the plan lets it be.
+	for _, tc := range []struct {
+		name       string
+		model      string // "vertex" when empty
+		left       int64  // of the subscription
+		wallet     int
+		strict     bool // the plan does not allow the wallet
+		preference string
+		answer     string
+		status     int
+
+		fromSubscription int64
+		fromWallet       int
+		unsent           bool
+	}{
+		{name: "the subscription covers them", left: 100_000, wallet: 1_000_000, answer: four, fromSubscription: 40_000},
+		{name: "the wallet covers the rest", left: 25_000, wallet: 1_000_000, answer: four, fromSubscription: 25_000, fromWallet: 15_000},
+		{name: "the wallet covers exactly the rest", left: 25_000, wallet: 15_000, answer: four, fromSubscription: 25_000, fromWallet: 15_000},
+		{name: "one image delivered", left: 25_000, wallet: 1_000_000, answer: oneOfFour, fromSubscription: 10_000},
+		{name: "no image delivered", left: 25_000, wallet: 1_000_000, answer: allFiltered, status: http.StatusBadRequest},
+		{name: "retried on a chat channel", model: "retried", left: 25_000, wallet: 1_000_000, fromSubscription: 10_000},
+		{name: "the wallet cannot cover the rest", left: 25_000, wallet: 14_999, status: http.StatusForbidden, unsent: true},
+		{name: "the plan does not allow the wallet", left: 25_000, wallet: 1_000_000, strict: true, status: http.StatusForbidden, unsent: true},
+		{name: "the user does not allow the wallet", left: 25_000, wallet: 1_000_000, preference: "subscription_only", status: http.StatusForbidden, unsent: true},
+	} {
+		for _, pricing := range []string{"fixed", "expr"} {
+			t.Run("imagen chat, "+tc.name+"/"+pricing, func(t *testing.T) {
+				require.NoError(t, model.DB.Model(&user).Updates(map[string]any{"quota": tc.wallet, "setting": encode(dto.UserSetting{BillingPreference: tc.preference})}).Error)
+				plan := &model.SubscriptionPlan{Title: "Images", DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1, TotalAmount: tc.left, AllowWalletOverflow: common.GetPointer(!tc.strict)}
+				require.NoError(t, model.DB.Create(plan).Error)
+				model.InvalidateSubscriptionPlanCache(plan.Id)
+				_, err := model.AdminBindSubscription(user.Id, plan.Id, "")
+				require.NoError(t, err)
+				var subscription model.UserSubscription
+				require.NoError(t, model.DB.Where("user_id = ?", user.Id).Take(&subscription).Error)
+				t.Cleanup(func() {
+					_, err := model.AdminDeleteUserSubscription(subscription.Id)
+					require.NoError(t, err)
+				})
+				mu.Lock()
+				answer, bodies = tc.answer, nil
+				mu.Unlock()
+				recorder := httptest.NewRecorder()
+				request := httptest.NewRequest(http.MethodPost, chat, strings.NewReader(`{"model":"`+cmp.Or(tc.model, "vertex")+"-"+pricing+`","messages":[{"role":"user","content":"a cat"}],"n":4}`))
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("Authorization", "Bearer rebuiltimageskey")
+				engine.ServeHTTP(recorder, request)
+				assert.Equal(t, cmp.Or(tc.status, http.StatusOK), recorder.Code, recorder.Body.String())
+				mu.Lock()
+				assert.Equal(t, tc.unsent, len(bodies) == 0)
+				mu.Unlock()
+
+				require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+				left, err := model.GetUserQuota(user.Id, true)
+				require.NoError(t, err)
+				assert.Equal(t, tc.fromWallet, tc.wallet-left)
+				require.NoError(t, model.DB.Take(&subscription, subscription.Id).Error)
+				assert.Equal(t, tc.fromSubscription, subscription.AmountUsed)
+				var rows []model.Log
+				require.NoError(t, model.LOG_DB.Where("request_id = ? AND type = ?", recorder.Header().Get(common.RequestIdKey), model.LogTypeConsume).Find(&rows).Error)
+				if tc.status != 0 {
+					assert.Empty(t, rows)
+					return
+				}
+				require.Len(t, rows, 1)
+				var paid struct {
+					Subscription int64 `json:"subscription_consumed"`
+					Wallet       int   `json:"wallet_quota_deducted"`
+				}
+				require.NoError(t, common.UnmarshalJsonStr(rows[0].Other, &paid))
+				assert.Equal(t, tc.fromSubscription+int64(tc.fromWallet), int64(rows[0].Quota))
+				assert.Equal(t, tc.fromSubscription, paid.Subscription)
+				assert.Equal(t, tc.fromWallet, paid.Wallet)
+			})
+		}
+	}
+}
+
 // The consume log says which request of a tool chain a row is, for every
 // channel type whose answers can ask the client to run a tool, streamed or
 // not, and holds nothing of the tool, its arguments or its result. A request
@@ -6406,6 +6753,140 @@ func TestConsumeLogShowsToolUse(t *testing.T) {
 			})
 		}
 	}
+}
+
+// panicOnMarker is the client's connection on a gateway with a bug: writing an
+// answer that contains panicMarker panics.
+type panicOnMarker struct{ gin.ResponseWriter }
+
+const panicMarker = "the bug of this test"
+
+func (w panicOnMarker) Write(data []byte) (int, error) {
+	if bytes.Contains(data, []byte(panicMarker)) {
+		panic("answer writer broke")
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+// A request that ends without an answer costs nothing, also on a channel type
+// that cannot take it and when the gateway itself panics. A panic after the
+// settlement gives nothing back.
+func TestFailedRelayGivesTheReservationBack(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}))
+	require.NoError(t, i18n.Init())
+	logConsume, batchUpdate, retryTimes := common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes
+	savedPrices := ratio_setting.ModelPrice2JSONString()
+	// What a request gave back is written in the background.
+	settled := func() bool { return gopool.WorkerCount() == 0 }
+	t.Cleanup(func() {
+		assert.Eventually(t, settled, 5*time.Second, 5*time.Millisecond)
+		common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes = logConsume, batchUpdate, retryTimes
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+	})
+	common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes = true, false, 1
+
+	const start, price = 1_000_000, 50_000 // $2, of which the request costs $0.10; less than what is trusted without a reservation
+	const answer = `{"id":"c","choices":[{"index":0,"message":{"role":"assistant","content":"%s"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`
+	var received atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Header.Get("Authorization") {
+		case "Bearer fails":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":{"message":"upstream is down"}}`)
+		case "Bearer panics":
+			_, _ = fmt.Fprintf(w, answer, panicMarker)
+		default:
+			_, _ = fmt.Fprintf(w, answer, "hi")
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	user := model.User{Id: 7000000 + int(relayRouterTestUsers.Add(1)), Username: "refunded-user", Status: common.UserStatusEnabled, Group: "default", Quota: start}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "refundedtestkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: start}
+	require.NoError(t, model.DB.Create(&token).Error)
+
+	engine := gin.New()
+	engine.Use(middleware.PanicRecover(), middleware.RequestId(), func(c *gin.Context) { c.Writer = panicOnMarker{c.Writer} })
+	SetRelayRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+
+	// serve sends one request to the channels, the first of which has the highest
+	// priority.
+	type target struct {
+		channelType int
+		key         string
+	}
+	serve := func(t *testing.T, modelName, path string, targets ...target) *httptest.ResponseRecorder {
+		encodedPrices, err := common.Marshal(map[string]float64{modelName: 0.1})
+		require.NoError(t, err)
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(string(encodedPrices)))
+		for i, target := range targets {
+			priority := int64(len(targets) - i)
+			channel := model.Channel{Name: modelName, Key: target.key, Status: common.ChannelStatusEnabled, Type: target.channelType, Group: "default", Models: modelName, BaseURL: &upstream.URL, Priority: &priority}
+			require.NoError(t, model.DB.Create(&channel).Error)
+			require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: modelName, Group: "default", Enabled: true, Priority: &priority}).Error)
+		}
+		require.NoError(t, model.DB.Model(&user).Updates(map[string]any{"quota": start, "used_quota": 0}).Error)
+		require.NoError(t, model.DB.Model(&token).Updates(map[string]any{"remain_quota": start, "used_quota": 0}).Error)
+		received.Store(0)
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, modelName)))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+token.Key)
+		engine.ServeHTTP(recorder, request)
+		require.Eventually(t, settled, 5*time.Second, 5*time.Millisecond)
+		return recorder
+	}
+	assertPaid := func(t *testing.T, want int) {
+		var paidBy model.User
+		require.NoError(t, model.DB.First(&paidBy, user.Id).Error)
+		var paidWith model.Token
+		require.NoError(t, model.DB.First(&paidWith, token.Id).Error)
+		assert.Equal(t, [3]int{start - want, start - want, want}, [3]int{paidBy.Quota, paidWith.RemainQuota, paidWith.UsedQuota}, "wallet, token and what the token used")
+	}
+
+	for name, channelType := range map[string]int{
+		"baidu": constant.ChannelTypeBaidu, "cloudflare": constant.ChannelCloudflare, "cohere": constant.ChannelTypeCohere, "dify": constant.ChannelTypeDify,
+		"jina": constant.ChannelTypeJina, "mistral": constant.ChannelTypeMistral, "mokaai": constant.ChannelTypeMokaAI, "palm": constant.ChannelTypePaLM,
+		"tencent": constant.ChannelTypeTencent, "xunfei": constant.ChannelTypeXunfei, "zhipu": constant.ChannelTypeZhipu,
+	} {
+		t.Run("claude request on a "+name+" channel", func(t *testing.T) {
+			recorder := serve(t, "claude-on-"+name, "/v1/messages", target{channelType, "1|2|3"})
+			require.Equal(t, http.StatusInternalServerError, recorder.Code)
+			assert.JSONEq(t, fmt.Sprintf(`{"type":"error","error":{"type":"new_api_error","message":"%s channel: /v1/messages endpoint not supported (request id: %s)"}}`, name, recorder.Header().Get(common.RequestIdKey)), recorder.Body.String())
+			assert.Zero(t, received.Load(), "requests upstream")
+			assertPaid(t, 0)
+		})
+	}
+
+	const chat = "/v1/chat/completions"
+	t.Run("panic in the first attempt", func(t *testing.T) {
+		recorder := serve(t, "panic-first", chat, target{constant.ChannelTypeOpenAI, "panics"})
+		assert.Equal(t, http.StatusInternalServerError, recorder.Code)
+		assert.Contains(t, recorder.Body.String(), "Panic detected, error: answer writer broke")
+		assertPaid(t, 0)
+	})
+	t.Run("panic in the second attempt", func(t *testing.T) {
+		recorder := serve(t, "panic-second", chat, target{constant.ChannelTypeOpenAI, "fails"}, target{constant.ChannelTypeOpenAI, "panics"})
+		assert.Contains(t, recorder.Body.String(), "Panic detected, error: answer writer broke")
+		assert.EqualValues(t, 2, received.Load(), "requests upstream")
+		assertPaid(t, 0)
+	})
+	t.Run("panic after the settlement", func(t *testing.T) {
+		const callback = "test:broken_consume_log"
+		require.NoError(t, model.LOG_DB.Callback().Create().Before("gorm:begin_transaction").Register(callback, func(tx *gorm.DB) {
+			if row, ok := tx.Statement.Dest.(*model.Log); ok && row.Type == model.LogTypeConsume {
+				panic("log writer broke")
+			}
+		}))
+		defer func() { require.NoError(t, model.LOG_DB.Callback().Create().Remove(callback)) }()
+		recorder := serve(t, "panic-settled", chat, target{constant.ChannelTypeOpenAI, "answers"})
+		assert.Contains(t, recorder.Body.String(), "Panic detected, error: log writer broke")
+		assertPaid(t, price)
+	})
 }
 
 // A consume log without output tokens says whether the client got an answer
@@ -7236,9 +7717,10 @@ func TestUserIpsAreForRootOnly(t *testing.T) {
 	// The site records alice's addresses, bob wants his in his logs.
 	alice, aliceToken := createRouterTokenUser(t, model.DB, "uip-alice", common.RoleCommonUser, "usage:read", "log:read", "user:read")
 	bob, bobToken := createRouterTokenUser(t, model.DB, "uip-bob", common.RoleCommonUser, "usage:read")
-	_, opsToken := createRouterTokenUser(t, model.DB, "uip-ops", common.RoleAdminUser, "log:read", "user:read")
+	ops, opsToken := createRouterTokenUser(t, model.DB, "uip-ops", common.RoleAdminUser, "log:read", "user:read")
+	require.NoError(t, authz.SetUserPermissions(ops, authz.PermissionsMap{authz.ResourceLogTotals: {authz.ActionRead: true}}))
 	admin, adminToken := createRouterTokenUser(t, model.DB, "uip-admin", common.RoleAdminUser, "log:read", "user:read")
-	require.NoError(t, authz.SetUserPermissions(admin, authz.PermissionsMap{authz.ResourceOps: {authz.ActionRead: false}}))
+	require.NoError(t, authz.SetUserPermissions(admin, authz.PermissionsMap{authz.ResourceOps: {authz.ActionRead: false}, authz.ResourceLogTotals: {authz.ActionRead: true}}))
 	_, rootToken := createRouterTokenUser(t, model.DB, "uip-root", common.RoleRootUser, "log:read", "user:read")
 	_, rootLogsToken := createRouterTokenUser(t, model.DB, "uip-root-logs", common.RoleRootUser, "log:read")
 	require.NoError(t, model.DB.Model(&model.User{}).Where("id IN ?", []int{alice, bob}).Update("quota", 10_000_000).Error)
@@ -7427,4 +7909,560 @@ func TestUserIpsAreForRootOnly(t *testing.T) {
 	}
 	assert.Equal(t, map[string]int64{"uip-alice": 5000, "uip-bob": 5000}, spent, "also while consume logs are off")
 	assert.Contains(t, send(http.MethodGet, "/api/user_ips?ip=somewhere", rootToken, "", "").Body.String(), `"message_key":"Enter a valid IP address"`)
+}
+
+// requestDetailHarness is a relay harness whose requests have ids and that also
+// serves the console. record returns what was saved of the user's last request, nil
+// for nothing.
+func requestDetailHarness(t *testing.T) (harness *relayHarness, record func() *model.RequestDetail) {
+	t.Helper()
+	harness = newRelayHarness(t)
+	common.IsMasterNode = true // setupRelayRouterTestDB sets it back
+	require.NoError(t, model.DB.AutoMigrate(&model.RequestDetailUser{}, &model.RequestDetail{}, &model.UserSession{}, &model.AuditLog{}, &model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, model.EnsureLegacyAccessTokenRetireAt(time.Now().Unix()))
+	require.NoError(t, authz.Init(model.DB))
+	secret, errorLog, retryTimes, enabled := common.SessionSecret, constant.ErrorLogEnabled, common.RetryTimes, common.UserIpRecordEnabled
+	common.SessionSecret, constant.ErrorLogEnabled, common.RetryTimes, common.UserIpRecordEnabled = "request-detail-test-secret", true, 0, false
+	engine := gin.New()
+	engine.Use(middleware.RequestId())
+	SetApiRouter(engine)
+	SetRelayRouter(engine)
+	// Answers with the body it reads, in pieces of the given size.
+	engine.POST("/echo/:size", middleware.BodyStorageCleanup(), middleware.TokenAuth(), func(c *gin.Context) {
+		body, err := io.ReadAll(c.Request.Body)
+		assert.NoError(t, err)
+		size, _ := strconv.Atoi(c.Param("size"))
+		c.Header("Content-Type", "application/json")
+		for piece := range slices.Chunk(body, max(1, min(size, len(body)))) {
+			_, err = c.Writer.WriteString(string(piece))
+			assert.NoError(t, err)
+		}
+	})
+	engine.POST("/panic", middleware.PanicRecover(), middleware.TokenAuth(), func(*gin.Context) { panic("for the detailed log") })
+	harness.gateway = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		harness.active.Add(1)
+		defer harness.active.Add(-1)
+		engine.ServeHTTP(w, r)
+	}))
+	t.Cleanup(func() {
+		harness.gateway.Close()
+		service.WaitForRequestDetails(5 * time.Second)
+		assert.NoError(t, model.SetRequestDetail(harness.userID, false))
+		common.SessionSecret, constant.ErrorLogEnabled, common.RetryTimes, common.UserIpRecordEnabled = secret, errorLog, retryTimes, enabled
+	})
+	return harness, func() *model.RequestDetail {
+		t.Helper()
+		harness.waitIdle(t)
+		service.WaitForRequestDetails(5 * time.Second)
+		records, _, err := model.GetRequestDetails(t.Context(), common.RoleRootUser, model.RequestDetailFilter{UserId: harness.userID, Limit: 1})
+		require.NoError(t, err)
+		if len(records) == 0 {
+			return nil
+		}
+		assert.Nil(t, records[0].RequestGzip)
+		assert.Nil(t, records[0].Request, "a list has no texts")
+		found, err := model.GetRequestDetail(t.Context(), common.RoleRootUser, records[0].Id, "")
+		require.NoError(t, err)
+		return found
+	}
+}
+
+// Once root switched the detailed logs of a user on, his requests and the answers
+// are recorded as they passed, and he gets the same answers as before. Before that
+// nothing is recorded. TEST_RELAY_ROUTER_DIALECT runs it on MySQL and PostgreSQL.
+func TestRequestDetailsHaveWhatPassed(t *testing.T) {
+	harness, record := requestDetailHarness(t)
+	registerRelayPlugin(t, `export const meta = {apiVersion: 1, key: "rp-detail", name: "Detail", version: "1.0.0", author: {name: "Test"}};
+export function ingress(ctx, req) {
+  if (!req.body || !req.body.messages) return {action: "continue"};
+  return {action: "continue", effects: [{type: "json.patch", ops: [{op: "add", path: "/user", value: "added by the plugin"}]}]};
+}`)
+	instances := func(value string) {
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: value}))
+	}
+	instances(`[{"id":"detail","name":"Detail","plugin":"rp-detail","enabled":true,"global":true,"config":{}}]`)
+	t.Cleanup(func() { instances("[]") })
+	settings := operation_setting.GetGeneralSetting()
+	pings, seconds := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 1
+	t.Cleanup(func() { settings.PingIntervalEnabled, settings.PingIntervalSeconds = pings, seconds })
+	savedMax := constant.MaxRequestBodyMB
+	t.Cleanup(func() { constant.MaxRequestBodyMB = savedMax })
+	constant.MaxRequestBodyMB = 1
+
+	channel := harness.newChannel(constant.ChannelTypeOpenAI, "sk-upstream")
+	channel.Models += ",whisper-1,tts-1"
+	harness.install(t, channel)
+	harness.upstream.respond = func(w http.ResponseWriter, _ int, request capturedRequest) {
+		switch {
+		case strings.Contains(request.Body, "make it fail"):
+			if strings.Contains(request.Body, "after a while") {
+				time.Sleep(1200 * time.Millisecond)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"broken","type":"invalid_request_error"}}`)
+		case strings.HasSuffix(request.URL, "/speech"):
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write(bytes.Repeat([]byte("ID3\x00\xff"), 1000))
+		case strings.HasSuffix(request.URL, "/transcriptions"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"text":"hello"}`)
+		default:
+			writeChat(w, request)
+		}
+	}
+	var form bytes.Buffer
+	fields := multipart.NewWriter(&form)
+	require.NoError(t, fields.WriteField("model", "whisper-1"))
+	file, err := fields.CreateFormFile("file", "meeting.mp3")
+	require.NoError(t, err)
+	_, _ = file.Write(bytes.Repeat([]byte("ID3\x00\xff"), 1000))
+	require.NoError(t, fields.WriteField("timestamp_granularities[]", "word"))
+	require.NoError(t, fields.WriteField("timestamp_granularities[]", "segment"))
+	require.NoError(t, fields.Close())
+	formType := fields.FormDataContentType()
+
+	stream := strings.Replace(relayTestBody, `"max_tokens"`, `"stream":true, "max_tokens"`, 1)
+	failing := strings.Replace(relayTestBody, "hello there", "make it fail", 1)
+	noChannel := strings.Replace(relayTestBody, relayTestModel, "nobody-has-this", 1)
+	cases := []struct {
+		name, path, contentType, body string
+		status                        int
+		request                       string // as recorded, body when empty
+		want                          model.RequestDetail
+	}{
+		{name: "chat", body: relayTestBody, status: 200, want: model.RequestDetail{ModelName: relayTestModel, Billed: true, ResponseType: "application/json"}},
+		{name: "stream", body: stream, status: 200, want: model.RequestDetail{ModelName: relayTestModel, Billed: true, IsStream: true, ResponseType: "text/event-stream"}},
+		{name: "upstream error", body: failing, status: 400, want: model.RequestDetail{ModelName: relayTestModel, ResponseType: "application/json"}},
+		{name: "no channel", body: noChannel, status: 404, want: model.RequestDetail{ModelName: "nobody-has-this", ResponseType: "application/json"}},
+		{name: "no channel for Gemini", path: "/v1beta/models/nobody-has-this:generateContent", body: `{"contents":[]}`, status: 404, want: model.RequestDetail{ModelName: "nobody-has-this", ResponseType: "application/json"}},
+		{name: "no JSON", body: `{"model":`, status: 400, want: model.RequestDetail{ResponseType: "application/json"}},
+		{name: "too large", body: strings.Replace(relayTestBody, "hello", strings.Repeat("hello ", 200_000), 1), status: 413, want: model.RequestDetail{ResponseType: "application/json", RequestTruncated: true}},
+		{name: "form", path: "/v1/audio/transcriptions", contentType: formType, body: form.String(), status: 200,
+			request: `{"model":"whisper-1","file":"[file meeting.mp3, application/octet-stream, 4.9 KB]","timestamp_granularities[]":["word","segment"]}`,
+			want:    model.RequestDetail{ModelName: "whisper-1", Billed: true, RequestType: "multipart/form-data", ResponseType: "application/json"}},
+		{name: "speech", path: "/v1/audio/speech", body: `{"model":"tts-1","input":"hi","voice":"alloy"}`, status: 200, want: model.RequestDetail{ModelName: "tts-1", Billed: true, ResponseType: "audio/mpeg"}},
+	}
+	unlike := func(outcome relayOutcome) string { // what two equal requests may differ in
+		id := outcome.header.Get(common.RequestIdKey)
+		require.NotEmpty(t, id)
+		outcome.header.Del(common.RequestIdKey)
+		outcome.header.Del("Date")
+		return strings.ReplaceAll(fmt.Sprint(outcome.status, outcome.header, outcome.body), id, "")
+	}
+	answers := map[string]string{}
+	for _, enabled := range []bool{false, true} {
+		require.NoError(t, model.SetRequestDetail(harness.userID, enabled))
+		for _, tc := range cases {
+			name := fmt.Sprintf("%s, recorded=%t", tc.name, enabled)
+			tc.path, tc.contentType = cmp.Or(tc.path, "/v1/chat/completions"), cmp.Or(tc.contentType, "application/json")
+			harness.upstream.reset()
+			outcome := harness.send(t, tc.path, tc.contentType, tc.body)
+			require.Equal(t, tc.status, outcome.status, "%s: %s", name, outcome.body)
+			var logs []model.Log
+			require.NoError(t, model.LOG_DB.Where("request_id = ?", outcome.header.Get(common.RequestIdKey)).Find(&logs).Error)
+			for _, log := range logs {
+				assert.Equal(t, enabled, strings.Contains(log.Other, `"root_info":{"request_detail":true}`), "%s: %s", name, log.Other)
+			}
+			got := record()
+			requestId := outcome.header.Get(common.RequestIdKey)
+			answer := unlike(outcome)
+			if !enabled {
+				assert.Nil(t, got, name)
+				answers[tc.name] = answer
+				continue
+			}
+			assert.Equal(t, answers[tc.name], answer, name)
+			if tc.name == "chat" {
+				assert.Contains(t, harness.upstream.captured()[0].Body, "added by the plugin")
+			}
+			require.NotNil(t, got, name)
+			wantRequest, wantResponse := cmp.Or(tc.request, tc.body), outcome.body
+			if tc.want.RequestTruncated {
+				wantRequest = ""
+			}
+			if tc.want.ResponseType == "audio/mpeg" {
+				wantResponse = "[audio/mpeg, 4.9 KB]"
+			}
+			assert.Equal(t, wantRequest, *got.Request, name)
+			assert.Equal(t, wantResponse, *got.Response, name)
+			want := tc.want
+			want.Id, want.UserId, want.Username, want.RequestId = got.Id, harness.userID, "provider-relay", requestId
+			want.Method, want.Path, want.UserAgent, want.TokenId, want.StatusCode = "POST", tc.path, "Go-http-client/1.1", harness.tokenID, tc.status
+			want.RequestType, want.RequestSize, want.ResponseSize = cmp.Or(want.RequestType, "application/json"), int64(len(tc.body)), int64(len(outcome.body))
+			if tc.status == 200 || tc.name == "upstream error" {
+				want.ChannelId, want.ChannelType, want.ChannelName = channel.Id, channel.Type, channel.Name
+			}
+			if want.Billed {
+				require.NotZero(t, outcome.log.Id, name)
+				want.Quota, want.PromptTokens, want.CompletionTokens = int64(outcome.log.Quota), int64(outcome.log.PromptTokens), int64(outcome.log.CompletionTokens)
+				assert.EqualValues(t, outcome.quota, got.Quota, name)
+			}
+			assert.InDelta(t, time.Now().Unix(), got.CreatedAt, 10)
+			assert.Less(t, got.DurationMs, int64(10_000))
+			want.CreatedAt, want.DurationMs = got.CreatedAt, got.DurationMs
+			want.RequestGzip, want.ResponseGzip, want.Request, want.Response = got.RequestGzip, got.ResponseGzip, got.Request, got.Response
+			assert.Equal(t, want, *got, name)
+		}
+	}
+
+	// He cannot tell from his logs.
+	request, err := http.NewRequest(http.MethodGet, harness.gateway.URL+"/api/log/token", nil)
+	require.NoError(t, err)
+	request.Header.Set("Authorization", "Bearer "+relayTestToken)
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	logs, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	require.NoError(t, err)
+	assert.Contains(t, string(logs), record().RequestId)
+	assert.NotContains(t, string(logs), "request_detail")
+
+	// The playground needs no API key.
+	request, err = http.NewRequest(http.MethodPost, harness.gateway.URL+"/pg/chat/completions", strings.NewReader(relayTestBody))
+	require.NoError(t, err)
+	request.Header.Set("Authorization", "Bearer "+routerSessionTokenFor(t, harness.userID))
+	request.Header.Set("Content-Type", "application/json")
+	response, err = http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	_ = response.Body.Close()
+	require.Equal(t, 200, response.StatusCode)
+	got := record()
+	assert.Equal(t, [3]any{"/pg/chat/completions", 0, relayTestBody}, [3]any{got.Path, got.TokenId, *got.Request})
+	assert.NotZero(t, got.Quota)
+
+	// The error came after a keepalive had sent the status 200.
+	late := harness.post(t, "/v1/chat/completions", strings.Replace(stream, "hello there", "make it fail after a while", 1))
+	require.Equal(t, 200, late.status)
+	require.Contains(t, late.body, ": PING\n\n")
+	got = record()
+	assert.Equal(t, 400, got.StatusCode)
+	assert.Equal(t, strings.ReplaceAll(late.body, ": PING\n\n", ""), *got.Response)
+	assert.EqualValues(t, len(late.body), got.ResponseSize)
+
+	// A client that leaves in the middle of the answer.
+	left := make(chan struct{})
+	harness.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		event, _, _ := strings.Cut(chatStream, "\n\n")
+		_, _ = io.WriteString(w, event+"\n\n"+event+"\n\n")
+		w.(http.Flusher).Flush()
+		<-left
+	}
+	ctx, leave := context.WithCancel(t.Context())
+	request, err = http.NewRequestWithContext(ctx, http.MethodPost, harness.gateway.URL+"/v1/chat/completions", strings.NewReader(stream))
+	require.NoError(t, err)
+	request.Header.Set("Authorization", "Bearer "+relayTestToken)
+	request.Header.Set("Content-Type", "application/json")
+	response, err = http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	read, err := bufio.NewReader(response.Body).ReadString('\n')
+	require.NoError(t, err)
+	leave()
+	_ = response.Body.Close()
+	close(left)
+	got = record()
+	assert.Equal(t, response.Header.Get(common.RequestIdKey), got.RequestId)
+	assert.True(t, strings.HasPrefix(*got.Response, read), *got.Response)
+
+	assert.Equal(t, 500, harness.post(t, "/panic", "{}").status)
+	assert.Equal(t, 500, record().StatusCode)
+}
+
+// Media does not go into the records, wherever it comes and however the answer is
+// divided into writes. All other text stays byte for byte.
+func TestRequestDetailsLeaveMediaOut(t *testing.T) {
+	harness, record := requestDetailHarness(t)
+	require.NoError(t, model.SetRequestDetail(harness.userID, true))
+	picture := make([]byte, 3*100_000)
+	for i := range picture {
+		picture[i] = byte(i * i >> 3)
+	}
+	standard, urlSafe := base64.StdEncoding.EncodeToString(picture), base64.URLEncoding.EncodeToString(append(picture, 1))
+	require.Contains(t, standard, "/")
+	require.Contains(t, standard, "+")
+	ordinary := strings.Repeat("0123456789abcdef", 300) + ` ` + strings.Repeat("-", 5000) + strings.Repeat("=", 2000) + strings.Repeat("a", 3000) +
+		` 你好，` + strings.Repeat("世界", 2000) + ` func main() { fmt.Println(\"a\\/b\", '\u4f60\u002b\n\t') } sha512-` + standard[:86] + `== ` + standard[:1023] + " https:\\/\\/example.com\\/" + `🎉`
+	for name, tc := range map[string]struct{ body, want string }{
+		"ordinary text":   {`{"content":"` + ordinary + `"}`, `{"content":"` + ordinary + `"}`},
+		"base64":          {`{"data":"` + standard + `","type":"input_audio"}`, `{"data":"[293.0 KB omitted]","type":"input_audio"}`},
+		"URL alphabet":    {`{"a":"` + urlSafe + `","b":1}`, `{"a":"[293.0 KB omitted]","b":1}`},
+		"data URL":        {`{"url":"data:image/png;base64,` + standard + `"} ` + ordinary, `{"url":"data:image/png;base64,[293.0 KB omitted]"} ` + ordinary},
+		"escaped slashes": {`{"url":"data:image\/png;base64,` + strings.ReplaceAll(standard, "/", `\/`) + `"}`, `{"url":"data:image\/png;base64,[293.0 KB omitted]"}`},
+		"escaped signs":   {`["` + strings.NewReplacer("+", `\u002B`, "/", `\u002f`, "=", `\u003d`).Replace(urlSafe+standard) + `"]`, `["[585.9 KB omitted]"]`},
+		"silence first":   {`"` + strings.Repeat("A", 3000) + standard + `"`, `"` + strings.Repeat("A", 2048) + `[293.7 KB omitted]"`},
+		"unfinished":      {`{"a":"` + standard, `{"a":"[293.0 KB omitted]`},
+		"half an escape":  {`{"a":"b\u00`, `{"a":"b\u00`},
+	} {
+		for _, size := range []int{1, 7, 4096, 1 << 30} {
+			if size == 1 && len(tc.body) > 500_000 {
+				continue
+			}
+			outcome := harness.post(t, fmt.Sprintf("/echo/%d", size), tc.body)
+			require.Equal(t, tc.body, outcome.body, name)
+			got := record()
+			assert.Equal(t, outcome.header.Get(common.RequestIdKey), got.RequestId)
+			for side, text := range map[string]string{"request": *got.Request, "response": *got.Response} {
+				assert.True(t, tc.want == text, "%s, %s in pieces of %d: %.300q … %q", name, side, size, text, text[max(0, len(text)-100):])
+			}
+			assert.Equal(t, [2]int64{int64(len(tc.body)), int64(len(tc.body))}, [2]int64{got.RequestSize, got.ResponseSize})
+			assert.False(t, got.RequestTruncated || got.ResponseTruncated)
+		}
+	}
+
+	long := `{"content":"` + strings.Repeat("世界 ", 1_300_000) + `"}` // 9.1 MB
+	require.Equal(t, long, harness.post(t, "/echo/65536", long).body)
+	got := record()
+	for _, text := range []string{*got.Request, *got.Response} {
+		assert.InDelta(t, 8<<20, len(text), 3)
+		assert.True(t, strings.HasPrefix(long, text), "it ends with a whole character")
+	}
+	assert.True(t, got.RequestTruncated && got.ResponseTruncated)
+	assert.EqualValues(t, len(long), got.ResponseSize)
+}
+
+// Administrators see the records of common users until root takes that from them.
+// Whose requests are recorded, and the deletion, are for root alone. The totals of
+// the usage logs and the dashboard of all users are for root and for whom he grants
+// them.
+func TestRequestDetailAndLogTotalAccess(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	// Sets the quoted column names that the performance summary needs.
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+	require.NoError(t, db.AutoMigrate(&model.SystemTaskLock{}, &model.RequestDetailUser{}, &model.RequestDetail{}, &model.Log{}, &model.LogHour{}, &model.LogHourUsage{}, &model.Channel{}, &model.QuotaData{}, &model.PerfMetric{},
+		&model.ExternalIdentityClaim{}, &model.Token{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.AuthFlow{}, &model.PasskeyCredential{}, &model.UserOAuthBinding{}))
+	engine := newAccessTokenScopeTestEngine(t)
+	scopes := []string{"log:read", "usage:read", "user:write", "request_detail:read", "ops:read"}
+	root, rootToken := createRouterTokenUser(t, db, "det-root", common.RoleRootUser, scopes...)
+	admin, adminToken := createRouterTokenUser(t, db, "det-admin", common.RoleAdminUser, scopes...)
+	deputy, deputyToken := createRouterTokenUser(t, db, "det-deputy", common.RoleAdminUser, scopes...)
+	noOps, noOpsToken := createRouterTokenUser(t, db, "det-no-ops", common.RoleAdminUser, scopes...)
+	refused, refusedToken := createRouterTokenUser(t, db, "det-refused", common.RoleAdminUser, scopes...)
+	chosen, chosenToken := createRouterTokenUser(t, db, "det-chosen", common.RoleAdminUser, scopes...)
+	_, logsOnlyToken := createRouterTokenUser(t, db, "det-logs-only", common.RoleRootUser, "log:read")
+	alice, aliceToken := createRouterTokenUser(t, db, "det-alice", common.RoleCommonUser, "usage:read")
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error { return authz.AssignDeputyInTx(tx, deputy) }))
+	require.NoError(t, authz.SetUserPermissions(noOps, authz.PermissionsMap{authz.ResourceOps: {authz.ActionRead: false}}))
+	require.NoError(t, authz.SetUserPermissions(refused, authz.PermissionsMap{authz.ResourceRequestDetail: {authz.ActionRead: false}}))
+	require.NoError(t, authz.SetUserPermissions(chosen, authz.PermissionsMap{authz.ResourceLogTotals: {authz.ActionRead: true}}))
+	t.Cleanup(func() { assert.NoError(t, model.SetRequestDetail(root, false)) })
+	send := func(credential, method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+credential)
+		recorder := httptest.NewRecorder()
+		engine.ServeHTTP(recorder, request)
+		assert.Contains(t, recorder.Header().Get("Cache-Control"), "no-store", path)
+		return recorder
+	}
+	data := func(answer *httptest.ResponseRecorder, value any) {
+		t.Helper()
+		require.Equal(t, http.StatusOK, answer.Code, answer.Body.String())
+		require.NoError(t, common.Unmarshal(answer.Body.Bytes(), &struct {
+			Data any `json:"data"`
+		}{value}), answer.Body.String())
+	}
+	const list = "/api/request_details"
+	ofUser := func(id int) string { return fmt.Sprintf("%s/users/%d", list, id) }
+
+	// Root switches alice and an administrator on.
+	var state model.RequestDetailUserState
+	data(send(rootToken, http.MethodPut, ofUser(alice), `{"enabled":true}`), &state)
+	assert.InDelta(t, time.Now().Unix(), state.EnabledAt, 10)
+	enabledAt := state.EnabledAt
+	assert.Equal(t, model.RequestDetailUserState{UserId: alice, Username: "det-alice", Enabled: true, EnabledAt: enabledAt}, state)
+	require.NoError(t, db.Model(&model.RequestDetailUser{}).Where("user_id = ?", alice).Update("enabled_at", enabledAt-5).Error)
+	data(send(rootToken, http.MethodPut, ofUser(alice), `{"enabled":true}`), &state)
+	assert.Equal(t, enabledAt-5, state.EnabledAt, "it was on")
+	data(send(rootToken, http.MethodPut, ofUser(admin), `{"enabled":true}`), nil)
+	for body, message := range map[string]string{`{"enabled":true}`: "User does not exist", `{}`: "Invalid parameters", `{"enabled":1}`: "Invalid parameters"} {
+		assert.Contains(t, send(rootToken, http.MethodPut, ofUser(999), body).Body.String(), `"message_key":"`+message+`"`)
+	}
+	// The task that tells the other servers names nobody, but says when.
+	for credential, seen := range map[string]bool{adminToken: true, refusedToken: false} {
+		assert.Equal(t, seen, strings.Contains(send(credential, http.MethodGet, "/api/system-task/list?limit=100", "").Body.String(), "sync_request_details"))
+	}
+	save := func(userId int, requestId, modelName string, status int) int64 {
+		detail := model.RequestDetail{UserId: userId, RequestId: requestId, ModelName: modelName, StatusCode: status, CreatedAt: 1_798_000_000 + int64(status), Method: "POST"}
+		require.NoError(t, model.SaveRequestDetail(&detail, []byte(`{"secret":"`+requestId+`"}`), []byte("answer")))
+		return detail.Id
+	}
+	first, second, ofAdmin := save(alice, "det-1", "gpt-4o", 200), save(alice, "det-2", "Gemini_Pro", 429), save(admin, "det-3", "gpt-4o", 200)
+	third := save(alice, "det-4", "gpt-4o-mini", 200)
+
+	for name, reader := range map[string]struct {
+		credential string
+		users      []int
+	}{
+		"root": {rootToken, []int{admin, alice}}, "root's session": {routerSessionTokenFor(t, root), []int{admin, alice}},
+		"admin": {adminToken, []int{alice}}, "deputy": {deputyToken, []int{alice}}, "admin without ops:read": {noOpsToken, []int{alice}}, "admin's session": {routerSessionTokenFor(t, admin), []int{alice}},
+	} {
+		var states []model.RequestDetailUserState
+		data(send(reader.credential, http.MethodGet, list+"/users", ""), &states)
+		var users []int
+		for _, state := range states {
+			users = append(users, state.UserId)
+		}
+		assert.Equal(t, reader.users, users, name)
+		assert.Equal(t, model.RequestDetailUserState{UserId: alice, Username: "det-alice", Enabled: true, EnabledAt: enabledAt - 5, Records: 3, LatestAt: 1_798_000_200}, states[len(states)-1], name)
+
+		type page struct {
+			Items []map[string]any `json:"items"`
+			Next  int64            `json:"next"`
+		}
+		for query, want := range map[string][]any{
+			fmt.Sprintf("?user_id=%d", alice):                                  {int64(0), third, second, first},
+			fmt.Sprintf("?user_id=%d&limit=2", alice):                          {second, third, second},
+			fmt.Sprintf("?user_id=%d&limit=2&before=%d", alice, second):        {int64(0), first},
+			fmt.Sprintf("?user_id=%d&limit=3&before=0", alice):                 {int64(0), third, second, first},
+			fmt.Sprintf("?user_id=%d&model=GPT-4O&status=ok&limit=500", alice): {int64(0), third, first},
+			fmt.Sprintf("?user_id=%d&model=i_p&status=error", alice):           {int64(0), second},
+			fmt.Sprintf("?user_id=%d&model=t_4", alice):                        {int64(0)},
+			fmt.Sprintf("?user_id=%d&model=%%25", alice):                       {int64(0)},
+			fmt.Sprintf("?user_id=%d", admin):                                  {int64(0), ofAdmin},
+			fmt.Sprintf("?user_id=%d", 999):                                    {int64(0)},
+		} {
+			if strings.HasPrefix(query, fmt.Sprintf("?user_id=%d", admin)) && len(reader.users) == 1 {
+				want = want[:1]
+			}
+			var got page
+			data(send(reader.credential, http.MethodGet, list+query, ""), &got)
+			require.NotNil(t, got.Items)
+			found := []any{got.Next}
+			for _, item := range got.Items {
+				found = append(found, int64(item["id"].(float64)))
+				assert.NotContains(t, item, "request")
+				assert.NotContains(t, item, "response")
+				assert.NotEmpty(t, item["username"])
+			}
+			assert.Equal(t, want, found, "%s %s", name, query)
+		}
+		for path, visible := range map[string]bool{
+			fmt.Sprintf("%s/%d", list, first): true, list + "/by_request/det-1": true,
+			fmt.Sprintf("%s/%d", list, ofAdmin): len(reader.users) == 2, list + "/by_request/det-3": len(reader.users) == 2,
+			list + "/99999": false, list + "/by_request/det-9": false,
+		} {
+			answer := send(reader.credential, http.MethodGet, path, "")
+			if !visible {
+				assert.Equal(t, http.StatusNotFound, answer.Code, "%s %s", name, path)
+				assert.JSONEq(t, `{"success":false,"message":"This request has no detailed log. It may have been deleted","message_key":"This request has no detailed log. It may have been deleted"}`, answer.Body.String())
+				continue
+			}
+			var record map[string]any
+			data(answer, &record)
+			assert.Equal(t, "answer", record["response"])
+			assert.Equal(t, fmt.Sprintf(`{"secret":%q}`, record["request_id"]), record["request"])
+		}
+	}
+
+	// Everybody else, and the switch and the deletion for all but root.
+	reads := []string{list + fmt.Sprintf("?user_id=%d", alice), list + "/users", fmt.Sprintf("%s/%d", list, first), list + "/by_request/det-1"}
+	for name, credential := range map[string]string{"refused": refusedToken, "refused session": routerSessionTokenFor(t, refused), "alice": aliceToken, "alice's session": routerSessionTokenFor(t, alice), "a token without the scope": logsOnlyToken} {
+		for _, path := range reads {
+			answer := send(credential, http.MethodGet, path, "")
+			assert.Equal(t, http.StatusForbidden, answer.Code, "%s %s", name, path)
+			assert.NotContains(t, answer.Body.String(), "det-1")
+		}
+	}
+	for name, credential := range map[string]string{"admin": adminToken, "admin's session": routerSessionTokenFor(t, admin), "deputy": deputyToken, "alice": aliceToken, "root's token without the scope": logsOnlyToken} {
+		assert.Equal(t, http.StatusForbidden, send(credential, http.MethodPut, ofUser(alice), `{"enabled":false}`).Code, name)
+		assert.Equal(t, http.StatusForbidden, send(credential, http.MethodDelete, ofUser(alice)+"/records", "").Code, name)
+	}
+	assert.True(t, model.RequestDetailEnabled(alice))
+
+	// The mark in the usage logs.
+	other := model.NewLogOther()
+	other.SetRoot("request_detail", true)
+	other.SetRoot("site_ip", true)
+	other.SetRoot("diagnosis", "for ops")
+	other.SetAdmin("note", "for admins")
+	require.NoError(t, db.Create(&model.Log{UserId: alice, Username: "det-alice", Type: model.LogTypeConsume, CreatedAt: time.Now().Unix(), Quota: 700, Ip: "203.0.113.9", RequestId: "det-1", Other: other.JSONString()}).Error)
+	period := fmt.Sprintf("start_timestamp=%d", time.Now().Unix()-3600)
+	for name, want := range map[string]struct{ credential, rootInfo string }{
+		"root":                   {rootToken, `{"diagnosis":"for ops","request_detail":true,"site_ip":true}`},
+		"admin":                  {adminToken, `{"diagnosis":"for ops","request_detail":true}`},
+		"deputy":                 {deputyToken, `{"diagnosis":"for ops","request_detail":true}`},
+		"admin without ops:read": {noOpsToken, `{"request_detail":true}`},
+		"refused":                {refusedToken, `{"diagnosis":"for ops"}`},
+	} {
+		for _, path := range []string{"/api/log/", "/api/log/?fast=1", "/api/log/?request_id=det-1", "/api/log/export?" + period} {
+			line, _, _ := strings.Cut(send(want.credential, http.MethodGet, path, "").Body.String(), "\n")
+			var page struct {
+				Data struct {
+					Items []model.Log `json:"items"`
+				} `json:"data"`
+				Other string `json:"other"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(line, &page), line)
+			text := page.Other
+			if text == "" {
+				require.Len(t, page.Data.Items, 1, "%s %s", name, path)
+				text = page.Data.Items[0].Other
+			}
+			assert.JSONEq(t, `{"admin_info":{"note":"for admins"},"root_info":`+want.rootInfo+`}`, text, "%s %s", name, path)
+		}
+	}
+	for _, credential := range []string{aliceToken, routerSessionTokenFor(t, alice)} {
+		for _, path := range []string{"/api/log/self", "/api/log/self?fast=1", "/api/log/self/export?" + period} {
+			body := send(credential, http.MethodGet, path, "").Body.String()
+			assert.Contains(t, body, `"request_id":"det-1"`, path)
+			assert.NotContains(t, body, "request_detail", path)
+		}
+	}
+
+	// The site-wide totals.
+	hour := time.Now().Unix() / 3600 * 3600
+	require.NoError(t, db.Create(&model.QuotaData{UserID: alice, Username: "det-alice", ModelName: "gpt-4o", UseGroup: "default", CreatedAt: hour, Quota: 700, Count: 1}).Error)
+	hours := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", hour-3600, hour+3600)
+	for name, reader := range map[string]struct {
+		credential string
+		allowed    bool
+	}{
+		"root": {rootToken, true}, "root's session": {routerSessionTokenFor(t, root), true}, "a token with log:read alone": {logsOnlyToken, true},
+		"chosen": {chosenToken, true}, "chosen, session": {routerSessionTokenFor(t, chosen), true},
+		"admin": {adminToken, false}, "admin's session": {routerSessionTokenFor(t, admin), false}, "deputy": {deputyToken, false}, "deputy's session": {routerSessionTokenFor(t, deputy), false},
+	} {
+		for _, path := range []string{"/api/log/stat", "/api/log/stat?fast=1", "/api/log/stat?type=2&username=det-alice", "/api/log/stat?fast=1&type=2&username=det-alice",
+			"/api/data/?" + hours, "/api/data/?username=det-alice&" + hours, "/api/data/users?" + hours, "/api/data/flow?" + hours, "/api/data/flow?username=det-alice&" + hours} {
+			answer := send(reader.credential, http.MethodGet, path, "")
+			if reader.allowed {
+				assert.Contains(t, answer.Body.String(), `"quota":700`, "%s %s", name, path)
+				continue
+			}
+			assert.Equal(t, http.StatusForbidden, answer.Code, "%s %s", name, path)
+			assert.NotContains(t, answer.Body.String(), "700", "%s %s", name, path)
+		}
+		if name == "a token with log:read alone" {
+			continue
+		}
+		assert.Contains(t, send(reader.credential, http.MethodGet, "/api/log/self/stat", "").Body.String(), `"quota":0`, name)
+		for path, own := range map[string]string{"/api/data/self?" + hours: `"data":[]`, "/api/data/flow/self?" + hours: `"data":[]`, "/api/data/perf-metrics/summary": `"success":true`} {
+			assert.Contains(t, send(reader.credential, http.MethodGet, path, "").Body.String(), own, "%s %s", name, path)
+		}
+	}
+
+	// Root deletes alice's records and switches her off. The console says so in the
+	// audit log.
+	assert.JSONEq(t, `{"success":true,"message":"","data":{"deleted":3}}`, send(rootToken, http.MethodDelete, ofUser(alice)+"/records", "").Body.String())
+	assert.Equal(t, http.StatusNotFound, send(rootToken, http.MethodGet, list+"/by_request/det-1", "").Code)
+	assert.Equal(t, http.StatusOK, send(rootToken, http.MethodGet, list+"/by_request/det-3", "").Code)
+	data(send(rootToken, http.MethodPut, ofUser(alice), `{"enabled":false}`), &state)
+	assert.Equal(t, model.RequestDetailUserState{UserId: alice, Username: "det-alice"}, state)
+	assert.False(t, model.RequestDetailEnabled(alice))
+	assert.True(t, model.RequestDetailEnabled(admin))
+	var audited []string
+	require.NoError(t, db.Model(&model.AuditLog{}).Where("user_id = ? AND action LIKE ?", root, "user.request_detail%").Order("created_at, id").Pluck("content", &audited).Error)
+	assert.Equal(t, []string{
+		fmt.Sprintf("Turned on detailed logs of user det-alice (ID: %d)", alice), fmt.Sprintf("Turned on detailed logs of user det-alice (ID: %d)", alice), fmt.Sprintf("Turned on detailed logs of user det-admin (ID: %d)", admin),
+		fmt.Sprintf("Deleted 3 detailed logs of user det-alice (ID: %d)", alice), fmt.Sprintf("Turned off detailed logs of user det-alice (ID: %d)", alice),
+	}, audited)
+	assert.NotContains(t, send(aliceToken, http.MethodGet, "/api/audit/self", "").Body.String(), "detailed logs")
+
+	// A deleted account takes its records along.
+	_, err := model.HardDeleteUserById(admin)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"success":true,"message":"","data":[]}`, send(rootToken, http.MethodGet, list+"/users", "").Body.String())
+	assert.Equal(t, http.StatusNotFound, send(rootToken, http.MethodGet, list+"/by_request/det-3", "").Code)
 }

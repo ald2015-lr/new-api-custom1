@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"strconv"
 	"strings"
 	"testing"
@@ -177,6 +178,134 @@ func TestApplyChannelPinPreservesOriginTasksAndRetryMode(t *testing.T) {
 			assert.Equal(t, "text_to_video", info.OriginTasks[0].Action)
 			assert.Equal(t, string(model.TaskStatusSuccess), info.OriginTasks[0].Status)
 			assert.Equal(t, []byte(originTask.Data), info.OriginTasks[0].Data)
+		})
+	}
+}
+
+func TestInitTaskKeepsTheKeyOfAMultiKeyChannel(t *testing.T) {
+	credential, err := pluginruntime.Credential{Plugin: "vendor", AccountID: "acct-1"}.Line()
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name        string
+		channelType int
+		multiKey    bool
+		key         string
+		wantKey     string
+		wantAccount string
+	}{
+		{name: "one of several keys", channelType: constant.ChannelTypeOpenAI, multiKey: true, key: "sk-b", wantKey: "sk-b"},
+		{name: "one of several keys of a task plugin channel", channelType: constant.ChannelTypeTaskPlugin, multiKey: true, key: "sk-b", wantKey: "sk-b"},
+		{name: "a plugin credential, which its account finds again", channelType: constant.ChannelTypeTaskPlugin, multiKey: true, key: credential, wantAccount: "acct-1"},
+		{name: "the only key", channelType: constant.ChannelTypeOpenAI, key: "sk-only"},
+		{name: "the only key of a New API channel", channelType: constant.ChannelTypeNewAPI, key: "sk-only", wantKey: "sk-only"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := model.InitTask(constant.TaskPlatform(strconv.Itoa(tc.channelType)), &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelType: tc.channelType, ChannelId: 1, ChannelIsMultiKey: tc.multiKey, ApiKey: tc.key,
+			}})
+
+			assert.Equal(t, tc.wantKey, task.PrivateData.Key)
+			assert.Equal(t, tc.wantAccount, task.PrivateData.CredentialAccount)
+		})
+	}
+}
+
+// The upstream knows a task only under the key that submitted it. All keys of
+// the channel in one header are not even a valid request, and the task would be
+// refunded while the upstream charges for it.
+func TestTasksOfAMultiKeyChannelAreQueriedWithTheirOwnKeys(t *testing.T) {
+	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(&model.Task{}, &model.User{}, &model.Log{}))
+	previousLogDB, previousFactory, previousRedis := model.LOG_DB, service.GetTaskAdaptorFunc, common.RedisEnabled
+	model.LOG_DB, common.RedisEnabled = database, false
+	service.GetTaskAdaptorFunc = func(platform constant.TaskPlatform) service.TaskPollingAdaptor {
+		if adaptor := GetTaskAdaptor(platform); adaptor != nil {
+			return adaptor
+		}
+		return nil
+	}
+	t.Cleanup(func() {
+		model.LOG_DB, service.GetTaskAdaptorFunc, common.RedisEnabled = previousLogDB, previousFactory, previousRedis
+	})
+	service.InitHttpClient()
+	require.NoError(t, database.Create(&model.User{Id: 7, Username: "multi-key-owner", Quota: 100}).Error)
+
+	for _, tc := range []struct {
+		name        string
+		channelType int
+		platform    constant.TaskPlatform
+		answer      func(ids []string) string
+		wantQueries []string
+	}{
+		{
+			name: "one query per task", channelType: constant.ChannelTypeOpenAI, platform: constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeOpenAI)),
+			answer: func(ids []string) string { return `{"id":"` + ids[0] + `","status":"completed","progress":100}` },
+			wantQueries: []string{
+				"GET /v1/videos/up-1 Bearer sk-a", "GET /v1/videos/up-2 Bearer sk-b", "GET /v1/videos/up-3 Bearer sk-a",
+			},
+		},
+		{
+			name: "batch queries", channelType: constant.ChannelTypeSunoAPI, platform: constant.TaskPlatformSuno,
+			answer: func(ids []string) string {
+				items := make([]string, len(ids))
+				for i, id := range ids {
+					items[i] = `{"task_id":"` + id + `","status":"SUCCESS","data":[{"id":"song"}]}`
+				}
+				return `{"code":"success","data":[` + strings.Join(items, ",") + `]}`
+			},
+			wantQueries: []string{"POST /suno/fetch Bearer sk-a up-1,up-3", "POST /suno/fetch Bearer sk-b up-2"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyOf := map[string]string{"up-1": "sk-a", "up-2": "sk-b", "up-3": "sk-a"}
+			var queries []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var batch struct {
+					IDs []string `json:"ids"`
+				}
+				query := r.Method + " " + r.URL.Path + " " + r.Header.Get("Authorization")
+				if r.Method == http.MethodPost {
+					assert.NoError(t, common.DecodeJson(r.Body, &batch))
+					query += " " + strings.Join(batch.IDs, ",")
+				} else {
+					batch.IDs = []string{path.Base(r.URL.Path)}
+				}
+				queries = append(queries, query)
+				for _, id := range batch.IDs {
+					if r.Header.Get("Authorization") != "Bearer "+keyOf[id] {
+						w.WriteHeader(http.StatusUnauthorized)
+						return
+					}
+				}
+				_, _ = w.Write([]byte(tc.answer(batch.IDs)))
+			}))
+			t.Cleanup(server.Close)
+			channel := &model.Channel{
+				Name: "multi-key", Type: tc.channelType, Key: "sk-a\nsk-b", BaseURL: &server.URL,
+				ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2}, OtherSettings: `{"disable_task_polling_sleep":true}`,
+			}
+			require.NoError(t, database.Create(channel).Error)
+			ids := []string{"up-1", "up-2", "up-3"}
+			tasks := make(map[string]*model.Task, len(ids))
+			for _, id := range ids {
+				task := model.InitTask(tc.platform, &relaycommon.RelayInfo{UserId: 7, ChannelMeta: &relaycommon.ChannelMeta{
+					ChannelType: tc.channelType, ChannelId: channel.Id, ChannelIsMultiKey: true, ApiKey: keyOf[id],
+				}})
+				task.Quota = 1000
+				task.PrivateData.UpstreamTaskID = id
+				require.NoError(t, database.Create(task).Error)
+				tasks[id] = task
+			}
+
+			service.DispatchPlatformUpdate(t.Context(), tc.platform, map[int][]string{channel.Id: ids}, tasks)
+
+			assert.ElementsMatch(t, tc.wantQueries, queries)
+			for _, id := range ids {
+				var stored model.Task
+				require.NoError(t, database.First(&stored, tasks[id].ID).Error)
+				assert.Equal(t, model.TaskStatus(model.TaskStatusSuccess), stored.Status, id)
+				assert.Equal(t, 1000, stored.Quota, id)
+			}
 		})
 	}
 }

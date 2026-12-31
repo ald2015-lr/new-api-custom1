@@ -92,13 +92,18 @@ describe('prefetchDashboardSection', () => {
     ])
   })
 
-  test('the user analytics load only for admins, the flow view for everyone', async () => {
-    const chunks = await setUp(ROLE.USER)
+  test('the user analytics load only for those who see the site totals, the flow view for everyone', async () => {
+    const chunks = await setUp(ROLE.ADMIN)
 
     chunks.prefetchDashboardSection('users')
     chunks.prefetchDashboardSection('flow')
 
     await loadedEventually(['flow-charts'])
+
+    const { prefetchDashboardSection } = await setUp(ROLE.SUPER_ADMIN)
+    prefetchDashboardSection('users')
+
+    await loadedEventually(['flow-charts', 'user-charts'])
   })
 
   test('the overview and unknown sections load nothing', async () => {

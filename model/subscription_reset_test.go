@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -9,9 +10,11 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/glebarez/sqlite"
 	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func seedSubscriptionResetPlan(t *testing.T, plan *SubscriptionPlan) {
@@ -449,6 +452,29 @@ func TestSubscriptionUsageDatabaseMatrix(t *testing.T) {
 			if ending.EndTime < nextDay {
 				assert.Equal(t, [2]int64{0, 0}, [2]int64{ending.LastResetTime, ending.NextResetTime}, "no reset after the end")
 			}
+
+			// Stripe has been paid for three more hours: the reset in four falls in
+			// the grace after them. Another gateway's subscription ends at the same
+			// time and is paid until then.
+			require.NoError(t, DB.Model(plan).Updates(map[string]any{"quota_reset_period": SubscriptionResetCustom, "quota_reset_custom_seconds": 4 * 3600}).Error)
+			InvalidateSubscriptionPlanCache(plan.Id)
+			resets := map[int]bool{21: false, 22: false, 23: true}
+			for id, source := range map[int]string{21: subscriptionSourceStripe, 22: subscriptionSourceRenewal, 23: "order"} {
+				seedSubscriptionResetSub(t, &UserSubscription{Id: id, UserId: 5, PlanId: plan.Id, AmountTotal: 100, AmountUsed: 7, Source: source, StartTime: now, EndTime: now + 3*3600 + stripeChargeGrace, Status: "active"})
+			}
+			for name, reset := range map[string]func() error{
+				"plan": func() error { _, err := AdminResetPlanSubscriptions(plan.Id, true); return err },
+				"user": func() error { _, err := AdminResetUserSubscriptionsByPlan(5, plan.Id, true); return err },
+			} {
+				require.NoError(t, DB.Model(&UserSubscription{}).Where("user_id = ?", 5).Updates(map[string]any{"last_reset_time": 1, "next_reset_time": 1}).Error)
+				require.NoError(t, reset())
+				for id, again := range resets {
+					sub := getSubscriptionResetSub(t, id)
+					assert.Zero(t, sub.AmountUsed)
+					assert.Equal(t, again, sub.NextResetTime != 0, "%s %s", name, sub.Source)
+					assert.Equal(t, again, sub.LastResetTime != 0, "%s %s", name, sub.Source)
+				}
+			}
 		})
 	}
 }
@@ -621,4 +647,139 @@ func TestHasActiveUserSubscriptionCache(t *testing.T) {
 	require.NoError(t, err)
 	_, found, _ = activeSubscriptions().Get(1)
 	assert.False(t, found)
+}
+
+// The group of a user with several plans is that of a plan that runs, and the one
+// from before the first when the last has ended, whatever the order in which they
+// end and are renewed.
+func TestUserGroupFollowsTheRunningPlans(t *testing.T) {
+	test := func(t *testing.T) {
+		vip := &SubscriptionPlan{Title: "vip", PriceAmount: 10, DurationUnit: SubscriptionDurationMonth, DurationValue: 1, UpgradeGroup: "vip", MaxPurchasePerUser: 2}
+		svip := &SubscriptionPlan{Title: "svip", PriceAmount: 50, DurationUnit: SubscriptionDurationMonth, DurationValue: 1, UpgradeGroup: "svip"}
+		require.NoError(t, DB.Create(vip).Error)
+		require.NoError(t, DB.Create(svip).Error)
+		group := func(t *testing.T, userId int) string {
+			t.Helper()
+			var user User
+			require.NoError(t, DB.Select("group").First(&user, userId).Error)
+			return user.Group
+		}
+		// buy has a new user of the group default buy vip through Stripe.
+		buy := func(t *testing.T) (*SubscriptionOrder, int) {
+			t.Helper()
+			user := createMoneyUser(t, 0)
+			require.NoError(t, DB.Model(user).Update("group", "default").Error)
+			order := &SubscriptionOrder{UserId: user.Id, PlanId: vip.Id, Money: 10, TradeNo: "first_" + common.GetRandomString(12), PaymentMethod: PaymentMethodStripe, PaymentProvider: PaymentProviderStripe, Status: common.TopUpStatusPending}
+			require.NoError(t, order.Insert())
+			require.NoError(t, CompleteSubscriptionOrder(order.TradeNo, "", PaymentProviderStripe, ""))
+			require.Equal(t, "vip", group(t, user.Id))
+			return order, user.Id
+		}
+		renew := func(t *testing.T, order *SubscriptionOrder) {
+			t.Helper()
+			require.NoError(t, RenewStripeSubscription(order, StripeRenewal{InvoiceId: "in_" + common.GetRandomString(12), PlanId: vip.Id, Money: 10}))
+		}
+		assign := func(t *testing.T, userId int) {
+			t.Helper()
+			_, err := AdminBindSubscription(userId, svip.Id, "")
+			require.NoError(t, err)
+			require.Equal(t, "svip", group(t, userId))
+		}
+		// end lets the oldest running subscription of the user to plan end.
+		end := func(t *testing.T, userId int, plan *SubscriptionPlan) {
+			t.Helper()
+			var sub UserSubscription
+			require.NoError(t, DB.Where("user_id = ? AND plan_id = ? AND status = ?", userId, plan.Id, "active").Order("id").First(&sub).Error)
+			require.NoError(t, DB.Model(&sub).Update("end_time", GetDBTimestamp()-1).Error)
+			_, err := ExpireDueSubscriptions(100)
+			require.NoError(t, err)
+		}
+
+		t.Run("a renewal leaves the group of a plan bought since", func(t *testing.T) {
+			order, userId := buy(t)
+			assign(t, userId)
+			renew(t, order)
+			assert.Equal(t, "svip", group(t, userId))
+			end(t, userId, vip)
+			assert.Equal(t, "svip", group(t, userId))
+			end(t, userId, svip)
+			assert.Equal(t, "vip", group(t, userId), "the renewed plan still runs")
+			end(t, userId, vip)
+			assert.Equal(t, "default", group(t, userId))
+		})
+		t.Run("a renewal leaves the group an administrator chose", func(t *testing.T) {
+			order, userId := buy(t)
+			require.NoError(t, DB.Model(&User{}).Where("id = ?", userId).Update("group", "enterprise").Error)
+			renew(t, order)
+			assert.Equal(t, "enterprise", group(t, userId))
+			end(t, userId, vip)
+			end(t, userId, vip)
+			assert.Equal(t, "enterprise", group(t, userId))
+		})
+		t.Run("the plan bought last ends first", func(t *testing.T) {
+			_, userId := buy(t)
+			assign(t, userId)
+			end(t, userId, svip)
+			assert.Equal(t, "vip", group(t, userId))
+			end(t, userId, vip)
+			assert.Equal(t, "default", group(t, userId))
+		})
+		t.Run("both end while no node checks", func(t *testing.T) {
+			_, userId := buy(t)
+			assign(t, userId)
+			now := GetDBTimestamp()
+			require.NoError(t, DB.Model(&UserSubscription{}).Where("user_id = ? AND plan_id = ?", userId, svip.Id).Update("end_time", now-20).Error)
+			require.NoError(t, DB.Model(&UserSubscription{}).Where("user_id = ? AND plan_id = ?", userId, vip.Id).Update("end_time", now-10).Error)
+			_, err := ExpireDueSubscriptions(100)
+			require.NoError(t, err)
+			assert.Equal(t, "default", group(t, userId))
+		})
+		t.Run("an administrator takes a plan back while another runs", func(t *testing.T) {
+			_, userId := buy(t)
+			assign(t, userId)
+			var sub UserSubscription
+			require.NoError(t, DB.Where("user_id = ? AND plan_id = ?", userId, svip.Id).First(&sub).Error)
+			_, err := AdminInvalidateUserSubscription(sub.Id)
+			require.NoError(t, err)
+			assert.Equal(t, "vip", group(t, userId))
+			end(t, userId, vip)
+			assert.Equal(t, "default", group(t, userId))
+		})
+		t.Run("a renewal is not another purchase", func(t *testing.T) {
+			order, userId := buy(t)
+			renew(t, order)
+			renew(t, order)
+			bought, err := CountUserSubscriptionsByPlan(userId, vip.Id)
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, bought)
+			again := &SubscriptionOrder{UserId: userId, PlanId: vip.Id, Money: 10, TradeNo: "again_" + common.GetRandomString(12), PaymentMethod: PaymentMethodStripe, PaymentProvider: PaymentProviderStripe, Status: common.TopUpStatusPending}
+			require.NoError(t, again.Insert())
+			assert.NoError(t, CompleteSubscriptionOrder(again.TradeNo, "", PaymentProviderStripe, ""), "the second of two purchases")
+		})
+	}
+	models := []any{&User{}, &Log{}, &TopUp{}, &SubscriptionPlan{}, &SubscriptionOrder{}, &UserSubscription{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}}
+	t.Run("sqlite", func(t *testing.T) {
+		// A file: the settlement of a subscription needs a second connection.
+		_, params, _ := strings.Cut(common.SQLitePath, "?")
+		db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "groups.db")+"?"+params), &gorm.Config{})
+		require.NoError(t, err)
+		require.NoError(t, db.AutoMigrate(models...))
+		previousDB := DB
+		DB = db
+		t.Cleanup(func() {
+			DB = previousDB
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			assert.NoError(t, sqlDB.Close())
+		})
+		test(t)
+	})
+	for _, dialect := range []string{"mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			sqlDB, err := useInviteTestDatabase(t, dialect, "", models...).DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(4)
+			test(t)
+		})
+	}
 }

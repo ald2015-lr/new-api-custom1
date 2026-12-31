@@ -32,6 +32,7 @@ import {
   Globe,
   UserCog,
   LockOpen,
+  ScrollText,
   Users,
 } from 'lucide-react'
 import { useState } from 'react'
@@ -52,6 +53,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import type { AdminUserManageAction } from '@/features/auth/secure-verification'
+import { useRequestDetailUser } from '@/features/request-details/hooks/use-request-detail-user'
 import { UserSubscriptionsDialog } from '@/features/subscriptions/components/dialogs/user-subscriptions-dialog'
 import {
   ADMIN_PERMISSION_ACTIONS,
@@ -148,6 +150,11 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const handleShowIps = () => {
     setCurrentRow(user)
     setOpen('ips')
+  }
+
+  const handleShowRequestDetails = () => {
+    setCurrentRow(user)
+    setOpen('request-details')
   }
 
   const handleManage = async (action: AdminUserManageAction) => {
@@ -257,6 +264,9 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   // Only root promotes users or creates and converts deputy admins (the
   // server enforces it too).
   const viewerIsRoot = currentUser?.role === ROLE.SUPER_ADMIN
+  // Root turns them on for anyone; administrators only read what there is.
+  const requestDetailUser = useRequestDetailUser(user.id).data
+  const canShowRequestDetails = viewerIsRoot || requestDetailUser !== undefined
   // Root unlocks anyone, itself included; an admin only users below it (the
   // server enforces it too).
   const canUnlockLogin = viewerIsRoot || (currentUser?.role ?? 0) > user.role
@@ -386,6 +396,15 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             {t('API call addresses')}
             <DropdownMenuShortcut>
               <Globe size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
+
+        {canShowRequestDetails && (
+          <DropdownMenuItem onClick={handleShowRequestDetails}>
+            {t('Detailed logs')}
+            <DropdownMenuShortcut>
+              <ScrollText size={16} />
             </DropdownMenuShortcut>
           </DropdownMenuItem>
         )}

@@ -1165,6 +1165,32 @@ it('shows the previous grant next to the new one after a permission change', asy
   expect(JSON.stringify(detail)).not.toMatch(/profile:|user:|retired/)
 })
 
+it.each([
+  ['user.request_detail_on', {}, 'Turned on detailed logs of user bob (ID: 7)'],
+  [
+    'user.request_detail_off',
+    {},
+    'Turned off detailed logs of user bob (ID: 7)',
+  ],
+  [
+    'user.request_detail_delete',
+    { count: 35 },
+    'Deleted 35 detailed logs of user bob (ID: 7)',
+  ],
+])('summarizes %s', async (action, params, summary) => {
+  const i18n = createInstance()
+  await i18n.init({ lng: 'en', resources: {} })
+  const detail = buildAuditDetails(
+    {
+      ...entry,
+      action,
+      other: { op: { action, params: { username: 'bob', id: 7, ...params } } },
+    },
+    i18n.t
+  )
+  expect(detail.summary).toBe(summary)
+})
+
 it('labels account operation parameters', async () => {
   const i18n = createInstance()
   await i18n.init({ lng: 'en', resources: {} })

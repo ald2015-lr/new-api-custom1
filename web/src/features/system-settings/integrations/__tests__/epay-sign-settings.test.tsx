@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState, type ComponentProps } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -99,7 +99,7 @@ function PaymentFixture(props: { values: PaymentValues }) {
   )
 }
 
-async function openEpayTab(values: Partial<PaymentValues> = {}) {
+function openPage(values: Partial<PaymentValues> = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
@@ -108,7 +108,11 @@ async function openEpayTab(values: Partial<PaymentValues> = {}) {
       <PaymentFixture values={{ ...defaults, ...values }} />
     </QueryClientProvider>
   )
-  const user = userEvent.setup()
+  return userEvent.setup()
+}
+
+async function openEpayTab(values: Partial<PaymentValues> = {}) {
+  const user = openPage(values)
   await user.click(screen.getByRole('tab', { name: 'Epay' }))
   return user
 }
@@ -201,5 +205,85 @@ describe('Epay signature type', () => {
       })
     )
     expect(request).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('Stripe webhook events', () => {
+  it('names the event that plan renewals need beside those of the checkout', async () => {
+    const user = await openEpayTab()
+
+    await user.click(screen.getByRole('tab', { name: 'Stripe' }))
+
+    expect(
+      screen.getAllByRole('listitem').map((item) => item.textContent)
+    ).toEqual([
+      'Webhook URL: <ServerAddress>/api/stripe/webhook',
+      'Required events: checkout.session.completed and checkout.session.expired',
+      'Also required to credit plan renewals, which Stripe charges automatically: invoice.paid',
+      'Configure at: Stripe Dashboard',
+    ])
+  })
+})
+
+describe('Top-up amounts', () => {
+  const save = { name: 'Save all settings' }
+
+  it('refuses a decimal amount with an error at the field and adds a whole one', async () => {
+    const user = openPage({ AmountOptions: '[5,30]' })
+    const amount = screen.getByRole('spinbutton', { name: 'Add new amount' })
+
+    await user.type(amount, '9.9{Enter}')
+
+    expect(amount).toHaveAttribute('aria-invalid', 'true')
+    expect(amount).toHaveAccessibleDescription('Amount must be a whole number')
+    expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled()
+    expect(
+      screen.queryByRole('button', { name: 'Remove $9.9' })
+    ).not.toBeInTheDocument()
+
+    await user.clear(amount)
+    await user.type(amount, '9')
+    expect(amount).toHaveAttribute('aria-invalid', 'false')
+    await user.click(screen.getByRole('button', { name: 'Add' }))
+    expect(screen.getByRole('button', { name: 'Remove $9' })).toBeVisible()
+  })
+
+  it('saves the page although an older version stored a decimal amount', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = openPage({ AmountOptions: '[5,9.9,30]' })
+
+    await user.type(
+      screen.getByRole('spinbutton', { name: 'Add new amount' }),
+      '50{Enter}'
+    )
+    await user.click(screen.getByRole('button', save))
+
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    const sent = request.mock.calls[0][1] as { key: string; value: string }
+    expect(sent.key).toBe('payment_setting.amount_options')
+    expect(JSON.parse(sent.value)).toEqual([5, 9.9, 30, 50])
+  })
+
+  it('refuses a decimal amount that was added in the JSON editor', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = openPage({ AmountOptions: '[5,9.9,30]' })
+    const [, amountsEditor] = screen.getAllByRole('button', {
+      name: 'JSON Editor',
+    })
+    await user.click(amountsEditor)
+
+    fireEvent.input(screen.getByPlaceholderText('[10, 20, 50, 100]'), {
+      target: { value: '[5,9.9,30,0.5]' },
+    })
+    await user.click(screen.getByRole('button', save))
+
+    expect(
+      await screen.findByText('Amount must be a whole number')
+    ).toBeVisible()
+    expect(request).not.toHaveBeenCalled()
   })
 })

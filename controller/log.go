@@ -71,14 +71,10 @@ func allLogsFilter(c *gin.Context) (filter model.LogFilter, ok bool) {
 
 // allLogsFormat returns what shapes the logs of all users for the caller.
 func allLogsFormat(c *gin.Context) func([]*model.Log) {
-	switch {
-	case c.GetInt("role") >= common.RoleRootUser:
+	if c.GetInt("role") >= common.RoleRootUser {
 		return model.FormatRootLogs
-	case canViewUpstreamDiagnostics(c):
-		return model.FormatOpsLogs
-	default:
-		return model.FormatAdminLogs
 	}
+	return model.AdminLogFormat(canViewUpstreamDiagnostics(c), authz.Can(c.GetInt("id"), c.GetInt("role"), authz.RequestDetailRead))
 }
 
 // canViewUpstreamDiagnostics reports whether the caller sees the operational

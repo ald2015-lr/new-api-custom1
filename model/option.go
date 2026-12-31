@@ -384,6 +384,9 @@ func validateOptionValue(key string, value string) error {
 	if err := operation_setting.ValidateModelSquareOption(key, value); err != nil {
 		return err
 	}
+	if key == "WaffoPancakeMerchantID" && value != "" {
+		return setting.CheckWaffoPancakeMerchantID(value)
+	}
 	if key == "EmailProvider" && value != "smtp" && value != "resend" {
 		return common.NewMessage("Email sending method must be SMTP or Resend")
 	}
@@ -473,6 +476,16 @@ func validateOptionShape(key string, value string) error {
 		target = new([]string)
 	case "Chats", "PayMethods":
 		target = new([]map[string]string)
+	case "fetch_setting.allowed_ports":
+		var ports system_setting.PortList
+		err := common.UnmarshalJsonStr(value, &ports)
+		if err == nil {
+			_, err = common.ParsePortRanges(ports)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		return nil
 	default:
 		return nil
 	}
@@ -578,6 +591,12 @@ func updateOptionMap(key string, value string) (err error) {
 			invalidatePricingPrices()
 		}
 		return err
+	}
+
+	if key == operation_setting.AmountOptionsOptionKey && value != previous {
+		if _, ignored, _ := operation_setting.ParseAmountList([]byte(value)); len(ignored) > 0 {
+			common.SysError(common.LogText("top-up amounts that are not whole numbers are not offered: %s", strings.Join(ignored, ", ")))
+		}
 	}
 
 	// 检查是否是模型配置 - 使用更规范的方式处理

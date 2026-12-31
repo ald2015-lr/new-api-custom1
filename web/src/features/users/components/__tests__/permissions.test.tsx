@@ -651,15 +651,26 @@ function viewEditResource(
   }
 }
 
+function viewResource(resource: string, labelKey: string) {
+  return {
+    resource,
+    label_key: labelKey,
+    actions: [{ action: 'read', label_key: 'View', description_key: '' }],
+  }
+}
+
 // Catalog as the backend serves it after the delegation: admins hold every
 // console area by default except redemption codes and the payment gateway,
-// which are recharge resources (never held by a deputy).
+// which are recharge resources (never held by a deputy), and the totals of
+// all users' logs.
 const delegatedCatalog = {
   resources: [
     viewEditResource('option', 'System settings'),
     viewEditResource('plugin', 'Plugins'),
     viewEditResource('ops', 'Operations'),
     viewEditResource('model_audit', 'Model audit'),
+    viewResource('request_detail', 'Detailed logs'),
+    viewResource('log_totals', 'Site-wide usage totals'),
     viewEditResource('billing', 'Billing management', true),
     viewEditResource('redemption', 'Redemption codes', true),
     viewEditResource('payment_gateway', 'Payment Gateway', true),
@@ -672,6 +683,7 @@ const delegatedCatalog = {
         plugin: { read: true, write: true },
         ops: { read: true, write: true },
         model_audit: { read: true, write: true },
+        request_detail: { read: true },
         billing: { read: true, write: true },
       },
     },
@@ -682,6 +694,7 @@ const delegatedCatalog = {
         plugin: { read: true, write: true },
         ops: { read: true, write: true },
         model_audit: { read: true, write: true },
+        request_detail: { read: true },
       },
     },
   ],
@@ -729,6 +742,32 @@ it('root editing a deputy admin sees no Payment Gateway row', async () => {
   ).not.toBeInTheDocument()
   expect(matrixRow('Operations')).toEqual(['true', 'true'])
 })
+
+it.each([
+  ['admin', undefined],
+  ['deputy admin', deputyTarget],
+])(
+  'root editing an %s sees Detailed logs ticked and Site-wide usage totals unticked, and can change both',
+  async (_kind, currentRow) => {
+    renderRechargeDrawer(
+      currentRow ?? target,
+      {},
+      { catalog: delegatedCatalog }
+    )
+    await screen.findByDisplayValue('Managed admin')
+    await screen.findByRole('group', { name: 'Detailed logs' })
+    expect(matrixRow('Detailed logs')).toEqual(['true'])
+    expect(matrixRow('Site-wide usage totals')).toEqual(['false'])
+
+    for (const resource of ['Detailed logs', 'Site-wide usage totals']) {
+      const row = within(screen.getByRole('group', { name: resource }))
+      await userEvent.click(row.getByRole('button', { name: 'View' }))
+    }
+
+    expect(matrixRow('Detailed logs')).toEqual(['false'])
+    expect(matrixRow('Site-wide usage totals')).toEqual(['true'])
+  }
+)
 
 it('an admin viewer has no permission editor for delegated areas', async () => {
   renderRechargeDrawer(

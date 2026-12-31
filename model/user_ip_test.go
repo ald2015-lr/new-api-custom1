@@ -475,7 +475,7 @@ func TestLogAddressIsHiddenInDoubt(t *testing.T) {
 	ip, other = logAddress(c, 1, nil)
 	assert.Equal(t, [2]string{"192.0.2.1", `{"root_info":{"site_ip":true}}`}, [2]string{ip, other})
 
-	readers := map[string]func([]*Log){"user": func(logs []*Log) { formatUserLogs(logs, 0) }, "admin": FormatAdminLogs, "ops": FormatOpsLogs, "root": FormatRootLogs}
+	readers := map[string]func([]*Log){"user": func(logs []*Log) { formatUserLogs(logs, 0) }, "admin": AdminLogFormat(false, false), "ops": AdminLogFormat(true, false), "root": FormatRootLogs}
 	for other, hidden := range map[string]bool{
 		`{"root_info":{"site_ip":true}}`:          true,
 		`{"root_info":{"site_ip":false}}`:         true,
@@ -503,7 +503,7 @@ func TestLogAddressIsHiddenInDoubt(t *testing.T) {
 		}
 	}
 	log := &Log{Ip: "192.0.2.1", Other: `{"root_info":{"site_ip":true,"up":"x"}}`}
-	FormatOpsLogs([]*Log{log})
+	AdminLogFormat(true, false)([]*Log{log})
 	assert.JSONEq(t, `{"root_info":{"up":"x"}}`, log.Other)
 }
 

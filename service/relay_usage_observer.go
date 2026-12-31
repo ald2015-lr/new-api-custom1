@@ -93,8 +93,8 @@ func notifyRelayUsageObserver(c *gin.Context, info *relaycommon.RelayInfo, origi
 // reply returns ok=false. effective is the usage billing settles (after
 // effectiveBillingUsage), originUsage the one the handler passed.
 func buildUsageObservation(c *gin.Context, info *relaycommon.RelayInfo, originUsage, effective *dto.Usage, wantTexts bool, now time.Time) (relaycommon.UsageObservation, bool) {
-	// Channel tests never settle here; replies billed per image (NovelAI chat
-	// images) are not text replies.
+	// Channel tests never settle here; replies billed per image (NovelAI and
+	// Imagen chat images) are not text replies.
 	if info.IsChannelTest || info.ImageRequestCount > 0 || info.BillingImageCount != nil {
 		return relaycommon.UsageObservation{}, false
 	}
