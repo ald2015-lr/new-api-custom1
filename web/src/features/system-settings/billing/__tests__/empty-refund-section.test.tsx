@@ -456,6 +456,25 @@ describe('Empty response refund overview', () => {
     expect(screen.getAllByRole('group', { name: 'Period' })).toHaveLength(1)
   })
 
+  it('has no used quota in the list of the top users for an administrator who may not see it', async () => {
+    signInReader()
+    const { used_before_refunds: _hidden, ...known } = reader
+    answers.overview = {
+      ...siteOnly,
+      site: { ...overview.site, top_users_30_days: [known] },
+    }
+    await renderSection()
+    await refundRows()
+
+    expect(topUserRows()).toEqual([['reader5', '700', '$8']])
+    expect(
+      screen.queryByRole('columnheader', { name: 'Quota used' })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByText('Choose a user to list their refunds below.')
+    ).toBeInTheDocument()
+  })
+
   it('says that nobody got a refund in the last 30 days', async () => {
     answers.overview = {
       ...overview,

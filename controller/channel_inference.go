@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,6 +75,13 @@ func getInferenceChannelStatus(c *gin.Context, channelType int) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if !canSeeSiteTotals(c) {
+		// The counters of the server are what the channel used; its load stays.
+		status.RawMetrics = ""
+		status.Metrics = slices.DeleteFunc(status.Metrics, func(metric inferenceMetric) bool {
+			return slices.ContainsFunc([]string{"_total", "_sum", "_count"}, func(suffix string) bool { return strings.HasSuffix(metric.Name, suffix) })
+		})
 	}
 	common.ApiSuccess(c, status)
 }

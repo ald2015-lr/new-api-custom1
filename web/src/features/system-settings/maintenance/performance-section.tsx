@@ -165,10 +165,11 @@ type PerformanceStats = {
     current_disk_usage_bytes: number
     disk_cache_max_bytes: number
     active_disk_files: number
-    disk_cache_hits: number
+    /** Left out, like memory_cache_hits, without log_totals:read. */
+    disk_cache_hits?: number
     current_memory_usage_bytes: number
     active_memory_buffers: number
-    memory_cache_hits: number
+    memory_cache_hits?: number
   }
   disk_space_info?: {
     total: number
@@ -626,9 +627,11 @@ export function PerformanceSection(props: Props) {
                     {stats.cache_stats?.active_disk_files ?? 0}
                   </span>
                 </div>
-                <StatusBadge variant='neutral' copyable={false}>
-                  {t('Disk Hits')}: {stats.cache_stats?.disk_cache_hits ?? 0}
-                </StatusBadge>
+                {stats.cache_stats?.disk_cache_hits !== undefined && (
+                  <StatusBadge variant='neutral' copyable={false}>
+                    {t('Disk Hits')}: {stats.cache_stats.disk_cache_hits}
+                  </StatusBadge>
+                )}
               </div>
               <div className='space-y-2 rounded-lg border p-4'>
                 <p className='text-sm font-medium'>
@@ -646,10 +649,11 @@ export function PerformanceSection(props: Props) {
                     {stats.cache_stats?.active_memory_buffers ?? 0}
                   </span>
                 </div>
-                <StatusBadge variant='neutral' copyable={false}>
-                  {t('Memory Hits')}:{' '}
-                  {stats.cache_stats?.memory_cache_hits ?? 0}
-                </StatusBadge>
+                {stats.cache_stats?.memory_cache_hits !== undefined && (
+                  <StatusBadge variant='neutral' copyable={false}>
+                    {t('Memory Hits')}: {stats.cache_stats.memory_cache_hits}
+                  </StatusBadge>
+                )}
               </div>
             </div>
 

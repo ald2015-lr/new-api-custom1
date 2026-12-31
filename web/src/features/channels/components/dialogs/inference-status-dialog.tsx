@@ -31,6 +31,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
+  canSeeSiteTotals,
   hasPermission,
 } from '@/lib/admin-permissions'
 import { getServerErrorMessage } from '@/lib/server-error-message'
@@ -320,6 +321,12 @@ export function InferenceStatusDialog(props: InferenceStatusDialogProps) {
     },
   ]
 
+  if (!canSeeSiteTotals(user)) {
+    // The server leaves its counters out for this viewer, and with them the
+    // averages and rates that come from them.
+    groups.splice(1)
+  }
+
   if (isSGLang) {
     // These SGLang values are per-worker gauges, not cumulative counters.
     // Keep each labelled series rather than adding or averaging percentages.
@@ -532,7 +539,7 @@ export function InferenceStatusDialog(props: InferenceStatusDialogProps) {
                         {value}
                       </dd>
                       {row.details && (
-                        <dd className='text-muted-foreground col-span-2 break-all text-xs'>
+                        <dd className='text-muted-foreground col-span-2 text-xs break-all'>
                           {row.details}
                         </dd>
                       )}

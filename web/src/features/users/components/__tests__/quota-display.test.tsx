@@ -67,7 +67,7 @@ await i18n.init({
   initAsync: false,
 })
 
-function QuotaTable(props: { remaining: number; used: number }) {
+function QuotaTable(props: { remaining: number; used?: number }) {
   const columns = useUsersColumns().filter((column) =>
     ['quota', 'used_quota'].includes(
       column.id ?? ('accessorKey' in column ? String(column.accessorKey) : '')
@@ -202,6 +202,23 @@ it.each([0, 500000])(
     ).toBeInTheDocument()
   }
 )
+
+it('shows only the balance to a viewer who gets no used quota', async () => {
+  render(
+    <I18nextProvider i18n={i18n}>
+      <QuotaTable remaining={1900} />
+    </I18nextProvider>
+  )
+
+  await userEvent.click(
+    screen.getByRole('button', { name: 'Available Balance 0.0038' })
+  )
+
+  const detail = await screen.findByRole('dialog', { name: 'Quota ($)' })
+  expect(within(detail).getByText('0.0038')).toBeInTheDocument()
+  expect(screen.queryByText('Used amount')).not.toBeInTheDocument()
+  expect(within(detail).queryByText('Total Used')).not.toBeInTheDocument()
+})
 
 it('preserves negative balances in details opened with the keyboard', async () => {
   render(

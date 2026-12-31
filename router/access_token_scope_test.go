@@ -845,7 +845,9 @@ func TestFingerprintAdminRoutesRequireModelAuditScope(t *testing.T) {
 	useFingerprintRouterTest(t, db)
 	setFingerprintRouterOptions(t, false, false)
 	modelAudit := []string{"model_audit:read", "model_audit:write"}
-	_, adminToken := createRouterTokenUser(t, db, "fp-admin", common.RoleAdminUser, modelAudit...)
+	adminID, adminToken := createRouterTokenUser(t, db, "fp-admin", common.RoleAdminUser, modelAudit...)
+	// The passive statistics count the requests of users, for log_totals:read.
+	require.NoError(t, authz.SetUserPermissions(adminID, authz.PermissionsMap{authz.ResourceLogTotals: {authz.ActionRead: true}}))
 	deniedID, deniedToken := createRouterTokenUser(t, db, "fp-admin-denied", common.RoleAdminUser, modelAudit...)
 	require.NoError(t, authz.SetUserPermissions(deniedID, authz.PermissionsMap{authz.ResourceModelAudit: {authz.ActionRead: false, authz.ActionWrite: false}}))
 	_, memberToken := createRouterTokenUser(t, db, "fp-member", common.RoleCommonUser, "profile:read")

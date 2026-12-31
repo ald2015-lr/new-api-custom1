@@ -373,4 +373,29 @@ describe('channel table cells', () => {
     ).toBeInTheDocument()
     expect(within(balance).queryByText(/^Limit /)).not.toBeInTheDocument()
   })
+
+  test('shows the limits and the balance without used amounts to a viewer who gets none', async () => {
+    const hidden = quotaLimit({ limit_count: 1000, exhausted: true })
+    delete hidden.used_quota
+    delete hidden.used_count
+    delete hidden.current_used
+    delete hidden.current_used_count
+    mockQuotaLimits([hidden])
+
+    renderChannelCells(['balance', 'status'])
+    renderDialog()
+
+    const balance = screen.getByTestId('cell-balance')
+    expect(await within(balance).findByText('Limit ¥70')).toBeInTheDocument()
+    expect(
+      within(balance).getByText('Up to 1,000 requests')
+    ).toBeInTheDocument()
+    expect(within(balance).getAllByText(/¥/)).toHaveLength(2)
+    expect(
+      within(screen.getByTestId('cell-status')).getByText('Limit Reached')
+    ).toBeInTheDocument()
+    const usage = await screen.findByRole('region', { name: 'Current usage' })
+    expect(within(usage).getByText('Limit ¥70')).toBeInTheDocument()
+    expect(within(usage).getByText('Up to 1,000 requests')).toBeInTheDocument()
+  })
 })

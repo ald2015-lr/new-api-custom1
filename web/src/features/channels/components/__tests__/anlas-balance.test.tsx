@@ -48,6 +48,7 @@ function channelWithBalance(type: number, balance: number): Channel {
     response_time: 0,
     balance,
     balance_updated_time: 1,
+    used_quota: 0,
   })
 }
 

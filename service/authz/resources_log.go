@@ -30,7 +30,7 @@ func init() {
 		Actions: []ActionDefinition{{
 			Action:         ActionRead,
 			LabelKey:       "View",
-			DescriptionKey: "View the total usage, RPM and TPM above the usage logs of all users, and the dashboard of all users.",
+			DescriptionKey: "View the total usage, RPM and TPM above the usage logs of all users, the dashboard of all users, and how much each channel, user and model used.",
 		}},
 	})
 }

@@ -4594,6 +4594,7 @@ func TestGeminiFreeKeyChannelFallsThroughToTheNextChannel(t *testing.T) {
 
 		// The usage panel shows each key's day used up, the key itself never.
 		usageEngine := gin.New()
+		usageEngine.Use(func(c *gin.Context) { c.Set("role", common.RoleRootUser) })
 		usageEngine.GET("/usage/:id", controller.GetGeminiFreeKeyUsage)
 		usageRecorder := httptest.NewRecorder()
 		usageEngine.ServeHTTP(usageRecorder, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/usage/%d", freeChannel.Id), nil))
@@ -8294,10 +8295,10 @@ func TestRequestDetailAndLogTotalAccess(t *testing.T) {
 	// Sets the quoted column names that the performance summary needs.
 	t.Setenv("LOG_SQL_DSN", "")
 	require.NoError(t, model.InitLogDB())
-	require.NoError(t, db.AutoMigrate(&model.SystemTaskLock{}, &model.RequestDetailUser{}, &model.RequestDetail{}, &model.Log{}, &model.LogHour{}, &model.LogHourUsage{}, &model.Channel{}, &model.QuotaData{}, &model.PerfMetric{},
+	require.NoError(t, db.AutoMigrate(&model.ChannelQuotaLimit{}, &model.Ability{}, &model.Model{}, &model.Vendor{}, &model.EmptyRefund{}, &model.InviteAbuseBan{}, &model.FpAuditAccount{}, &model.SystemTaskLock{}, &model.RequestDetailUser{}, &model.RequestDetail{}, &model.Log{}, &model.LogHour{}, &model.LogHourUsage{}, &model.Channel{}, &model.QuotaData{}, &model.PerfMetric{},
 		&model.ExternalIdentityClaim{}, &model.Token{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.AuthFlow{}, &model.PasskeyCredential{}, &model.UserOAuthBinding{}))
 	engine := newAccessTokenScopeTestEngine(t)
-	scopes := []string{"log:read", "usage:read", "user:write", "request_detail:read", "ops:read"}
+	scopes := []string{"profile:read", "log:read", "usage:read", "user:read", "user:write", "request_detail:read", "ops:read", "channel:read", "channel:write", "channel:operate", "billing:read", "model_audit:read"}
 	root, rootToken := createRouterTokenUser(t, db, "det-root", common.RoleRootUser, scopes...)
 	admin, adminToken := createRouterTokenUser(t, db, "det-admin", common.RoleAdminUser, scopes...)
 	deputy, deputyToken := createRouterTokenUser(t, db, "det-deputy", common.RoleAdminUser, scopes...)
@@ -8503,6 +8504,169 @@ func TestRequestDetailAndLogTotalAccess(t *testing.T) {
 		assert.Contains(t, send(reader.credential, http.MethodGet, "/api/log/self/stat", "").Body.String(), `"quota":0`, name)
 		for path, own := range map[string]string{"/api/data/self?" + hours: `"data":[]`, "/api/data/flow/self?" + hours: `"data":[]`, "/api/data/perf-metrics/summary": `"success":true`} {
 			assert.Contains(t, send(reader.credential, http.MethodGet, path, "").Body.String(), own, "%s %s", name, path)
+		}
+	}
+
+	// What adds up to them elsewhere is left out, not 0, and what administrators
+	// need to work stays.
+	const used, requests = 7_700_001, 7_700_002
+	require.NoError(t, db.Model(&model.User{}).Where("id IN ?", []int{root, admin, deputy, chosen, alice}).Updates(map[string]any{"quota": 5, "used_quota": used, "request_count": requests}).Error)
+	channel := model.Channel{Name: "det-channel", Key: "sk-det", Type: constant.ChannelTypeGemini, Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-4o", Balance: 5, UsedQuota: used, Tag: common.GetPointer("det-tag")}
+	require.NoError(t, db.Create(&channel).Error)
+	require.NoError(t, db.Create(&model.Ability{ChannelId: channel.Id, Model: "gpt-4o", Group: "default", Enabled: true}).Error)
+	require.NoError(t, db.Create(&model.ChannelQuotaLimit{ChannelId: channel.Id, LimitQuota: used, LimitCount: requests + 1, UsedQuota: used, UsedCount: requests}).Error)
+	require.NoError(t, db.Create(&model.EmptyRefund{UserId: alice, Quota: 5, LogCount: 1, Status: model.EmptyRefundStatusGranted, CreatedAt: hour}).Error)
+	require.NoError(t, db.Create(&model.FpAuditAccount{UserId: alice, Status: model.FpAuditAccountStatusActive}).Error)
+	costly := model.NewLogOther()
+	costly.MergePublic(map[string]any{"cache_tokens": 21, "model_ratio": 1.5, "model_price": 0.0014, "matched_tier": "price", "content_parts": []*common.Message{
+		common.NewMessage("{{name}} called {{count}} times, cost {{quota}}", map[string]any{"name": "Search", "count": 3, "quota": "$0.0014"}), common.NewMessage("Upstream returned no usage")}})
+	costly.MergeAdmin(map[string]any{"use_channel": []string{"5"}, "reject_reason": "claude_stop_reason=refusal", "provider_bill": map[string]any{"quota": 700}})
+	require.NoError(t, db.Create(&model.Log{UserId: alice, Username: "det-alice", TokenName: "laptop", ModelName: "gpt-4o", Type: model.LogTypeConsume, CreatedAt: time.Now().Unix() + 1, Quota: 700, PromptTokens: 30, CompletionTokens: 12, UseTime: 9,
+		RequestId: "det-5", Content: "Search called 3 times, cost $0.0014, Upstream returned no usage", Other: costly.JSONString()}).Error)
+	dataExport := common.DataExportEnabled
+	common.DataExportEnabled = true
+	model.InvalidatePricingCache()
+	t.Cleanup(func() {
+		common.DataExportEnabled = dataExport
+		model.InvalidatePricingCache()
+	})
+	channelPath, limitPath := fmt.Sprintf("/api/channel/%d", channel.Id), fmt.Sprintf("/api/channel/%d/quota_limit", channel.Id)
+	type fields map[string]any
+	for name, reader := range map[string]struct {
+		id         int
+		credential string
+		allowed    bool
+	}{
+		"root": {root, rootToken, true}, "root's session": {root, routerSessionTokenFor(t, root), true},
+		"chosen": {chosen, chosenToken, true}, "chosen, session": {chosen, routerSessionTokenFor(t, chosen), true},
+		"admin": {admin, adminToken, false}, "admin's session": {admin, routerSessionTokenFor(t, admin), false}, "deputy": {deputy, deputyToken, false}, "deputy's session": {deputy, routerSessionTokenFor(t, deputy), false},
+	} {
+		for _, read := range []struct {
+			method, path, body string
+			at                 []any // the way to the object in data
+			shown, totals      fields
+		}{
+			{path: "/api/channel/?sort_by=used_quota", at: []any{"items", 0}, shown: fields{"balance": 5}, totals: fields{"used_quota": used}},
+			{path: "/api/channel/?tag_mode=true", at: []any{"items", 0}, shown: fields{"balance": 5, "tag": "det-tag"}, totals: fields{"used_quota": used}},
+			{path: "/api/channel/search?keyword=det-channel", at: []any{"items", 0}, shown: fields{"balance": 5}, totals: fields{"used_quota": used}},
+			{path: channelPath, shown: fields{"balance": 5}, totals: fields{"used_quota": used}},
+			{method: http.MethodPut, path: "/api/channel/", body: fmt.Sprintf(`{"id":%d,"remark":"seen","used_quota":3}`, channel.Id), shown: fields{"balance": 5, "remark": "seen"}, totals: fields{"used_quota": used}},
+			{path: "/api/channel/quota_limits", at: []any{0}, shown: fields{"limit_quota": used, "limit_count": requests + 1, "exhausted": true},
+				totals: fields{"used_quota": used, "used_count": requests, "current_used": used, "current_used_count": requests}},
+			{method: http.MethodPut, path: limitPath, body: fmt.Sprintf(`{"limit_quota":%d,"limit_count":%d}`, used, requests+1), shown: fields{"limit_quota": used, "exhausted": true},
+				totals: fields{"used_quota": used, "used_count": requests, "current_used": used, "current_used_count": requests}},
+			{path: channelPath + "/gemini_free_key_usage", at: []any{"keys", 0, "models", 0}, shown: fields{"model": "gpt-4o"}, totals: fields{"rpm_used": 0, "tpm_used": 0, "rpd_used": 0}},
+			{path: "/api/user/search?keyword=det-alice", at: []any{"items", 0}, shown: fields{"quota": 5}, totals: fields{"used_quota": used, "request_count": requests}},
+			{path: fmt.Sprintf("/api/user/%d", alice), shown: fields{"quota": 5}, totals: fields{"used_quota": used, "request_count": requests}},
+			{path: "/api/user/self", shown: fields{"quota": 5, "used_quota": used, "request_count": requests}},
+			{path: "/api/models/square_usage", at: []any{0}, shown: fields{"model_name": "gpt-4o"}, totals: fields{"requests": 1, "tokens": 0}},
+			{path: "/api/performance/stats", at: []any{"cache_stats"}, shown: fields{"active_disk_files": 0}, totals: fields{"disk_cache_hits": 0, "memory_cache_hits": nil}},
+			{path: "/api/fingerprints/admin/audit-accounts", at: []any{0}, shown: fields{"username": "det-alice", "quota": 5}, totals: fields{"used_quota": used}},
+			{path: "/api/empty_refund/overview", at: []any{"top_users", 0}, shown: fields{"username": "det-alice", "quota": 5}, totals: fields{"used_before_refunds": used + 5}},
+		} {
+			answer := send(reader.credential, cmp.Or(read.method, http.MethodGet), read.path, read.body)
+			if strings.HasPrefix(read.path, "/api/empty_refund") && reader.id == deputy {
+				assert.Equal(t, http.StatusForbidden, answer.Code)
+				continue
+			}
+			var found any
+			data(answer, &found)
+			for _, step := range read.at {
+				if key, ok := step.(string); ok {
+					found = found.(map[string]any)[key]
+				} else {
+					require.NotEmpty(t, found, "%s %s", name, read.path)
+					found = found.([]any)[step.(int)]
+				}
+			}
+			require.IsType(t, map[string]any{}, found, "%s %s: %s", name, read.path, answer.Body)
+			for field, value := range read.shown {
+				assert.EqualValues(t, value, found.(map[string]any)[field], "%s %s %s", name, read.path, field)
+			}
+			for field, value := range read.totals {
+				got, ok := found.(map[string]any)[field]
+				assert.Equal(t, reader.allowed, ok, "%s %s %s", name, read.path, field)
+				if ok && value != nil {
+					assert.EqualValues(t, value, got, "%s %s %s", name, read.path, field)
+				}
+			}
+		}
+
+		// Everybody sees in the list of the users what he used himself.
+		var users struct {
+			Items []map[string]any `json:"items"`
+		}
+		data(send(reader.credential, http.MethodGet, "/api/user/?page_size=100&sort_by=used_quota", ""), &users)
+		require.NotEmpty(t, users.Items)
+		for _, user := range users.Items {
+			want := reader.allowed || user["id"] == float64(reader.id)
+			for _, field := range []string{"used_quota", "request_count"} {
+				_, ok := user[field]
+				assert.Equal(t, want, ok, "%s %s of %s", name, field, user["username"])
+			}
+			assert.Contains(t, user, "quota")
+		}
+		for _, path := range []string{"/api/fingerprints/admin/passive/summary", "/api/fingerprints/admin/passive/runtime"} {
+			assert.Equal(t, !reader.allowed, send(reader.credential, http.MethodGet, path, "").Code == http.StatusForbidden, "%s %s", name, path)
+		}
+
+		// The list of the logs has what each request cost. The export of all users'
+		// logs has it only for one user.
+		for path, whole := range map[string]bool{
+			"/api/log/": true, "/api/log/?fast=1": true, "/api/log/export?username=det-alice&" + period: true, "/api/log/export?" + period: reader.allowed,
+			"/api/log/export?username=det-alic%25&" + period: reader.allowed, "/api/log/export?model_name=gpt-4o&token_name=laptop&" + period: reader.allowed,
+		} {
+			line, _, _ := strings.Cut(send(reader.credential, http.MethodGet, path, "").Body.String(), "\n")
+			var page struct {
+				Data struct {
+					Items []map[string]any `json:"items"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(line, &page), line)
+			log := map[string]any{}
+			if len(page.Data.Items) > 0 {
+				log = page.Data.Items[0]
+			} else {
+				require.NoError(t, common.UnmarshalJsonStr(line, &log), line)
+			}
+			require.Equal(t, "det-5", log["request_id"], "%s %s", name, path)
+			assert.EqualValues(t, 9, log["use_time"])
+			var other map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(log["other"].(string), &other))
+			assert.Equal(t, "refusal", other["reject_code"])
+			if whole {
+				assert.Equal(t, []any{700.0, 30.0, 12.0}, []any{log["quota"], log["prompt_tokens"], log["completion_tokens"]}, "%s %s", name, path)
+				assert.Equal(t, "Search called 3 times, cost $0.0014, Upstream returned no usage", log["content"])
+				assert.Contains(t, line, "cache_tokens")
+				assert.Contains(t, line, "provider_bill")
+				continue
+			}
+			for _, field := range []string{"quota", "prompt_tokens", "completion_tokens"} {
+				assert.NotContains(t, log, field, "%s %s", name, path)
+			}
+			assert.Equal(t, "Upstream returned no usage", log["content"])
+			assert.Equal(t, map[string]any{"use_channel": []any{"5"}, "reject_reason": "claude_stop_reason=refusal"}, other["admin_info"])
+			for _, text := range []string{"cost", "0.0014", "tokens", "ratio", "price", "700"} {
+				assert.NotContains(t, line, text, "%s %s", name, path)
+			}
+		}
+		assert.Contains(t, send(reader.credential, http.MethodGet, "/api/log/self/export?"+period, "").Body.String(), `"success":true`)
+	}
+	// The rankings are for everybody or for nobody: no administrator gets them for
+	// being one.
+	setOption := func(value string) {
+		common.OptionMapRWMutex.Lock()
+		defer common.OptionMapRWMutex.Unlock()
+		if common.OptionMap == nil {
+			common.OptionMap = map[string]string{}
+		}
+		common.OptionMap["HeaderNavModules"] = value
+	}
+	t.Cleanup(func() { setOption("") })
+	for modules, code := range map[string]int{`{"rankings":{"enabled":false,"requireAuth":true}}`: http.StatusForbidden, `{"rankings":{"enabled":true,"requireAuth":true}}`: http.StatusOK} {
+		setOption(modules)
+		for _, credential := range []string{routerSessionTokenFor(t, alice), routerSessionTokenFor(t, admin), routerSessionTokenFor(t, root)} {
+			assert.Equal(t, code, send(credential, http.MethodGet, "/api/rankings?period=today", "").Code, modules)
 		}
 	}
 

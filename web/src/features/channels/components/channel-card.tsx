@@ -22,6 +22,8 @@ import { useTranslation } from 'react-i18next'
 
 import { GroupBadge } from '@/components/group-badge'
 import { StatusBadgeTypeContext } from '@/components/status-badge'
+import { canSeeSiteTotals } from '@/lib/admin-permissions'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { CHANNEL_STATUS } from '../constants'
 import { useChannelQuotaLimit } from '../hooks/use-channel-quota-limits'
@@ -51,6 +53,9 @@ function ChannelCardComponent({
 }) {
   const { t } = useTranslation()
   const { sensitiveVisible } = useChannels()
+  const canSeeTotals = useAuthStore((state) =>
+    canSeeSiteTotals(state.auth.user)
+  )
   const isTagRow = isTagAggregateRow(row.original)
   const quotaLimit = useChannelQuotaLimit(row.original.id)
   const cells = row.getAllCells()
@@ -136,7 +141,9 @@ function ChannelCardComponent({
             </div>
             <dl className='col-span-3 grid grid-cols-subgrid gap-y-1'>
               <div className='row-span-2 grid min-w-0 grid-rows-subgrid'>
-                <dt className={labelClass}>{t('Used / Remaining')}</dt>
+                <dt className={labelClass}>
+                  {canSeeTotals ? t('Used / Remaining') : t('Remaining')}
+                </dt>
                 <dd className='min-w-0 text-sm tabular-nums [&_[data-slot=status-badge]]:!ml-0 [&>div]:ml-0 [&>div]:flex-wrap [&>div]:gap-x-3'>
                   {balanceCell ?? (
                     <span className='text-muted-foreground'>-</span>

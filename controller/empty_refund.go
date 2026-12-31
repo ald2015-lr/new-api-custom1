@@ -197,6 +197,13 @@ func AdminGetEmptyRefundOverview(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if !canSeeSiteTotals(c) {
+		for _, users := range [][]model.EmptyRefundTopUser{overview.TopUsers, overview.Site.TopUsers, overview.Site.TopUsers30Days, overview.Imported.TopUsers} {
+			for i := range users {
+				users[i].UsedBeforeRefunds = nil
+			}
+		}
+	}
 	common.ApiSuccess(c, overview)
 }
 

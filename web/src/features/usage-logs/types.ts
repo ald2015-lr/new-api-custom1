@@ -701,8 +701,9 @@ export interface UserInfo {
   username: string
   display_name?: string
   quota: number
-  used_quota: number
-  request_count: number
+  /** Left out, like request_count, for viewers without log_totals:read. */
+  used_quota?: number
+  request_count?: number
   group?: string
   aff_code?: string
   aff_count?: number

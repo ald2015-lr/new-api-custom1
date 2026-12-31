@@ -5673,6 +5673,29 @@ test('the free key usage dialog shows each key and model in local time with why 
   }
 })
 
+test('the free key usage dialog shows only the limits when the server leaves the used amounts out', async () => {
+  const [key] = FREE_KEY_USAGE.keys
+  const models = key.models.map((model) => ({
+    ...model,
+    rpm_used: undefined,
+    tpm_used: undefined,
+    rpd_used: undefined,
+  }))
+  const { dialog } = await openFreeKeyUsage({
+    success: true,
+    data: { ...FREE_KEY_USAGE, keys: [{ ...key, models }] },
+  })
+
+  const first = await within(dialog).findByRole('region', { name: 'Key #1' })
+  const rows = within(first).getAllByRole('row')
+  expect(rows[1]).toHaveTextContent('Limit 5')
+  expect(rows[1]).toHaveTextContent('Limit 250,000')
+  expect(rows[1]).not.toHaveTextContent('/')
+  expect(rows[2]).toHaveTextContent('Per-minute limit')
+  expect(rows[4]).toHaveTextContent('Unlimited')
+  expect(rows[4]).toHaveTextContent('Available')
+})
+
 test('the free key usage dialog explains a mode not saved as on yet', async () => {
   const { dialog } = await openFreeKeyUsage({
     success: true,

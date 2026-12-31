@@ -263,8 +263,14 @@ export type ModelSquareUsage = {
   icon?: string
   vendor_name?: string
   vendor_icon?: string
-  requests: number
-  tokens: number
+  requests?: number
+  tokens?: number
+  /**
+   * Instead of the usage, for viewers without log_totals:read: the place of the
+   * model by it, 1 for the most used; left out without usage.
+   */
+  requests_rank?: number
+  tokens_rank?: number
 }
 
 export interface ModelSquareUsageResponse {

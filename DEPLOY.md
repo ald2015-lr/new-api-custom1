@@ -921,8 +921,8 @@ FROM invite_rewards WHERE status = 'pending' ORDER BY id DESC LIMIT 50;
 
 **副管理员能做的（和管理员一样）：**
 - 渠道、模型、分组、令牌、部署等管理，包括查看和刷新上游渠道余额；
-- 用户：查看余额（剩余额度）和已用额度，编辑（用户名、显示名、分组、备注）、禁用、启用、删除普通用户，清除普通用户的登录绑定，添加普通用户（新用户赠送额度照常发放）；
-- 使用日志（消费、错误、系统等记录）、自己的数据看板、绘图与任务记录。使用日志上方的全站总计和全部用户的看板，管理员和副管理员默认都看不到（见第五十一节）；
+- 用户：查看余额（剩余额度），编辑（用户名、显示名、分组、备注）、禁用、启用、删除普通用户，清除普通用户的登录绑定，添加普通用户（新用户赠送额度照常发放）；
+- 使用日志（消费、错误、系统等记录）、自己的数据看板、绘图与任务记录。使用日志上方的全站总计、全部用户的看板，以及每个渠道、用户和模型用了多少，管理员和副管理员默认都看不到（见第五十一节）；
 - 审计日志（管理员默认可以看，root 可以在权限表里取消），充值相关的记录除外；
 - 系统设置：「计费与支付」以外的各节都能看能改；「计费与支付」各节（额度、货币与显示、模型定价、分组价格、分组准入、分组计费、签到奖励）能看不能保存，「支付网关」看不到；
 - 插件、请求处理、模型审计、系统信息、性能和系统任务（清理历史日志除外）；
@@ -3600,15 +3600,37 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 | 权限 | 管理员、副管理员默认 | 作用 |
 |---|---|---|
 | 详细日志：查看（`request_detail:read`） | 能看 | 能看普通用户的记录，看不到其他管理员和 root 的。取消后完全看不到这个功能。打开、关闭和删除始终只有 root 能做 |
-| 全站用量总计：查看（`log_totals:read`） | **看不到** | 使用日志上方全部用户的用量、RPM、TPM，和数据看板里全部用户的数据 |
+| 全站用量总计：查看（`log_totals:read`） | **看不到** | 使用日志上方全部用户的用量、RPM、TPM，数据看板里全部用户的数据，以及每个渠道、用户和模型用了多少（见下面的表） |
 
-没有「全站用量总计」的管理员：使用日志照常能查，只是上方没有总计（切到「仅自己」时显示自己的）；数据看板只有他自己的数据，没有「用户统计」。接口也一样返回 403：`GET /api/log/stat`、`/api/data/`、`/api/data/users`、`/api/data/flow`，用访问令牌调用也不行。**有管理员的脚本在用这几个接口的，先给他勾上。** 渠道的已用额度、用户的已用额度、日志列表和导出不受影响，有心的话仍能自己加出大概的总数。
+没有「全站用量总计」的管理员：使用日志照常能查，只是上方没有总计（切到「仅自己」时显示自己的）；数据看板只有他自己的数据，没有「用户统计」。接口也一样返回 403：`GET /api/log/stat`、`/api/data/`、`/api/data/users`、`/api/data/flow`，用访问令牌调用也不行。**有管理员的脚本在用这几个接口的，先给他勾上。**
+
+**能加出总数的其他数字，他们也看不到。** 接口里直接没有这些字段（不是 0），页面上也不显示；root 和有这个权限的管理员一切照旧：
+
+| 在哪里 | 看不到 | 照旧能看 |
+|---|---|---|
+| 渠道（列表、搜索、详情、按标签、保存后的回答） | 已使用 `used_quota`；限额已用 `used_quota`、`used_count`、`current_used`、`current_used_count` | 上游的剩余额度，限额是多少，是否已达上限 |
+| 渠道的「免费KEY 用量」 | 每个 KEY 已用的次数和 Token（`rpm_used`、`tpm_used`、`rpd_used`） | 限额，为什么暂停、到什么时候 |
+| 渠道的 vLLM / SGLang 状态 | 服务器的累计计数（名字以 `_total`、`_sum`、`_count` 结尾的和 `raw_metrics`），以及由它算出的平均值和速率 | 当前负载、版本、模型 |
+| 用户（列表、搜索、详情，使用日志里点用户名） | 别人的已用额度 `used_quota` 和请求次数 `request_count` | 剩余额度，他自己的已用额度和请求次数 |
+| 导出全部用户的使用日志（`GET /api/log/export`） | 费用和 Token 各列；接口里还去掉 `other` 里的价格和用量，以及「详情」里带金额的那几句 | 其他各列。用户名筛选正好填一个用户（不带 `%`）时，和以前一样完整 |
+| 模型 →「模型广场排序」 | 每个模型的请求数和 Token 数 | 排名（接口是 `requests_rank`、`tokens_rank`） |
+| 退款概况里「退款最多的用户」 | 已用额度和退款占它的百分比（`used_before_refunds`） | 退款的条数和金额 |
+| 系统设置 → 性能 | 磁盘命中、内存命中（每个请求算一次，等于请求总数） | 其余 |
+| 模型审计的接口 | 审计账号的 `used_quota`；`GET /api/fingerprints/admin/passive/summary` 和 `passive/runtime` 返回 403（网页没用到） | 其余 |
+
+**不受这个权限管的：**
+
+- 使用日志、绘图、任务的列表，和详细日志：每条照旧带费用，排查问题要用。所以一页一页地加，或者一个用户一个用户地导出，还是能算出总数，只是费事；
+- 充值、订阅（包括订阅已用多少）、退款金额、邀请：归「充值与订阅管理」；
+- 上游账号自己的额度（余额、Codex 和 NovelAI 的已用百分比）；性能指标和模型状态只有延迟、速度和成功率，没有次数；
+- 排行榜（`/api/rankings`）要么所有人（或所有登录用户）都能看，要么谁都不能看，root 也一样，没有「只有管理员能看」。**它默认对所有人公开，上面有各模型的 Token 数，加起来就是全站的。** 不想让人看到，在「顶部导航」设置里关掉「排行榜」。
 
 **更新时：**
 
 - 自动建两张新表 `request_detail_users`、`request_details`，不改别的表；`casbin_rule` 里 `role:admin` 多一行（共 18 行），root 单独调过的权限不变；
 - 先更新主节点，所有服务器都更新完再打开开关：旧版本不会记录，也还会给管理员看总计；
-- 更新时还开着旧页面的管理员，看板会显示「--」，刷新就好；
+- 更新时还开着旧页面、又没有「全站用量总计」的管理员，看板会显示「--」，用户页可能打不开，刷新就好；
+- 有管理员的脚本在读渠道或用户的 `used_quota`、`request_count` 的，也要先给他勾上「全站用量总计」；
 - MySQL 5.7 的 `max_allowed_packet` 默认 4 MB，特别大的请求可能存不进去，只会少一条记录；
 - 回滚：旧版本不认识这两张表，留着即可。
 
@@ -3625,5 +3647,7 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 | `model/log.go`、`model/log_other.go`（`AdminLogFormat`） | 它代替了 `FormatAdminLogs` 和 `FormatOpsLogs`。新的日志查询和导出必须经过它，否则标记会漏给没有权限的人 |
 | `model/user.go` 删除用户的两个函数 | 同一个事务里关掉开关，最后删记录 |
 | `router/api-router.go`、`middleware/access_token_routes.go`、`service/access_token_scope.go` | 四个总计接口用 `AdminPermissionAuth(authz.LogTotalsRead)`，不要被上游的 `AdminAuth()` 覆盖 |
+| `controller/log.go`（`canSeeSiteTotals`、`exportLogs`）、`controller/channel.go`（`channelResponse`）、`controller/channel_quota_limit.go`、`controller/user.go`（`adminUserViews`）、`controller/pricing.go`（`modelSquareUsage`）、`controller/channel_inference.go`、`controller/gemini_free_key_usage.go`、`controller/performance.go`、`controller/empty_refund.go`、`controller/fingerprint.go` | 渠道、用户、模型用了多少，只在 `canSeeSiteTotals` 时写进回答：外层的指针字段（`omitempty`）盖住 `model.Channel`、`model.User` 里的同名字段。上游新增的返回渠道或用户的接口，要经过 `channelForReader`、`adminUserViews`；新增的用量合计也要这样处理 |
+| `model/log_other.go`（`WithoutUsage`）、`model/log.go`（`OneUser`） | 不带费用的导出。`other` 里只留名单上的键，上游新增的价格、用量键不会漏出去；`admin_info` 里新增带金额的键，要加进 `logAdminInfoUsageKeys` |
 | `web/src/lib/admin-permissions.ts`（`canSeeSiteTotals`）、`web/src/features/dashboard/`、`web/src/routes/_authenticated/dashboard/$section.tsx`、`web/src/features/usage-logs/` | 上游用「是不是管理员」决定看全部还是看自己，这里都换成了 `canSeeSiteTotals`，不要改回去 |
 | 新文件 `model/request_detail.go`、`service/request_detail.go`、`service/request_detail_text.go`、`controller/request_detail.go`、`service/authz/resources_log.go`、`web/src/features/request-details/` | 上游没有，不会冲突 |

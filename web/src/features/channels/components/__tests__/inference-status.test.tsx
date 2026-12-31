@@ -514,3 +514,22 @@ it.each([
     ).toBe(editable)
   }
 )
+
+it('shows only the load to an administrator who gets no counters', async () => {
+  useAuthStore.setState({
+    auth: {
+      ...originalAuth,
+      user: { id: 2, username: 'admin', role: ROLE.ADMIN },
+    },
+  })
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: { ...fixture(), raw_metrics: '' } },
+  })
+
+  render(panel())
+
+  expect(await screen.findByText('Waiting requests')).toBeInTheDocument()
+  expect(screen.getByText('served-model')).toBeInTheDocument()
+  expect(screen.queryByText('Cumulative usage')).not.toBeInTheDocument()
+  expect(screen.queryByText('Since previous sample')).not.toBeInTheDocument()
+})

@@ -74,12 +74,17 @@ func parseStatusFilter(statusParam string) int {
 type channelResponse struct {
 	model.Channel
 	HasParamOverride bool `json:"has_param_override,omitempty"`
+	// UsedQuota is left out for a reader who may not see the totals of the site.
+	UsedQuota *int64 `json:"used_quota,omitempty"`
 }
 
 // Project a copy. The model getters can repair invalid settings in storage,
 // which must never happen while listing channels.
-func channelForReader(stored *model.Channel, sensitive bool) channelResponse {
+func channelForReader(stored *model.Channel, sensitive, totals bool) channelResponse {
 	view := channelResponse{Channel: *stored}
+	if totals {
+		view.UsedQuota = &stored.UsedQuota
+	}
 	view.Key = ""
 	view.ShowNovelAIAccount(time.Now())
 	view.OtherInfo = common.PublicErrorFieldsJSON(view.OtherInfo)
@@ -126,9 +131,10 @@ func modelUpdateSettings(raw string) string {
 
 func channelsForReader(c *gin.Context, channels []*model.Channel) []channelResponse {
 	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	totals := canSeeSiteTotals(c)
 	views := make([]channelResponse, 0, len(channels))
 	for _, ch := range channels {
-		views = append(views, channelForReader(ch, sensitive))
+		views = append(views, channelForReader(ch, sensitive, totals))
 	}
 	return views
 }
@@ -439,7 +445,7 @@ func GetChannel(c *gin.Context) {
 		return
 	}
 	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
-	common.ApiSuccess(c, channelForReader(channel, sensitive))
+	common.ApiSuccess(c, channelForReader(channel, sensitive, canSeeSiteTotals(c)))
 	return
 }
 
@@ -1414,11 +1420,15 @@ func UpdateChannel(c *gin.Context) {
 		updateAudit["base_url_source"] = "plugin_default"
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
-	channel.Channel = channelForReader(&channel.Channel, sensitive).Channel
+	view := channelForReader(&channel.Channel, sensitive, canSeeSiteTotals(c))
+	channel.Channel = view.Channel
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    channel,
+		"data": struct {
+			PatchChannel
+			UsedQuota *int64 `json:"used_quota,omitempty"`
+		}{channel, view.UsedQuota},
 	})
 	return
 }

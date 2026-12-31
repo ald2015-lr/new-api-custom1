@@ -53,8 +53,9 @@ export const userSchema = z.object({
   telegram_id: z.string().optional(),
   email: z.string().optional(),
   quota: z.number(),
-  used_quota: z.number(),
-  request_count: z.number(),
+  /** Left out, like request_count, for viewers without log_totals:read. */
+  used_quota: z.number().optional(),
+  request_count: z.number().optional(),
   group: z.string(),
   aff_code: z.string().optional(),
   aff_count: z.number().optional(),

@@ -37,10 +37,24 @@ import {
 type Translate = (key: string, options?: Record<string, unknown>) => string
 
 /**
- * Column titles of the exported log file. User and channel columns are only
- * in the administrator view, matching the log table.
+ * Whether an export of all users' logs is of exactly one user, as the server
+ * decides it: a pattern can match several. Without log_totals:read only such an
+ * export has costs and tokens.
  */
-export function getLogCsvHeader(isAdmin: boolean, t: Translate): string[] {
+export function exportsOneUser(username: string | undefined): boolean {
+  return Boolean(username) && !username?.includes('%')
+}
+
+/**
+ * Column titles of the exported log file. User and channel columns are only
+ * in the administrator view, matching the log table. Without usage the token
+ * and cost columns are left out.
+ */
+export function getLogCsvHeader(
+  isAdmin: boolean,
+  t: Translate,
+  withUsage = true
+): string[] {
   return [
     t('Time'),
     t('Type'),
@@ -50,11 +64,15 @@ export function getLogCsvHeader(isAdmin: boolean, t: Translate): string[] {
     t('Model'),
     ...(isAdmin ? [t('Channel')] : []),
     t('Stream'),
-    t('Input Tokens'),
-    t('Output Tokens'),
-    t('Cache Read'),
-    t('Cache Write'),
-    t('Cost'),
+    ...(withUsage
+      ? [
+          t('Input Tokens'),
+          t('Output Tokens'),
+          t('Cache Read'),
+          t('Cache Write'),
+          t('Cost'),
+        ]
+      : []),
     t('Duration'),
     t('IP'),
     t('Request ID'),
@@ -67,7 +85,8 @@ export function getLogCsvRow(
   log: UsageLog,
   isAdmin: boolean,
   t: Translate,
-  rejectTexts?: RejectTexts
+  rejectTexts?: RejectTexts,
+  withUsage = true
 ): string[] {
   const other = parseLogOther(log.other ?? '')
   const usage = isDisplayableLogType(log.type)
@@ -91,11 +110,15 @@ export function getLogCsvRow(
     log.model_name ?? '',
     ...(isAdmin ? [channel] : []),
     usage ? t(log.is_stream ? 'Yes' : 'No') : '',
-    usage ? String(log.prompt_tokens ?? 0) : '',
-    usage ? String(log.completion_tokens ?? 0) : '',
-    usage ? String(other?.cache_tokens ?? 0) : '',
-    usage ? String(cacheWrite) : '',
-    usage ? formatLogQuota(log.quota ?? 0) : '',
+    ...(withUsage
+      ? [
+          usage ? String(log.prompt_tokens ?? 0) : '',
+          usage ? String(log.completion_tokens ?? 0) : '',
+          usage ? String(other?.cache_tokens ?? 0) : '',
+          usage ? String(cacheWrite) : '',
+          usage ? formatLogQuota(log.quota ?? 0) : '',
+        ]
+      : []),
     isTimingLogType(log.type) ? `${log.use_time ?? 0}s` : '',
     log.ip ?? '',
     log.request_id ?? '',

@@ -618,6 +618,12 @@ type LogFilter struct {
 	usernames  []string
 }
 
+// OneUser reports whether the filter leaves the logs of exactly one user: it has
+// a name and not a pattern.
+func (f LogFilter) OneUser() bool {
+	return f.Username != "" && !strings.Contains(f.Username, "%")
+}
+
 func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	var err error
 	if f.Type != LogTypeUnknown {

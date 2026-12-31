@@ -131,9 +131,9 @@ export type RefundTopUser = RefundSum & {
   username: string
   /**
    * All the quota the user ever used, before refunds; null when the user is
-   * gone.
+   * gone, left out for viewers without log_totals:read.
    */
-  used_before_refunds: number | null
+  used_before_refunds?: number | null
 }
 
 /** The server also sends both sources in one sum, which is easy to misread. */

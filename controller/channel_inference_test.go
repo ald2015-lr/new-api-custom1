@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -192,5 +195,41 @@ func TestSGLangStatusUsesDocumentedEndpointsAndRedactsServerConfiguration(t *tes
 	require.NoError(t, err)
 	for _, secret := range []string{"test-key", "server-secret", "admin-secret", "private-state", "api_key", "internal_states"} {
 		assert.NotContains(t, string(encoded), secret)
+	}
+}
+
+// The counters of the server are the total usage of its channel, for readers who
+// may see the totals of the site; the load of the server is for every reader.
+func TestVLLMStatusHidesCountersFromReadersWithoutTotals(t *testing.T) {
+	service.InitHttpClient()
+	db := setupModelListControllerTestDB(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("# TYPE vllm:num_requests_running gauge\nvllm:num_requests_running 2\n# TYPE vllm:prompt_tokens_total counter\nvllm:prompt_tokens_total 900\n" +
+			"# TYPE vllm:e2e_request_latency_seconds histogram\nvllm:e2e_request_latency_seconds_bucket{le=\"+Inf\"} 4\nvllm:e2e_request_latency_seconds_sum 10\nvllm:e2e_request_latency_seconds_count 4\n"))
+	}))
+	defer upstream.Close()
+	channel := &model.Channel{Type: constant.ChannelTypeVLLM, BaseURL: &upstream.URL, Key: "EMPTY", Status: common.ChannelStatusEnabled}
+	require.NoError(t, db.Create(channel).Error)
+	for role, want := range map[int][]string{
+		common.RoleRootUser:  {"vllm:e2e_request_latency_seconds_count", "vllm:e2e_request_latency_seconds_sum", "vllm:num_requests_running", "vllm:prompt_tokens_total"},
+		common.RoleAdminUser: {"vllm:num_requests_running"},
+	} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+		c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(channel.Id)}}
+		c.Set("role", role)
+		GetVLLMChannelStatus(c)
+		var answer struct {
+			Data inferenceStatus `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &answer), recorder.Body.String())
+		names := make([]string, 0, len(answer.Data.Metrics))
+		for _, metric := range answer.Data.Metrics {
+			names = append(names, metric.Name)
+		}
+		slices.Sort(names)
+		assert.Equal(t, want, names)
+		assert.Equal(t, role == common.RoleRootUser, strings.Contains(recorder.Body.String(), "900"))
 	}
 }

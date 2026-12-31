@@ -204,7 +204,8 @@ export const channelSchema = z.object({
     .nullish(),
   models: z.string().default(''),
   group: z.string().default('default'),
-  used_quota: z.number().default(0),
+  /** Left out for viewers without log_totals:read. */
+  used_quota: z.number().optional(),
   model_mapping: z.string().nullish(),
   status_code_mapping: z.string().nullish(),
   priority: z.number().nullish(),
@@ -484,12 +485,13 @@ export interface ChannelQuotaLimit {
   limit_count: number
   daily_reset: boolean
   message: string
-  used_quota: number
+  // The used amounts are left out for viewers without log_totals:read.
+  used_quota?: number
   /** Usage counted against the limit; already accounts for the daily reset. */
-  current_used: number
-  used_count: number
+  current_used?: number
+  used_count?: number
   /** Requests counted against the limit; already accounts for the daily reset. */
-  current_used_count: number
+  current_used_count?: number
   /** True when either the quota or the request-count limit is reached. */
   exhausted: boolean
   period_start: number
@@ -536,14 +538,17 @@ export type GeminiFreeKeyCooldownReason =
   | 'key_error'
   | 'unknown'
 
-/** Usage of one model (its limits' row) on one key; a limit of -1 is unlimited. */
+/**
+ * Usage of one model (its limits' row) on one key; a limit of -1 is unlimited.
+ * The used amounts are left out for viewers without log_totals:read.
+ */
 export interface GeminiFreeKeyModelUsage {
   model: string
-  rpm_used: number
+  rpm_used?: number
   rpm_limit: number
-  tpm_used: number
+  tpm_used?: number
   tpm_limit: number
-  rpd_used: number
+  rpd_used?: number
   rpd_limit: number
   /** Unix seconds; 0 when the model is not paused on this key. */
   cooldown_until: number

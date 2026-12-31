@@ -28,7 +28,9 @@ import { ModelSquareOrderDialog } from '../components/dialogs/model-square-order
 
 function mockApi(
   saved: Record<string, string> | Promise<Record<string, string>>,
-  usage: Record<string, { requests: number; tokens: number }> = {}
+  usage: Record<string, { requests: number; tokens: number }> = {},
+  // Instead of the usage, for a viewer who may not see it
+  ranks?: Record<string, { requests_rank?: number; tokens_rank?: number }>
 ) {
   vi.spyOn(api, 'get').mockImplementation(async (url: string) => {
     if (url === '/api/option/') {
@@ -43,8 +45,12 @@ function mockApi(
       const data = ['alpha', 'beta', 'gamma'].map((name) => ({
         model_name: name,
         vendor_name: 'Acme',
-        requests: usage[name]?.requests ?? 0,
-        tokens: usage[name]?.tokens ?? 0,
+        ...(ranks
+          ? ranks[name]
+          : {
+              requests: usage[name]?.requests ?? 0,
+              tokens: usage[name]?.tokens ?? 0,
+            }),
       }))
       return { data: { success: true, data } }
     }
@@ -215,6 +221,38 @@ describe('model square order dialog', () => {
 
     expect(rows()[0]).toHaveTextContent(/^2.*alpha.*8$/)
     expect(rows()[1]).toHaveTextContent(/^3.*gamma.*3$/)
+  })
+
+  it('keeps the order of the preview for a viewer who gets places instead of usage', async () => {
+    mockApi(
+      { 'model_square_setting.sort_mode': 'usage' },
+      {},
+      {
+        gamma: { requests_rank: 2, tokens_rank: 1 },
+        beta: { requests_rank: 1, tokens_rank: 2 },
+      }
+    )
+    const user = userEvent.setup()
+    renderDialog()
+
+    const order = await screen.findByRole('list', { name: 'Current order' })
+    const rows = () =>
+      within(order)
+        .getAllByRole('listitem')
+        .map((row) => row.textContent)
+    expect(rows()).toEqual([
+      expect.stringMatching(/^1.*gammaAcme$/),
+      expect.stringMatching(/^2.*betaAcme$/),
+      expect.stringMatching(/^3.*alphaAcme$/),
+    ])
+
+    await user.click(screen.getByRole('button', { name: 'Requests' }))
+
+    expect(rows()).toEqual([
+      expect.stringMatching(/^1.*betaAcme$/),
+      expect.stringMatching(/^2.*gammaAcme$/),
+      expect.stringMatching(/^3.*alphaAcme$/),
+    ])
   })
 
   it('says the order falls back to names when there is no usage', async () => {

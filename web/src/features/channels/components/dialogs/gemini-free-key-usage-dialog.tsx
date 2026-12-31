@@ -56,10 +56,13 @@ export function GeminiFreeKeyUsageDialog(props: GeminiFreeKeyUsageDialogProps) {
   })
   const usage = query.data
   const nowSeconds = Date.now() / 1000
-  const usedOf = (used: number, limit: number) =>
-    `${formatNumber(used, locale)} / ${
-      limit < 0 ? t('Unlimited') : formatNumber(limit, locale)
-    }`
+  const usedOf = (used: number | undefined, limit: number) => {
+    const limitText = limit < 0 ? t('Unlimited') : formatNumber(limit, locale)
+    if (used !== undefined) {
+      return `${formatNumber(used, locale)} / ${limitText}`
+    }
+    return limit < 0 ? limitText : t('Limit {{limit}}', { limit: limitText })
+  }
 
   const renderKey = (key: GeminiFreeKeyUsageKey) => {
     const title = t('Key #{{index}}', { index: key.index + 1 })

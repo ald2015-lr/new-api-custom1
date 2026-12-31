@@ -186,8 +186,27 @@ type modelSquareUsage struct {
 	Icon       string `json:"icon,omitempty"`
 	VendorName string `json:"vendor_name,omitempty"`
 	VendorIcon string `json:"vendor_icon,omitempty"`
-	Requests   int64  `json:"requests"`
-	Tokens     int64  `json:"tokens"`
+	// The usage is for readers who may see the totals of the site. Others get the
+	// place of a model with usage, which the order of the model square tells too.
+	Requests     *int64 `json:"requests,omitempty"`
+	Tokens       *int64 `json:"tokens,omitempty"`
+	RequestsRank int    `json:"requests_rank,omitempty"`
+	TokensRank   int    `json:"tokens_rank,omitempty"`
+}
+
+// rankUsage returns the place of used among all, 1 for the most, and 0 for no
+// usage.
+func rankUsage(used int64, all []int64) int {
+	if used <= 0 {
+		return 0
+	}
+	rank := 1
+	for _, other := range all {
+		if other > used {
+			rank++
+		}
+	}
+	return rank
 }
 
 // GetModelSquareUsage lists every model of the model square, whichever group
@@ -205,8 +224,10 @@ func GetModelSquareUsage(c *gin.Context) {
 		return
 	}
 	usage := make(map[string]model.ModelUsageTotal, len(totals))
+	var requests, tokens []int64
 	for _, total := range totals {
 		usage[total.ModelName] = total
+		requests, tokens = append(requests, total.Requests), append(tokens, total.Tokens)
 	}
 	pricing := model.GetPricing()
 	vendors := make(map[int]model.PricingVendor)
@@ -214,17 +235,21 @@ func GetModelSquareUsage(c *gin.Context) {
 		vendors[vendor.ID] = vendor
 	}
 	rows := make([]modelSquareUsage, 0, len(pricing))
+	showTotals := canSeeSiteTotals(c)
 	for _, item := range pricing {
 		vendor := vendors[item.VendorID]
-		total := usage[item.ModelName]
-		rows = append(rows, modelSquareUsage{
+		row := modelSquareUsage{
 			ModelName:  item.ModelName,
 			Icon:       item.Icon,
 			VendorName: vendor.Name,
 			VendorIcon: vendor.Icon,
-			Requests:   total.Requests,
-			Tokens:     total.Tokens,
-		})
+		}
+		if total := usage[item.ModelName]; showTotals {
+			row.Requests, row.Tokens = &total.Requests, &total.Tokens
+		} else {
+			row.RequestsRank, row.TokensRank = rankUsage(total.Requests, requests), rankUsage(total.Tokens, tokens)
+		}
+		rows = append(rows, row)
 	}
 	common.ApiSuccess(c, rows)
 }

@@ -113,18 +113,22 @@ export function UserInfoDialog({
               label={t('Balance')}
               value={formatQuota(userInfo.quota)}
             />
-            <InfoItem
-              label={t('Used Quota')}
-              value={formatQuota(userInfo.used_quota)}
-            />
+            {userInfo.used_quota !== undefined && (
+              <InfoItem
+                label={t('Used Quota')}
+                value={formatQuota(userInfo.used_quota)}
+              />
+            )}
           </div>
 
           {/* Statistics */}
           <div className='grid grid-cols-2 gap-4'>
-            <InfoItem
-              label={t('Request Count')}
-              value={formatCompactNumber(userInfo.request_count)}
-            />
+            {userInfo.request_count !== undefined && (
+              <InfoItem
+                label={t('Request Count')}
+                value={formatCompactNumber(userInfo.request_count)}
+              />
+            )}
             {userInfo.group && (
               <InfoItem label={t('User Group')} value={userInfo.group} />
             )}

@@ -1528,6 +1528,11 @@ type fingerprintPassiveAlarmResponse struct {
 // (model, channel) pair over the current and reference windows
 // (?model_key=&channel_id=, exact matches).
 func GetFingerprintPassiveSummary(c *gin.Context) {
+	// Nothing but counts of the users' requests, for each model and channel.
+	if !canSeeSiteTotals(c) {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return
+	}
 	modelKey := c.Query("model_key")
 	channelID, ok := fingerprintQueryID(c, "channel_id")
 	if !ok || len(modelKey) > fingerprintMaxModelKeyBytes || channelID > math.MaxInt32 {
@@ -1569,6 +1574,11 @@ func ListFingerprintPassiveAlarms(c *gin.Context) {
 // aggregator of the node serving this request only: each node aggregates
 // its own traffic.
 func GetFingerprintPassiveRuntime(c *gin.Context) {
+	// Nothing but counts of the users' requests, for each model and channel.
+	if !canSeeSiteTotals(c) {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return
+	}
 	aggregator := fingerprintPassive.Load()
 	data := gin.H{"running": aggregator != nil, "runtime": fingerprint.PassiveRuntime{}}
 	if aggregator != nil {
@@ -1701,7 +1711,7 @@ type fingerprintAuditAccountResponse struct {
 	TokenGroup      string `json:"token_group"`
 	Status          string `json:"status"`
 	Quota           int    `json:"quota"`
-	UsedQuota       int    `json:"used_quota"`
+	UsedQuota       *int   `json:"used_quota,omitempty"` // for readers of the site's totals
 	CreatedAt       int64  `json:"created_at"`
 	RetiredAt       int64  `json:"retired_at"`
 	ReplacedBy      int64  `json:"replaced_by"`
@@ -1711,8 +1721,8 @@ type fingerprintAuditAccountResponse struct {
 }
 
 // fingerprintAuditAccountView reads the user (and, for a retired account,
-// the token) of acc for its view.
-func fingerprintAuditAccountView(acc *model.FpAuditAccount) (fingerprintAuditAccountResponse, error) {
+// the token) of acc for its view. totals is canSeeSiteTotals of the reader.
+func fingerprintAuditAccountView(acc *model.FpAuditAccount, totals bool) (fingerprintAuditAccountResponse, error) {
 	view := fingerprintAuditAccountResponse{
 		Id: acc.Id, UserId: acc.UserId, TokenId: acc.TokenId, AccountGroup: acc.AccountGroup, TokenGroup: acc.TokenGroup,
 		Status: acc.Status, CreatedAt: acc.CreatedAt, RetiredAt: acc.RetiredAt, ReplacedBy: acc.ReplacedBy,
@@ -1722,7 +1732,10 @@ func fingerprintAuditAccountView(acc *model.FpAuditAccount) (fingerprintAuditAcc
 		user, err := model.GetUserById(acc.UserId, false)
 		switch {
 		case err == nil:
-			view.Username, view.Quota, view.UsedQuota = user.Username, user.Quota, user.UsedQuota
+			view.Username, view.Quota = user.Username, user.Quota
+			if totals {
+				view.UsedQuota = &user.UsedQuota
+			}
 		case !errors.Is(err, gorm.ErrRecordNotFound):
 			return view, err
 		}
@@ -1747,14 +1760,14 @@ func fingerprintTokenLive(id int) (bool, error) {
 }
 
 // fingerprintAuditAccountViews lists every audit account, newest first.
-func fingerprintAuditAccountViews() ([]fingerprintAuditAccountResponse, error) {
+func fingerprintAuditAccountViews(totals bool) ([]fingerprintAuditAccountResponse, error) {
 	accounts, err := model.ListFpAuditAccounts()
 	if err != nil {
 		return nil, err
 	}
 	views := make([]fingerprintAuditAccountResponse, 0, len(accounts))
 	for i := range accounts {
-		view, err := fingerprintAuditAccountView(&accounts[i])
+		view, err := fingerprintAuditAccountView(&accounts[i], totals)
 		if err != nil {
 			return nil, err
 		}
@@ -1770,7 +1783,7 @@ func fingerprintAuditAccountViews() ([]fingerprintAuditAccountResponse, error) {
 func GetFingerprintE2EStatus(c *gin.Context) {
 	s := operation_setting.GetFingerprintSetting()
 	deps := fingerprint.CurrentDeps()
-	accounts, err := fingerprintAuditAccountViews()
+	accounts, err := fingerprintAuditAccountViews(canSeeSiteTotals(c))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1804,7 +1817,7 @@ func GetFingerprintE2EStatus(c *gin.Context) {
 
 // ListFingerprintAuditAccounts lists the audit accounts, active and retired.
 func ListFingerprintAuditAccounts(c *gin.Context) {
-	accounts, err := fingerprintAuditAccountViews()
+	accounts, err := fingerprintAuditAccountViews(canSeeSiteTotals(c))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1885,7 +1898,7 @@ func RotateFingerprintAuditAccount(c *gin.Context) {
 // old_token_revoked, and revokeErr as the message when the old token is
 // still live.
 func answerFingerprintAuditAccount(c *gin.Context, acc *model.FpAuditAccount, revokeErr error) {
-	view, err := fingerprintAuditAccountView(acc)
+	view, err := fingerprintAuditAccountView(acc, canSeeSiteTotals(c))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1954,7 +1967,7 @@ func CheckFingerprintAuditAccount(c *gin.Context) {
 		return
 	}
 	acc.LastCheckAt, acc.LastCheckStatus = now, status
-	view, err := fingerprintAuditAccountView(acc)
+	view, err := fingerprintAuditAccountView(acc, canSeeSiteTotals(c))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -2021,7 +2034,7 @@ func checkRetiredFingerprintAuditAccount(c *gin.Context, acc *model.FpAuditAccou
 			return
 		}
 	}
-	view, err := fingerprintAuditAccountView(acc)
+	view, err := fingerprintAuditAccountView(acc, canSeeSiteTotals(c))
 	if err != nil {
 		common.ApiError(c, err)
 		return

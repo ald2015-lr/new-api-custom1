@@ -430,3 +430,42 @@ func TestModerationLogVisibilityIsRoleSeparated(t *testing.T) {
 	}
 	assert.NotContains(t, RechargeLogTypes, LogTypeModeration, "deputies see the moderation rows")
 }
+
+// Neither the numbers nor the texts of a log without usage tell what its request
+// cost; what helps to find a failure stays, and the log itself is not changed.
+func TestLogWithoutUsageTellsNoCost(t *testing.T) {
+	for name, tc := range map[string]struct {
+		logType                int
+		content, other         string
+		wantContent, wantOther string
+	}{
+		"a charge": {LogTypeConsume, "Search called 3 times, cost $7, Upstream returned no usage",
+			`{"model_price":7,"cache_tokens":7,"frt":120,"content_parts":[{"key":"{{name}} called {{count}} times, cost {{quota}}","params":{"quota":"$7"}},{"key":"Upstream returned no usage"}],"admin_info":{"use_channel":["5"],"provider_bill":{"quota":7},"settlement_failure":{"quota":7}}}`,
+			"Upstream returned no usage", `{"frt":120,"content_parts":[{"key":"Upstream returned no usage"}],"admin_info":{"use_channel":["5"]}}`},
+		"a charge of an old version": {LogTypeConsume, "模型倍率 7，分组倍率 1", `{"model_ratio":7}`, "", `{}`},
+		"a refund":                   {LogTypeRefund, "Refunded $7", `{"task_id":"t","actual_quota":7,"admin_info":null}`, "", `{"task_id":"t","admin_info":null}`},
+		"an error":                   {LogTypeError, "bad gateway", `{"status_code":502,"billing_mode":"tiered_expr"}`, "bad gateway", `{"status_code":502}`},
+		"nothing else":               {LogTypeConsume, "", "", "", ""},
+		"what is no JSON":            {LogTypeConsume, "", "7", "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			log := Log{Type: tc.logType, Content: tc.content, Other: tc.other, Quota: 7, PromptTokens: 7, CompletionTokens: 7, UseTime: 3}
+			before := log
+			encoded, err := common.Marshal(log.WithoutUsage())
+			require.NoError(t, err)
+			assert.Equal(t, before, log)
+			var row map[string]any
+			require.NoError(t, common.Unmarshal(encoded, &row))
+			for _, key := range []string{"quota", "prompt_tokens", "completion_tokens"} {
+				assert.NotContains(t, row, key)
+			}
+			assert.EqualValues(t, 3, row["use_time"])
+			assert.Equal(t, tc.wantContent, row["content"])
+			if tc.wantOther == "" {
+				assert.Empty(t, row["other"])
+				return
+			}
+			assert.JSONEq(t, tc.wantOther, row["other"].(string))
+		})
+	}
+}

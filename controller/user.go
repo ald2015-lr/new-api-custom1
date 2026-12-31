@@ -454,12 +454,21 @@ func Register(c *gin.Context) {
 	return
 }
 
-// applyAdminUserView prepares users for an administrator's list or detail
+// adminUserView is a user in an administrator's list or detail view. What
+// another user used and how many requests he sent are left out for a viewer who
+// may not see the totals of the site.
+type adminUserView struct {
+	*model.User
+	UsedQuota    *int `json:"used_quota,omitempty"`
+	RequestCount *int `json:"request_count,omitempty"`
+}
+
+// adminUserViews prepares users for an administrator's list or detail
 // view: role-10 users get admin_role (admin or deputy), every user gets the
 // stored access_restrictions, and the Stripe customer id is blanked for a
 // viewer without billing:read. Call it after the users were read, never inside
 // a transaction.
-func applyAdminUserView(c *gin.Context, users ...*model.User) error {
+func adminUserViews(c *gin.Context, users ...*model.User) ([]adminUserView, error) {
 	adminIDs := make([]int, 0, len(users))
 	for _, user := range users {
 		if user.Role == common.RoleAdminUser {
@@ -468,9 +477,11 @@ func applyAdminUserView(c *gin.Context, users ...*model.User) error {
 	}
 	deputies, err := authz.DeputyUserIDs(adminIDs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	hideStripeCustomer := !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.BillingRead)
+	totals := canSeeSiteTotals(c)
+	views := make([]adminUserView, 0, len(users))
 	for _, user := range users {
 		if user.Role == common.RoleAdminUser {
 			user.AdminRole = authz.BuiltInRoleAdmin
@@ -483,8 +494,13 @@ func applyAdminUserView(c *gin.Context, users ...*model.User) error {
 		}
 		restrictions := model.ParseUserAccessRestrictions(user.Id, user.AccessRestrictions)
 		user.AccessRestrictionsView = &restrictions
+		view := adminUserView{User: user}
+		if totals || user.Id == c.GetInt("id") {
+			view.UsedQuota, view.RequestCount = &user.UsedQuota, &user.RequestCount
+		}
+		views = append(views, view)
 	}
-	return nil
+	return views, nil
 }
 
 func GetAllUsers(c *gin.Context) {
@@ -500,13 +516,14 @@ func GetAllUsers(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if err := applyAdminUserView(c, users...); err != nil {
+	views, err := adminUserViews(c, users...)
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(users)
+	pageInfo.SetItems(views)
 
 	common.ApiSuccess(c, pageInfo)
 	return
@@ -562,13 +579,14 @@ func SearchUsers(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if err := applyAdminUserView(c, users...); err != nil {
+	views, err := adminUserViews(c, users...)
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(users)
+	pageInfo.SetItems(views)
 	common.ApiSuccess(c, pageInfo)
 	return
 }
@@ -609,14 +627,15 @@ func GetUser(c *gin.Context) {
 		return
 	}
 	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
-	if err := applyAdminUserView(c, user); err != nil {
+	views, err := adminUserViews(c, user)
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    user,
+		"data":    views[0],
 	})
 	return
 }
