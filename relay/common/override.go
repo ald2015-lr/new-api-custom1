@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
@@ -170,9 +171,13 @@ func ApplyParamOverride(jsonData []byte, paramOverride map[string]any, condition
 
 	operations, ok, err := parseOperations(paramOverride)
 	if err != nil {
-		return nil, fmt.Errorf("invalid param override: %w", err)
+		// Stored before saving checked it. Such rules never applied: the channel
+		// goes on without them, and "operations" is no field for the upstream.
+		if _, logged := unreadableOverrides.LoadOrStore(err.Error(), true); !logged {
+			common.SysError(common.LogText("a channel's param override has operations that cannot be read, none of them is applied: %v", err))
+		}
 	}
-	if ok {
+	if ok || err != nil {
 		legacyOverride := buildLegacyParamOverride(paramOverride)
 		if len(legacyOverride) > 0 {
 			if err := applyOperationsLegacy(doc, legacyOverride, auditRecorder); err != nil {
@@ -189,6 +194,9 @@ func ApplyParamOverride(jsonData []byte, paramOverride map[string]any, condition
 	}
 	return doc.Bytes(), nil
 }
+
+// unreadableOverrides has the mistakes in stored overrides that were logged.
+var unreadableOverrides sync.Map
 
 // ValidateParamOverride checks a param override before it is stored: a JSON
 // object whose operations, if any, can all be read.

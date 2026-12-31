@@ -100,9 +100,9 @@ func TestApplyParamOverrideMixedLegacyAndOperations(t *testing.T) {
 	assertJSONEqual(t, `{"model":"gpt-4","temperature":0.2,"top_p":0.95}`, string(out))
 }
 
-// A rule that cannot be read is a mistake in the override. The rules beside
-// it must not be dropped silently, nor "operations" sent upstream as a field.
-func TestParamOverrideRejectsUnreadableOperations(t *testing.T) {
+// Rules that cannot be read are refused when they are saved. A channel that has
+// some already goes on without them, and does not send "operations" upstream.
+func TestUnreadableParamOverrideOperations(t *testing.T) {
 	const good = `{"path":"temperature","mode":"set","value":0.1}`
 	for _, tc := range []struct{ name, override, want string }{
 		{"missing mode", `{"operations":[` + good + `,{"path":"top_p","value":1}]}`, "operation 2: mode is required"},
@@ -114,8 +114,10 @@ func TestParamOverrideRejectsUnreadableOperations(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var override map[string]any
 			require.NoError(t, common2.UnmarshalJsonStr(tc.override, &override))
-			_, err := ApplyParamOverride([]byte(`{"model":"gpt-4","top_p":0.5}`), override, nil)
-			require.ErrorContains(t, err, tc.want)
+			override["temperature"] = 0.2
+			body, err := ApplyParamOverride([]byte(`{"model":"gpt-4","top_p":0.5}`), override, nil)
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"model":"gpt-4","top_p":0.5,"temperature":0.2}`, string(body))
 			require.ErrorContains(t, ValidateParamOverride(tc.override), tc.want)
 		})
 	}
