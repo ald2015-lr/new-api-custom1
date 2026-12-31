@@ -8814,6 +8814,7 @@
     "The record could not be loaded": "Не удалось загрузить запись",
     "The records begin on {{time}}. Earlier calls are not listed.": "Записи начинаются с {{time}}. Более ранние вызовы не показаны.",
     "The redemption code of this refund was already redeemed": "Код активации этого возврата уже использован",
+    "The refresh interval must be a whole number from 1 to {{max}} minutes": "Интервал обновления должен быть целым числом минут от 1 до {{max}}",
     "The refund does not exist": "Возврат не существует",
     "The refund period must be an integer between 1 and {{max}} days": "Период возврата должен быть целым числом от 1 до {{max}} дней",
     "The refund was already taken back": "Возврат уже отозван",

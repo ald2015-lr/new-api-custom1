@@ -18,7 +18,7 @@ type QuotaData struct {
 	Id                  int    `json:"id"`
 	UserID              int    `json:"user_id" gorm:"index"`
 	Username            string `json:"username" gorm:"index:idx_qdt_model_user_name,priority:2;size:64;default:''"`
-	ModelName           string `json:"model_name" gorm:"index:idx_qdt_model_user_name,priority:1;size:64;default:''"`
+	ModelName           string `json:"model_name" gorm:"index:idx_qdt_model_user_name,priority:1;size:255;default:''"` // AbilityModelMaxLength, see migrateQuotaDataModelNameLength
 	CreatedAt           int64  `json:"created_at" gorm:"bigint;index:idx_qdt_created_at,priority:2"`
 	UseGroup            string `json:"use_group" gorm:"index;size:64;default:''"`
 	TokenID             int    `json:"token_id" gorm:"index;default:0"`
@@ -49,15 +49,19 @@ type QuotaDataLogParams struct {
 	NodeName            string
 }
 
+const maxDataExportIntervalMinutes = 24 * 60
+
 // StartQuotaDataUpdater saves the dashboard data every DataExportInterval. When
-// the server stops, SaveUsageDuringShutdown saves what is left.
+// the server stops, SaveUsageDuringShutdown saves what is left. A stored
+// interval that the settings refuse now is read as the nearest valid one: 0
+// would save without a pause, and so would one that overflows.
 func StartQuotaDataUpdater() {
 	go func() {
 		for {
 			if common.DataExportEnabled {
 				SaveQuotaDataCache()
 			}
-			time.Sleep(time.Duration(max(1, common.DataExportInterval)) * time.Minute)
+			time.Sleep(time.Duration(min(max(1, common.DataExportInterval), maxDataExportIntervalMinutes)) * time.Minute)
 		}
 	}()
 }

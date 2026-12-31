@@ -348,3 +348,33 @@ WHERE schemaname = current_schema()
 		})
 	}
 }
+
+// A deleted group keeps its row. MySQL has no partial index, so there the row
+// would still own its name.
+func TestDeletedPrefillGroupsLeaveTheirNamesFree(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			useInviteTestDatabase(t, dialect, "prefill_name_", &PrefillGroup{})
+			group := func(name string) *PrefillGroup {
+				return &PrefillGroup{Name: name, Type: "model", Items: JSONValue(`["gpt-test"]`)}
+			}
+			for _, name := range []string{"first", "second"} {
+				deleted := group(name)
+				require.NoError(t, deleted.Insert())
+				require.NoError(t, DeletePrefillGroupByID(deleted.Id))
+			}
+
+			again := group("first")
+			require.NoError(t, again.Insert())
+			again.Name = "second"
+			require.NoError(t, again.Update())
+			require.Error(t, group("second").Insert(), "a group in use keeps its name")
+
+			groups, err := GetAllPrefillGroups("")
+			require.NoError(t, err)
+			require.Len(t, groups, 1)
+			assert.Equal(t, again.Id, groups[0].Id)
+			assert.Equal(t, "second", groups[0].Name)
+		})
+	}
+}

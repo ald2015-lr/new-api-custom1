@@ -8814,6 +8814,7 @@
     "The record could not be loaded": "The record could not be loaded",
     "The records begin on {{time}}. Earlier calls are not listed.": "The records begin on {{time}}. Earlier calls are not listed.",
     "The redemption code of this refund was already redeemed": "The redemption code of this refund was already redeemed",
+    "The refresh interval must be a whole number from 1 to {{max}} minutes": "The refresh interval must be a whole number from 1 to {{max}} minutes",
     "The refund does not exist": "The refund does not exist",
     "The refund period must be an integer between 1 and {{max}} days": "The refund period must be an integer between 1 and {{max}} days",
     "The refund was already taken back": "The refund was already taken back",

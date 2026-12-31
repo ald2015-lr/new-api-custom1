@@ -241,18 +241,22 @@ func GetChannel(
 	if err != nil {
 		return nil, err
 	}
-	abilities = filterAbilitiesByConstraints(abilities, model, filters)
+	abilities, quotaExhausted := dropQuotaExhaustedAbilities(filterAbilitiesByConstraints(abilities, model, filters))
 	// Like the memory cache, retry with the routing name (for example without
-	// @ modifiers) when no channel serves the exact name.
+	// @ modifiers) when no channel serves the exact name, or all that do have
+	// reached their quota limit.
 	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
 		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&abilities).Error
 		if err != nil {
 			return nil, err
 		}
-		abilities = filterAbilitiesByConstraints(abilities, model, filters)
+		var normalizedExhausted *ChannelQuotaExhaustedError
+		abilities, normalizedExhausted = dropQuotaExhaustedAbilities(filterAbilitiesByConstraints(abilities, model, filters))
+		if quotaExhausted == nil {
+			quotaExhausted = normalizedExhausted
+		}
 	}
-	abilities, quotaExhausted := dropQuotaExhaustedAbilities(abilities)
-	if quotaExhausted != nil {
+	if len(abilities) == 0 && quotaExhausted != nil {
 		return nil, quotaExhausted
 	}
 	abilities, freeKeyExhausted := dropGeminiFreeKeyExhaustedAbilities(abilities, model, tried)

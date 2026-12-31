@@ -169,6 +169,54 @@ func TestUpdateChannelStatusPersistsMultiKeyState(t *testing.T) {
 	assert.Equal(t, 1, stored.ChannelInfo.MultiKeyPollingIndex)
 }
 
+// Without the memory cache the polling cursor is stored with the key statuses.
+// A request that read the channel before a key was disabled or deleted moves
+// the cursor only: it neither brings back an older status nor uses such a key.
+func TestPollingKeyChoiceKeepsNewerKeyStatuses(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	setMemoryCache(false)
+	channel := Channel{
+		Name: "polling-statuses", Key: "key-a\nkey-b\nkey-c", Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-4o",
+		ChannelInfo: ChannelInfo{
+			IsMultiKey: true, MultiKeySize: 3, MultiKeyMode: constant.MultiKeyModePolling, MultiKeyPollingIndex: 1,
+			MultiKeyStatusList: map[int]int{2: common.ChannelStatusManuallyDisabled},
+		},
+	}
+	require.NoError(t, channel.Insert())
+	read := func() *Channel {
+		selected, err := CacheGetChannel(channel.Id)
+		require.NoError(t, err)
+		return selected
+	}
+
+	early := read()
+	require.True(t, UpdateChannelStatus(channel.Id, "key-b", common.ChannelStatusAutoDisabled, "provider rejected key"))
+	key, index, keyErr := early.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	assert.Equal(t, "key-a", key)
+	assert.Zero(t, index)
+	stored := read()
+	assert.Equal(t, map[int]int{1: common.ChannelStatusAutoDisabled, 2: common.ChannelStatusManuallyDisabled}, stored.ChannelInfo.MultiKeyStatusList)
+	assert.Equal(t, "provider rejected key", stored.ChannelInfo.MultiKeyDisabledReason[1])
+	assert.Equal(t, 1, stored.ChannelInfo.MultiKeyPollingIndex)
+
+	// Deleting key-a moves the disabled keys up.
+	early = read()
+	_, err := UpdateChannelLockedAs(channel.Id, "", func(stored *Channel) error {
+		stored.Key = "key-b\nkey-c\nkey-d"
+		stored.ChannelInfo.MultiKeyStatusList = map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}
+		return nil
+	})
+	require.NoError(t, err)
+	key, index, keyErr = early.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	assert.Equal(t, "key-d", key)
+	assert.Equal(t, 2, index)
+	stored = read()
+	assert.Equal(t, map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}, stored.ChannelInfo.MultiKeyStatusList)
+	assert.Zero(t, stored.ChannelInfo.MultiKeyPollingIndex)
+}
+
 // writeAfterNextChannelRead stands for another node: right after the next
 // read of the channel, before the writer under test writes, it stores the
 // columns write returns for the channel it reads.

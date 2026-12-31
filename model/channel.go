@@ -226,16 +226,30 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 		return channel.Key, 0, nil
 	}
 
+	lock := GetChannelPollingLock(channel.Id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	if channel.ChannelInfo.MultiKeyMode == constant.MultiKeyModePolling && !common.MemoryCacheEnabled {
+		// The cursor is stored below, in one column with the key statuses. This
+		// channel was read before the lock: a key may have been disabled or
+		// deleted since, by a save that held it (lockKeyStatuses).
+		stored, err := GetChannelById(channel.Id, true)
+		if err != nil {
+			return "", 0, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		}
+		channel.Key, channel.Keys, channel.ChannelInfo = stored.Key, nil, stored.ChannelInfo
+		if !channel.ChannelInfo.IsMultiKey {
+			return channel.Key, 0, nil
+		}
+	}
+
 	// Obtain all keys (split by \n)
 	keys := channel.GetKeys()
 	if len(keys) == 0 {
 		// No keys available, return error, should disable the channel
 		return "", 0, types.NewError(errors.New("no keys available"), types.ErrorCodeChannelNoAvailableKey)
 	}
-
-	lock := GetChannelPollingLock(channel.Id)
-	lock.Lock()
-	defer lock.Unlock()
 
 	statusList := channel.ChannelInfo.MultiKeyStatusList
 	// helper to get key status, default to enabled when missing
@@ -271,9 +285,13 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 	case constant.MultiKeyModePolling:
 		// Use channel-specific lock to ensure thread-safe polling
 
-		channelInfo, err := CacheGetChannelInfo(channel.Id)
-		if err != nil {
-			return "", 0, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		channelInfo := &channel.ChannelInfo
+		if common.MemoryCacheEnabled {
+			cached, err := CacheGetChannelInfo(channel.Id)
+			if err != nil {
+				return "", 0, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+			}
+			channelInfo = cached
 		}
 		defer func() {
 			if common.DebugEnabled {

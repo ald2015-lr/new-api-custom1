@@ -8814,6 +8814,7 @@
     "The record could not be loaded": "Impossible de charger l’enregistrement",
     "The records begin on {{time}}. Earlier calls are not listed.": "Les enregistrements commencent le {{time}}. Les appels antérieurs ne sont pas listés.",
     "The redemption code of this refund was already redeemed": "Le code d'échange de ce remboursement a déjà été utilisé",
+    "The refresh interval must be a whole number from 1 to {{max}} minutes": "L'intervalle d'actualisation doit être un nombre entier de 1 à {{max}} minutes",
     "The refund does not exist": "Le remboursement n'existe pas",
     "The refund period must be an integer between 1 and {{max}} days": "La période de remboursement doit être un nombre entier de 1 à {{max}} jours",
     "The refund was already taken back": "Le remboursement a déjà été repris",

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
@@ -106,6 +107,39 @@ func TestUpdateModelRequestRateLimitModelKeepsRulesOnInvalidValue(t *testing.T) 
 // one, then by every prefix or suffix rule matching its requested name, that
 // name without its @ modifiers, or its routing name, in key order. Only exact
 // rules are found by name.
+// The periodic option sync replaces the group limits while requests look them
+// up: it waits for the readers, and a value it cannot read changes nothing.
+func TestUpdateModelRequestRateLimitGroupReplacesTheLimitsAsAWhole(t *testing.T) {
+	original := ModelRequestRateLimitGroup2JSONString()
+	t.Cleanup(func() { require.NoError(t, UpdateModelRequestRateLimitGroupByJSONString(original)) })
+	require.NoError(t, UpdateModelRequestRateLimitGroupByJSONString(`{"vip": [10, 5], "old": [1, 1]}`))
+
+	require.Error(t, UpdateModelRequestRateLimitGroupByJSONString(`{"vip": [20, 10], "old": "none"}`))
+	total, success, found := GetGroupRateLimit("vip")
+	assert.Equal(t, []any{10, 5, true}, []any{total, success, found})
+
+	ModelRequestRateLimitMutex.RLock()
+	updated := make(chan error, 1)
+	go func() { updated <- UpdateModelRequestRateLimitGroupByJSONString(`{"vip": [20, 10]}`) }()
+	// A waiting writer keeps new readers out.
+	waits := assert.Eventually(t, func() bool {
+		if ModelRequestRateLimitMutex.TryRLock() {
+			ModelRequestRateLimitMutex.RUnlock()
+			return false
+		}
+		return true
+	}, 2*time.Second, time.Millisecond)
+	if waits {
+		assert.Contains(t, ModelRequestRateLimitGroup, "old")
+	}
+	ModelRequestRateLimitMutex.RUnlock()
+	require.NoError(t, <-updated)
+	total, success, found = GetGroupRateLimit("vip")
+	assert.Equal(t, []any{20, 10, true}, []any{total, success, found})
+	_, _, found = GetGroupRateLimit("old")
+	assert.False(t, found)
+}
+
 func TestFindModelRequestRateLimitRulesReturnsTheExactRuleThenMatchingPatterns(t *testing.T) {
 	previous := ModelRequestRateLimitModel2JSONString()
 	t.Cleanup(func() { require.NoError(t, UpdateModelRequestRateLimitModelByJSONString(previous)) })

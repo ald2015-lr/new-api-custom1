@@ -626,6 +626,58 @@ func TestSubscriptionUsageDatabaseMatrix(t *testing.T) {
 	}
 }
 
+// A plan whose reset period became longer, or never, leaves subscriptions with
+// a reset time that passes without a reset. They keep their usage and get the
+// reset time of the plan as it is now: a time left in the past would bring them
+// back to the task without end, ahead of those whose reset is due.
+func TestDueSubscriptionsFollowALongerResetPeriod(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			useUsageDB(t, dialect)
+			now := GetDBTimestamp()
+			lastReset, end := now-3600, now+90*86400
+			plans := map[int]*SubscriptionPlan{
+				31: {QuotaResetPeriod: SubscriptionResetNever},
+				32: {QuotaResetPeriod: SubscriptionResetCustom, QuotaResetCustomSeconds: 30 * 86400},
+				33: {QuotaResetPeriod: SubscriptionResetCustom, QuotaResetCustomSeconds: 120 * 86400}, // after the end
+				34: {QuotaResetPeriod: SubscriptionResetCustom, QuotaResetCustomSeconds: 1800},
+			}
+			for id, plan := range plans {
+				plan.Id, plan.Title, plan.DurationUnit, plan.DurationValue, plan.TotalAmount = id, "Reset", SubscriptionDurationMonth, 3, 100
+				seedSubscriptionResetPlan(t, plan)
+				InvalidateSubscriptionPlanCache(id)
+			}
+			for i, planId := range []int{31, 31, 32, 32, 33, 34} {
+				seedSubscriptionResetSub(t, &UserSubscription{
+					Id: i + 1, UserId: 1, PlanId: planId, AmountTotal: 100, AmountUsed: 40, Status: "active",
+					StartTime: lastReset, EndTime: end, LastResetTime: lastReset, NextResetTime: now - 60 + int64(i),
+				})
+			}
+
+			calls := 0
+			for ; calls < 10; calls++ {
+				changed, err := ResetDueSubscriptions(2)
+				require.NoError(t, err)
+				if changed < 2 {
+					break
+				}
+			}
+			assert.Equal(t, 3, calls, "the task ends once the six subscriptions are done")
+			for id, want := range map[int][3]int64{
+				1: {40, lastReset, 0},
+				2: {40, lastReset, 0},
+				3: {40, lastReset, lastReset + 30*86400},
+				4: {40, lastReset, lastReset + 30*86400},
+				5: {40, lastReset, 0},
+				6: {0, lastReset + 2*1800, lastReset + 3*1800},
+			} {
+				sub := getSubscriptionResetSub(t, id)
+				assert.Equal(t, want, [3]int64{sub.AmountUsed, sub.LastResetTime, sub.NextResetTime}, "subscription %d", id)
+			}
+		})
+	}
+}
+
 // The subscription is read before the transaction, whose last statement before
 // COMMIT takes the only lock on its row. The settlement has nothing else in its
 // transaction, which only tells whether a lost connection leaves the result open.

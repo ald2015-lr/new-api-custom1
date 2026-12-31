@@ -168,6 +168,8 @@
   "failed to end the refund attempts of task %s: %s": "停止任务 %s 的退款重试失败: %s",
   "failed to look for failed tasks without a refund: %s": "查找没退款的失败任务时出错: %s",
   "Widened channels.group from %d to %d characters": "channels.group 已从 %d 个字符加宽到 %d 个字符",
+  "Widened quota_data.model_name from %d to %d characters": "quota_data.model_name 已从 %d 个字符加宽到 %d 个字符",
+  "quota_data.model_name was not widened, models with a longer name are missing on the dashboard. To widen it, run at a quiet time: %s: %v": "quota_data.model_name 没有加宽，名字更长的模型不会出现在看板上。需要的话请在空闲时执行：%s（原因：%v）",
   "a save is tried again after a database error (attempt %d of %d): %v": "数据库出错，保存重试（第 %d 次，最多 %d 次）: %v",
   "failed to store the NovelAI account reading of channel #%d: %v": "保存 NovelAI 渠道 #%d 的账号读取结果失败：%v",
   "NovelAI channel #%d: no root user accepted the notice %s": "NovelAI 渠道 #%d：通知 %s 没有发给任何 root 用户",

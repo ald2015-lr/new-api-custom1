@@ -1539,13 +1539,19 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 }
 
 // advanceSubscriptionPeriod brings sub to its current quota period and returns
-// the columns that changed: none when no reset is due.
+// the columns that changed: none when no reset is due. A reset time that has
+// passed always changes, also when the plan's period is longer or never now and
+// the usage stays: ResetDueSubscriptions would find sub again at once.
 func advanceSubscriptionPeriod(sub *UserSubscription, plan *SubscriptionPlan, now int64) []string {
 	if sub.NextResetTime > 0 && sub.NextResetTime > now {
 		return nil
 	}
 	if NormalizeResetPeriod(plan.QuotaResetPeriod) == SubscriptionResetNever {
-		return nil
+		if sub.NextResetTime == 0 {
+			return nil
+		}
+		sub.NextResetTime = 0
+		return []string{"next_reset_time"}
 	}
 	baseUnix := sub.LastResetTime
 	if baseUnix <= 0 {
@@ -1560,7 +1566,11 @@ func advanceSubscriptionPeriod(sub *UserSubscription, plan *SubscriptionPlan, no
 		next = calcNextResetTime(base, plan, sub.quotaResetEnd())
 	}
 	if !advanced {
-		if sub.NextResetTime == 0 && next > 0 {
+		if sub.NextResetTime > 0 {
+			sub.NextResetTime = next
+			return []string{"next_reset_time"}
+		}
+		if next > 0 {
 			sub.NextResetTime = next
 			sub.LastResetTime = base.Unix()
 			return []string{"last_reset_time", "next_reset_time"}

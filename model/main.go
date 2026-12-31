@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -420,6 +421,9 @@ func migrateTables(tables []any) error {
 	}
 	if err := migrateChannelGroupLength(); err != nil {
 		return err
+	}
+	if !migrateQuotaDataModelNameLength() {
+		incomplete = true
 	}
 	if err := migrateOptionPrimaryKey(DB); err != nil {
 		common.SysError(common.LogText("failed to migrate options primary key: %s", err.Error()))
@@ -876,6 +880,41 @@ func migrateChannelGroupLength() error {
 	}
 	common.SysLog(common.LogText("Widened channels.group from %d to %d characters", length.Int64, ChannelGroupMaxLength))
 	return nil
+}
+
+// migrateQuotaDataModelNameLength widens quota_data.model_name, which held 64
+// characters while a channel lists models of up to AbilityModelMaxLength: the
+// usage of a longer one was never stored. It is needed for the reason given at
+// migrateChannelGroupLength, and as safe to run every time. It reports false
+// when that failed; the start goes on all the same.
+//
+// quota_data can have millions of rows, so MySQL may only change the table's
+// definition: where it would copy the table (a character set of at most three
+// bytes per character) it refuses, and the column stays as it is.
+func migrateQuotaDataModelNameLength() bool {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) || !DB.Migrator().HasTable(&QuotaData{}) {
+		return true
+	}
+	schemaName, alterSQL, inPlace := "DATABASE()", fmt.Sprintf("ALTER TABLE quota_data MODIFY COLUMN model_name varchar(%d) DEFAULT ''", AbilityModelMaxLength), ", ALGORITHM=INPLACE"
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		schemaName, alterSQL, inPlace = "current_schema()", fmt.Sprintf("ALTER TABLE quota_data ALTER COLUMN model_name TYPE varchar(%d)", AbilityModelMaxLength), ""
+	}
+	var length sql.NullInt64
+	err := DB.Raw("SELECT character_maximum_length FROM information_schema.columns WHERE table_schema = " + schemaName +
+		" AND table_name = 'quota_data' AND column_name = 'model_name'").Scan(&length).Error
+	if err == nil && (!length.Valid || length.Int64 >= AbilityModelMaxLength) {
+		return true
+	}
+	if err == nil {
+		err = DB.Exec(alterSQL + inPlace).Error
+	}
+	if err == nil {
+		common.SysLog(common.LogText("Widened quota_data.model_name from %d to %d characters", length.Int64, AbilityModelMaxLength))
+		return true
+	}
+	common.SysError(common.LogText("quota_data.model_name was not widened, models with a longer name are missing on the dashboard. To widen it, run at a quiet time: %s: %v", alterSQL, err))
+	var mysqlErr *mysqldriver.MySQLError
+	return errors.As(err, &mysqlErr) && (mysqlErr.Number == 1845 || mysqlErr.Number == 1846) // it would copy the table
 }
 
 // migrateSubscriptionPlanPriceAmount migrates price_amount column from float/double to decimal(10,6)

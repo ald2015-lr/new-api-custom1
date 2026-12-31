@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -652,4 +653,51 @@ func TestEnabledModelsCacheServesWithoutAbilityQueries(t *testing.T) {
 	assert.ElementsMatch(t, []string{"gpt-4o", "gpt-4.1", "o3"}, GetGroupEnabledModelsCached("default"))
 	assert.ElementsMatch(t, []string{"gpt-4o", "gpt-4.1", "o3"}, GetEnabledModelsCached())
 	assert.EqualValues(t, 2, queries.Load(), "the database is read while the memory cache is off")
+}
+
+// A channel that reached its quota limit serves a model as little as one that
+// does not list it: the channels that list the wildcard name are asked next,
+// from the memory cache as from the database.
+func TestExhaustedChannelsLeaveTheWildcardNameToOthers(t *testing.T) {
+	forEachChannelCacheDatabase(t, func(t *testing.T, dialect string) {
+		waitForChannelQuotaLimitReload(t)
+		resetChannelQuotaLimitSnapshot()
+		t.Cleanup(resetChannelQuotaLimitSnapshot)
+		limit := func(ids ...int) {
+			limits := map[int]ChannelQuotaLimit{}
+			for _, id := range ids {
+				limits[id] = ChannelQuotaLimit{ChannelId: id, LimitCount: 1, UsedCount: 1, Message: fmt.Sprintf("channel %d is used up", id)}
+			}
+			channelQuotaLimitCurrent.Store(&channelQuotaLimitSnapshot{limits: limits, loadedAt: time.Now(), complete: true})
+		}
+		limit()
+		require.NoError(t, (&Channel{Id: 83001, Name: "full name", Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-4-gizmo-g-1"}).Insert())
+		require.NoError(t, (&Channel{Id: 83002, Name: "wildcard", Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-4-gizmo-*"}).Insert())
+		InitChannelCache()
+
+		for _, cached := range []bool{true, false} {
+			setMemoryCache(cached)
+			for _, tc := range []struct {
+				exhausted []int
+				want      int
+				message   string
+			}{
+				{nil, 83001, ""},
+				{[]int{83002}, 83001, ""},
+				{[]int{83001}, 83002, ""},
+				{[]int{83001, 83002}, 0, "channel 83001 is used up"},
+			} {
+				limit(tc.exhausted...)
+				channel, err := GetRandomSatisfiedChannel("default", "gpt-4-gizmo-g-1", 0, nil)
+				if tc.want == 0 {
+					var exhausted *ChannelQuotaExhaustedError
+					require.ErrorAs(t, err, &exhausted, "cached=%t", cached)
+					assert.Equal(t, tc.message, exhausted.Message, "cached=%t", cached)
+					continue
+				}
+				require.NoError(t, err, "cached=%t exhausted=%v", cached, tc.exhausted)
+				assert.Equal(t, tc.want, channel.Id, "cached=%t exhausted=%v", cached, tc.exhausted)
+			}
+		}
+	})
 }

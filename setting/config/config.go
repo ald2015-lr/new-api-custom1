@@ -24,8 +24,16 @@ func NewConfigManager() *ConfigManager {
 	}
 }
 
+// registeredDefaults holds the fields each config had when it was registered,
+// by the pointer it was registered with. A struct field is decoded on top of
+// them.
+var registeredDefaults sync.Map
+
 // Register 注册一个配置模块
 func (cm *ConfigManager) Register(name string, config any) {
+	if defaults, err := configToMap(config); err == nil {
+		registeredDefaults.Store(config, defaults)
+	}
 	cm.mutex.Lock()
 	defer cm.mutex.Unlock()
 	cm.configs[name] = config
@@ -277,10 +285,23 @@ func updateConfigFromMap(config any, configMap map[string]string) error {
 			}
 			field.Set(fresh.Elem())
 		case reflect.Struct:
-			err := json.Unmarshal([]byte(strValue), field.Addr().Interface())
-			if err != nil {
+			// As with the lists: such a type replaces its value itself.
+			if own, ok := field.Addr().Interface().(json.Unmarshaler); ok {
+				_ = json.Unmarshal([]byte(strValue), own)
 				continue
 			}
+			// Members the JSON leaves out get the registered default, as after
+			// a restart, not the value in force: {} clears the setting.
+			fresh := reflect.New(field.Type())
+			if defaults, ok := registeredDefaults.Load(config); ok {
+				if value := defaults.(map[string]string)[key]; value != "" {
+					_ = json.Unmarshal([]byte(value), fresh.Interface())
+				}
+			}
+			if err := json.Unmarshal([]byte(strValue), fresh.Interface()); err != nil {
+				continue
+			}
+			field.Set(fresh.Elem())
 		}
 	}
 

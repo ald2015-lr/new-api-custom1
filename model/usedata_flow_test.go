@@ -650,6 +650,91 @@ func TestSaveQuotaDataCacheDatabaseMatrix(t *testing.T) {
 	}
 }
 
+// quota_data.model_name held 64 characters, fewer than a channel may list, so
+// MySQL and PostgreSQL refused the usage of such a model at every save. A start
+// widens the column once and keeps the rows, the default and the indexes, also
+// those of BuildLargeIndexes; a new database has it wide.
+func TestQuotaDataKeepsLongModelNames(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			recorder := useSchemaTestDB(t, dialect)
+			withoutSchemaMigrationPause(t)
+			long := strings.Repeat("m", AbilityModelMaxLength)
+			save := func(user int) {
+				t.Helper()
+				LogQuotaData(QuotaDataLogParams{UserID: user, Username: "alice", ModelName: long, CreatedAt: quotaDataTestHour, Quota: 10, TokenUsed: 1})
+				SaveQuotaDataCache()
+				var rows []QuotaData
+				require.NoError(t, DB.Where("user_id = ?", user).Find(&rows).Error)
+				require.Len(t, rows, 1)
+				assert.Equal(t, long, rows[0].ModelName)
+			}
+			modelNameColumn := func() gorm.ColumnType {
+				t.Helper()
+				columns, err := DB.Migrator().ColumnTypes(&QuotaData{})
+				require.NoError(t, err)
+				return columns[slices.IndexFunc(columns, func(column gorm.ColumnType) bool { return column.Name() == "model_name" })]
+			}
+			require.NoError(t, migrateDB())
+			save(1)
+			if dialect == "sqlite" {
+				return // it keeps no length
+			}
+
+			require.NoError(t, DB.Where("1 = 1").Delete(&QuotaData{}).Error)
+			narrow := "ALTER TABLE quota_data MODIFY COLUMN model_name varchar(64) DEFAULT ''"
+			if dialect == "postgres" {
+				narrow = "ALTER TABLE quota_data ALTER COLUMN model_name TYPE varchar(64)"
+			}
+			require.NoError(t, DB.Exec(narrow).Error)
+			old := QuotaData{UserID: 2, Username: "bob", ModelName: strings.Repeat("模", 64), CreatedAt: quotaDataTestHour, Count: 3, Quota: 30}
+			require.NoError(t, DB.Create(&old).Error)
+			require.NoError(t, BuildLargeIndexes(func(string) {}, func(time.Duration) {}, func(string, time.Duration) {}))
+			indexes, err := tableIndexes(DB, common.MainDatabaseType(), "quota_data")
+			require.NoError(t, err)
+
+			recorder.reset()
+			require.NoError(t, migrateDB())
+			mutations := recorder.schemaMutations()
+			require.Len(t, mutations, 1)
+			assert.Contains(t, mutations[0], "model_name")
+			recorder.reset()
+			t.Setenv("FORCE_SCHEMA_CHECK", "true")
+			require.NoError(t, migrateDB())
+			assert.Empty(t, recorder.schemaMutations())
+
+			var kept QuotaData
+			require.NoError(t, DB.First(&kept, old.Id).Error)
+			assert.Equal(t, old, kept)
+			after, err := tableIndexes(DB, common.MainDatabaseType(), "quota_data")
+			require.NoError(t, err)
+			assert.Equal(t, indexes, after)
+			column := modelNameColumn()
+			length, _ := column.Length()
+			assert.EqualValues(t, AbilityModelMaxLength, length)
+			value, hasDefault := column.DefaultValue()
+			assert.True(t, hasDefault)
+			assert.Empty(t, value)
+			save(3)
+
+			// MySQL would copy a table of this character set. It is left alone,
+			// and so the start neither waits nor fails.
+			if dialect == "mysql" {
+				require.NoError(t, DB.Where("1 = 1").Delete(&QuotaData{}).Error)
+				require.NoError(t, DB.Exec("ALTER TABLE quota_data CONVERT TO CHARACTER SET utf8mb3").Error)
+				require.NoError(t, DB.Exec(narrow).Error)
+				recorder.reset()
+				require.NoError(t, migrateDB())
+				mutations := recorder.schemaMutations()
+				require.Len(t, mutations, 1)
+				assert.Contains(t, mutations[0], "ALGORITHM=INPLACE")
+				length, _ := modelNameColumn().Length()
+				assert.EqualValues(t, 64, length)
+			}
+		})
+	}
+}
+
 // seedDashboardUsage stores three days of usage of 60 users: more than the
 // users tab tells apart. User 1 was renamed after the first day, user 60 is
 // gone, model names differ in case only, and the rows of an old version have no

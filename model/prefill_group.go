@@ -91,7 +91,18 @@ func (g *PrefillGroup) Insert() error {
 	now := common.GetTimestamp()
 	g.CreatedTime = now
 	g.UpdatedTime = now
-	return DB.Create(g).Error
+	return g.takeName(func(tx *gorm.DB) error { return tx.Create(g).Error })
+}
+
+// takeName writes the group after removing deleted groups of its name. MySQL
+// has no partial index: uk_prefill_name counts their rows there as well.
+func (g *PrefillGroup) takeName(write func(tx *gorm.DB) error) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Unscoped().Where("name = ? AND deleted_at IS NOT NULL", g.Name).Delete(&PrefillGroup{}).Error; err != nil {
+			return err
+		}
+		return write(tx)
+	})
 }
 
 // IsPrefillGroupNameDuplicated 检查组名称是否重复（排除自身 ID）
@@ -107,7 +118,7 @@ func IsPrefillGroupNameDuplicated(id int, name string) (bool, error) {
 // Update 更新组
 func (g *PrefillGroup) Update() error {
 	g.UpdatedTime = common.GetTimestamp()
-	return DB.Save(g).Error
+	return g.takeName(func(tx *gorm.DB) error { return tx.Save(g).Error })
 }
 
 // DeleteByID 根据 ID 删除组

@@ -8814,6 +8814,7 @@
     "The record could not be loaded": "記錄載入失敗",
     "The records begin on {{time}}. Earlier calls are not listed.": "記錄從 {{time}} 開始，更早的呼叫沒有列出。",
     "The redemption code of this refund was already redeemed": "這筆退款的兌換碼已經兌換了",
+    "The refresh interval must be a whole number from 1 to {{max}} minutes": "重新整理間隔必須是 1 到 {{max}} 分鐘之間的整數",
     "The refund does not exist": "退款記錄不存在",
     "The refund period must be an integer between 1 and {{max}} days": "最多可查天數必須是 1 到 {{max}} 的整數",
     "The refund was already taken back": "這筆退款已經收回",

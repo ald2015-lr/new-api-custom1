@@ -8814,6 +8814,7 @@
     "The record could not be loaded": "Không tải được bản ghi",
     "The records begin on {{time}}. Earlier calls are not listed.": "Bản ghi bắt đầu từ {{time}}. Các lệnh gọi trước đó không được liệt kê.",
     "The redemption code of this refund was already redeemed": "Mã đổi thưởng của lần hoàn tiền này đã được đổi",
+    "The refresh interval must be a whole number from 1 to {{max}} minutes": "Khoảng thời gian làm mới phải là số nguyên từ 1 đến {{max}} phút",
     "The refund does not exist": "Lần hoàn tiền không tồn tại",
     "The refund period must be an integer between 1 and {{max}} days": "Khoảng thời gian hoàn tiền phải là số nguyên từ 1 đến {{max}} ngày",
     "The refund was already taken back": "Lần hoàn tiền này đã được thu hồi",

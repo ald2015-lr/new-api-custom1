@@ -70,7 +70,9 @@ func TestStripeWebhookEnabledRequiresComplianceAndWebhookSecret(t *testing.T) {
 	require.False(t, isStripeWebhookEnabled())
 }
 
-func TestCreemWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
+// The webhook also reports plans, and what somebody was paying for when the
+// last product was taken off sale.
+func TestCreemWebhookEnabledRequiresComplianceAndWebhookSecret(t *testing.T) {
 	confirmPaymentComplianceForTest(t)
 	originalAPIKey := setting.CreemApiKey
 	originalProducts := setting.CreemProducts
@@ -85,11 +87,16 @@ func TestCreemWebhookEnabledRequiresTopUpAndWebhookConfig(t *testing.T) {
 	setting.CreemApiKey = "creem_api_key"
 	setting.CreemProducts = `[{"productId":"prod_123"}]`
 	require.False(t, isCreemWebhookEnabled())
+	require.True(t, isCreemTopUpEnabled())
 
 	setting.CreemWebhookSecret = "creem_secret"
 	require.True(t, isCreemWebhookEnabled())
 
 	setting.CreemProducts = "[]"
+	require.True(t, isCreemWebhookEnabled())
+	require.False(t, isCreemTopUpEnabled())
+
+	operation_setting.GetPaymentSetting().ComplianceConfirmed = false
 	require.False(t, isCreemWebhookEnabled())
 }
 
