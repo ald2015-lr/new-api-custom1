@@ -1,12 +1,14 @@
 package model
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,8 +17,10 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/gin-gonic/gin"
 	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -729,7 +733,7 @@ func TestOptionSavesWriteOnlyDifferencesAndNothingUnloadable(t *testing.T) {
 		for key, value := range map[string]string{
 			"UserUsableGroups": `{"default":`, "GroupRatio": `{"default":"x"}`, "GroupGroupRatio": `{"default":1}`,
 			"TopupGroupRatio": `[]`, "AutoGroups": `{}`, "Chats": `{}`, "group_ratio_setting.group_special_usable_group": `{"a":"b"}`,
-			"fetch_setting.allowed_ports": `["80","9000-8000"]`, "payment_setting.amount_options": `[10,9.9]`,
+			"fetch_setting.allowed_ports": `["80","9000-8000"]`,
 		} {
 			assert.Error(t, UpdateOption(key, value), key)
 			assert.Empty(t, storedOption(t, key), "%s is not stored", key)
@@ -780,6 +784,53 @@ func TestAllowedPortsAreTheOnesStored(t *testing.T) {
 		assert.True(t, allows(1), "an empty list allows every port")
 		require.NoError(t, UpdateOption(key, `[443]`))
 		assert.Equal(t, []bool{false, true}, []bool{allows(80), allows(443)}, "after an empty list the next one is in force")
+	})
+}
+
+// Older versions of the payment page also stored decimal top-up amounts, which
+// no order can have. The list stays in force without them, the log names them
+// when the list changes, and they do not keep the page from being saved.
+func TestTopUpAmountsInForceAreTheWholeNumbersStored(t *testing.T) {
+	forEachOptionSaveDatabase(t, func(t *testing.T, db *gorm.DB) {
+		const key = "payment_setting.amount_options"
+		setting := operation_setting.GetPaymentSetting()
+		previous, previousFooter, previousWriter := setting.AmountOptions, common.Footer, gin.DefaultErrorWriter
+		t.Cleanup(func() {
+			setting.AmountOptions, common.Footer, gin.DefaultErrorWriter = previous, previousFooter, previousWriter
+		})
+		var logged bytes.Buffer
+		gin.DefaultErrorWriter = &logged
+		logLines := func() []string {
+			lines := slices.Collect(strings.Lines(logged.String()))
+			logged.Reset()
+			return lines
+		}
+
+		setting.AmountOptions = []int{10, 20, 50}
+		require.NoError(t, db.Create(&Option{Key: key, Value: "[5,9.9,30]"}).Error)
+		require.NoError(t, LoadOptionsFromDatabase())
+		assert.EqualValues(t, []int{5, 30}, setting.AmountOptions)
+		lines := logLines()
+		require.Len(t, lines, 1)
+		assert.Contains(t, lines[0], "9.9")
+
+		require.NoError(t, LoadOptionsFromDatabase())
+		assert.EqualValues(t, []int{5, 30}, setting.AmountOptions)
+		assert.Empty(t, logLines(), "a periodic reload of the same list")
+
+		saved := `[5,9.9,30,1e2,"7",null,0.5]`
+		require.NoError(t, UpdateOptionsBulk(map[string]string{key: saved, "Footer": "saved with the amounts"}))
+		assert.Equal(t, saved, storedOption(t, key))
+		assert.Equal(t, "saved with the amounts", common.Footer)
+		assert.EqualValues(t, []int{5, 30, 100}, setting.AmountOptions)
+		lines = logLines()
+		require.Len(t, lines, 1)
+		assert.Contains(t, lines[0], `9.9, "7", null, 0.5`)
+
+		require.NoError(t, UpdateOption(key, `[5,30]`))
+		require.NoError(t, UpdateOption(key, ``), "the page sends this for an emptied field")
+		assert.EqualValues(t, []int{5, 30}, setting.AmountOptions)
+		assert.Empty(t, logLines())
 	})
 }
 

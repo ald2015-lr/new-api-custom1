@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 	pancake "github.com/waffo-com/waffo-pancake-sdk-go"
@@ -77,20 +78,34 @@ func (e *WaffoPancakeWebhookEvent) NormalizedEventType() string {
 // newWaffoPancakeClientFromCreds so the operator can verify typed-but-not-
 // yet-saved credentials.
 func newWaffoPancakeClient() (*pancake.Client, error) {
-	return pancake.New(pancake.Config{
-		MerchantID: setting.WaffoPancakeMerchantID,
-		PrivateKey: setting.WaffoPancakePrivateKey,
-	})
+	return newWaffoPancakeClientFromCreds(setting.WaffoPancakeMerchantID, setting.WaffoPancakePrivateKey)
 }
 
+// newWaffoPancakeClientFromCreds does not pass on what the SDK says about the
+// two credentials: callers log the error, some return it, and it may quote the
+// private key.
 func newWaffoPancakeClientFromCreds(merchantID, privateKey string) (*pancake.Client, error) {
 	if strings.TrimSpace(merchantID) == "" || strings.TrimSpace(privateKey) == "" {
 		return nil, fmt.Errorf("merchant id and private key are required")
 	}
-	return pancake.New(pancake.Config{
+	if err := setting.CheckWaffoPancakeMerchantID(merchantID); err != nil {
+		return nil, err
+	}
+	client, err := pancake.New(pancake.Config{
 		MerchantID: merchantID,
 		PrivateKey: privateKey,
 	})
+	if err != nil {
+		return nil, common.NewMessage("The API private key cannot be read. Paste the complete RSA private key")
+	}
+	return client, nil
+}
+
+// CheckWaffoPancakeCredentials reports, without asking Waffo Pancake, a merchant
+// id or private key that cannot be one.
+func CheckWaffoPancakeCredentials(merchantID, privateKey string) error {
+	_, err := newWaffoPancakeClientFromCreds(merchantID, privateKey)
+	return err
 }
 
 // CreateWaffoPancakeCheckoutSession creates an Authenticated-mode checkout

@@ -75,6 +75,7 @@ import { CreemProductsVisualEditor } from './creem-products-visual-editor'
 import { PaymentMethodsVisualEditor } from './payment-methods-visual-editor'
 import {
   formatJsonForEditor,
+  getDecimalAmounts,
   getJsonError,
   normalizeJsonForComparison,
   removeTrailingSlash,
@@ -617,6 +618,16 @@ export function PaymentSettingsSection({
       normalizeJsonForComparison(sanitized.AmountOptions) !==
       normalizeJsonForComparison(initial.AmountOptions)
     ) {
+      // A decimal amount that an older version stored does not keep the page
+      // from being saved, but the JSON editor must not add one.
+      const storedDecimals = getDecimalAmounts(initial.AmountOptions)
+      const decimals = getDecimalAmounts(sanitized.AmountOptions)
+      if (decimals.some((amount) => !storedDecimals.includes(amount))) {
+        form.setError('AmountOptions', {
+          message: 'Amount must be a whole number',
+        })
+        return
+      }
       updates.push({
         key: 'payment_setting.amount_options',
         value: sanitized.AmountOptions,

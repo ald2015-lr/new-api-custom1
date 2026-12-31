@@ -1008,6 +1008,7 @@
   "sync task update failed: type=%s err=%v": "更新节点同步任务失败: type=%s err=%v",
   "syncing channels from database": "正在从数据库同步渠道",
   "syncing options from database": "正在从数据库同步配置项",
+  "top-up amounts that are not whole numbers are not offered: %s": "充值金额选项里不是整数的金额不会提供给用户: %s",
   "system instance report failed: %v": "上报本实例信息失败: %v",
   "system is already initialized at: %s": "系统已于 %s 完成初始化",
   "system is not initialized and no root user exists": "系统尚未初始化，还没有 root 用户",

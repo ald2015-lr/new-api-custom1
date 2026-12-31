@@ -192,6 +192,33 @@ describe('group ratio', () => {
       'true'
     )
     expect(api.put).not.toHaveBeenCalled()
+
+    // The search shows the row only while its ratio is invalid, and the first
+    // character, a free group, makes it valid.
+    await userEvent.keyboard('0.5')
+    await save()
+
+    await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
+    expect(sentOption('GroupRatio')).toEqual({ default: 1, vip: 0.5 })
+  })
+
+  it('keeps a row that was shown for its blank ratio until the search text changes', async () => {
+    const [, vipRatio] = await renderPage()
+    const search = screen.getByRole('textbox', {
+      name: 'Search groups by name or description',
+    })
+    await userEvent.clear(vipRatio)
+    await userEvent.type(search, 'default')
+
+    await userEvent.type(vipRatio, '1.5')
+    expect(vipRatio).toBeVisible()
+    expect(vipRatio).toHaveValue(1.5)
+
+    await userEvent.type(search, '{Backspace}')
+    expect(screen.getAllByRole('spinbutton', { name: 'Ratio' })).toHaveLength(1)
+    await save()
+    await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
+    expect(sentOption('GroupRatio')).toEqual({ default: 1, vip: 1.5 })
   })
 
   it('stays blank and unsaved after a look at the JSON', async () => {

@@ -508,6 +508,12 @@ function GroupPricingTable({
 }: GroupPricingTableProps) {
   const { t } = useTranslation()
   const [search, setSearch] = useState('')
+  // The rows edited since the search text last changed. They stay in the list:
+  // the first digit of a blank ratio would otherwise hide the row, and the
+  // field with it, before the rest is typed.
+  const [editedRowIds, setEditedRowIds] = useState<ReadonlySet<string>>(
+    () => new Set()
+  )
   const [rows, setRows] = useState<GroupPricingRow[]>(() =>
     buildGroupPricingRows(groupRatio, userUsableGroups, topupGroupRatio)
   )
@@ -541,12 +547,18 @@ function GroupPricingTable({
     [onChange]
   )
 
+  const changeSearch = useCallback((value: string) => {
+    setSearch(value)
+    setEditedRowIds(new Set())
+  }, [])
+
   const updateRow = useCallback(
     (
       id: string,
       field: Exclude<keyof GroupPricingRow, '_id'>,
       value: string | number | boolean
     ) => {
+      setEditedRowIds((ids) => new Set(ids).add(id))
       emitRows(
         rows.map((row) => (row._id === id ? { ...row, [field]: value } : row))
       )
@@ -555,7 +567,7 @@ function GroupPricingTable({
   )
 
   const addRow = useCallback(() => {
-    setSearch('')
+    changeSearch('')
     const existingNames = new Set(rows.map((row) => row.name))
     let index = 1
     let name = `group_${index}`
@@ -574,7 +586,7 @@ function GroupPricingTable({
       },
       ...rows,
     ])
-  }, [emitRows, rows])
+  }, [changeSearch, emitRows, rows])
 
   const removeRow = useCallback(
     (id: string) => {
@@ -601,6 +613,7 @@ function GroupPricingTable({
       !query ||
       row.name.toLowerCase().includes(query) ||
       row.description.toLowerCase().includes(query) ||
+      editedRowIds.has(row._id) ||
       // It keeps the settings from being saved, so it must not be hidden.
       ratioErrorKey(row.ratio) !== undefined
   )
@@ -631,7 +644,7 @@ function GroupPricingTable({
             </InputGroupAddon>
             <InputGroupInput
               value={search}
-              onChange={(event) => setSearch(event.target.value)}
+              onChange={(event) => changeSearch(event.target.value)}
               aria-label={t('Search groups by name or description')}
               placeholder={t('Search groups by name or description')}
             />
@@ -640,7 +653,7 @@ function GroupPricingTable({
                 <InputGroupButton
                   size='icon-xs'
                   aria-label={t('Clear search')}
-                  onClick={() => setSearch('')}
+                  onClick={() => changeSearch('')}
                 >
                   <X aria-hidden='true' />
                 </InputGroupButton>
@@ -666,7 +679,7 @@ function GroupPricingTable({
                     <Button
                       variant='outline'
                       size='sm'
-                      onClick={() => setSearch('')}
+                      onClick={() => changeSearch('')}
                     >
                       {t('Clear search')}
                     </Button>

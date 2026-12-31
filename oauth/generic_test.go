@@ -55,6 +55,17 @@ func TestGenericOAuthAccessPolicyOrderingFailsClosed(t *testing.T) {
 		{"later date", `{"id":1,"level":"2024-05-01"}`, `"2024-01-31"`, above},
 		{"same date", `{"id":1,"level":"2024-01-31"}`, `"2024-01-31"`, equal},
 		{"earlier date", `{"id":1,"level":"2023-12-01"}`, `"2024-01-31"`, below},
+		{"date before a bare year", `{"id":1,"level":"2023-05-01T10:00:00Z"}`, `"2024"`, below},
+		{"date within a bare year", `{"id":1,"level":"2024-05-01"}`, `"2024"`, above},
+		{"bare year before a date", `{"id":1,"level":"2023"}`, `"2024-01-31"`, below},
+		{"same bare year", `{"id":1,"level":"2024"}`, `"2024"`, equal},
+		{"text against a bare year", `{"id":1,"level":"unknown"}`, `"2024"`, nil},
+		{"blank text against a bare year", `{"id":1,"level":""}`, `"2024"`, nil},
+		{"null against a bare year", `{"id":1,"level":null}`, `"2024"`, nil},
+		{"date against a year in a number", `{"id":1,"level":"2023-05-01"}`, `2024`, nil},
+		{"year in a number against a date", `{"id":1,"level":2023}`, `"2024-01-31"`, nil},
+		{"date against a five-digit number in text", `{"id":1,"level":"2023-05-01"}`, `"20240"`, nil},
+		{"version against a number in text", `{"id":1,"level":"1.2.3"}`, `"1.2"`, nil},
 	} {
 		userInfo = tc.userInfo
 		for _, op := range []string{"gt", "gte", "lt", "lte"} {

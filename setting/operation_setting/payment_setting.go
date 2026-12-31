@@ -1,6 +1,8 @@
 package operation_setting
 
 import (
+	"encoding/json"
+	"math"
 	"strings"
 
 	"github.com/Calcium-Ion/go-epay/epay"
@@ -8,8 +10,42 @@ import (
 	"github.com/QuantumNous/new-api/setting/config"
 )
 
+// AmountList is a list of top-up amounts. An order has a whole amount, but older
+// versions of the settings page stored decimal ones as well, so the list is
+// read without the entries that are no whole number.
+type AmountList []int
+
+func (list *AmountList) UnmarshalJSON(data []byte) error {
+	amounts, _, err := ParseAmountList(data)
+	if err != nil {
+		return err
+	}
+	*list = amounts
+	return nil
+}
+
+// ParseAmountList returns the amounts of a stored list and, as they are
+// written there, the entries that AmountList leaves out.
+func ParseAmountList(data []byte) (amounts AmountList, ignored []string, err error) {
+	var items []json.RawMessage
+	if err := common.Unmarshal(data, &items); err != nil {
+		return nil, nil, err
+	}
+	amounts = make(AmountList, 0, len(items))
+	for _, item := range items {
+		var amount float64
+		isNumber := common.GetJsonType(item) == "number" && common.Unmarshal(item, &amount) == nil
+		if !isNumber || amount != math.Trunc(amount) || math.Abs(amount) > common.MaxWalletQuota {
+			ignored = append(ignored, string(item))
+			continue
+		}
+		amounts = append(amounts, int(amount))
+	}
+	return amounts, ignored, nil
+}
+
 type PaymentSetting struct {
-	AmountOptions  []int           `json:"amount_options"`
+	AmountOptions  AmountList      `json:"amount_options"`
 	AmountDiscount map[int]float64 `json:"amount_discount"` // 充值金额对应的折扣，例如 100 元 0.9 表示 100 元充值享受 9 折优惠
 
 	ComplianceConfirmed    bool   `json:"compliance_confirmed"`
@@ -25,6 +61,8 @@ type PaymentSetting struct {
 }
 
 const CurrentComplianceTermsVersion = "v1"
+
+const AmountOptionsOptionKey = "payment_setting.amount_options"
 
 const (
 	EpaySignTypeMD5 = "MD5"

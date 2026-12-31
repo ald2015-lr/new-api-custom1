@@ -578,11 +578,22 @@ func compareAny(left any, right any) int {
 	}
 }
 
+// leadingYear matches a year and the dates that start with one.
+var leadingYear = regexp.MustCompile(`^\d{4}(-|$)`)
+
 // compareOrdered compares the two sides of gt, gte, lt and lte. ordered is
 // false when they have no common order, and the condition is then not met: a
 // policy must refuse a field that is missing, null or of another type than
 // its value, not compare the text it prints as.
 func compareOrdered(left any, right any) (order int, ordered bool) {
+	ls, leftIsText := left.(string)
+	rs, rightIsText := right.(string)
+	ls, rs = strings.TrimSpace(ls), strings.TrimSpace(rs)
+	// A bare year written as text, such as "2024", also parses as a number,
+	// but it orders with the dates that start with a year.
+	if leadingYear.MatchString(ls) && leadingYear.MatchString(rs) {
+		return strings.Compare(ls, rs), true
+	}
 	lf, leftIsNumber := toFloat(left)
 	rf, rightIsNumber := toFloat(right)
 	if leftIsNumber && rightIsNumber {
@@ -590,12 +601,9 @@ func compareOrdered(left any, right any) (order int, ordered bool) {
 		difference := lf - rf
 		return cmp.Compare(lf, rf), !math.IsNaN(difference) && !math.IsInf(difference, 0)
 	}
-	ls, leftIsText := left.(string)
-	rs, rightIsText := right.(string)
 	if leftIsNumber || rightIsNumber || !leftIsText || !rightIsText {
 		return 0, false
 	}
-	ls, rs = strings.TrimSpace(ls), strings.TrimSpace(rs)
 	return strings.Compare(ls, rs), ls != "" && rs != ""
 }
 
