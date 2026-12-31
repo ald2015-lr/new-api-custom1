@@ -8515,6 +8515,10 @@ func TestRequestDetailAndLogTotalAccess(t *testing.T) {
 	require.NoError(t, db.Create(&channel).Error)
 	require.NoError(t, db.Create(&model.Ability{ChannelId: channel.Id, Model: "gpt-4o", Group: "default", Enabled: true}).Error)
 	require.NoError(t, db.Create(&model.ChannelQuotaLimit{ChannelId: channel.Id, LimitQuota: used, LimitCount: requests + 1, UsedQuota: used, UsedCount: requests}).Error)
+	t.Cleanup(func() { // the limits in memory outlive the database
+		_, err := model.SetChannelQuotaLimit(channel.Id, 0, 0, false, "")
+		assert.NoError(t, err)
+	})
 	require.NoError(t, db.Create(&model.EmptyRefund{UserId: alice, Quota: 5, LogCount: 1, Status: model.EmptyRefundStatusGranted, CreatedAt: hour}).Error)
 	require.NoError(t, db.Create(&model.FpAuditAccount{UserId: alice, Status: model.FpAuditAccountStatusActive}).Error)
 	costly := model.NewLogOther()
