@@ -87,7 +87,7 @@ func InitSessionSecret() {
 }
 
 func logKeptSessionSecretLoadError(err error) {
-	common.SysError(common.LogText("keep users signed in after restarts: could not load the login signing key (%s); this start uses a random key, so every user must sign in again now and after the next restart", sanitizeDBError(err).Error()))
+	common.SysError(common.LogText("keep users signed in after restarts: could not load the login signing key (%s); this start uses a random key, so every user must sign in again now and after the next restart", loggedError(err).Error()))
 }
 
 // quietSecretDB runs the statements on server_secrets without the database
@@ -143,6 +143,6 @@ func readKeptSessionSecret(quiet *gorm.DB) (string, bool, error) {
 // it. A failure is logged and the start goes on; the next start tries again.
 func deleteKeptSessionSecret(db *gorm.DB) {
 	if err := quietSecretDB(db).Where("name = ?", sessionSecretName).Delete(&ServerSecret{}).Error; err != nil {
-		common.SysError(common.LogText("keep users signed in after restarts: could not delete the login signing key kept in the database (%s); the next start tries again, and turning the setting back on before then reuses the old key", sanitizeDBError(err).Error()))
+		common.SysError(common.LogText("keep users signed in after restarts: could not delete the login signing key kept in the database (%s); the next start tries again, and turning the setting back on before then reuses the old key", loggedError(err).Error()))
 	}
 }

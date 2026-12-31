@@ -299,10 +299,18 @@ func (t *TwoFA) ValidateTOTPAndUpdateUsage(code string) (bool, error) {
 func (t *TwoFA) consumeTOTP(tx *gorm.DB, code string) (bool, error) {
 	const period = 30
 	now := time.Now()
-	valid, err := totp.ValidateCustom(strings.ReplaceAll(code, " ", ""), t.Secret, now, totp.ValidateOpts{
-		Period: period, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
-	})
-	if err != nil || !valid {
+	accepts := func(at time.Time) bool {
+		valid, err := totp.ValidateCustom(strings.ReplaceAll(code, " ", ""), t.Secret, at, totp.ValidateOpts{
+			Period: period, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1,
+		})
+		return err == nil && valid
+	}
+	if !accepts(now) {
+		// The code of the last period, typed a moment too late, is refused as
+		// well, but it is not a bad guess.
+		if accepts(now.Add(-period * time.Second)) {
+			return false, nil
+		}
 		return false, ErrTwoFACodeInvalid
 	}
 	step := now.Unix() / period

@@ -1447,6 +1447,12 @@ func TestSecurityEnrollmentTwoFAFailureAccountingAndStorageErrors(t *testing.T) 
 	stored.LockedUntil = &until
 	assert.ErrorIs(t, service.VerifyTwoFactorCode(stored, "ABCD-1234"), service.ErrVerificationLocked)
 	stored.LockedUntil = nil
+	require.NoError(t, model.DB.Model(&model.TwoFA{}).Where("id = ?", stored.Id).Update("locked_until", until).Error)
+	guess := service.VerifyTwoFactorCode(stored, wrongCode)
+	assert.ErrorIs(t, guess, service.ErrVerificationFailed)
+	assert.NotErrorIs(t, guess, service.ErrVerificationCodeSpent, "a bad guess that finds the factor locked meanwhile still counts toward the login lock")
+	require.NoError(t, model.DB.Model(&model.TwoFA{}).Where("id = ?", stored.Id).Update("locked_until", nil).Error)
+	stored.LockedUntil = nil
 	code, err := totp.GenerateCode(stored.Secret, time.Now())
 	require.NoError(t, err)
 	failure := errors.New("usage storage failed")

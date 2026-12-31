@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
 
@@ -229,8 +230,7 @@ func DeleteModelMeta(c *gin.Context) {
 // a deleted model: a pricing write, which needs option:write and
 // billing:write like PATCH /api/option/model_pricing.
 func canRemoveModelPricing(c *gin.Context) bool {
-	userID, role := c.GetInt("id"), c.GetInt("role")
-	return authz.Can(userID, role, authz.OptionWrite) && authz.Can(userID, role, authz.BillingWrite)
+	return middleware.CallerHas(c, authz.OptionWrite) && middleware.CallerHas(c, authz.BillingWrite)
 }
 
 func BatchDeleteModelMeta(c *gin.Context) {

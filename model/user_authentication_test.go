@@ -322,6 +322,12 @@ func TestAuthenticatorCodeLifetime(t *testing.T) {
 		ok, err = factor.ValidateTOTPAndUpdateUsage(current)
 		require.NoError(t, err)
 		assert.False(t, ok)
+		assert.Zero(t, factor.FailedAttempts, "a right code that came too late is not a bad guess")
+		time.Sleep(30 * time.Second)
+		ok, err = factor.ValidateTOTPAndUpdateUsage(current)
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Equal(t, 1, factor.FailedAttempts)
 	})
 }
 

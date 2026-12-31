@@ -1346,15 +1346,27 @@ func FindPasswordLoginUser(identifier string) (*User, error) {
 // CheckLoginPassword checks the password of a password login. It returns
 // ErrInvalidCredentials for a nil user, an unset or a wrong password, and
 // ErrLoginUserDisabled when the password is right but the account is not
-// enabled. A nil user or an unset password is compared with a dummy hash
-// first, so every answer costs one password hash comparison and the time
-// does not tell whether the account exists.
+// enabled. Every answer costs one comparison with each kind of hash, of which
+// older accounts have the slower one, so the time does not tell whether the
+// account exists.
 func (user *User) CheckLoginPassword(password string) error {
-	if user == nil || user.Password == "" {
-		common.ValidatePasswordAndHash(password, loginDummyPasswordHash())
-		return ErrInvalidCredentials
+	stored := ""
+	if user != nil {
+		stored = user.Password
 	}
-	if !common.ValidatePasswordAndHash(password, user.Password) {
+	hashes := loginDummyHashes()
+	kind := 1
+	if strings.HasPrefix(stored, "$argon2id$") {
+		kind = 0
+	}
+	if stored != "" {
+		hashes[kind] = stored
+	}
+	var matches [2]bool
+	for i, hash := range hashes {
+		matches[i] = common.ValidatePasswordAndHash(password, hash)
+	}
+	if stored == "" || !matches[kind] {
 		return ErrInvalidCredentials
 	}
 	if user.Status != common.UserStatusEnabled {
@@ -1363,23 +1375,16 @@ func (user *User) CheckLoginPassword(password string) error {
 	return nil
 }
 
-// loginDummyPassword is the hash of a random password, made at first use
-// with the same algorithm as new account passwords.
-var loginDummyPassword struct {
-	once sync.Once
-	hash string
-}
-
-func loginDummyPasswordHash() string {
-	loginDummyPassword.once.Do(func() {
-		hash, err := common.HashAccountPassword(common.GetRandomString(32))
-		if err != nil {
-			hash, _ = common.Password2Hash(common.GetRandomString(32))
-		}
-		loginDummyPassword.hash = hash
-	})
-	return loginDummyPassword.hash
-}
+// loginDummyHashes are an argon2id and a bcrypt hash of random passwords, made
+// at first use.
+var loginDummyHashes = sync.OnceValue(func() [2]string {
+	bcrypt, _ := common.Password2Hash(common.GetRandomString(32))
+	argon2, err := common.HashAccountPassword(common.GetRandomString(32))
+	if err != nil {
+		argon2 = bcrypt
+	}
+	return [2]string{argon2, bcrypt}
+})
 
 func (user *User) FillUserById() error {
 	if user.Id == 0 {

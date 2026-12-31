@@ -489,6 +489,12 @@ func AccessTokenGrants(c *gin.Context, permission authz.Permission) bool {
 	return service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), service.AccessTokenScopeOf(permission))
 }
 
+// CallerHas is RequirePermission for a check inside a handler: the user holds
+// the permission, and a scoped personal access token carries its scope.
+func CallerHas(c *gin.Context, permission authz.Permission) bool {
+	return authz.Can(c.GetInt("id"), c.GetInt("role"), permission) && AccessTokenGrants(c, permission)
+}
+
 func WssAuth(c *gin.Context) {
 
 }

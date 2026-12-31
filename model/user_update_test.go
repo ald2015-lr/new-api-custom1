@@ -718,6 +718,13 @@ func TestPasswordLoginLookupAndPasswordCheck(t *testing.T) {
 	assert.ErrorIs(t, noPassword.CheckLoginPassword("RightPassword123"), ErrInvalidCredentials)
 	assert.ErrorIs(t, disabled.CheckLoginPassword("RightPassword123"), ErrLoginUserDisabled)
 	assert.ErrorIs(t, disabled.CheckLoginPassword("WrongPassword123"), ErrInvalidCredentials)
+	argon2, err := common.HashAccountPassword("RightPassword123")
+	require.NoError(t, err)
+	for _, stored := range []string{argon2, hash} {
+		user := &User{Password: stored, Status: common.UserStatusEnabled}
+		assert.NoError(t, user.CheckLoginPassword("RightPassword123"))
+		assert.ErrorIs(t, user.CheckLoginPassword("WrongPassword123"), ErrInvalidCredentials)
+	}
 
 	// ValidateAndFill keeps its contract: a disabled account is invalid credentials.
 	login := User{Username: "login-disabled", Password: "RightPassword123"}

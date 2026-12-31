@@ -160,10 +160,10 @@ func IssuePasswordResetToken(user *User, validFor time.Duration, now time.Time) 
 			Updates(map[string]any{"revoked_at": now.Unix(), "revoke_reason": PasswordResetRevokedSuperseded}).Error
 	}
 	if err != nil {
-		common.SysError(common.LogText("password reset: could not revoke the oldest links of user %d: %s", user.Id, sanitizeDBError(err).Error()))
+		common.SysError(common.LogText("password reset: could not revoke the oldest links of user %d: %s", user.Id, loggedError(err).Error()))
 	}
 	if err := DB.Where("expires_at < ?", now.Unix()-passwordResetTokenRetentionSeconds).Delete(&PasswordResetToken{}).Error; err != nil {
-		common.SysError(common.LogText("password reset: could not delete old reset links: %s", sanitizeDBError(err).Error()))
+		common.SysError(common.LogText("password reset: could not delete old reset links: %s", loggedError(err).Error()))
 	}
 	return token, link, nil
 }
@@ -330,6 +330,6 @@ func RedeemPasswordResetToken(link *PasswordResetToken, requestEmail string, pas
 // line format (one %s), without the driver's message, which may quote
 // values, and returns the error.
 func passwordResetDBError(format string, err error) error {
-	common.SysError(common.LogText(format, sanitizeDBError(err).Error()))
+	common.SysError(common.LogText(format, loggedError(err).Error()))
 	return err
 }

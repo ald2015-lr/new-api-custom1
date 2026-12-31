@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
@@ -130,7 +131,7 @@ func modelUpdateSettings(raw string) string {
 }
 
 func channelsForReader(c *gin.Context, channels []*model.Channel) []channelResponse {
-	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	sensitive := middleware.CallerHas(c, authz.ChannelSensitiveWrite)
 	totals := canSeeSiteTotals(c)
 	views := make([]channelResponse, 0, len(channels))
 	for _, ch := range channels {
@@ -444,7 +445,7 @@ func GetChannel(c *gin.Context) {
 		common.ApiError(c, channelError(err))
 		return
 	}
-	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	sensitive := middleware.CallerHas(c, authz.ChannelSensitiveWrite)
 	common.ApiSuccess(c, channelForReader(channel, sensitive, canSeeSiteTotals(c)))
 	return
 }
@@ -1026,7 +1027,7 @@ func EditTagChannels(c *gin.Context) {
 		return
 	}
 	if (channelTag.ParamOverride != nil || channelTag.HeaderOverride != nil) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!middleware.CallerHas(c, authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -1171,7 +1172,7 @@ func UpdateChannel(c *gin.Context) {
 	// Always copy the original ChannelInfo so that fields like IsMultiKey and MultiKeySize are retained.
 	channel.ChannelInfo = originChannel.ChannelInfo
 
-	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	sensitive := middleware.CallerHas(c, authz.ChannelSensitiveWrite)
 	if channelHasSensitiveChanges(&channel, originChannel, requestData) && !sensitive {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
@@ -1921,7 +1922,7 @@ func ManageMultiKeys(c *gin.Context) {
 		return
 	}
 	if multiKeyActionRequiresSensitiveWrite(request.Action) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!middleware.CallerHas(c, authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}

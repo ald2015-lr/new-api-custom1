@@ -829,7 +829,7 @@ func VerifyTwoFactorCode(twoFA *model.TwoFA, code string) error {
 		return ErrVerificationLocked
 	}
 	code = strings.TrimSpace(code)
-	failures := twoFA.FailedAttempts // every bad guess changes it
+	failures := twoFA.FailedAttempts // every bad guess changes it, or finds the factor locked
 	var valid bool
 	var err error
 	if numeric, numericErr := common.ValidateNumericCode(code); numericErr == nil {
@@ -842,7 +842,7 @@ func VerifyTwoFactorCode(twoFA *model.TwoFA, code string) error {
 	if err != nil {
 		return err
 	}
-	if !valid && twoFA.FailedAttempts == failures {
+	if !valid && twoFA.FailedAttempts == failures && !twoFA.IsLocked() {
 		return ErrVerificationCodeSpent
 	}
 	if !valid {

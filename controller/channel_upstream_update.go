@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel/advancedcustom"
@@ -1024,7 +1025,7 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 		"id": channel.Id,
 	})
 	settings := channel.OtherSettings
-	if !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+	if !middleware.CallerHas(c, authz.ChannelSensitiveWrite) {
 		settings = modelUpdateSettings(settings)
 	}
 	c.JSON(http.StatusOK, gin.H{

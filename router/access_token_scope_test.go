@@ -1780,6 +1780,39 @@ func TestChannelKeyRouteFollowsSecretView(t *testing.T) {
 	assert.ErrorIs(t, err, service.ErrVerificationForbidden)
 }
 
+// A token without channel:sensitive_write reads and changes a channel like an
+// administrator without that permission, whatever its owner may do.
+func TestChannelSettingsFollowAccessTokenScopes(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.ChannelQuotaLimit{}, &model.SystemTaskLock{}))
+	engine := newAccessTokenScopeTestEngine(t)
+	stored := model.Channel{Type: 1, Name: "scoped", Models: "test-model", Group: "default", Key: "channel-key", BaseURL: new("https://api.example.com"), HeaderOverride: new(`{"X-Key":"hidden-header"}`)}
+	require.NoError(t, db.Create(&stored).Error)
+	send := func(token, method, path, body string) string {
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		return response.Body.String()
+	}
+	_, routing := createRouterTokenUser(t, db, "channel-routing", common.RoleRootUser, "channel:read", "channel:write")
+	_, full := createRouterTokenUser(t, db, "channel-full", common.RoleRootUser, "channel:read", "channel:write", "channel:sensitive_write")
+	path := "/api/channel/" + strconv.Itoa(stored.Id)
+	assert.NotContains(t, send(routing, http.MethodGet, path, ""), "hidden-header")
+	assert.Contains(t, send(full, http.MethodGet, path, ""), "hidden-header")
+
+	assert.Contains(t, send(routing, http.MethodPut, "/api/channel/", fmt.Sprintf(`{"id":%d,"name":"renamed"}`, stored.Id)), `"success":true`)
+	redirect := fmt.Sprintf(`{"id":%d,"base_url":"https://other.example.com"}`, stored.Id)
+	assert.Contains(t, send(routing, http.MethodPut, "/api/channel/", redirect), `"success":false`)
+	var after model.Channel
+	require.NoError(t, db.First(&after, stored.Id).Error)
+	assert.Equal(t, "renamed", after.Name)
+	assert.Equal(t, stored.BaseURL, after.BaseURL)
+	assert.Equal(t, stored.HeaderOverride, after.HeaderOverride)
+	assert.Contains(t, send(full, http.MethodPut, "/api/channel/", redirect), `"success":true`)
+}
+
 func TestDashboardPOSTAliases(t *testing.T) {
 	engine := newAccessTokenScopeTestEngine(t)
 	handlers := make(map[string]string)
