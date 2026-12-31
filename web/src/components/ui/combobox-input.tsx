@@ -72,6 +72,11 @@ function getFixedContainingBlock(container: HTMLElement): HTMLElement | null {
     const style = window.getComputedStyle(node)
     if (
       (style.transform && style.transform !== 'none') ||
+      // Tailwind's translate, scale and rotate utilities set these properties
+      // and leave `transform` at none.
+      (style.translate && style.translate !== 'none') ||
+      (style.scale && style.scale !== 'none') ||
+      (style.rotate && style.rotate !== 'none') ||
       (style.perspective && style.perspective !== 'none') ||
       (style.filter && style.filter !== 'none') ||
       (style.backdropFilter && style.backdropFilter !== 'none') ||
@@ -97,7 +102,6 @@ function computeDropdownLayout(
   const viewportLeft = visualViewport?.offsetLeft ?? 0
   const viewportWidth = visualViewport?.width ?? window.innerWidth
   const viewportHeight = visualViewport?.height ?? window.innerHeight
-  const viewportBottom = viewportTop + viewportHeight
 
   // Keep a fallback when layout metrics are zeroed in synthetic test DOMs
   // (jsdom returns 0x0 rects by default) so existing tests stay interactive.
@@ -105,13 +109,20 @@ function computeDropdownLayout(
     viewportHeight > 0 &&
     (rect.width > 0 || rect.height > 0 || rect.top !== 0 || rect.bottom !== 0)
 
-  const containingBlock = getFixedContainingBlock(container)
-  const blockRect = containingBlock?.getBoundingClientRect()
-  const originLeft = blockRect?.left ?? 0
-  const originTop = blockRect?.top ?? 0
-  const originBottom = blockRect
+  // Offsets of a fixed element count from the padding box of its containing
+  // block, and the element scrolls with that block's content.
+  const block = getFixedContainingBlock(container)
+  const blockRect = block?.getBoundingClientRect()
+  const blockTop = block && blockRect ? blockRect.top + block.clientTop : 0
+  const blockBottom = blockRect
     ? blockRect.bottom
     : document.documentElement.clientHeight || window.innerHeight
+  const originLeft =
+    block && blockRect
+      ? blockRect.left + block.clientLeft - block.scrollLeft
+      : 0
+  const originTop = blockTop - (block?.scrollTop ?? 0)
+  const originBottom = blockBottom - (block?.scrollTop ?? 0)
 
   if (!hasMeasuredViewport) {
     return {
@@ -124,15 +135,22 @@ function computeDropdownLayout(
     }
   }
 
-  // If the input itself has scrolled completely outside the visual viewport,
-  // omit the dropdown instead of floating it over unrelated content.
-  if (rect.bottom <= viewportTop || rect.top >= viewportBottom) {
+  // Dialogs and drawers clip what overflows them, so a list positioned by one
+  // has to fit inside it as well as inside the visual viewport.
+  const visibleTop = block ? Math.max(viewportTop, blockTop) : viewportTop
+  const visibleBottom = block
+    ? Math.min(viewportTop + viewportHeight, blockBottom)
+    : viewportTop + viewportHeight
+
+  // If the input itself has scrolled completely out of view, omit the
+  // dropdown instead of floating it over unrelated content.
+  if (rect.bottom <= visibleTop || rect.top >= visibleBottom) {
     return null
   }
 
   const spaceBelow =
-    viewportBottom - rect.bottom - DROPDOWN_GAP - VIEWPORT_PADDING
-  const spaceAbove = rect.top - viewportTop - DROPDOWN_GAP - VIEWPORT_PADDING
+    visibleBottom - rect.bottom - DROPDOWN_GAP - VIEWPORT_PADDING
+  const spaceAbove = rect.top - visibleTop - DROPDOWN_GAP - VIEWPORT_PADDING
 
   const useTop = spaceBelow < MAX_LIST_HEIGHT && spaceAbove > spaceBelow
   const availableSpace = Math.floor(useTop ? spaceAbove : spaceBelow)
@@ -273,12 +291,15 @@ export function ComboboxInput({
     measure()
     window.addEventListener('scroll', measure, true)
     window.addEventListener('resize', measure)
+    // A dialog that focuses the input as it opens is still zooming in.
+    container.addEventListener('animationend', measure)
     const visualViewport = window.visualViewport
     visualViewport?.addEventListener('resize', measure)
     visualViewport?.addEventListener('scroll', measure)
     return () => {
       window.removeEventListener('scroll', measure, true)
       window.removeEventListener('resize', measure)
+      container.removeEventListener('animationend', measure)
       visualViewport?.removeEventListener('resize', measure)
       visualViewport?.removeEventListener('scroll', measure)
     }

@@ -8778,6 +8778,7 @@
     "The pasted address is not a valid callback address": "貼り付けたアドレスは有効なコールバックアドレスではありません",
     "The pattern must contain a visible character": "パターンには表示可能な文字を含めてください",
     "The plan starts at once, costs the user nothing and ignores the purchase limit.": "プランはすぐに有効になり、ユーザーの負担はなく、購入回数の上限も適用されません。",
+    "The playground cannot send images or files yet": "プレイグラウンドではまだ画像やファイルを送信できません",
     "The plugin changed where it runs. Saving confirms the new range.": "プラグインの適用範囲が変わりました。保存すると新しい範囲を確定します。",
     "The plugin failed, so the reply goes on without its changes": "プラグインでエラーが起きたため、変更なしで回答を続けます",
     "The plugin failed, so the reply would be stopped": "プラグインでエラーが起きたため、回答は停止されます",

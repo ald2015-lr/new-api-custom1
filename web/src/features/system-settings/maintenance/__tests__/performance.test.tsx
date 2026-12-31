@@ -26,7 +26,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { PerformanceSection } from '../performance-section'
 
-test('clearing inactive files refreshes stats without saving pending cache settings', async () => {
+test('clearing inactive files closes the dialog and refreshes stats without saving pending cache settings', async () => {
   const user = userEvent.setup()
   useAuthStore.getState().auth.setUser({ id: 1, username: 'root', role: 100 })
   const get = vi
@@ -70,6 +70,9 @@ test('clearing inactive files refreshes stats without saving pending cache setti
   )
   expect(post).toHaveBeenCalledExactlyOnceWith(
     '/api/performance/disk_cache/clear'
+  )
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
   )
   await waitFor(() =>
     expect(get).toHaveBeenCalledWith('/api/performance/stats')

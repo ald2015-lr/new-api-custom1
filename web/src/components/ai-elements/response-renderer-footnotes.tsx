@@ -34,7 +34,10 @@ export function renderFootnotes(
     <section className='border-border/70 text-muted-foreground mt-6 border-t pt-3 text-sm'>
       <ol className='list-decimal space-y-2 pl-5'>
         {footnotes.map((footnote) => (
-          <li id={`footnote-${footnote.id}`} key={footnote.id}>
+          <li
+            id={`footnote-${options.footnoteScope}${footnote.id}`}
+            key={footnote.id}
+          >
             <div className='inline [&>*:first-child]:mt-0 [&>*:last-child]:mb-0'>
               {options.renderChildren(footnote.children)}
             </div>
@@ -43,7 +46,7 @@ export function renderFootnotes(
                 id: footnote.id,
               })}
               className='text-primary ml-2 underline-offset-2 hover:underline'
-              href={`#footnote-ref-${footnote.id}`}
+              href={`#footnote-ref-${options.footnoteScope}${footnote.id}`}
             >
               {t('Back')}
             </a>

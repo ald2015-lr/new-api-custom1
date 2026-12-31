@@ -8778,6 +8778,7 @@
     "The pasted address is not a valid callback address": "The pasted address is not a valid callback address",
     "The pattern must contain a visible character": "The pattern must contain a visible character",
     "The plan starts at once, costs the user nothing and ignores the purchase limit.": "The plan starts at once, costs the user nothing and ignores the purchase limit.",
+    "The playground cannot send images or files yet": "The playground cannot send images or files yet",
     "The plugin changed where it runs. Saving confirms the new range.": "The plugin changed where it runs. Saving confirms the new range.",
     "The plugin failed, so the reply goes on without its changes": "The plugin failed, so the reply goes on without its changes",
     "The plugin failed, so the reply would be stopped": "The plugin failed, so the reply would be stopped",

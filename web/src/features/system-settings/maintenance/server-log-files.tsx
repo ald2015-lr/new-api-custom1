@@ -94,6 +94,7 @@ export function ServerLogFiles() {
   const [serverLogCleanupMode, setServerLogCleanupMode] = useState('by_count')
   const [serverLogCleanupValue, setServerLogCleanupValue] = useState(10)
   const [serverLogCleanupLoading, setServerLogCleanupLoading] = useState(false)
+  const [cleanupConfirmOpen, setCleanupConfirmOpen] = useState(false)
 
   const { data: serverLogInfo = null, refetch: fetchServerLogInfo } = useQuery({
     queryKey: ['server-log-files'],
@@ -107,6 +108,7 @@ export function ServerLogFiles() {
   })
 
   const cleanupServerLogFiles = async () => {
+    setCleanupConfirmOpen(false)
     if (
       !serverLogCleanupValue ||
       Number.isNaN(serverLogCleanupValue) ||
@@ -240,7 +242,10 @@ export function ServerLogFiles() {
                     className='w-[120px]'
                   />
                 </div>
-                <AlertDialog>
+                <AlertDialog
+                  open={cleanupConfirmOpen}
+                  onOpenChange={setCleanupConfirmOpen}
+                >
                   <AlertDialogTrigger
                     render={
                       <Button

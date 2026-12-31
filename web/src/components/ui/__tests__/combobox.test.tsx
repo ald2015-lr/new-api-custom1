@@ -570,4 +570,51 @@ describe('custom-value ComboboxInput viewport positioning', () => {
     expect(popup.style.top).toBe('160px')
     expect(popup.style.left).toBe('30px')
   })
+
+  it('keeps the options at the input inside a dialog that is centred with translate, scrolled and clips them', async () => {
+    const user = userEvent.setup()
+    render(
+      <div
+        role='dialog'
+        data-testid='centred-dialog'
+        style={{ translate: '-50% -50%' }}
+      >
+        <ComboboxInput
+          options={manyModelOptions}
+          value=''
+          onValueChange={vi.fn()}
+          allowCustomValue
+          aria-label='Payment type'
+        />
+      </div>
+    )
+    const dialog = screen.getByTestId('centred-dialog')
+    const input = screen.getByRole('combobox', { name: 'Payment type' })
+    vi.spyOn(dialog, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(300, 100, 600, 400)
+    )
+    dialog.scrollTop = 50
+    // The dialog is still zooming in while the options open.
+    const inputRect = vi
+      .spyOn(input, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(338, 205, 524, 30))
+    await user.click(input)
+    const popup = screen.getByRole('listbox').parentElement as HTMLElement
+
+    inputRect.mockReturnValue(new DOMRect(324, 200, 552, 32))
+    fireEvent.animationEnd(dialog)
+    // 4px below the input's edge at 232, counted from the dialog's corner and
+    // its 50px of scrolled content.
+    expect(popup.style.top).toBe('186px')
+    expect(popup.style.left).toBe('24px')
+    expect(popup.style.width).toBe('552px')
+
+    // Below the input the dialog has 58px left; the page has more, but the
+    // list would be cut off there.
+    inputRect.mockReturnValue(new DOMRect(324, 410, 552, 32))
+    fireEvent.scroll(dialog)
+    expect(popup.dataset.side).toBe('top')
+    // 4px above the input's edge at 410; the dialog's box ends at 500.
+    expect(popup.style.bottom).toBe('44px')
+  })
 })

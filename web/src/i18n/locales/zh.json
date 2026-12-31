@@ -8778,6 +8778,7 @@
     "The pasted address is not a valid callback address": "粘贴的地址不是有效的回调地址",
     "The pattern must contain a visible character": "匹配内容必须包含可见字符",
     "The plan starts at once, costs the user nothing and ignores the purchase limit.": "立即生效，不扣用户的钱，也不受限购次数限制。",
+    "The playground cannot send images or files yet": "游乐场暂时不能发送图片或文件",
     "The plugin changed where it runs. Saving confirms the new range.": "插件更新后改了适用范围，保存即确认新的范围。",
     "The plugin failed, so the reply goes on without its changes": "插件出错，回复会不带它的改动继续发送",
     "The plugin failed, so the reply would be stopped": "插件出错，这条回复会被中止",

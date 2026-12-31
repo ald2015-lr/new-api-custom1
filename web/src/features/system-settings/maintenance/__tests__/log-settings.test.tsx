@@ -472,7 +472,7 @@ test('texts over 20 and 500 characters show a field error, an emoji counting as 
   await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
 })
 
-test('cleans up server log files only after confirmation and refreshes the file count', async () => {
+test('cleans up server log files only after confirmation, closes the dialog and refreshes the file count', async () => {
   const user = userEvent.setup()
   const post = vi.spyOn(api, 'post').mockResolvedValue({
     data: { success: true, data: { deleted_count: 2, freed_bytes: 256 } },
@@ -500,6 +500,9 @@ test('cleans up server log files only after confirmation and refreshes the file 
     {
       params: { mode: 'by_count', value: 10 },
     }
+  )
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
   )
   expect(await within(server).findByText('1')).toBeVisible()
 })

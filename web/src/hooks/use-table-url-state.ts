@@ -189,11 +189,17 @@ export function useTableUrlState(
     })
   }
 
-  const [globalFilter, setGlobalFilter] = useState<string | undefined>(() => {
-    if (!globalFilterEnabled) return undefined
-    const raw = (search as SearchRecord)[globalFilterKey]
-    return typeof raw === 'string' ? raw : ''
-  })
+  const rawGlobalFilter = (search as SearchRecord)[globalFilterKey]
+  const urlGlobalFilter =
+    typeof rawGlobalFilter === 'string' ? rawGlobalFilter : ''
+  const [globalFilter, setGlobalFilter] = useState<string | undefined>(
+    globalFilterEnabled ? urlGlobalFilter : undefined
+  )
+
+  // The menu link, the back button and shared links change the URL alone.
+  useEffect(() => {
+    if (globalFilterEnabled) setGlobalFilter(urlGlobalFilter)
+  }, [globalFilterEnabled, urlGlobalFilter])
 
   const onGlobalFilterChange: OnChangeFn<string> | undefined =
     globalFilterEnabled

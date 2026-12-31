@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
-import { useEffect, useMemo, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -204,6 +204,7 @@ export function PerformanceSection(props: Props) {
     ADMIN_PERMISSION_ACTIONS.WRITE
   )
   const updateOption = useUpdateOption()
+  const [clearCacheConfirmOpen, setClearCacheConfirmOpen] = useState(false)
 
   const formDefaults = useMemo(
     () => buildFormDefaults(props.defaultValues),
@@ -261,6 +262,7 @@ export function PerformanceSection(props: Props) {
   }
 
   const clearDiskCache = async () => {
+    setClearCacheConfirmOpen(false)
     try {
       const res = await api.post('/api/performance/disk_cache/clear')
       if (res.data.success) {
@@ -559,7 +561,10 @@ export function PerformanceSection(props: Props) {
             {t('Refresh Stats')}
           </Button>
           {canRunActions && (
-            <AlertDialog>
+            <AlertDialog
+              open={clearCacheConfirmOpen}
+              onOpenChange={setClearCacheConfirmOpen}
+            >
               <AlertDialogTrigger
                 render={<Button variant='outline' size='sm' />}
               >

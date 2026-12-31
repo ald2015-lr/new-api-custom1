@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 'use client'
 
-import { memo, useLayoutEffect, useMemo, useRef } from 'react'
+import { memo, useId, useLayoutEffect, useMemo, useRef } from 'react'
 import { getMarkdown, parseMarkdownToStructure } from 'stream-markdown-parser'
 
 import { cn } from '@/lib/utils'
@@ -54,6 +54,7 @@ function getCachedMarkdown(parserId: string): MarkdownInstance {
 
 export const Response = memo((props: ResponseProps) => {
   const content = getMarkdownContent(props.children)
+  const footnoteScope = useId()
   const isFinal = props.final ?? true
   const shouldAnimate = !isFinal
   const parserId = props.parserId ?? DEFAULT_PARSER_ID
@@ -86,16 +87,24 @@ export const Response = memo((props: ResponseProps) => {
       const suppress =
         fadeState.firstRun && content.length > FADE_HYDRATION_THRESHOLD
       fadeRun = beginRun(fadeState, suppress)
-      renderedContent = renderChildren(parsedContent.bodyNodes, fadeRun)
-      footnotes = renderFootnotes(parsedContent.footnotes, fadeRun)
+      renderedContent = renderChildren(
+        parsedContent.bodyNodes,
+        footnoteScope,
+        fadeRun
+      )
+      footnotes = renderFootnotes(
+        parsedContent.footnotes,
+        footnoteScope,
+        fadeRun
+      )
       stageRun(fadeRun)
     } else {
-      renderedContent = renderChildren(parsedContent.bodyNodes)
-      footnotes = renderFootnotes(parsedContent.footnotes)
+      renderedContent = renderChildren(parsedContent.bodyNodes, footnoteScope)
+      footnotes = renderFootnotes(parsedContent.footnotes, footnoteScope)
     }
   } else {
     renderedContent = content
-    footnotes = renderFootnotes(parsedContent.footnotes)
+    footnotes = renderFootnotes(parsedContent.footnotes, footnoteScope)
   }
 
   useLayoutEffect(() => {

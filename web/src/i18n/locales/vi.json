@@ -8778,6 +8778,7 @@
     "The pasted address is not a valid callback address": "Địa chỉ đã dán không phải là địa chỉ callback hợp lệ",
     "The pattern must contain a visible character": "Mẫu phải chứa ít nhất một ký tự hiển thị",
     "The plan starts at once, costs the user nothing and ignores the purchase limit.": "Gói có hiệu lực ngay, người dùng không mất phí và không áp dụng giới hạn mua.",
+    "The playground cannot send images or files yet": "Sân chơi chưa hỗ trợ gửi hình ảnh hoặc tệp",
     "The plugin changed where it runs. Saving confirms the new range.": "Plugin đã thay đổi phạm vi áp dụng. Lưu để xác nhận phạm vi mới.",
     "The plugin failed, so the reply goes on without its changes": "Plugin gặp lỗi nên câu trả lời tiếp tục mà không có thay đổi của nó",
     "The plugin failed, so the reply would be stopped": "Plugin gặp lỗi nên câu trả lời sẽ bị dừng",

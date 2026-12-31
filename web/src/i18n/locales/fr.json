@@ -8778,6 +8778,7 @@
     "The pasted address is not a valid callback address": "L’adresse collée n’est pas une adresse de rappel valide",
     "The pattern must contain a visible character": "Le motif doit contenir un caractère visible",
     "The plan starts at once, costs the user nothing and ignores the purchase limit.": "La formule commence immédiatement, ne coûte rien à l’utilisateur et ignore la limite d’achat.",
+    "The playground cannot send images or files yet": "Le Playground ne permet pas encore d'envoyer des images ou des fichiers",
     "The plugin changed where it runs. Saving confirms the new range.": "Le plugin a changé là où il s’applique. Enregistrer confirme la nouvelle portée.",
     "The plugin failed, so the reply goes on without its changes": "Le plugin a échoué : la réponse continue sans ses modifications",
     "The plugin failed, so the reply would be stopped": "Le plugin a échoué : la réponse serait interrompue",

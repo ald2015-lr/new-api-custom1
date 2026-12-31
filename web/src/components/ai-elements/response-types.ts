@@ -45,6 +45,11 @@ export type ParsedResponseContent = {
 export type RenderChildren = (nodes: ParsedNode[]) => ReactNode
 
 export type BlockRendererOptions = {
+  /**
+   * Prefix of the footnote ids of this answer. Every answer numbers its
+   * footnotes from 1, and a link leads to the first element with its id.
+   */
+  footnoteScope: string
   renderChildren: RenderChildren
   fadeRun?: FadeRun
 }

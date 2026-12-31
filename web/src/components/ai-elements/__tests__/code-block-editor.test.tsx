@@ -16,10 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { cleanup, render } from '@testing-library/react'
-import { afterEach, describe, expect, test } from 'vitest'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { toast } from 'sonner'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 
-import { CodeBlockEditor } from '../code-block'
+import { CodeBlock, CodeBlockCopyButton, CodeBlockEditor } from '../code-block'
 
 afterEach(() => {
   cleanup()
@@ -73,5 +74,44 @@ describe('CodeBlockEditor', () => {
     // characters pile up at the beginning (text appears right-to-left).
     expect(contentAfter).toBe(contentBefore)
     expect(contentAfter?.textContent).toContain('hi')
+  })
+})
+
+describe('CodeBlockCopyButton on a page opened over http', () => {
+  // Browsers offer no navigator.clipboard there, and jsdom has none either;
+  // document.execCommand is missing in jsdom.
+  function clickCopy(execCommand: () => boolean) {
+    document.execCommand = vi.fn(execCommand)
+    render(
+      <CodeBlock code='curl https://example.com' language='bash'>
+        <CodeBlockCopyButton />
+      </CodeBlock>
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Copy code' }))
+  }
+
+  afterEach(() => {
+    Reflect.deleteProperty(document, 'execCommand')
+  })
+
+  test('copies the code and confirms it on the button', async () => {
+    let copied = ''
+    clickCopy(() => {
+      copied = (document.activeElement as HTMLTextAreaElement).value
+      return true
+    })
+
+    expect(await screen.findByRole('button', { name: 'Copied!' })).toBeVisible()
+    expect(copied).toBe('curl https://example.com')
+  })
+
+  test('says so when the browser refuses to copy', async () => {
+    const error = vi.spyOn(toast, 'error')
+    clickCopy(() => false)
+
+    await vi.waitFor(() =>
+      expect(error).toHaveBeenCalledExactlyOnceWith('Failed to copy')
+    )
+    expect(screen.getByRole('button', { name: 'Copy code' })).toBeVisible()
   })
 })

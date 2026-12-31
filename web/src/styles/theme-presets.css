@@ -313,8 +313,8 @@ For commercial licensing, please contact support@quantumnous.com
   --destructive-foreground: oklch(1 0 0);
   --success: oklch(0.45 0.12 145);
   --success-foreground: oklch(1 0 0);
-  --warning: oklch(0.72 0.14 75);
-  --warning-foreground: oklch(0.15 0 0);
+  --warning: oklch(0.505 0.106 75);
+  --warning-foreground: oklch(1 0 0);
   --info: oklch(0.48 0.13 250);
   --info-foreground: oklch(1 0 0);
   --neutral: oklch(0.36 0 0);
@@ -375,7 +375,7 @@ For commercial licensing, please contact support@quantumnous.com
   --success-foreground: oklch(0.145 0 0);
   --warning: oklch(0.82 0.13 75);
   --warning-foreground: oklch(0.145 0 0);
-  --info: oklch(0.72 0.12 250);
+  --info: oklch(0.73 0.12 250);
   --info-foreground: oklch(0.145 0 0);
   --neutral: oklch(0.82 0 0);
   --neutral-foreground: oklch(0.145 0 0);
@@ -417,6 +417,9 @@ For commercial licensing, please contact support@quantumnous.com
  * only primary buttons. These derived tokens keep the app theme-aware without
  * duplicating per-component dark-mode overrides.
  *
+ * --success, --warning and --info stay those of theme.css: the chart colors
+ * include pastels, which cannot be read as text on these light surfaces.
+ *
  * NOTE: `:not()` contributes its argument's specificity, so this selector
  * resolves to (0,3,0). Presets that define bespoke surfaces below need to
  * either match that specificity or opt out here — the latter is cleaner.
@@ -428,8 +431,8 @@ For commercial licensing, please contact support@quantumnous.com
  *     cards/borders rather than tinting them with the clay accent).
  *   - `simple-large`: keeps intentionally neutral, high-contrast surfaces. */
 [data-theme-preset]:not([data-theme-preset='default']):not(
-  [data-theme-preset='anthropic']
-):not([data-theme-preset='simple-large']) {
+    [data-theme-preset='anthropic']
+  ):not([data-theme-preset='simple-large']) {
   --card: color-mix(in oklch, var(--primary) 3%, var(--background));
   --popover: color-mix(in oklch, var(--primary) 5%, var(--background));
   --muted: color-mix(in oklch, var(--primary) 7%, var(--background));
@@ -446,9 +449,6 @@ For commercial licensing, please contact support@quantumnous.com
   --sidebar-accent: color-mix(in oklch, var(--primary) 14%, var(--background));
   --sidebar-accent-foreground: var(--foreground);
   --sidebar-border: color-mix(in oklch, var(--primary) 18%, var(--background));
-  --success: var(--chart-2);
-  --warning: var(--chart-4);
-  --info: var(--chart-1);
   --neutral: var(--muted-foreground);
 }
 .dark
@@ -518,11 +518,12 @@ For commercial licensing, please contact support@quantumnous.com
 
   --destructive: oklch(0.55 0.18 27);
   --destructive-foreground: oklch(0.985 0 0);
-  --success: oklch(0.59 0.082 130); /* olive #788c5d */
+  /* The status colors are the accents below, dark enough to read as text. */
+  --success: oklch(0.485 0.082 130); /* olive */
   --success-foreground: oklch(0.985 0 0);
-  --warning: oklch(0.78 0.13 70); /* kraft amber */
-  --warning-foreground: oklch(0.205 0.005 60);
-  --info: oklch(0.67 0.075 248); /* sky #6a9bcc */
+  --warning: oklch(0.485 0.105 70); /* kraft amber */
+  --warning-foreground: oklch(0.985 0 0);
+  --info: oklch(0.49 0.075 248); /* sky */
   --info-foreground: oklch(0.985 0 0);
   --neutral: oklch(0.51 0.006 75);
   --neutral-foreground: oklch(0.205 0.005 60);
@@ -580,7 +581,7 @@ For commercial licensing, please contact support@quantumnous.com
 
   --destructive: oklch(0.7 0.19 22);
   --destructive-foreground: oklch(0.985 0 0);
-  --success: oklch(0.7 0.105 135);
+  --success: oklch(0.705 0.105 135);
   --success-foreground: oklch(0.18 0.005 60);
   --warning: oklch(0.78 0.13 70);
   --warning-foreground: oklch(0.18 0.005 60);

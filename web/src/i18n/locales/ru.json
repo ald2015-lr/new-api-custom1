@@ -8778,6 +8778,7 @@
     "The pasted address is not a valid callback address": "Вставленный адрес не является допустимым адресом обратного вызова",
     "The pattern must contain a visible character": "Шаблон должен содержать видимый символ",
     "The plan starts at once, costs the user nothing and ignores the purchase limit.": "План начинает действовать сразу, бесплатно для пользователя и без учёта лимита покупок.",
+    "The playground cannot send images or files yet": "В песочнице пока нельзя отправлять изображения и файлы",
     "The plugin changed where it runs. Saving confirms the new range.": "Плагин изменил область действия. Сохранение подтверждает новую область.",
     "The plugin failed, so the reply goes on without its changes": "Плагин дал сбой: ответ уйдёт без его изменений",
     "The plugin failed, so the reply would be stopped": "Плагин дал сбой: ответ будет остановлен",

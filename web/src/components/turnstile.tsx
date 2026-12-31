@@ -76,6 +76,10 @@ export function Turnstile({
           'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
         script.async = true
         script.defer = true
+        // A failed script never loads: remove it, so the next page tries again.
+        script.addEventListener('error', (event) =>
+          (event.currentTarget as HTMLScriptElement).remove()
+        )
         document.head.appendChild(script)
       }
       script.addEventListener('load', render, { once: true })
