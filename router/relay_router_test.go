@@ -53,6 +53,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
@@ -6241,6 +6242,267 @@ func TestGeminiEmptyCandidatesRejectReasonStaysWithItsAttempt(t *testing.T) {
 			require.True(t, ok)
 			assert.NotContains(t, adminInfo, "reject_reason", "the next channel answered with candidates")
 		})
+	}
+}
+
+// A channel that rebuilds an upstream image answer, and a chat Imagen answers
+// with images, are settled on the images delivered, per call or by an
+// image_count expression: fewer images than requested cost less, and an answer
+// without one is an error whose reservation is refunded. A token price does not
+// depend on the count.
+func TestRebuiltImageAnswersAreBilledByDeliveredImages(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}))
+	require.NoError(t, i18n.Init())
+	service.InitHttpClient()
+	logConsume, batchUpdate, retryTimes := common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes
+	streamingTimeout, maxDownload := constant.StreamingTimeout, constant.MaxFileDownloadMB
+	retryCodes := operation_setting.AutomaticRetryStatusCodesToString()
+	fetchSetting := *system_setting.GetFetchSetting()
+	savedPrices, savedRatios := ratio_setting.ModelPrice2JSONString(), ratio_setting.ModelRatio2JSONString()
+	savedOptions := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error {
+		savedOptions[key] = value
+		return nil
+	}))
+	t.Cleanup(func() {
+		// Refunds finish on gopool workers.
+		assert.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+		common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes = logConsume, batchUpdate, retryTimes
+		constant.StreamingTimeout, constant.MaxFileDownloadMB = streamingTimeout, maxDownload
+		require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString(retryCodes))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(savedOptions))
+		*system_setting.GetFetchSetting() = fetchSetting
+	})
+	common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes = true, false, 1
+	constant.StreamingTimeout, constant.MaxFileDownloadMB = 30, 20
+	// A site may retry 400s: a filtered prompt is not sent again even there.
+	require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("400-599"))
+	// Zhipu's images are downloaded, here from the test's own server.
+	system_setting.GetFetchSetting().AllowPrivateIp = true
+	system_setting.GetFetchSetting().AllowedPorts = []string{"1-65535"}
+
+	// Every upstream answers with the case's answer; {server} is its address.
+	var mu sync.Mutex
+	var answer string
+	var bodies []string
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.URL.Path {
+		case "/image.png":
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = io.WriteString(w, "png")
+		case "/missing.png":
+			w.WriteHeader(http.StatusNotFound)
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"retried","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"done"}}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}`)
+		default:
+			bodies = append(bodies, string(body))
+			w.Header().Set("Content-Type", "application/json")
+			if answer == "" {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = io.WriteString(w, `{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED"}}`)
+				return
+			}
+			_, _ = io.WriteString(w, strings.ReplaceAll(answer, "{server}", server.URL))
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	user := model.User{Id: 6800000 + int(relayRouterTestUsers.Add(1)), Username: "rebuilt-images", Status: common.UserStatusEnabled, Group: "default", Quota: 1_000_000}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "rebuiltimageskey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+	// Each channel serves the models <name>-fixed, <name>-expr and
+	// <name>-token, priced at $0.02 per image, the same as an image_count
+	// expression, and one quota per token.
+	prices, ratios, modes, exprs := map[string]float64{}, map[string]float64{}, map[string]string{}, map[string]string{}
+	addChannel := func(name string, channelType int, upstreamModel string, priority int64, change func(*model.Channel)) {
+		mapping, models := map[string]string{}, []string{}
+		for _, pricing := range []string{"fixed", "expr", "token"} {
+			modelName := name + "-" + pricing
+			mapping[modelName] = upstreamModel
+			models = append(models, modelName)
+			switch pricing {
+			case "fixed":
+				prices[modelName] = 0.02
+			case "expr":
+				modes[modelName] = billing_setting.BillingModeTieredExpr
+				exprs[modelName] = `tier("image", fixed(0.02)) * image_count`
+			case "token":
+				ratios[modelName] = 1
+			}
+		}
+		encoded, err := common.Marshal(mapping)
+		require.NoError(t, err)
+		channel := model.Channel{Name: name, Key: "key|secret", Status: common.ChannelStatusEnabled, Type: channelType, Group: "default", Models: strings.Join(models, ","),
+			ModelMapping: common.GetPointer(string(encoded)), BaseURL: &server.URL, Priority: &priority, AutoBan: common.GetPointer(0)}
+		if change != nil {
+			change(&channel)
+		}
+		require.NoError(t, model.DB.Create(&channel).Error)
+		for _, modelName := range models {
+			require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: modelName, Group: "default", Enabled: true, Priority: &priority}).Error)
+		}
+	}
+	vertex := func(channel *model.Channel) {
+		channel.Other, channel.OtherSettings = "global", `{"vertex_key_type":"api_key"}`
+	}
+	addChannel("gemini", constant.ChannelTypeGemini, "imagen-4.0-generate-001", 0, nil)
+	addChannel("jimeng", constant.ChannelTypeJimeng, "jimeng_high_aes_general_v21_L", 0, nil)
+	addChannel("zhipu", constant.ChannelTypeZhipu_v4, "cogview-4", 0, nil)
+	addChannel("minimax", constant.ChannelTypeMiniMax, "image-01", 0, nil)
+	addChannel("replicate", constant.ChannelTypeReplicate, "flux", 0, nil)
+	addChannel("vertex", constant.ChannelTypeVertexAi, "imagen-4.0-generate-001", 0, vertex)
+	addChannel("vertex-override", constant.ChannelTypeVertexAi, "imagen-4.0-generate-001", 0, func(channel *model.Channel) {
+		vertex(channel)
+		channel.ParamOverride = common.GetPointer(`{"operations":[{"path":"parameters.sampleCount","mode":"set","value":3}]}`)
+	})
+	addChannel("vertex-pass", constant.ChannelTypeVertexAi, "imagen-4.0-generate-001", 0, func(channel *model.Channel) {
+		vertex(channel)
+		channel.Setting = common.GetPointer(`{"pass_through_body_enabled":true}`)
+	})
+	addChannel("retried", constant.ChannelTypeVertexAi, "imagen-4.0-generate-001", 10, vertex)
+	addChannel("retried", constant.ChannelTypeOpenAI, "gpt-chat", 0, nil)
+	encode := func(value any) string {
+		encoded, err := common.Marshal(value)
+		require.NoError(t, err)
+		return string(encoded)
+	}
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(encode(prices)))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(encode(ratios)))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode": encode(modes),
+		"billing_setting.billing_expr": encode(exprs),
+		"perf_metrics_setting.enabled": "false",
+	}))
+
+	engine := gin.New()
+	engine.Use(middleware.RequestId())
+	SetRelayRouter(engine)
+	// /v1/images/generations is a host protocol route.
+	SetTaskPluginProtocolRouter(engine)
+
+	const (
+		images = "/v1/images/generations"
+		chat   = "/v1/chat/completions"
+
+		oneOfFour   = `{"predictions":[{"mimeType":"image/png","bytesBase64Encoded":"AAAA"},{"raiFilteredReason":"violates the policy"},{"raiFilteredReason":"violates the policy"},{"raiFilteredReason":"violates the policy"}]}`
+		allFiltered = `{"predictions":[{"raiFilteredReason":"violates the policy"},{"raiFilteredReason":"violates the policy"}]}`
+		four        = `{"predictions":[{"bytesBase64Encoded":"AAAA"},{"bytesBase64Encoded":"AAAB"},{"bytesBase64Encoded":"AAAC"},{"bytesBase64Encoded":"AAAD"}]}`
+		fourImages  = `"data":[{"url":"","b64_json":"AAAA","revised_prompt":""},{"url":"","b64_json":"AAAB","revised_prompt":""},{"url":"","b64_json":"AAAC","revised_prompt":""},{"url":"","b64_json":"AAAD","revised_prompt":""}]`
+		filtered    = `"message":"request blocked by Gemini API: violates the policy`
+		noImages    = `"message":"no images generated`
+	)
+	for _, tc := range []struct {
+		name string
+		// model is the channel; the case runs under each of pricings, by
+		// default "fixed" and "expr".
+		model    string
+		pricings []string
+		path     string
+		// request holds the members after model.
+		request string
+		answer  string
+		quota   int
+		status  int
+		// contains is part of the client's answer.
+		contains string
+		charged  int
+		// count is the image count of the consume log, 0 for none.
+		count int
+		// unsent: nothing reaches the image upstream.
+		unsent bool
+	}{
+		{name: "imagen filters three of four", model: "gemini", path: images, request: `"prompt":"p","n":4`, answer: oneOfFour, charged: 10_000, count: 1},
+		{name: "imagen filters three of four", model: "gemini", pricings: []string{"token"}, path: images, request: `"prompt":"p","n":4`, answer: oneOfFour, charged: 258, count: 1},
+		{name: "imagen prediction without a payload", model: "gemini", path: images, request: `"prompt":"p","n":2`, answer: `{"predictions":[{"bytesBase64Encoded":"AAAA"},{"mimeType":"image/png"}]}`, charged: 10_000, count: 1},
+		{name: "imagen filters every image", model: "gemini", path: images, request: `"prompt":"p","n":2`, answer: allFiltered, status: http.StatusBadRequest, contains: filtered},
+		{name: "imagen answers without a payload", model: "gemini", path: images, request: `"prompt":"p","n":2`, answer: `{"predictions":[{"mimeType":"image/png"}]}`, status: http.StatusInternalServerError, contains: noImages},
+		{name: "jimeng delivers one of four", model: "jimeng", path: images, request: `"prompt":"p","n":4`, answer: `{"code":10000,"data":{"image_urls":["https://jimeng.example/1.png"]}}`, charged: 10_000, count: 1},
+		{name: "jimeng delivers one image as base64 and as a URL", model: "jimeng", path: images, request: `"prompt":"p","n":4`, answer: `{"code":10000,"data":{"binary_data_base64":["AAAA"],"image_urls":["https://jimeng.example/1.png"]}}`, charged: 10_000, count: 1},
+		{name: "jimeng delivers nothing", model: "jimeng", path: images, request: `"prompt":"p"`, answer: `{"code":10000,"data":{"binary_data_base64":[""],"image_urls":[]}}`, status: http.StatusInternalServerError, contains: noImages},
+		{name: "zhipu loses one of two downloads", model: "zhipu", path: images, request: `"prompt":"p","n":2`, answer: `{"created":1,"data":[{"url":"{server}/image.png"},{"url":"{server}/missing.png"}]}`, contains: `{"created":1,"data":[{"b64_json":"cG5n"}]}`, charged: 10_000, count: 1},
+		{name: "zhipu loses its only download", model: "zhipu", path: images, request: `"prompt":"p"`, answer: `{"created":1,"data":[{"url":"{server}/missing.png"}]}`, status: http.StatusInternalServerError, contains: noImages},
+		{name: "zhipu names no URL", model: "zhipu", path: images, request: `"prompt":"p"`, answer: `{"created":1,"data":[{}]}`, status: http.StatusInternalServerError, contains: noImages},
+		{name: "minimax delivers one of four", model: "minimax", path: images, request: `"prompt":"p","n":4`, answer: `{"data":{"image_urls":["https://minimax.example/1.png"]},"base_resp":{"status_code":0}}`, charged: 10_000, count: 1},
+		{name: "minimax delivers nothing", model: "minimax", path: images, request: `"prompt":"p","n":4`, answer: `{"data":{"image_urls":[]},"metadata":{"failed_count":"4"},"base_resp":{"status_code":0}}`, status: http.StatusInternalServerError, contains: noImages},
+		{name: "replicate delivers one of four", model: "replicate", path: images, request: `"prompt":"p","n":4`, answer: `{"status":"succeeded","output":"https://replicate.example/1.png"}`, charged: 10_000, count: 1},
+
+		{name: "imagen chat", model: "vertex", path: chat, request: `"n":4`, answer: four, contains: fourImages, charged: 40_000, count: 4},
+		{name: "imagen chat", model: "vertex", pricings: []string{"token"}, path: chat, request: `"n":4`, answer: four, contains: fourImages, charged: 4 * 258, count: 4},
+		{name: "imagen chat filters three of four", model: "vertex", path: chat, request: `"extra_body":{"n":4}`, answer: oneOfFour, charged: 10_000, count: 1},
+		{name: "imagen chat filters every image", model: "vertex", path: chat, request: `"n":4`, answer: allFiltered, status: http.StatusBadRequest, contains: filtered},
+		{name: "imagen chat without a count", model: "vertex", path: chat, request: `"user":"u"`, answer: `{"predictions":[{"bytesBase64Encoded":"AAAA"}]}`, charged: 10_000, count: 1},
+		{name: "imagen chat out of range", model: "vertex", path: chat, request: `"n":129`, status: http.StatusBadRequest, unsent: true},
+		{name: "imagen chat out of range in extra_body", model: "vertex", path: chat, request: `"extra_body":{"n":129}`, status: http.StatusBadRequest, unsent: true},
+		{name: "imagen chat beyond every integer", model: "vertex", path: chat, request: `"extra_body":{"n":1e30}`, status: http.StatusBadRequest, unsent: true},
+		{name: "imagen chat below one image", model: "vertex", path: chat, request: `"extra_body":{"n":0.5}`, status: http.StatusBadRequest, unsent: true},
+		{name: "imagen chat the wallet cannot pay", model: "vertex", path: chat, request: `"n":4`, quota: 25_000, status: http.StatusForbidden, unsent: true},
+		{name: "imagen chat with an overridden count the wallet cannot pay", model: "vertex-override", path: chat, request: `"n":1`, quota: 25_000, status: http.StatusForbidden, unsent: true},
+		{name: "imagen chat passed through", model: "vertex-pass", path: chat, request: `"instances":[{"prompt":"p"}],"parameters":{"sampleCount":4}`, answer: four, contains: fourImages, charged: 40_000, count: 4},
+		{name: "imagen chat passed through out of range", model: "vertex-pass", path: chat, request: `"instances":[{"prompt":"p"}],"parameters":{"sampleCount":129}`, status: http.StatusBadRequest, unsent: true},
+		{name: "imagen chat retried on a chat channel", model: "retried", path: chat, request: `"n":4`, contains: `"content":"done"`, charged: 10_000},
+		// Imagen has no stream: a client that asks for one gets the images
+		// it pays for in the same answer.
+		{name: "imagen chat asked to stream", model: "vertex", path: chat, request: `"n":4,"stream":true`, answer: four, contains: fourImages, charged: 40_000, count: 4},
+		{name: "vertex images asked to stream", model: "vertex", path: images, request: `"prompt":"p","n":4,"stream":true`, answer: four, contains: fourImages, charged: 40_000, count: 4},
+	} {
+		if tc.pricings == nil {
+			tc.pricings = []string{"fixed", "expr"}
+		}
+		for _, pricing := range tc.pricings {
+			t.Run(tc.name+"/"+pricing, func(t *testing.T) {
+				quota := cmp.Or(tc.quota, 1_000_000)
+				require.NoError(t, model.DB.Model(&user).Update("quota", quota).Error)
+				mu.Lock()
+				answer, bodies = tc.answer, nil
+				mu.Unlock()
+				body := `{"model":"` + tc.model + "-" + pricing + `",` + tc.request + `}`
+				if tc.path == chat {
+					body = `{"model":"` + tc.model + "-" + pricing + `","messages":[{"role":"user","content":"a cat"}],` + tc.request + `}`
+				}
+				recorder := httptest.NewRecorder()
+				request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(body))
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("Authorization", "Bearer rebuiltimageskey")
+				engine.ServeHTTP(recorder, request)
+
+				assert.Equal(t, cmp.Or(tc.status, http.StatusOK), recorder.Code, recorder.Body.String())
+				assert.Contains(t, recorder.Body.String(), tc.contains)
+				mu.Lock()
+				sent := len(bodies)
+				mu.Unlock()
+				if tc.unsent {
+					assert.Zero(t, sent)
+				} else {
+					assert.Equal(t, 1, sent, "the image upstream is asked once")
+				}
+				require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+				left, err := model.GetUserQuota(user.Id, true)
+				require.NoError(t, err)
+				assert.Equal(t, tc.charged, quota-left)
+
+				var rows []model.Log
+				require.NoError(t, model.LOG_DB.Where("request_id = ? AND type = ?", recorder.Header().Get(common.RequestIdKey), model.LogTypeConsume).Find(&rows).Error)
+				if tc.charged == 0 {
+					assert.Empty(t, rows)
+					return
+				}
+				require.Len(t, rows, 1)
+				assert.Equal(t, tc.charged, rows[0].Quota)
+				if tc.count == 0 {
+					assert.NotContains(t, rows[0].Content, "Image count")
+				} else {
+					assert.Contains(t, rows[0].Content, fmt.Sprintf("Image count %d", tc.count))
+				}
+			})
+		}
 	}
 }
 

@@ -27,9 +27,9 @@ import (
 
 func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
-	// An attempt on a NovelAI channel reserves the images of the chat
-	// (service.PrepareChatImageBilling); an attempt on any other channel
-	// bills the call once again. A request the NovelAI price table reserved
+	// An attempt on a NovelAI channel or on Imagen reserves the images of
+	// the chat (service.PrepareChatImageBilling); any other attempt bills
+	// the call once again. A request the NovelAI price table reserved
 	// before a channel was chosen keeps that reservation: a NovelAI adaptor
 	// reserves its images, and another channel settles at the estimate.
 	info.BillingImageCount = nil
@@ -118,6 +118,11 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	}
 
 	var requestBody io.Reader
+	// Imagen answers a chat with generated images (a Vertex channel).
+	var imagen outboundImageCounter
+	if strings.HasPrefix(info.UpstreamModelName, "imagen") {
+		imagen, _ = adaptor.(outboundImageCounter)
+	}
 
 	if passThroughGlobal || info.ChannelSetting.PassThroughBodyEnabled {
 		storage, err := common.GetBodyStorage(c)
@@ -130,6 +135,15 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		if common.DebugEnabled {
 			if debugBytes, bErr := storage.Bytes(); bErr == nil {
 				logger.LogDebug(c, "requestBody: %s", debugBytes)
+			}
+		}
+		if imagen != nil {
+			raw, err := storage.Bytes()
+			if err != nil {
+				return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+			}
+			if apiErr := reserveImagenChat(c, info, imagen, raw); apiErr != nil {
+				return apiErr
 			}
 		}
 		requestBody = common.NewReplayableBodyReader(storage)
@@ -189,6 +203,12 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			return newAPIError
 		}
 
+		if imagen != nil {
+			if apiErr := reserveImagenChat(c, info, imagen, jsonData); apiErr != nil {
+				return apiErr
+			}
+		}
+
 		logger.LogDebug(c, "text request body: %s", jsonData)
 
 		body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
@@ -229,8 +249,8 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	var containAudioTokens = usage.(*dto.Usage).CompletionTokenDetails.AudioTokens > 0 || usage.(*dto.Usage).PromptTokensDetails.AudioTokens > 0
 	var containsAudioRatios = ratio_setting.ContainsAudioRatio(info.OriginModelName) || ratio_setting.ContainsAudioCompletionRatio(info.OriginModelName)
 
-	// A chat answered with generated images (a NovelAI channel) is billed
-	// per image, which the log shows as on the image routes.
+	// A chat answered with generated images (a NovelAI channel, Imagen) is
+	// billed per image, which the log shows as on the image routes.
 	var logContent []*common.Message
 	if a, ok := adaptor.(consumeLogContentAdaptor); ok {
 		logContent = append(logContent, a.ConsumeLogContent()...)
@@ -244,6 +264,22 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		service.PostTextConsumeQuota(c, info, usage.(*dto.Usage), logContent)
 	}
 	return nil
+}
+
+// reserveImagenChat reserves the images Imagen generates for a chat, before
+// the attempt is sent. The count is the one in body, the body sent upstream,
+// which channel overrides and request plugins may have changed.
+func reserveImagenChat(c *gin.Context, info *relaycommon.RelayInfo, counter outboundImageCounter, body []byte) *types.NewAPIError {
+	n, err := counter.OutboundImageCount(body)
+	if err != nil {
+		return types.NewErrorWithStatusCode(fmt.Errorf("invalid image billing parameters: %w", err), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	quantityRequest := dto.ImageRequest{N: n}
+	count, err := quantityRequest.ImageCount(false)
+	if err != nil {
+		return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	return service.PrepareChatImageBilling(c, info, count)
 }
 
 // passthroughChatBody is the body a passthrough attempt sends to a Chat

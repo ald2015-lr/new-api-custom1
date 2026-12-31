@@ -317,6 +317,24 @@ func (info *RelayInfo) UpdateImageCount(count int64) {
 	info.BillingImageCount = &n
 }
 
+// DeliveredImageCount counts the images in an OpenAI-format answer a channel
+// rebuilt from its upstream's, for UpdateImageCount: the larger of the
+// url-bearing and the b64_json-bearing entry counts, so one image split into a
+// url entry and a b64_json entry bills once and an entry without a payload
+// bills nothing.
+func DeliveredImageCount(data []dto.ImageData) int64 {
+	var urls, b64s int64
+	for _, image := range data {
+		if image.Url != "" {
+			urls++
+		}
+		if image.B64Json != "" {
+			b64s++
+		}
+	}
+	return max(urls, b64s)
+}
+
 // SettledImageCount is the image quantity a request settles at: the count
 // UpdateImageCount derived from the upstream response when it did, otherwise
 // the reserved quantity (a client that left, a response that could not be
