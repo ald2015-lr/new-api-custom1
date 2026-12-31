@@ -922,7 +922,7 @@ FROM invite_rewards WHERE status = 'pending' ORDER BY id DESC LIMIT 50;
 **副管理员能做的（和管理员一样）：**
 - 渠道、模型、分组、令牌、部署等管理，包括查看和刷新上游渠道余额；
 - 用户：查看余额（剩余额度）和已用额度，编辑（用户名、显示名、分组、备注）、禁用、启用、删除普通用户，清除普通用户的登录绑定，添加普通用户（新用户赠送额度照常发放）；
-- 使用日志（消费、错误、系统等记录）、数据看板、绘图与任务记录；
+- 使用日志（消费、错误、系统等记录）、自己的数据看板、绘图与任务记录。使用日志上方的全站总计和全部用户的看板，管理员和副管理员默认都看不到（见第五十一节）；
 - 审计日志（管理员默认可以看，root 可以在权限表里取消），充值相关的记录除外；
 - 系统设置：「计费与支付」以外的各节都能看能改；「计费与支付」各节（额度、货币与显示、模型定价、分组价格、分组准入、分组计费、签到奖励）能看不能保存，「支付网关」看不到；
 - 插件、请求处理、模型审计、系统信息、性能和系统任务（清理历史日志除外）；
@@ -2202,9 +2202,9 @@ curl -s -D - -o /dev/null https://<域名>/api/notice | grep -iE '^(etag|cache-c
 1. **兑换码**：页面、列表、新建、编辑、删除、导出和所有 `/api/redemption/*` 接口；
 2. **系统设置 →「计费与支付」→「支付网关」**：这一节和它编辑的所有设置项（Epay、Stripe、Creem、Waffo、Waffo Pancake 的商户号、密钥、证书、回调地址、价格和金额档位、支付合规确认的记录，以及紧跟在它后面、同权限的「充值活动」一节，见第三十一节），任何接口（`GET`/`PUT /api/option/`、批量保存、Waffo Pancake 的 5 个接口、`POST /api/option/payment_compliance`）都不会对管理员返回或接受它们。`/api/status` 和钱包页 `/api/user/topup/info` 给所有用户的价格、最低充值和支付方式不变，它们是用户充值界面要用的。
 
-以前只有 root 能用、现在管理员也能用的：其余全部系统设置（登录方式、OAuth/OIDC、自定义 OAuth、Passkey、邮件/SMTP、Worker 代理、SSRF 防护、控制台内容（含控制台公告发布为弹窗和字数上限）、系统公告（含发布为弹窗和上传公告图片，见第二十七节）、日志维护、性能、模型审计设置等）、任务插件和请求处理、系统信息、性能、系统任务、模型审计、查看渠道完整密钥（照旧要两步验证或 Passkey 二次验证，没绑定的管理员看不了）和创建渠道、改密钥/Base URL 等敏感修改，以及使用日志、任务、审计日志里的上游诊断（`root_info`）和数据看板的节点、令牌维度。
+以前只有 root 能用、现在管理员也能用的：其余全部系统设置（登录方式、OAuth/OIDC、自定义 OAuth、Passkey、邮件/SMTP、Worker 代理、SSRF 防护、控制台内容（含控制台公告发布为弹窗和字数上限）、系统公告（含发布为弹窗和上传公告图片，见第二十七节）、日志维护、性能、模型审计设置等）、任务插件和请求处理、系统信息、性能、系统任务、模型审计、查看渠道完整密钥（照旧要两步验证或 Passkey 二次验证，没绑定的管理员看不了）和创建渠道、改密钥/Base URL 等敏感修改，以及使用日志、任务、审计日志里的上游诊断（`root_info`）和数据看板的节点、令牌维度（看板还要有「全站用量总计」，见第五十一节）。
 
-**root 可以逐项取消：** 这些能力都是「用户」→ 编辑管理员 → 权限表里的格子。管理员默认勾上的：系统设置（查看、编辑）、插件（查看、编辑）、运维（查看、编辑）、模型审计（查看、编辑）、渠道管理（全部五项，含「编辑敏感设置」「查看完整密钥」）、任务插件（绑定）、审计日志（查看）、充值与订阅管理（查看、管理）。默认不勾的：兑换码（查看、管理）、支付网关（查看、编辑）。root 在某个管理员的权限表里勾上兑换码或支付网关，这个管理员就能用；副管理员的权限表里没有支付网关这一行，接口也拒绝给副管理员。root 以前单独给某个管理员取消过的格子，升级后仍然取消。
+**root 可以逐项取消：** 这些能力都是「用户」→ 编辑管理员 → 权限表里的格子。管理员默认勾上的：系统设置（查看、编辑）、插件（查看、编辑）、运维（查看、编辑）、模型审计（查看、编辑）、渠道管理（全部五项，含「编辑敏感设置」「查看完整密钥」）、任务插件（绑定）、审计日志（查看）、充值与订阅管理（查看、管理）、详细日志（查看，见第五十一节）。默认不勾的：兑换码（查看、管理）、支付网关（查看、编辑）、全站用量总计（查看，见第五十一节）。root 在某个管理员的权限表里勾上兑换码或支付网关，这个管理员就能用；副管理员的权限表里没有支付网关这一行，接口也拒绝给副管理员。root 以前单独给某个管理员取消过的格子，升级后仍然取消。
 
 **仍然只有 root 能做的**（否则管理员可以给自己加回上面两处）：
 
@@ -2212,7 +2212,8 @@ curl -s -D - -o /dev/null https://<域名>/api/notice | grep -iE '^(etag|cache-c
 - 编辑管理员的权限表；
 - 新建管理员或 root；编辑、禁用、删除其他管理员和 root，重置他们的密码、两步验证、Passkey；
 - 查看 root 的账号详情；root 自己操作产生的审计记录对管理员不可见；
-- 查看用户从哪些 IP 调用（见第四十九节），以及它的两个设置项：管理员在设置里看不到，权限表里也没有可以勾的格子。
+- 查看用户从哪些 IP 调用（见第四十九节），以及它的两个设置项：管理员在设置里看不到，权限表里也没有可以勾的格子；
+- 打开、关闭和删除某个用户的详细日志（见第五十一节）。
 
 **登录设置复核（保护 root 和管理员账号）：** 管理员现在可以改 OIDC、自定义 OAuth、微信登录、邮件发送（SMTP / Resend）和服务器地址（`ServerAddress`）。OIDC 和自定义 OAuth 登录的身份就是所配置的用户信息接口返回的内容（不校验 ID Token 签名），微信登录信任 `WeChatServerAddress` 的回答，找回密码的链接靠邮件发送和 `ServerAddress`，改了这些就可能冒充 root 或被 root 单独授权过兑换码、支付网关的管理员登录，或者收到他们的重置链接。所以：
 
@@ -2250,7 +2251,7 @@ UPDATE options SET value = 'false' WHERE "key" = 'PrivilegedSignInReviewRequired
 
 **升级：**
 
-- 不改表结构，不需要迁移数据。主节点（没有设置 `NODE_TYPE=slave` 的节点）每次启动时核对 `casbin_rule` 里 `role:admin` 的行，有不同才改：删掉兑换码的 2 行，加 12 行（系统设置、插件、运维、模型审计各 2 行，渠道「编辑敏感设置」「查看完整密钥」2 行，任务插件绑定、审计日志查看各 1 行），共 17 行；`user:<ID>` 的单独权限行和副管理员标记（`ptype='g'`）不动；
+- 不改表结构，不需要迁移数据。主节点（没有设置 `NODE_TYPE=slave` 的节点）每次启动时核对 `casbin_rule` 里 `role:admin` 的行，有不同才改：删掉兑换码的 2 行，加 12 行（系统设置、插件、运维、模型审计各 2 行，渠道「编辑敏感设置」「查看完整密钥」2 行，任务插件绑定、审计日志查看各 1 行），共 17 行（第五十一节的「详细日志」又加 1 行，共 18 行）；`user:<ID>` 的单独权限行和副管理员标记（`ptype='g'`）不动；
 - **先升级主节点，再升级从节点。** 新版本只认代码里仍列为默认的角色权限：主节点重写之前，已升级的从节点上管理员马上看不到兑换码，新开放的功能要等主节点写入后下一次同步（`SYNC_FREQUENCY` 秒）才能用；还在跑旧版本的节点在主节点重写后同样看不到兑换码，系统设置等仍然只让 root 进；
 - 想让某个管理员继续管理兑换码（或支付网关）：root 在他的权限表里勾上对应格子；
 - 查看管理员角色现在的权限行：
@@ -3508,3 +3509,121 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 - `GET /api/user/:id/ips?days=30`：这个用户的 IP，最近使用的在前，加上 `sort=quota` 就是花费最多的在前，最多 500 个；`first_at` 是有记录以来第一次使用的时间，不限于所选的天数；`others` 是「其他 IP」那一行的合计；
 - `GET /api/user_ips?ip=…&days=30`：谁用过这个 IP。IPv6 填完整地址或 /64 都可以；
 - `GET /api/log/`、`/api/log/export`、`/api/log/stat` 多了参数 `ip`（完整地址，或以 `/64` 结尾的 IPv6 网段）。只对 root 有效，其他人传了不起作用，看到的条数和不传时一样，所以也没法用它猜别人的 IP。
+
+---
+
+## 五十、少收钱、多扣钱和几处安全问题的修复（2027-01）
+
+**更新前后要做的事：**
+
+1. **卖 Stripe 套餐的：** 在 Stripe 后台给 webhook 端点加上 `invoice.paid` 事件。不加的话，套餐自动续费扣了钱，本站收不到通知，用户得不到续期。再检查每个套餐填的 Stripe 价格 ID 是现在在用的那个，套餐时长和 Stripe 价格的周期一致。以前已经漏掉的续费不会自动补；
+2. **在后台粘贴过 Waffo Pancake 私钥的：** 旧的访问日志（包括前面 nginx 的日志）里有明文私钥。请在 Pancake 后台换一把私钥，并清理旧日志；
+3. **实时语音（Realtime）用计费表达式的：** 看一下表达式里的 `ai`、`ao`（音频）和 `cr`（缓存）。这几个价格以前在实时语音里不起作用，更新后才真正生效，音频的收费会比以前高；
+4. **改过「SSRF 防护 → 允许的端口」的：** 更新后按页面上显示的端口生效。以前填 443 实际只放行 80。请确认抓取图片、视频要用的端口都在里面；
+5. **自定义 OAuth 设了准入条件的：** 条件里有「大于、小于」时，确认对方真的会返回这个字段。没返回的现在一律拒绝；
+6. 多台服务器要一起更新完：新页面的 Pancake 核对请求发到旧服务器会得到 404。
+
+没有新的设置项，不改表结构。
+
+**改了什么：**
+
+| 以前 | 现在 |
+|---|---|
+| 多密钥渠道（OpenAI/Sora、豆包、Suno 等）的视频、音乐任务，查询进度时把所有密钥连在一起用，约 20 轮后判失败并退款，上游照样收费 | 用提交任务的那把密钥查询和下载。更新前已经提交的补不回来 |
+| Stripe 套餐自动续费后，用户被扣了钱却没有续期 | 按账单续一期，记一笔充值记录（订单号是 `in_` 开头的账单号），邀请返佣照算。同一张账单不管通知几次只续一次；不受「每人限购」限制 |
+| 没用 Stripe 充过值的用户买套餐时，多传了一个 Stripe 不接受的参数 | 不再传 |
+| 停售 Stripe 充值（清空价格 ID）后，Stripe 的所有通知都返回 403 | 只要确认过支付合规、填了 webhook 密钥就处理 |
+| 用 Claude 格式（`/v1/messages`）请求百度、Cloudflare、Cohere、Dify、Jina、Mistral、MokaAI、PaLM、腾讯、讯飞、旧版智谱时返回 500「Panic detected」，预扣不退 | 返回正常的错误（写明这个渠道不支持），预扣退回。其他请求处理中途崩溃时也会退 |
+| 即梦、智谱、MiniMax、Replicate、Imagen 按次收费时，按要的张数收 | 按实际给出的张数收，一张都没有时报错并退款（即梦的图片编辑接口除外，见下） |
+| Vertex 渠道用聊天接口调 Imagen，要 4 张只收 1 张的钱 | 按张数预扣和收费；超过 128 张返回 400 |
+| 实时语音按表达式计费时，音频按文字价收 | 按表达式里的音频价收；缓存的音频只按缓存价收一次；上游报的负数或离谱的数量不采信 |
+| 清空分组倍率再保存，存成 0，这个分组从此免费 | 留空不能保存；明确填 0（免费分组）仍然可以 |
+| 核对 Waffo Pancake 凭据时，私钥放在网址里，写进访问日志；私钥填错到「商户 ID」一栏时写进错误日志 | 放在请求体里；商户 ID 的格式先检查，提示里不带填入的内容 |
+| 自定义 OAuth 准入条件「大于某数」，对方没返回这个字段时也放行 | 字段缺失、为空、类型对不上时一律拒绝。年份和日期的文本（`2024` 和 `2023-05-01`）照常可以比较 |
+| SSRF 允许的端口和填写的不一致 | 一致，也支持 `8000-9000` 这样的范围，填错时在输入框下提示 |
+| 删掉一条渠道亲和规则后，后面的规则带上它的条件，要重启才恢复 | 每条规则只按保存的内容生效 |
+
+**几个细节：**
+
+- **Stripe 套餐的到期时间比已付的周期多 6 小时。** Stripe 在周期结束后约 1 小时才扣下一期的钱，没有这 6 小时用户会断一段。这段时间只能用剩下的额度，不会多给一份。更新前已经买的套餐没有这 6 小时，第一次续费前可能仍断约 1 小时；
+- 用户在 Stripe 换了套餐时，按新价格对应的套餐续；找不到对应的套餐就续原来的，日志里写「Stripe 续费的价格不属于任何套餐」。涨过价、老用户还在用旧价格的，看到这条不用处理；
+- 续费的订单金额按美元实付金额记（用了优惠券就是优惠后的），其他币种按套餐价格记；
+- 在本站作废或删除用户的订阅，不会停掉 Stripe 的扣款，要到 Stripe 后台取消；
+- 用户同时有几个会改分组的套餐时，最后一个结束后回到最初的分组；
+- 充值金额选项里以前存过小数的（例如 9.9），不再提供给用户，其他金额不变，日志会写出是哪几个；
+- 即梦的图片编辑接口把上游的原始回答转给用户，一张图都没有时仍按要的张数收；
+- 多密钥渠道的任务会把用到的那把密钥存进 `tasks` 表的 `private_data`（Gemini、Vertex 等渠道以前就这样）。备份这张表要和 `channels` 表一样保密。
+
+**合并上游时保留：**
+
+| 文件 | 保留什么 |
+|---|---|
+| `model/task.go`（`InitTask`）、`service/task_polling.go`（`updateBatchTasks`） | 多密钥渠道存下提交用的密钥（会定期刷新的插件凭证除外）；成批查询按密钥或凭证账号分批，断点只记密钥的 HMAC，不要改回直接传 `ch.Key` |
+| `controller/topup_stripe.go`（`invoicePaid`）、`controller/subscription_payment_stripe.go`、`controller/payment_webhook_availability.go` | 续费处理；订阅模式不传 `CustomerCreation`；`isStripeWebhookEnabled` 不看价格 ID。上游如果自己加了续费处理，只保留一套，否则同一次扣款会续两次 |
+| `model/subscription.go` | `completeSubscriptionOrder`、`createUserSubscriptionTx`、`RenewStripeSubscription`、`FindStripePricePlan`、`quotaResetEnd`（额度重置都要用它，不能改回 `EndTime`）、限购跳过来源 `admin` 和 `renewal`。`stripeChargeGrace` 已经算进存好的到期时间，不要改数值 |
+| 11 个渠道的 `ConvertClaudeRequest`、`controller/relay.go` 里会 `recover()` 的 defer | 返回错误而不是 `panic`；崩溃时先退预扣再继续 |
+| `relay/channel/{gemini,jimeng,zhipu_4v,minimax,replicate,vertex}`、`relay/channel/openai/relay_image.go`、`relay/common/relay_info.go`（`DeliveredImageCount`）、`relay/compatible_handler.go`（`reserveImagenChat`，必须在参数覆盖和插件之后）、`service/billing_session.go`（`buysImages`） | 按实际张数预扣和结算 |
+| `service/quota.go`（`BoundRealtimeUsage`、`realtimeSessionQuota`）、`relay/channel/openai/relay_realtime.go` | 边用边扣和最后结算走同一个函数，不要只改一处 |
+| `controller/topup_waffo_pancake.go`、`service/waffo_pancake.go`、`setting/payment_waffo_pancake.go`、`router/api-router.go`、`relay/common/relay_utils.go` | catalog 接口是 POST；不返回、不记录 SDK 对凭据的报错原文；访问日志遮盖 `private_key` |
+| `oauth/generic.go`（`compareOrdered`） | gt、gte、lt、lte 不要改回 `compareAny` |
+| `setting/config/config.go`、`setting/system_setting/fetch_setting.go`（`PortList`）、`setting/operation_setting/payment_setting.go`（`AmountList`）、`model/option.go` | 列表先完整解码再整体替换；旧的数字端口和小数金额的兼容 |
+| `web/src/features/system-settings/` 的 `request-limits/ssrf-section.tsx`、`models/group-ratio-*.tsx`、`integrations/{amount-options-visual-editor,payment-settings-section,waffo-pancake-api}` | 对应的页面检查 |
+
+---
+
+## 五十一、详细日志：看一个用户的完整请求和回答；管理员能不能看全站总计
+
+**做什么：** 用户说「我的请求有问题」时，给这一个用户打开「详细日志」。从那一刻起，他的每次请求和收到的回答都完整保存，可以像 Cloudflare AI Gateway 那样看到请求 JSON 和响应 JSON。**默认全部关闭**，没打开的用户什么都不记。
+
+**怎么用（用 root 账号）：**
+
+1. 控制台 → 用户 → 这个用户的操作菜单 →「详细日志」→ 打开开关。几秒内在所有服务器生效，之前的请求补不回来；
+2. 让用户再试一次，在同一个窗口里就能看到他的请求，新的在最前面，可以按模型筛选，也可以只看失败的。点开一条：上面是渠道和模型、费用、耗时、输入和输出，下面是请求和响应，都能筛选、折叠、复制。流式回答合并成一个 JSON 显示，也可以切换到「原始事件」；
+3. 使用日志里，被记录的请求点开详情，也有「查看请求和响应」；
+4. 查完把开关关掉。忘了也看得出来：开着的用户名字旁边有一个图标。
+
+**记什么，不记什么：**
+
+- 聊天、消息、Responses、Gemini、向量、图片、音频、任务、操练场都记，包括被限流、模型不存在、没有渠道的失败请求。实时语音和 GET 请求不记；在认出是哪个用户之前就被拒绝的也不记（密钥无效、过期或额度用完，服务器过载保护）；
+- 请求是客户端发来的原文（请求插件改动之前），回答是客户端实际收到的内容；
+- 图片、音频、文件不保存，只写一句大小，例如 `[1.2 MB omitted]`。请求头和网址参数不保存，所以里面没有 API 密钥；
+- 请求和回答各最多留 8 MB 文字，超出的截断并标明。
+
+**保存多久、占多少：** 7 天，每个用户只留最新的 2000 条，主节点每分钟清理一次。关掉以后已有的记录还能看到过期为止，也可以点「删除已保存的日志」马上删；删除用户时一起删。实测一次约 3 万 token 的聊天约占 56 KB，2000 条约 110 MB。
+
+**隐私：** 打开后，这个用户的完整对话会存进数据库，也会进数据库备份。用户自己看不出来，所以请在隐私政策里写明「排查问题时可能会查看请求内容」。打开、关闭、删除都写进审计日志，只有 root 看得到。
+
+**对速度的影响：** 回答先发给用户，再在后台保存，用户不用等。存不进去就放弃这一条，请求照常。所有正在记录的请求合计最多占 128 MB 内存。没打开的用户只多查一次内存。
+
+**谁能看（在 用户 → 编辑管理员 → 权限表 里逐个设置）：**
+
+| 权限 | 管理员、副管理员默认 | 作用 |
+|---|---|---|
+| 详细日志：查看（`request_detail:read`） | 能看 | 能看普通用户的记录，看不到其他管理员和 root 的。取消后完全看不到这个功能。打开、关闭和删除始终只有 root 能做 |
+| 全站用量总计：查看（`log_totals:read`） | **看不到** | 使用日志上方全部用户的用量、RPM、TPM，和数据看板里全部用户的数据 |
+
+没有「全站用量总计」的管理员：使用日志照常能查，只是上方没有总计（切到「仅自己」时显示自己的）；数据看板只有他自己的数据，没有「用户统计」。接口也一样返回 403：`GET /api/log/stat`、`/api/data/`、`/api/data/users`、`/api/data/flow`，用访问令牌调用也不行。**有管理员的脚本在用这几个接口的，先给他勾上。** 渠道的已用额度、用户的已用额度、日志列表和导出不受影响，有心的话仍能自己加出大概的总数。
+
+**更新时：**
+
+- 自动建两张新表 `request_detail_users`、`request_details`，不改别的表；`casbin_rule` 里 `role:admin` 多一行（共 18 行），root 单独调过的权限不变；
+- 先更新主节点，所有服务器都更新完再打开开关：旧版本不会记录，也还会给管理员看总计；
+- 更新时还开着旧页面的管理员，看板会显示「--」，刷新就好；
+- MySQL 5.7 的 `max_allowed_packet` 默认 4 MB，特别大的请求可能存不进去，只会少一条记录；
+- 回滚：旧版本不认识这两张表，留着即可。
+
+**排查：** 服务器日志里搜「详细日志：」，会写明哪次请求没有记录和原因。
+
+**接口（前四个要「详细日志：查看」，后两个只有 root）：** `GET /api/request_details/users`（开了谁、各有多少条）、`GET /api/request_details?user_id=…`（列表，不含内容）、`GET /api/request_details/:id`、`GET /api/request_details/by_request/:request_id`（一条的完整内容）、`PUT /api/request_details/users/:id`（`{"enabled":true}`）、`DELETE /api/request_details/users/:id/records`。
+
+**合并上游时保留：**
+
+| 文件 | 保留什么 |
+|---|---|
+| `middleware/auth.go`（`countApiCall`） | 在这里开始和结束记录，并由它执行后面的处理。上游新增不经过它的 API 入口时，那条入口不会被记录 |
+| `relay/responses_websocket.go`（`toClient`、`noteLastEvent`） | 发给客户端的每个事件都要经过这里；正式处理前的 `CleanupBodyStorage` 不能丢 |
+| `model/log.go`、`model/log_other.go`（`AdminLogFormat`） | 它代替了 `FormatAdminLogs` 和 `FormatOpsLogs`。新的日志查询和导出必须经过它，否则标记会漏给没有权限的人 |
+| `model/user.go` 删除用户的两个函数 | 同一个事务里关掉开关，最后删记录 |
+| `router/api-router.go`、`middleware/access_token_routes.go`、`service/access_token_scope.go` | 四个总计接口用 `AdminPermissionAuth(authz.LogTotalsRead)`，不要被上游的 `AdminAuth()` 覆盖 |
+| `web/src/lib/admin-permissions.ts`（`canSeeSiteTotals`）、`web/src/features/dashboard/`、`web/src/routes/_authenticated/dashboard/$section.tsx`、`web/src/features/usage-logs/` | 上游用「是不是管理员」决定看全部还是看自己，这里都换成了 `canSeeSiteTotals`，不要改回去 |
+| 新文件 `model/request_detail.go`、`service/request_detail.go`、`service/request_detail_text.go`、`controller/request_detail.go`、`service/authz/resources_log.go`、`web/src/features/request-details/` | 上游没有，不会冲突 |
