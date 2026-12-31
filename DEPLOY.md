@@ -515,7 +515,7 @@ curl -sI -H 'Accept-Encoding: gzip, br' https://<你的域名>/static/js/index.$
 | 思考链 → 正文 → 思考链 → 正文 … | 上游渠道在流传输中途返回错误事件（Claude 的 `overloaded_error` 等）时，网关按 500 走**换渠道重试**，但没有检查"已经给客户端发过内容"，于是把第二份完整回答（从思考链开始）**拼接到同一个 HTTP 响应里**，重试几次就重复几次 | 只要已向客户端写出过字节，一律不再重试 |
 | 回复中途报错 | 重试耗尽或不可重试时，网关把 JSON 错误体 `c.JSON(...)` **直接拼到已经开始的 SSE 流后面**，客户端 SDK 解析失败 | 改为按协议发送流内错误事件：OpenAI 格式 `data: {"error":…}` + `[DONE]`，Claude 格式 `event: error`，客户端能正确显示错误信息 |
 | 回复被截断，客户端却当成已经答完 | 上游（中转站空闲超时、Cloudflare、Kiro 封号等）在发出结束事件前断开时，网关仍按正常结束收尾：OpenAI 补 usage 和 `[DONE]`，Claude 既没有 `message_stop` 也没有错误，Responses 没有 `response.completed`；Responses 上游发出 `error` 或 `response.cancelled` 事件后，转成 Chat / Claude 格式的流同样补一个正常结束；Gemini 流里的 `{"error":…}` 被直接丢弃 | 在结束符前补发一条客户端协议的流内错误（code `upstream_stream_interrupted`，502），日志记一行 `stream interrupted: upstream ended before completion (reason=…)`，消费日志的 `stream_status.response_status` 为 `failed`；已输出的部分照常计费，也不会重试。Responses 上游的 `error` / `response.cancelled` 事件也作为流内错误发给 Chat / Claude 客户端（`error` 带上游的错误信息）。Gemini 流内错误按上游给的状态码和信息报给客户端 |
-| 上游回答到一半发来错误事件（不是断开），用户已经收到一部分回答，却整笔退款 | 流里只要出现错误，就按整个请求失败处理 | 1.0 起，Claude、AWS Bedrock 和 Gemini 渠道按已经发给用户的部分扣费，用户同时收到错误提示；一个字都没输出就报错的仍然全部退还，还什么都没发给用户的会按重试设置换渠道。OpenAI 类型渠道的第一个事件就是错误时，以前把错误直接给用户，还可能扣提示词的钱，现在退款并按重试设置换渠道。Gemini 渠道不变，流里的错误一律全部退还 |
+| 上游回答到一半发来错误事件（不是断开），用户已经收到一部分回答，却整笔退款 | 流里只要出现错误，就按整个请求失败处理 | 1.0 起，Claude、AWS Bedrock 和 Gemini 渠道按已经发给用户的部分扣费，用户同时收到错误提示；一个字都没输出就报错的仍然全部退还，还什么都没发给用户的会按重试设置换渠道。OpenAI 类型渠道的第一个事件就是错误时，以前把错误直接给用户，还可能扣提示词的钱，现在退款并按重试设置换渠道 |
 | Gemini 渠道思考和正文混在一起、正文跑进思考框 | Gemini 同一个 chunk 里同时有 thought 和答案时，整个 chunk 被标成 `reasoning_content` | thought 进 `reasoning_content`，答案进 `content` |
 | 上游以裸 `[DONE]` 结束时报错 | 解析器把裸 `[DONE]` 切成 `]` 交给适配器 | 正确识别为结束 |
 | 生成很久后最后一个 chunk 发不出 | 30 秒写超时只在循环内续期，收尾写入可能撞上过期的超时 | 每次写入都续期 |
@@ -3870,7 +3870,7 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 
 **渠道和模型：**
 
-- 用 Codex 这类 Responses 格式的客户端时：上游一开头就报错的，现在会退款并换渠道，以前直接把错误给用户；渠道开了「隐藏上游余额错误」的，回答过程中的余额错误也会隐藏；
+- 用 Codex 这类 Responses 格式的客户端时：上游一开头就报错的，现在会退款并换渠道，以前直接把错误给用户；渠道开了「隐藏上游余额不足报错」的，回答过程中的余额错误也会隐藏；
 - 参数覆盖里的 `operations` 漏写 `mode` 或条件写错时，保存会提示是第几条。以前已经存着的，和原来一样不生效，渠道照常用，服务器日志里有一行「有渠道的参数覆盖里 operations 读不懂」；
 - 多密钥渠道的密钥全部被禁用时，请求换到别的渠道，这个渠道自动停用；
 - 批量编辑、编辑标签只提交改过的内容，不会再把别的渠道的模型列表改成一样；
