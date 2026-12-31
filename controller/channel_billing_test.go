@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -212,11 +213,16 @@ func TestRefusedBalanceQueryReleasesItsConnection(t *testing.T) {
 	server.Start()
 	defer server.Close()
 
+	client, err := service.GetHttpClientWithProxy("")
+	require.NoError(t, err)
 	for range 3 {
 		_, err := GetResponseBody(http.MethodGet, server.URL, &model.Channel{}, GetAuthHeader("sk-test"))
 		require.EqualError(t, err, "status code: 401")
 	}
-	assert.Eventually(t, func() bool { return open.Load() <= 1 }, 2*time.Second, 10*time.Millisecond)
+	assert.Eventually(t, func() bool {
+		client.CloseIdleConnections()
+		return open.Load() == 0
+	}, 5*time.Second, 10*time.Millisecond, "only a connection in use is not idle")
 }
 
 // A NovelAI balance is the account's Anlas, fixed plus purchased, stored as

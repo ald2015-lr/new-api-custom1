@@ -39,8 +39,10 @@ afterEach(() => {
 test.each(['content', 'reasoning'] as const)(
   'keeps every %s chunk when a later chunk starts with the text before it',
   (type) => {
-    let onUpdate: (type: 'reasoning' | 'content', chunk: string) => void =
-      () => {}
+    let onUpdate: (
+      type: 'reasoning' | 'content',
+      chunk: string
+    ) => void = () => {}
     let onComplete = () => {}
     vi.mocked(useStreamRequest).mockReturnValue({
       sendStreamRequest: async (_payload, update, complete) => {
@@ -77,7 +79,9 @@ test.each(['content', 'reasoning'] as const)(
 
     const answer = result.current.messages[0]
     expect(
-      type === 'content' ? answer.versions[0].content : answer.reasoning?.content
+      type === 'content'
+        ? answer.versions[0].content
+        : answer.reasoning?.content
     ).toBe('1101100')
   }
 )
