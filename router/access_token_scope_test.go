@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -14,9 +16,11 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -31,6 +35,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/service/fingerprint"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/console_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -1593,7 +1598,7 @@ func TestPaymentGatewayRoutesRefuseAdmins(t *testing.T) {
 	plainAdminSession := routerSessionToken(t, db, "gateway-admin-session", common.RoleAdminUser)
 
 	for _, route := range []struct{ method, path string }{
-		{http.MethodGet, "/api/option/waffo-pancake/catalog"},
+		{http.MethodPost, "/api/option/waffo-pancake/catalog"},
 		{http.MethodGet, "/api/option/waffo-pancake/subscription-product-options"},
 		{http.MethodPost, "/api/option/waffo-pancake/save"},
 	} {
@@ -1617,6 +1622,80 @@ func TestPaymentGatewayRoutesRefuseAdmins(t *testing.T) {
 	assert.Contains(t, response.Body.String(), `"code":"AUTH_SESSION_REQUIRED"`)
 	response = routerRequest(engine, http.MethodPost, "/api/option/payment_compliance", adminSession)
 	assert.NotEqual(t, http.StatusForbidden, response.Code, response.Body.String())
+}
+
+type pancakeTransport struct{ merchants []string }
+
+func (transport *pancakeTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	transport.merchants = append(transport.merchants, request.Header.Get("X-Merchant-Id"))
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Request: request,
+		Body: io.NopCloser(strings.NewReader(`{"data":{"stores":[{"id":"STO_1","name":"Shop","status":"active"}]}}`))}, nil
+}
+
+// The Waffo Pancake catalog checks a private key typed on the settings page.
+// The key travels in the request body, a caller with payment_gateway:read may
+// send it, and neither the access log nor the audit log keeps it.
+func TestWaffoPancakeCatalogKeepsThePrivateKeyOutOfLogs(t *testing.T) {
+	db := setupRouterAuthzTest(t)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	encoded, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	privateKey := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: encoded}))
+	keyLine := strings.Split(privateKey, "\n")[1]
+
+	transport := &pancakeTransport{}
+	previousTransport, previousWriter, previousErrorWriter := http.DefaultClient.Transport, gin.DefaultWriter, gin.DefaultErrorWriter
+	previousMerchant, previousKey := setting.WaffoPancakeMerchantID, setting.WaffoPancakePrivateKey
+	t.Cleanup(func() {
+		http.DefaultClient.Transport, gin.DefaultWriter, gin.DefaultErrorWriter = previousTransport, previousWriter, previousErrorWriter
+		setting.WaffoPancakeMerchantID, setting.WaffoPancakePrivateKey = previousMerchant, previousKey
+	})
+	var logged bytes.Buffer
+	http.DefaultClient.Transport, gin.DefaultWriter, gin.DefaultErrorWriter = transport, &logged, &logged
+	setting.WaffoPancakeMerchantID, setting.WaffoPancakePrivateKey = "MER_0000000000000000000002", privateKey
+
+	server := gin.New()
+	middleware.SetUpLogger(server)
+	server.NoRoute(gin.WrapH(newAccessTokenScopeTestEngine(t)))
+	readerID, token := createRouterTokenUser(t, db, "catalog-reader", common.RoleAdminUser, "payment_gateway:read")
+	require.NoError(t, authz.SetUserPermissions(readerID, authz.PermissionsMap{authz.ResourcePaymentGateway: {authz.ActionRead: true}}))
+	typed, err := common.Marshal(map[string]string{"merchant_id": "MER_0000000000000000000001", "private_key": privateKey})
+	require.NoError(t, err)
+
+	for _, tc := range []struct{ name, body string }{
+		{"typed credentials", string(typed)},
+		{"blank credentials", `{"merchant_id":"","private_key":""}`},
+		{"no body", ""},
+	} {
+		request := httptest.NewRequest(http.MethodPost, "/api/option/waffo-pancake/catalog", strings.NewReader(tc.body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		server.ServeHTTP(response, request)
+		require.Equal(t, http.StatusOK, response.Code, tc.name)
+		assert.JSONEq(t, `{"message":"success","data":{"stores":[{"id":"STO_1","name":"Shop","status":"active","prodEnabled":false,"onetimeProducts":null}]}}`, response.Body.String(), tc.name)
+	}
+	assert.Equal(t, []string{"MER_0000000000000000000001", "MER_0000000000000000000002", "MER_0000000000000000000002"}, transport.merchants)
+
+	// A browser tab opened before the upgrade still sends the GET.
+	request := httptest.NewRequest(http.MethodGet, "/api/option/waffo-pancake/catalog?"+url.Values{"merchant_id": {"MER_0000000000000000000001"}, "private_key": {privateKey}}.Encode(), nil)
+	request.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	server.ServeHTTP(response, request)
+	assert.Equal(t, http.StatusNotFound, response.Code)
+	assert.Len(t, transport.merchants, 3)
+
+	assert.Contains(t, logged.String(), "GET /api/option/waffo-pancake/catalog?merchant_id=MER_0000000000000000000001&private_key=%2A%2A%2Amasked%2A%2A%2A\n")
+	assert.NotContains(t, logged.String(), keyLine)
+	assert.NotContains(t, logged.String(), url.QueryEscape(keyLine))
+	var audits []model.AuditLog
+	require.NoError(t, db.Order("id").Find(&audits).Error)
+	require.NotEmpty(t, audits)
+	stored, err := common.Marshal(audits)
+	require.NoError(t, err)
+	assert.Contains(t, string(stored), "POST /api/option/waffo-pancake/catalog")
+	assert.NotContains(t, string(stored), keyLine)
 }
 
 // The redemption code routes keep their guard; the admin default is gone, so

@@ -595,7 +595,8 @@ export type SecuritySettings = {
   'fetch_setting.ip_filter_mode': boolean
   'fetch_setting.domain_list': string[]
   'fetch_setting.ip_list': string[]
-  'fetch_setting.allowed_ports': number[]
+  // Numbers when an older version of the settings page saved them.
+  'fetch_setting.allowed_ports': Array<string | number>
   'fetch_setting.apply_ip_filter_for_domain': boolean
   'token_setting.max_user_tokens': number
 }

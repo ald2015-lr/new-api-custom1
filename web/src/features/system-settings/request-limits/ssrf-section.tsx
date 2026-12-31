@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
+import type { TFunction } from 'i18next'
 import { useEffect, useMemo, useRef } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
@@ -53,21 +54,55 @@ import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
 
-const ssrfSchema = z.object({
-  fetch_setting: z.object({
-    enable_ssrf_protection: z.boolean(),
-    allow_private_ip: z.boolean(),
-    domain_filter_mode: z.boolean(),
-    ip_filter_mode: z.boolean(),
-    domain_list: z.string(),
-    ip_list: z.string(),
-    allowed_ports: z.string(),
-    apply_ip_filter_for_domain: z.boolean(),
-  }),
-})
+const splitPorts = (value: string) =>
+  value
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean)
 
-type SSRFFormValues = z.output<typeof ssrfSchema>
-type SSRFFormInput = z.input<typeof ssrfSchema>
+const isPort = (value: string) =>
+  /^\d{1,5}$/.test(value) && Number(value) >= 1 && Number(value) <= 65535
+
+/** Whether the server accepts the entry: a port, or a range such as 8000-9000. */
+const isPortOrRange = (entry: string) => {
+  const [start, end = start, ...rest] = entry
+    .split('-')
+    .map((bound) => bound.trim())
+  return (
+    rest.length === 0 &&
+    isPort(start) &&
+    isPort(end) &&
+    Number(start) <= Number(end)
+  )
+}
+
+const createSSRFSchema = (t: TFunction) =>
+  z.object({
+    fetch_setting: z.object({
+      enable_ssrf_protection: z.boolean(),
+      allow_private_ip: z.boolean(),
+      domain_filter_mode: z.boolean(),
+      ip_filter_mode: z.boolean(),
+      domain_list: z.string(),
+      ip_list: z.string(),
+      allowed_ports: z.string().superRefine((value, ctx) => {
+        const invalid = splitPorts(value).find((entry) => !isPortOrRange(entry))
+        if (invalid === undefined) return
+        ctx.addIssue({
+          code: 'custom',
+          message: t(
+            '"{{value}}" is not a port or port range. Use numbers from 1 to 65535, such as 443 or 8000-9000.',
+            { value: invalid }
+          ),
+        })
+      }),
+      apply_ip_filter_for_domain: z.boolean(),
+    }),
+  })
+
+type SSRFSchema = ReturnType<typeof createSSRFSchema>
+type SSRFFormValues = z.output<SSRFSchema>
+type SSRFFormInput = z.input<SSRFSchema>
 
 type NormalizedSSRFValues = {
   'fetch_setting.enable_ssrf_protection': boolean
@@ -76,7 +111,7 @@ type NormalizedSSRFValues = {
   'fetch_setting.ip_filter_mode': boolean
   'fetch_setting.domain_list': string[]
   'fetch_setting.ip_list': string[]
-  'fetch_setting.allowed_ports': number[]
+  'fetch_setting.allowed_ports': string[]
   'fetch_setting.apply_ip_filter_for_domain': boolean
 }
 
@@ -88,7 +123,8 @@ type SSRFSectionProps = {
     'fetch_setting.ip_filter_mode': boolean
     'fetch_setting.domain_list': string[]
     'fetch_setting.ip_list': string[]
-    'fetch_setting.allowed_ports': number[]
+    // Numbers when an older version of this page saved them.
+    'fetch_setting.allowed_ports': Array<string | number>
     'fetch_setting.apply_ip_filter_for_domain': boolean
   }
 }
@@ -98,12 +134,6 @@ const splitLines = (value: string) =>
     .split('\n')
     .map((entry) => entry.trim())
     .filter(Boolean)
-
-const parsePorts = (value: string) =>
-  value
-    .split(',')
-    .map((item) => Number.parseInt(item.trim(), 10))
-    .filter((port) => Number.isFinite(port))
 
 const buildFormDefaults = (
   defaults: SSRFSectionProps['defaultValues']
@@ -132,7 +162,9 @@ const normalizeDefaults = (
   'fetch_setting.ip_filter_mode': defaults['fetch_setting.ip_filter_mode'],
   'fetch_setting.domain_list': defaults['fetch_setting.domain_list'],
   'fetch_setting.ip_list': defaults['fetch_setting.ip_list'],
-  'fetch_setting.allowed_ports': defaults['fetch_setting.allowed_ports'],
+  'fetch_setting.allowed_ports': splitPorts(
+    defaults['fetch_setting.allowed_ports'].join(',')
+  ),
   'fetch_setting.apply_ip_filter_for_domain':
     defaults['fetch_setting.apply_ip_filter_for_domain'],
 })
@@ -145,7 +177,7 @@ const normalizeFormValues = (values: SSRFFormValues): NormalizedSSRFValues => ({
   'fetch_setting.ip_filter_mode': values.fetch_setting.ip_filter_mode,
   'fetch_setting.domain_list': splitLines(values.fetch_setting.domain_list),
   'fetch_setting.ip_list': splitLines(values.fetch_setting.ip_list),
-  'fetch_setting.allowed_ports': parsePorts(values.fetch_setting.allowed_ports),
+  'fetch_setting.allowed_ports': splitPorts(values.fetch_setting.allowed_ports),
   'fetch_setting.apply_ip_filter_for_domain':
     values.fetch_setting.apply_ip_filter_for_domain,
 })
@@ -170,7 +202,7 @@ export function SSRFSection({ defaultValues }: SSRFSectionProps) {
   )
 
   const form = useForm<SSRFFormInput, unknown, SSRFFormValues>({
-    resolver: zodResolver(ssrfSchema),
+    resolver: zodResolver(createSSRFSchema(t)),
     defaultValues: formDefaults,
   })
 
@@ -401,7 +433,7 @@ export function SSRFSection({ defaultValues }: SSRFSectionProps) {
                 </FormControl>
                 <FormDescription>
                   {t(
-                    'Comma-separated list of allowed ports (empty = all ports)'
+                    'Comma-separated ports and port ranges, such as 443,8000-9000 (empty = all ports)'
                   )}
                 </FormDescription>
                 <FormMessage />

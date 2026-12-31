@@ -261,7 +261,22 @@ func updateConfigFromMap(config any, configMap map[string]string) error {
 				continue
 			}
 			field.Set(fresh.Elem())
-		case reflect.Slice, reflect.Struct:
+		case reflect.Slice:
+			// A type that decodes itself replaces its list itself, under its
+			// own lock if it has one (request_plugin_setting.Instances).
+			if own, ok := field.Addr().Interface().(json.Unmarshaler); ok {
+				_ = json.Unmarshal([]byte(strValue), own)
+				continue
+			}
+			// json.Unmarshal decodes into the elements that are there: an entry
+			// would keep what its JSON leaves out from the one that was at its
+			// index, and all of it when it has the wrong type.
+			fresh := reflect.New(field.Type())
+			if err := json.Unmarshal([]byte(strValue), fresh.Interface()); err != nil {
+				continue
+			}
+			field.Set(fresh.Elem())
+		case reflect.Struct:
 			err := json.Unmarshal([]byte(strValue), field.Addr().Interface())
 			if err != nil {
 				continue

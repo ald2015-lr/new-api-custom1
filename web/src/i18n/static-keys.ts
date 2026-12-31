@@ -383,6 +383,7 @@ export const STATIC_I18N_KEYS = [
   'Failed to delete API keys',
   'Failed to update API key status',
   'Expected a JSON array of group identifiers',
+  'Every group needs a ratio of 0 or more',
   'Successfully created {{count}} API Key(s)',
   'Successfully deleted {{count}} API key(s)',
   'Enter API key for this channel',

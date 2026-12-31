@@ -47,7 +47,7 @@ var DefaultSSRFProtection = &SSRFProtection{
 
 // NewSSRFProtectionFromFetchSetting builds an SSRFProtection from persisted fetch_setting values.
 func NewSSRFProtectionFromFetchSetting(allowPrivateIp bool, domainFilterMode bool, ipFilterMode bool, domainList, ipList, allowedPorts []string, applyIPFilterForDomain bool) (*SSRFProtection, error) {
-	allowedPortInts, err := parsePortRanges(allowedPorts)
+	allowedPortInts, err := ParsePortRanges(allowedPorts)
 	if err != nil {
 		return nil, fmt.Errorf("request reject - invalid port configuration: %v", err)
 	}
@@ -149,9 +149,9 @@ func isPrivateIP(ip net.IP) bool {
 	return false
 }
 
-// parsePortRanges 解析端口范围配置
+// ParsePortRanges 解析端口范围配置
 // 支持格式: "80", "443", "8000-9000"
-func parsePortRanges(portConfigs []string) ([]int, error) {
+func ParsePortRanges(portConfigs []string) ([]int, error) {
 	var ports []int
 
 	for _, config := range portConfigs {

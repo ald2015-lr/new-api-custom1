@@ -473,6 +473,18 @@ func validateOptionShape(key string, value string) error {
 		target = new([]string)
 	case "Chats", "PayMethods":
 		target = new([]map[string]string)
+	case "payment_setting.amount_options":
+		target = new([]int)
+	case "fetch_setting.allowed_ports":
+		var ports system_setting.PortList
+		err := common.UnmarshalJsonStr(value, &ports)
+		if err == nil {
+			_, err = common.ParsePortRanges(ports)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", key, err)
+		}
+		return nil
 	default:
 		return nil
 	}

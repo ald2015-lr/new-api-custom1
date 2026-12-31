@@ -2,6 +2,10 @@ package config
 
 import (
 	"testing"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type testConfigWithMap struct {
@@ -93,4 +97,59 @@ func TestUpdateConfigFromMap_ScalarFieldsUnchanged(t *testing.T) {
 	if cfg.Modes["m"] != "v" {
 		t.Errorf("Modes should be unchanged, got %v", cfg.Modes)
 	}
+}
+
+type testRule struct {
+	Name     string         `json:"name"`
+	Agents   []string       `json:"agents,omitempty"`
+	Template map[string]any `json:"template,omitempty"`
+	Strict   bool           `json:"strict"`
+}
+
+// selfLoadingList replaces its value itself, as the request plugin instances
+// do under their lock, and notes which value it was asked to replace.
+type selfLoadingList []string
+
+var selfLoaded *selfLoadingList
+
+func (list *selfLoadingList) UnmarshalJSON(data []byte) error {
+	var decoded []string
+	if err := common.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	selfLoaded, *list = list, decoded
+	return nil
+}
+
+type testConfigWithSlices struct {
+	Rules  []testRule      `json:"rules"`
+	Ports  []string        `json:"ports"`
+	Own    selfLoadingList `json:"own"`
+	Policy testRule        `json:"policy"`
+}
+
+// A list is replaced as a whole or not at all: an entry does not keep the
+// members of the one that was at its index, and a list that cannot be read
+// leaves the one in force alone. A struct still merges into its defaults.
+func TestUpdateConfigFromMap_SliceReplacement(t *testing.T) {
+	first := testRule{Name: "first", Agents: []string{"cli"}, Template: map[string]any{"temperature": 0.0}, Strict: true}
+	defaults := []testRule{first, {Name: "second"}}
+	cfg := &testConfigWithSlices{Rules: defaults, Ports: []string{"80", "443"}, Own: selfLoadingList{"old"}, Policy: first}
+
+	require.NoError(t, UpdateConfigFromMap(cfg, map[string]string{
+		"rules":  `[{"name":"second"}]`,
+		"ports":  `[3000]`,
+		"own":    `["new"]`,
+		"policy": `{"name":"changed"}`,
+	}))
+	assert.Equal(t, []testRule{{Name: "second"}}, cfg.Rules)
+	assert.Equal(t, first, defaults[0], "the list in use before is not written to")
+	assert.Equal(t, []string{"80", "443"}, cfg.Ports)
+	assert.Equal(t, selfLoadingList{"new"}, cfg.Own)
+	assert.Same(t, &cfg.Own, selfLoaded)
+	assert.Equal(t, testRule{Name: "changed", Agents: []string{"cli"}, Template: map[string]any{"temperature": 0.0}, Strict: true}, cfg.Policy)
+
+	require.NoError(t, UpdateConfigFromMap(cfg, map[string]string{"rules": `[]`, "ports": `["8080"]`}))
+	assert.Empty(t, cfg.Rules)
+	assert.Equal(t, []string{"8080"}, cfg.Ports)
 }

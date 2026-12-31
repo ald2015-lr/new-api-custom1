@@ -48,6 +48,12 @@ func TestSanitizeURLForLogMasksAWSAndSecretLikeQueryKeys(t *testing.T) {
 	assert.Equal(t, "gpt-test", query.Get("model"))
 }
 
+func TestSanitizeURLForLogMasksPrivateKeySpellings(t *testing.T) {
+	assert.Equal(t,
+		"/path?Private-Key=%2A%2A%2Amasked%2A%2A%2A&merchant_id=MER_1&privateKey=%2A%2A%2Amasked%2A%2A%2A&private_key=%2A%2A%2Amasked%2A%2A%2A",
+		SanitizeURLForLog("/path?merchant_id=MER_1&private_key=a&privateKey=b&Private-Key=c"))
+}
+
 func TestSanitizeURLForLogKeepsURLWithoutSensitiveQuery(t *testing.T) {
 	rawURL := "https://example.test/v1/chat/completions?api-version=2024-02-01&alt=sse"
 

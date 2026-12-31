@@ -545,7 +545,7 @@ var optionPermissionRoutes = []permissionRoute{
 	{method: http.MethodPost, path: "/model_pricing/check", permission: authz.OptionRead, handler: controller.CheckModelPricingConfig},
 	{method: http.MethodGet, path: "/channel_affinity_cache", permission: authz.OptionRead, handler: controller.GetChannelAffinityCacheStats},
 	{method: http.MethodDelete, path: "/channel_affinity_cache", permission: authz.OptionWrite, handler: controller.ClearChannelAffinityCache},
-	{method: http.MethodGet, path: "/waffo-pancake/catalog", permission: authz.PaymentGatewayRead, handler: controller.ListWaffoPancakeCatalog},
+	{method: http.MethodPost, path: "/waffo-pancake/catalog", permission: authz.PaymentGatewayRead, handler: controller.ListWaffoPancakeCatalog},
 	{method: http.MethodPost, path: "/waffo-pancake/pair", permission: authz.PaymentGatewayWrite, handler: controller.CreateWaffoPancakePair},
 	{method: http.MethodPost, path: "/waffo-pancake/save", permission: authz.PaymentGatewayWrite, handler: controller.SaveWaffoPancake},
 	{method: http.MethodPost, path: "/waffo-pancake/subscription-product", permission: authz.PaymentGatewayWrite, handler: controller.CreateWaffoPancakeSubscriptionProduct},

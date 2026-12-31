@@ -87,6 +87,14 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			LoadOptionsFromDatabase()
 			LoadOptionsFromDatabase()
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"], "legacy rule JSON survives reloads without dropping extension fields")
+			second := `{"name":"second","model_regex":["^claude-"],"key_sources":[{"type":"gjson","path":"metadata.user_id"}]}`
+			require.NoError(t, UpdateOption("channel_affinity_setting.rules", `[{"name":"first","model_regex":["^gpt-"],"key_sources":[],"user_agent_include":["codex_cli"],"session_mode":"strict","param_override_template":{"temperature":0}},`+second+`]`))
+			require.NoError(t, UpdateOption("channel_affinity_setting.rules", "["+second+"]"))
+			wantRules := []operation_setting.ChannelAffinityRule{{Name: "second", ModelRegex: []string{"^claude-"}, KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "gjson", Path: "metadata.user_id"}}}}
+			assert.Equal(t, wantRules, operation_setting.GetChannelAffinitySetting().Rules, "a deleted rule leaves nothing to the next one")
+			LoadOptionsFromDatabase()
+			assert.Equal(t, wantRules, operation_setting.GetChannelAffinitySetting().Rules)
+			require.NoError(t, UpdateOption("channel_affinity_setting.rules", rules))
 			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{"channel_affinity_setting.session_mode": "strict"}))
 			LoadOptionsFromDatabase()
 			LoadOptionsFromDatabase()

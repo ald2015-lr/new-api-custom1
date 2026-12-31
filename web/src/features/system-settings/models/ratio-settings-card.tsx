@@ -162,7 +162,15 @@ const createModelSchema = (t: Translate) =>
 
 const createGroupSchema = (t: Translate) =>
   z.object({
-    GroupRatio: createJsonStringField(t),
+    // null is a blank field of the visual editor. The server would read it as
+    // 0 and make the group free.
+    GroupRatio: createJsonStringField(t, {
+      predicate: (parsed) =>
+        Object.values(parsed ?? {}).every(
+          (ratio) => Number.isFinite(ratio) && ratio >= 0
+        ),
+      predicateMessage: 'Every group needs a ratio of 0 or more',
+    }),
     TopupGroupRatio: createJsonStringField(t),
     UserUsableGroups: createJsonStringField(t),
     GroupGroupRatio: createJsonStringField(t),
