@@ -100,6 +100,33 @@ func TestApplyParamOverrideMixedLegacyAndOperations(t *testing.T) {
 	assertJSONEqual(t, `{"model":"gpt-4","temperature":0.2,"top_p":0.95}`, string(out))
 }
 
+// A rule that cannot be read is a mistake in the override. The rules beside
+// it must not be dropped silently, nor "operations" sent upstream as a field.
+func TestParamOverrideRejectsUnreadableOperations(t *testing.T) {
+	const good = `{"path":"temperature","mode":"set","value":0.1}`
+	for _, tc := range []struct{ name, override, want string }{
+		{"missing mode", `{"operations":[` + good + `,{"path":"top_p","value":1}]}`, "operation 2: mode is required"},
+		{"condition without mode", `{"operations":[{"path":"top_p","mode":"delete","conditions":[{"path":"model","value":"x"}]}]}`, "operation 1: condition path/mode is required"},
+		{"conditions of another type", `{"operations":[{"path":"top_p","mode":"delete","conditions":"model"}]}`, "operation 1: conditions must be an array or object"},
+		{"rule is not an object", `{"operations":["delete"]}`, "operation 1: must be an object"},
+		{"not a list", `{"operations":` + good + `}`, "operations must be an array"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var override map[string]any
+			require.NoError(t, common2.UnmarshalJsonStr(tc.override, &override))
+			_, err := ApplyParamOverride([]byte(`{"model":"gpt-4","top_p":0.5}`), override, nil)
+			require.ErrorContains(t, err, tc.want)
+			require.ErrorContains(t, ValidateParamOverride(tc.override), tc.want)
+		})
+	}
+	for _, override := range []string{"", "  ", "{}", "null", `{"temperature":0.2}`, `{"operations":[]}`, `{"operations":null}`, `{"temperature":0.2,"operations":[` + good + `]}`} {
+		assert.NoError(t, ValidateParamOverride(override), override)
+	}
+	for _, override := range []string{"[]", "{", `"text"`} {
+		assert.Error(t, ValidateParamOverride(override), override)
+	}
+}
+
 func TestApplyParamOverrideMixedLegacyAndOperationsConflictPrefersOperations(t *testing.T) {
 	input := []byte(`{"model":"openai/gpt-4","temperature":0.7}`)
 	override := map[string]any{

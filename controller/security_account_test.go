@@ -515,6 +515,43 @@ func TestSecurityAccountLongUnicodePasswordAndSessionRotation(t *testing.T) {
 	assert.False(t, common.ValidatePasswordAndHash("enrollment-password", login.Password))
 }
 
+// The notice about a changed password can take seconds. Another tab of the
+// browser that refreshes its sign-in meanwhile stays signed in.
+func TestSecurityAccountPasswordChangeKeepsTheSessionWhileTheNoticeIsMailed(t *testing.T) {
+	user, _ := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.Model(user).Update("email", "owner@example.com").Error)
+	login, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "browser")
+	require.NoError(t, err)
+	identity, err := service.ParseAccessToken(login.AccessToken)
+	require.NoError(t, err)
+	mailbox := newSecurityMailbox(t)
+	otherTab := make(chan error, 1)
+	mailbox.onMail = func(string) bool {
+		_, _, err := service.RefreshLoginSession(login.RefreshToken, "", "127.0.0.1", "browser")
+		otherTab <- err
+		return true
+	}
+
+	proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopePasswordChange}, service.VerificationMethodPassword)
+	response := securityEnrollmentRequest(http.MethodPut, "/api/user/self", `{"password":"account-password!42","original_password":"enrollment-password"}`, proof, identity, UpdateSelf)
+
+	require.NoError(t, <-otherTab)
+	var result struct {
+		Success bool `json:"success"`
+		Data    struct {
+			AccessToken         string `json:"access_token"`
+			NotificationWarning bool   `json:"notification_warning"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, response.Body.String())
+	assert.False(t, result.Data.NotificationWarning)
+	current, err := service.ParseAccessToken(result.Data.AccessToken)
+	require.NoError(t, err)
+	_, _, err = service.ValidateLoginSession(current)
+	assert.NoError(t, err)
+}
+
 func TestSecurityAccountPasswordPolicyAndHashCompatibility(t *testing.T) {
 	t.Setenv("ACCOUNT_PASSWORD_HASH_ALGORITHM", "argon2id")
 	for _, test := range []struct {

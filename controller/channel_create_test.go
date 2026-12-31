@@ -176,6 +176,19 @@ func TestAddChannelReturnsCreatedIDs(t *testing.T) {
 	}
 }
 
+func TestAddChannelBatchNamesCarryOnlyTheirOwnKeyPrefix(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	request, err := common.Marshal(AddChannelRequest{Mode: "batch", BatchAddSetKeyPrefix2Name: true, Channel: &model.Channel{
+		Name: "prefixed", Type: 1, Key: "sk-first-key\nsk-second-key\nshort", Models: "test-model", Group: "default",
+	}})
+	require.NoError(t, err)
+	response := postAddChannel(t, rootID, common.RoleRootUser, string(request))
+	require.Equal(t, http.StatusOK, response.Code)
+	var names []string
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("name LIKE ?", "prefixed%").Order("id").Pluck("name", &names).Error)
+	assert.Equal(t, []string{"prefixed sk-first", "prefixed sk-secon", "prefixed short"}, names)
+}
+
 func TestAddChannelInvalidVertexBatchDoesNotReturnResults(t *testing.T) {
 	rootID := setupChannelCreateTest(t)
 	for _, mode := range []string{"batch", "multi_to_single"} {
@@ -570,6 +583,21 @@ func TestChannelSaveAnswersMatchTheDatabase(t *testing.T) {
 				assert.Equal(t, false, answer["success"], name)
 				assert.Equal(t, "Channel does not exist", answer["message"], name)
 			}
+		},
+		"an override rule that cannot be read is refused": func(t *testing.T, channel *model.Channel, before state) {
+			const override = `{"operations":[{"path":"temperature","mode":"set","value":0},{"path":"top_p","value":1}]}`
+			for name, answer := range map[string]map[string]any{
+				"add":      channelRequest(t, rootID, AddChannel, gin.H{"mode": "single", "channel": gin.H{"name": "bad-override", "type": 1, "key": "sk-x", "models": "m-1", "group": "default", "param_override": override}}, nil),
+				"edit":     channelRequest(t, rootID, UpdateChannel, edit(channel, gin.H{"param_override": override}), nil),
+				"tag edit": channelRequest(t, rootID, EditTagChannels, gin.H{"tag": "tag-a", "param_override": override}, nil),
+			} {
+				assert.Equal(t, false, answer["success"], name)
+				assert.Equal(t, "Invalid parameter override: operation 2: mode is required", answer["message"], name)
+			}
+			assert.Equal(t, before, read(t, channel.Id))
+			var added int64
+			require.NoError(t, model.DB.Model(&model.Channel{}).Where("name = ?", "bad-override").Count(&added).Error)
+			assert.Zero(t, added)
 		},
 		"an empty new tag takes the tag off": func(t *testing.T, channel *model.Channel, before state) {
 			answer := channelRequest(t, rootID, EditTagChannels, gin.H{"tag": "tag-a", "new_tag": ""}, nil)

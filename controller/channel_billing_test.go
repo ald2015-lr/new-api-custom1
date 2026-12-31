@@ -5,12 +5,14 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,6 +191,32 @@ func TestUpdateChannelNewAPIBalanceUsesTheSmallerRemainingQuota(t *testing.T) {
 			assert.InDelta(t, tc.want, channel.Balance, 1e-9)
 		})
 	}
+}
+
+// An upstream that refuses the balance query must not leave one open
+// connection behind per query.
+func TestRefusedBalanceQueryReleasesItsConnection(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"invalid key"}`))
+	}))
+	var open atomic.Int32
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			open.Add(1)
+		case http.StateClosed:
+			open.Add(-1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	for range 3 {
+		_, err := GetResponseBody(http.MethodGet, server.URL, &model.Channel{}, GetAuthHeader("sk-test"))
+		require.EqualError(t, err, "status code: 401")
+	}
+	assert.Eventually(t, func() bool { return open.Load() <= 1 }, 2*time.Second, 10*time.Millisecond)
 }
 
 // A NovelAI balance is the account's Anlas, fixed plus purchased, stored as

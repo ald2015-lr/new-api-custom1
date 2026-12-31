@@ -29,7 +29,7 @@ func TestPublicEmailDeliveryRequiresEnabledFlowAndTurnstile(t *testing.T) {
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	t.Cleanup(func() { model.DB, model.LOG_DB = previousDB, previousLogDB })
 	setupRelayRouterTestDB(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.PasswordResetToken{}, &model.AuditLog{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.AuthFlow{}, &model.PasswordResetToken{}, &model.AuditLog{}))
 	const newEmail, existingEmail = "new@example.org", "existing@example.org"
 	require.NoError(t, model.DB.Create(&model.User{
 		Username: "existing", Email: existingEmail, Status: common.UserStatusEnabled,
@@ -97,12 +97,13 @@ func TestPublicEmailDeliveryRequiresEnabledFlowAndTurnstile(t *testing.T) {
 			if tc.token == "unconfigured" {
 				common.TurnstileSecretKey = ""
 			}
-			email, purpose := newEmail, common.EmailVerificationPurpose
+			email := newEmail
 			if tc.path == "/api/reset_password" {
-				email, purpose = existingEmail, common.PasswordResetPurpose
+				email = existingEmail
 			}
-			common.RegisterVerificationCodeWithKey(email, "previous", purpose)
-			t.Cleanup(func() { common.DeleteKey(email, purpose) })
+			require.NoError(t, model.SaveRegistrationCode(newEmail, "a1b2c3"))
+			var linksBefore, links int64
+			require.NoError(t, model.DB.Model(&model.PasswordResetToken{}).Count(&linksBefore).Error)
 			var recipients []string
 			http.DefaultTransport = authEmailTransport(func(req *http.Request) (*http.Response, error) {
 				status, body := http.StatusOK, `{"success":true}`
@@ -147,7 +148,11 @@ func TestPublicEmailDeliveryRequiresEnabledFlowAndTurnstile(t *testing.T) {
 				assert.Equal(t, []string{email}, recipients)
 			} else {
 				assert.Empty(t, recipients)
-				assert.True(t, common.VerifyCodeWithKey(email, "previous", purpose), "a rejected request must not replace an existing code")
+				kept, err := model.CheckRegistrationCode(newEmail, "a1b2c3")
+				require.NoError(t, err)
+				assert.True(t, kept, "a rejected request must not replace an existing code")
+				require.NoError(t, model.DB.Model(&model.PasswordResetToken{}).Count(&links).Error)
+				assert.Equal(t, linksBefore, links, "a rejected request must not issue a link")
 			}
 		})
 	}

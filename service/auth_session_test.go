@@ -957,6 +957,46 @@ func TestIndependentRedisAuthVersionAdvanceConvergesAfterCacheTTL(t *testing.T) 
 	assert.ErrorIs(t, err, ErrLoginSessionRevoked)
 }
 
+// Another server whose Redis is still behind asks the database before it ends
+// a session: the one that a security change on the first server kept stays
+// signed in there at once, and one that the change left behind is refused.
+func TestIndependentRedisRefreshKeepsASessionTheOtherServerAdvanced(t *testing.T) {
+	useTestSessionSecret(t)
+	user := setupAuthSessionTestDB(t)
+	_, clientA, _, clientB := useIndependentAuthSessionRedis(t)
+
+	common.RDB = clientA
+	kept, err := CreateLoginSession(user.Id, "password", "127.0.0.1", "kept")
+	require.NoError(t, err)
+	keptIdentity, err := ParseAccessToken(kept.AccessToken)
+	require.NoError(t, err)
+	left, err := CreateLoginSession(user.Id, "password", "127.0.0.1", "left behind")
+	require.NoError(t, err)
+	common.RDB = clientB
+	for _, bundle := range []*AuthBundle{kept, left} {
+		identity, err := ParseAccessToken(bundle.AccessToken)
+		require.NoError(t, err)
+		_, _, err = ValidateLoginSession(identity)
+		require.NoError(t, err)
+	}
+
+	common.RDB = clientA
+	authVersion, err := model.BumpUserAuthVersion(user.Id)
+	require.NoError(t, err)
+	_, err = model.AdvanceUserSessionAuthVersion(user.Id, kept.Session.SID, keptIdentity.SessionVersion, keptIdentity.UserAuthVersion, authVersion)
+	require.NoError(t, err)
+
+	common.RDB = clientB
+	refreshed, _, err := RefreshLoginSession(kept.RefreshToken, "", "127.0.0.1", "kept")
+	require.NoError(t, err)
+	requireSignedIn(t, refreshed)
+	_, _, err = RefreshLoginSession(left.RefreshToken, "", "127.0.0.1", "left behind")
+	assert.ErrorIs(t, err, ErrLoginSessionRevoked)
+	stored, err := model.GetUserSessionBySID(left.Session.SID)
+	require.NoError(t, err)
+	assert.Equal(t, model.UserSessionStatusRevoked, stored.Status)
+}
+
 func TestUserAuthVersionInvalidatesExistingSession(t *testing.T) {
 	useTestSessionSecret(t)
 	user := setupAuthSessionTestDB(t)

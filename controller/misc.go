@@ -346,19 +346,22 @@ func deliverRegistrationEmail(email, lang, requestID string) {
 	common.OptionMapRWMutex.RLock()
 	systemName := map[string]any{"SystemName": common.SystemName}
 	common.OptionMapRWMutex.RUnlock()
-	code := common.GenerateVerificationCode(6)
+	code := common.GenerateVerificationCode(model.RegistrationCodeLength)
 	subject := i18n.Translate(lang, i18n.MsgEmailVerificationSubject, systemName)
 	content := fmt.Sprintf("<p>%s</p><p>%s</p><p>%s</p>",
 		i18n.Translate(lang, i18n.MsgEmailVerificationGreeting, systemName),
 		i18n.Translate(lang, i18n.MsgEmailVerificationCode, map[string]any{"Code": code}),
 		i18n.Translate(lang, i18n.MsgEmailVerificationValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))
-	common.RegisterVerificationCodeWithKey(email, code, common.EmailVerificationPurpose)
+	if err := model.SaveRegistrationCode(email, code); err != nil {
+		common.SysError(common.LogText("Registration email delivery failed (request %s): %v", requestID, err))
+		return
+	}
 	if err := common.SendEmail(subject, email, content); err != nil {
 		// A later delivery may already have replaced this code, and a mail that
 		// was handed over without an answer may still arrive with it.
 		var unconfirmed *common.MailUnconfirmedError
 		if !errors.As(err, &unconfirmed) {
-			common.ConsumeCodeWithKey(email, code, common.EmailVerificationPurpose)
+			_, _ = model.ConsumeRegistrationCode(email, code)
 		}
 		// The answer does not tell the user, so the reason has to be here.
 		common.SysError(common.LogText("Registration email delivery failed (request %s): %v", requestID, err))

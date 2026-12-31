@@ -1075,7 +1075,10 @@ func BulkAddTargets(req BulkAddRequest, now int64) (BulkAddResult, error) {
 		}
 	}
 
-	// Insert in chunks of 100; a conflicting chunk is retried row by row.
+	// Also when the database fails in the middle: what came before is stored.
+	defer InvalidatePublicModelSummaries()
+	defer InvalidateConsoleCaches()
+	// Insert in chunks of 100; a failed chunk is retried row by row.
 	for start := 0; start < len(fresh); start += bulkChunkSize {
 		chunk := fresh[start:min(start+bulkChunkSize, len(fresh))]
 		if err := model.DB.Transaction(func(tx *gorm.DB) error { return model.InsertFpAuditTargetsTx(tx, chunk) }); err == nil {
@@ -1086,7 +1089,11 @@ func BulkAddTargets(req BulkAddRequest, now int64) (BulkAddResult, error) {
 		}
 		for i := range chunk {
 			row := []model.FpAuditTarget{chunk[i]}
-			if err := model.DB.Transaction(func(tx *gorm.DB) error { return model.InsertFpAuditTargetsTx(tx, row) }); err != nil {
+			err := model.DB.Transaction(func(tx *gorm.DB) error { return model.InsertFpAuditTargetsTx(tx, row) })
+			if err != nil && !model.IsUniqueConflict(err) {
+				return result, err
+			}
+			if err != nil {
 				result.Skipped = append(result.Skipped, BulkSkipped{chunk[i].PublicName, BulkSkipExists})
 				continue
 			}
@@ -1106,8 +1113,6 @@ func BulkAddTargets(req BulkAddRequest, now int64) (BulkAddResult, error) {
 		updated.Enabled, updated.PendingEnable, updated.QuickCheck = false, true, t.QuickCheck || req.QuickCheck
 		report(&updated, readyErr, false)
 	}
-	InvalidateConsoleCaches()
-	InvalidatePublicModelSummaries()
 	return result, nil
 }
 

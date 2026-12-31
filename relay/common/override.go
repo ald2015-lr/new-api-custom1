@@ -168,8 +168,11 @@ func ApplyParamOverride(jsonData []byte, paramOverride map[string]any, condition
 	// 新旧两种格式的所有修改都在同一个 Doc 上进行，最后只生成一次输出
 	doc := ojson.NewDoc(jsonData)
 
-	// 尝试断言为操作格式
-	if operations, ok := tryParseOperations(paramOverride); ok {
+	operations, ok, err := parseOperations(paramOverride)
+	if err != nil {
+		return nil, fmt.Errorf("invalid param override: %w", err)
+	}
+	if ok {
 		legacyOverride := buildLegacyParamOverride(paramOverride)
 		if len(legacyOverride) > 0 {
 			if err := applyOperationsLegacy(doc, legacyOverride, auditRecorder); err != nil {
@@ -185,6 +188,20 @@ func ApplyParamOverride(jsonData []byte, paramOverride map[string]any, condition
 		return nil, err
 	}
 	return doc.Bytes(), nil
+}
+
+// ValidateParamOverride checks a param override before it is stored: a JSON
+// object whose operations, if any, can all be read.
+func ValidateParamOverride(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var paramOverride map[string]any
+	if err := common.UnmarshalJsonStr(raw, &paramOverride); err != nil {
+		return err
+	}
+	_, _, err := parseOperations(paramOverride)
+	return err
 }
 
 func buildLegacyParamOverride(paramOverride map[string]any) map[string]any {
@@ -354,7 +371,7 @@ func shouldEnableParamOverrideAudit(paramOverride map[string]any) bool {
 	if len(paramOverride) == 0 {
 		return false
 	}
-	if operations, ok := tryParseOperations(paramOverride); ok {
+	if operations, ok, _ := parseOperations(paramOverride); ok {
 		for _, operation := range operations {
 			if shouldAuditParamPath(strings.TrimSpace(operation.Path)) ||
 				shouldAuditParamPath(strings.TrimSpace(operation.From)) ||
@@ -578,42 +595,44 @@ func GetEffectiveHeaderOverride(info *RelayInfo) map[string]any {
 	return sanitizeHeaderOverrideMap(getHeaderOverrideMap(info))
 }
 
-func tryParseOperations(paramOverride map[string]any) ([]ParamOperation, bool) {
-	// 检查是否包含 "operations" 字段
+// parseOperations reads the rules under "operations" and reports whether the
+// override has any. A rule that cannot be read is an error naming it.
+func parseOperations(paramOverride map[string]any) ([]ParamOperation, bool, error) {
 	opsValue, exists := paramOverride["operations"]
 	if !exists {
-		return nil, false
+		return nil, false, nil
 	}
 
 	var opMaps []map[string]any
 	switch ops := opsValue.(type) {
+	case nil:
 	case []any:
 		opMaps = make([]map[string]any, 0, len(ops))
-		for _, op := range ops {
+		for i, op := range ops {
 			opMap, ok := op.(map[string]any)
 			if !ok {
-				return nil, false
+				return nil, false, fmt.Errorf("operation %d: must be an object", i+1)
 			}
 			opMaps = append(opMaps, opMap)
 		}
 	case []map[string]any:
 		opMaps = ops
 	default:
-		return nil, false
+		return nil, false, errors.New("operations must be an array")
 	}
 
 	operations := make([]ParamOperation, 0, len(opMaps))
-	for _, opMap := range opMaps {
+	for i, opMap := range opMaps {
 		operation := ParamOperation{}
 
 		// 断言必要字段
 		if path, ok := opMap["path"].(string); ok {
 			operation.Path = path
 		}
-		if mode, ok := opMap["mode"].(string); ok {
+		if mode, ok := opMap["mode"].(string); ok && mode != "" {
 			operation.Mode = mode
 		} else {
-			return nil, false // mode 是必需的
+			return nil, false, fmt.Errorf("operation %d: mode is required", i+1)
 		}
 
 		// 可选字段
@@ -639,14 +658,14 @@ func tryParseOperations(paramOverride map[string]any) ([]ParamOperation, bool) {
 		if conditions, exists := opMap["conditions"]; exists {
 			parsedConditions, err := parseConditionOperations(conditions)
 			if err != nil {
-				return nil, false
+				return nil, false, fmt.Errorf("operation %d: %w", i+1, err)
 			}
 			operation.Conditions = append(operation.Conditions, parsedConditions...)
 		}
 
 		operations = append(operations, operation)
 	}
-	return operations, true
+	return operations, true, nil
 }
 
 func checkConditions(doc *ojson.Doc, contextJSON string, conditions []ConditionOperation, logic string) (bool, error) {

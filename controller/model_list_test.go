@@ -1163,6 +1163,53 @@ func TestNovelAIPricingOptionAndPricingPage(t *testing.T) {
 	}
 }
 
+// A single model is answered under the same rules as the model list: a
+// custom name a channel of the group serves exists, and a known name without
+// a channel, or one outside the token's model limit, does not.
+func TestRetrieveModelFollowsTheModelList(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&[]model.Channel{
+		{Id: 1, Type: constant.ChannelTypeAnthropic, Name: "a", Key: "sk-a", Status: common.ChannelStatusEnabled, Group: "default", Models: "my-model,gpt-4o"},
+		{Id: 2, Type: constant.ChannelTypeOpenAI, Name: "b", Key: "sk-b", Status: common.ChannelStatusEnabled, Group: "vip", Models: "vip-model"},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "default", Model: "my-model", ChannelId: 1, Enabled: true},
+		{Group: "default", Model: "gpt-4o", ChannelId: 1, Enabled: true},
+		{Group: "vip", Model: "vip-model", ChannelId: 2, Enabled: true},
+	}).Error)
+	for _, tc := range []struct {
+		name, model string
+		modelType   int
+		limits      map[string]bool
+		wantStatus  int
+		want        string
+	}{
+		{name: "custom name", model: "my-model", wantStatus: http.StatusOK, want: `"owned_by":"claude"`},
+		{name: "custom name, Anthropic client", model: "my-model", modelType: constant.ChannelTypeAnthropic, wantStatus: http.StatusOK, want: `"display_name":"my-model"`},
+		{name: "known name", model: "gpt-4o", wantStatus: http.StatusOK, want: `"id":"gpt-4o"`},
+		{name: "name with a modifier", model: "my-model@effort:max", wantStatus: http.StatusOK, want: `"id":"my-model@effort:max"`},
+		{name: "known name without a channel", model: "gpt-4", wantStatus: http.StatusNotFound, want: `"code":"model_not_found"`},
+		{name: "another group's model", model: "vip-model", wantStatus: http.StatusNotFound, want: `"code":"model_not_found"`},
+		{name: "outside the token's limit", model: "my-model", limits: map[string]bool{"gpt-4o": true}, wantStatus: http.StatusNotFound, want: `"code":"model_not_found"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/models/"+tc.model, nil)
+			ctx.Params = gin.Params{{Key: "model", Value: tc.model}}
+			common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(ctx, constant.ContextKeyTokenModelLimitEnabled, tc.limits != nil)
+			common.SetContextKey(ctx, constant.ContextKeyTokenModelLimit, tc.limits)
+
+			RetrieveModel(ctx, tc.modelType)
+
+			assert.Equal(t, tc.wantStatus, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), tc.want)
+		})
+	}
+}
+
 // Groups and models an administrator denied a user are left out of every list
 // the user reads; anonymous visitors of the pricing page are unaffected.
 func TestModelListsLeaveOutWhatTheUserIsDenied(t *testing.T) {

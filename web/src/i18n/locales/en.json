@@ -4403,6 +4403,7 @@
     "Invalid model square order setting": "Invalid model square order setting",
     "Invalid NovelAI Anlas choice": "Invalid NovelAI Anlas choice",
     "invalid or expired link": "invalid or expired link",
+    "Invalid parameter override: {{error}}": "Invalid parameter override: {{error}}",
     "Invalid parameters": "Invalid parameters",
     "Invalid Passkey domain. Enter a domain without a scheme, port, path or wildcard.": "Invalid Passkey domain. Enter a domain without a scheme, port, path or wildcard.",
     "Invalid Passkey login state": "Invalid Passkey login state",

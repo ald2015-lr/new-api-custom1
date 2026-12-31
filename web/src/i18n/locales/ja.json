@@ -4403,6 +4403,7 @@
     "Invalid model square order setting": "モデル広場の並び順の設定が無効です",
     "Invalid NovelAI Anlas choice": "NovelAI Anlas の選択が無効です",
     "invalid or expired link": "リンクが無効か期限切れです",
+    "Invalid parameter override: {{error}}": "パラメータのオーバーライド設定が正しくありません：{{error}}",
     "Invalid parameters": "パラメーターが無効です",
     "Invalid Passkey domain. Enter a domain without a scheme, port, path or wildcard.": "パスキードメインが無効です。プロトコル、ポート、パス、ワイルドカードを含めず、ドメインを入力してください。",
     "Invalid Passkey login state": "Passkey のログイン状態が無効です",

@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -32,15 +33,12 @@ func getContextCacheKey(url string) string {
 }
 
 // getBase64ContextCacheKey 生成 base64 context 缓存的 key
-// 使用 length + MIME + 前 128 字符作为输入，避免对整个 base64 数据做 hash
+// 对整段数据做哈希：长度和开头相同的两份附件不能共用一份缓存
 func getBase64ContextCacheKey(data string, mimeType string) string {
-	keyMaterial := fmt.Sprintf("%d:%s:", len(data), mimeType)
-	if len(data) > 128 {
-		keyMaterial += data[:128]
-	} else {
-		keyMaterial += data
-	}
-	return fmt.Sprintf("b64_cache_%s", common.GenerateHMAC(keyMaterial))
+	hash := sha256.New()
+	_, _ = io.WriteString(hash, mimeType+":")
+	_, _ = io.WriteString(hash, data)
+	return fmt.Sprintf("b64_cache_%x", hash.Sum(nil))
 }
 
 // LoadFileSource 加载文件源数据

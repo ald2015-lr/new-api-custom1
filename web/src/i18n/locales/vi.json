@@ -4403,6 +4403,7 @@
     "Invalid model square order setting": "Cài đặt thứ tự quảng trường mô hình không hợp lệ",
     "Invalid NovelAI Anlas choice": "Lựa chọn NovelAI Anlas không hợp lệ",
     "invalid or expired link": "liên kết không hợp lệ hoặc đã hết hạn",
+    "Invalid parameter override: {{error}}": "Cấu hình ghi đè tham số không hợp lệ: {{error}}",
     "Invalid parameters": "Tham số không hợp lệ",
     "Invalid Passkey domain. Enter a domain without a scheme, port, path or wildcard.": "Tên miền khóa truy cập không hợp lệ. Chỉ nhập tên miền, không có giao thức, cổng, đường dẫn hoặc ký tự đại diện.",
     "Invalid Passkey login state": "Trạng thái đăng nhập bằng khóa truy cập không hợp lệ",

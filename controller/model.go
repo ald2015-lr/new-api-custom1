@@ -270,9 +270,34 @@ func (p modelListPolicy) allows(name string, priced bool) bool {
 	return p.acceptUnsetPrice || priced
 }
 
-func ListModels(c *gin.Context, modelType int) {
+// listedModelNames returns the models of ownerGroups that the request's user
+// and token may use, as the model lists show them.
+func listedModelNames(c *gin.Context, ownerGroups []string) ([]string, error) {
 	policy := requestModelListPolicy(c)
-	userModelNames := make([]string, 0)
+	models := service.GetGroupsEnabledModels(ownerGroups)
+	var prices map[string]bool
+	if !policy.acceptUnsetPrice {
+		pin, _, _ := service.GetChannelConstraints(c).ResolvedPin()
+		var err error
+		prices, err = model.PricedTaskModels(models, ownerGroups, pin.ChannelId)
+		if err != nil {
+			return nil, err
+		}
+	}
+	names := make([]string, 0)
+	for _, modelName := range models {
+		priced, scoped := prices[modelName]
+		if !scoped && !policy.acceptUnsetPrice {
+			priced = helper.HasModelBillingConfig(modelName)
+		}
+		if policy.allows(modelName, priced) {
+			names = append(names, modelName)
+		}
+	}
+	return names, nil
+}
+
+func ListModels(c *gin.Context, modelType int) {
 	groups, err := getModelListGroups(c)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -282,25 +307,10 @@ func ListModels(c *gin.Context, modelType int) {
 		return
 	}
 	ownerGroups := groups.ownerGroups
-	models := service.GetGroupsEnabledModels(ownerGroups)
-	var prices map[string]bool
-	if !policy.acceptUnsetPrice {
-		pin, _, _ := service.GetChannelConstraints(c).ResolvedPin()
-		prices, err = model.PricedTaskModels(models, ownerGroups, pin.ChannelId)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "get model pricing failed"})
-			return
-		}
-	}
-	for _, modelName := range models {
-		priced, scoped := prices[modelName]
-		if !scoped && !policy.acceptUnsetPrice {
-			priced = helper.HasModelBillingConfig(modelName)
-		}
-		if !policy.allows(modelName, priced) {
-			continue
-		}
-		userModelNames = append(userModelNames, modelName)
+	userModelNames, err := listedModelNames(c, ownerGroups)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "get model pricing failed"})
+		return
 	}
 
 	ownerByModel := map[string]string{}
@@ -386,29 +396,47 @@ func EnabledListModels(c *gin.Context) {
 	})
 }
 
+// RetrieveModel answers for one model under the rules of ListModels. A name
+// that a listed model serves in routing, such as one with an @ modifier,
+// exists as well.
 func RetrieveModel(c *gin.Context, modelType int) {
 	modelId := c.Param("model")
-	if aiModel, ok := openAIModelsMap[modelId]; ok {
-		switch modelType {
-		case constant.ChannelTypeAnthropic:
-			c.JSON(200, dto.AnthropicModel{
-				ID:          aiModel.Id,
-				CreatedAt:   time.Unix(int64(aiModel.Created), 0).UTC().Format(time.RFC3339),
-				DisplayName: aiModel.Id,
-				Type:        "model",
-			})
-		default:
-			c.JSON(200, aiModel)
-		}
-	} else {
-		openAIError := types.OpenAIError{
-			Message: fmt.Sprintf("The model '%s' does not exist", modelId),
-			Type:    "invalid_request_error",
-			Param:   "model",
-			Code:    "model_not_found",
-		}
-		c.JSON(200, gin.H{
-			"error": openAIError,
+	groups, err := getModelListGroups(c)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "get user group failed"})
+		return
+	}
+	names, err := listedModelNames(c, groups.ownerGroups)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "get model pricing failed"})
+		return
+	}
+	listed := modelId
+	if !slices.Contains(names, listed) {
+		listed = ratio_setting.RoutingMatchModelName(modelId)
+	}
+	if !slices.Contains(names, listed) {
+		c.JSON(http.StatusNotFound, gin.H{
+			"error": types.OpenAIError{
+				Message: fmt.Sprintf("The model '%s' does not exist", modelId),
+				Type:    "invalid_request_error",
+				Param:   "model",
+				Code:    "model_not_found",
+			},
 		})
+		return
+	}
+	aiModel := buildOpenAIModel(listed, getPreferredModelOwners([]string{listed}, groups.ownerGroups))
+	aiModel.Id = modelId
+	switch modelType {
+	case constant.ChannelTypeAnthropic:
+		c.JSON(http.StatusOK, dto.AnthropicModel{
+			ID:          aiModel.Id,
+			CreatedAt:   time.Unix(int64(aiModel.Created), 0).UTC().Format(time.RFC3339),
+			DisplayName: aiModel.Id,
+			Type:        "model",
+		})
+	default:
+		c.JSON(http.StatusOK, aiModel)
 	}
 }

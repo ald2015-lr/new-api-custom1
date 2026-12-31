@@ -4403,6 +4403,7 @@
     "Invalid model square order setting": "模型广场排序设置无效",
     "Invalid NovelAI Anlas choice": "NovelAI Anlas 选项无效",
     "invalid or expired link": "链接无效或已过期",
+    "Invalid parameter override: {{error}}": "参数覆盖配置错误：{{error}}",
     "Invalid parameters": "无效的参数",
     "Invalid Passkey domain. Enter a domain without a scheme, port, path or wildcard.": "通行密钥域名无效。请填写域名，不包含协议、端口、路径或通配符。",
     "Invalid Passkey login state": "Passkey 登录状态异常",

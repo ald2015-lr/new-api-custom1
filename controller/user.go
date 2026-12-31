@@ -344,7 +344,13 @@ func Register(c *gin.Context) {
 			writeSecurityOperationError(c, err)
 			return
 		}
-		if !common.VerifyCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose) {
+		right, err := model.CheckRegistrationCode(user.Email, user.VerificationCode)
+		if err != nil {
+			common.ApiErrorT(c, "Database error, please contact the administrator")
+			common.SysLog(common.LogText("registration code check failed: %v", err))
+			return
+		}
+		if !right {
 			common.ApiErrorT(c, "Verification code is incorrect or has expired")
 			return
 		}
@@ -369,9 +375,17 @@ func Register(c *gin.Context) {
 		return
 	}
 	// Allow correcting a taken username, then claim the code atomically before insertion.
-	if requireEmail && !common.ConsumeCodeWithKey(verifiedEmail, user.VerificationCode, common.EmailVerificationPurpose) {
-		common.ApiErrorT(c, "Verification code is incorrect or has expired")
-		return
+	if requireEmail {
+		consumed, err := model.ConsumeRegistrationCode(verifiedEmail, user.VerificationCode)
+		if err != nil {
+			common.ApiErrorT(c, "Database error, please contact the administrator")
+			common.SysLog(common.LogText("registration code check failed: %v", err))
+			return
+		}
+		if !consumed {
+			common.ApiErrorT(c, "Verification code is incorrect or has expired")
+			return
+		}
 	}
 	affCode := user.AffCode // this code is the inviter's code, not the user's own code
 	inviterId, _ := model.GetUserIdByAffCode(affCode)
@@ -1238,12 +1252,13 @@ func UpdateSelf(c *gin.Context) {
 			return
 		}
 		succeeded = true
-		notificationFailed = service.NotifyAccountSecurityChange(service.AccountMailLanguage(c, current.Id), current.Email, i18n.MsgSecurityEventPasswordUpdated) != nil
-		if err := model.PublishUserAuthCache(cleanUser.Id); err != nil {
-			writeSecurityOperationError(c, err)
-			return
+		// The mail can take seconds. Until this session has moved on, a request
+		// of another tab would end it.
+		var bundle *service.AuthBundle
+		if err = model.PublishUserAuthCache(cleanUser.Id); err == nil {
+			bundle, err = service.AdvanceCurrentSessionToUserVersion(identity, "password_changed")
 		}
-		bundle, err := service.AdvanceCurrentSessionToUserVersion(identity, "password_changed")
+		notificationFailed = service.NotifyAccountSecurityChange(service.AccountMailLanguage(c, current.Id), current.Email, i18n.MsgSecurityEventPasswordUpdated) != nil
 		if err != nil {
 			writeSecurityOperationError(c, err)
 			return

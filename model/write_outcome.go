@@ -167,6 +167,12 @@ func writeMayBeRepeated(err error) bool {
 	return false
 }
 
+// IsUniqueConflict reports whether err means that a unique value exists already.
+func IsUniqueConflict(err error) bool {
+	_, taken := takenUniqueIndex(err)
+	return taken
+}
+
 // takenUniqueIndex reports whether err means that a unique value exists already,
 // and names the index or column.
 func takenUniqueIndex(err error) (index string, taken bool) {

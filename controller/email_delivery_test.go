@@ -293,7 +293,6 @@ func TestPublicEmailResponsesDoNotWaitForDelivery(t *testing.T) {
 	t.Cleanup(func() {
 		common.RegisterEnabled, common.PasswordRegisterEnabled = register, password
 		common.EmailVerificationEnabled, common.PasswordLoginEnabled = verification, login
-		common.DeleteKey(signup, common.EmailVerificationPurpose)
 	})
 	resetCaptcha := common.PasswordResetCaptchaEnabled
 	common.PasswordResetCaptchaEnabled = false
@@ -338,7 +337,6 @@ func TestRegistrationEmailRequiresSuccessfulLookupAndSingleUseCode(t *testing.T)
 	common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = true, true, true
 	t.Cleanup(func() {
 		common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = register, password, verification
-		common.DeleteKey(email, common.EmailVerificationPurpose)
 	})
 	configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.org"})
 	var code string
@@ -379,7 +377,7 @@ func TestRegistrationEmailRequiresSuccessfulLookupAndSingleUseCode(t *testing.T)
 	require.NoError(t, WaitForAccountEmails(t.Context()))
 	require.NotEmpty(t, code)
 	assert.JSONEq(t, accepted, rec.Body.String())
-	assert.False(t, common.VerifyCodeWithKey(email, code, common.EmailVerificationPurpose))
+	assert.False(t, registrationCodeWorks(t, email, code))
 
 	failDelivery = false
 	rec = httptest.NewRecorder()
@@ -398,7 +396,7 @@ func TestRegistrationEmailRequiresSuccessfulLookupAndSingleUseCode(t *testing.T)
 
 	// The same request after registration must look identical, without issuing a new code.
 	code = ""
-	common.RegisterVerificationCodeWithKey(email, "previous", common.EmailVerificationPurpose)
+	require.NoError(t, model.SaveRegistrationCode(email, "a1b2c3"))
 	rec = httptest.NewRecorder()
 	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/verification?email=Signup@Example.ORG", nil))
 	require.NoError(t, WaitForAccountEmails(t.Context()))
@@ -406,7 +404,7 @@ func TestRegistrationEmailRequiresSuccessfulLookupAndSingleUseCode(t *testing.T)
 	assert.Equal(t, available.Header(), rec.Header())
 	assert.Equal(t, available.Body.String(), rec.Body.String())
 	assert.Empty(t, code)
-	assert.True(t, common.VerifyCodeWithKey(email, "previous", common.EmailVerificationPurpose))
+	assert.True(t, registrationCodeWorks(t, email, "a1b2c3"))
 }
 
 func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {

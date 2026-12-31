@@ -517,6 +517,11 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	if err := channel.ValidateRouting(); err != nil {
 		return err
 	}
+	if channel.ParamOverride != nil {
+		if err := relaycommon.ValidateParamOverride(*channel.ParamOverride); err != nil {
+			return common.NewMessage("Invalid parameter override: {{error}}", map[string]any{"error": err.Error()})
+		}
+	}
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		pluginKey := strings.TrimSpace(channel.GetSetting().TaskPluginKey)
 		if pluginKey == "" {
@@ -837,7 +842,7 @@ func AddChannel(c *gin.Context) {
 		if key == "" {
 			continue
 		}
-		localChannel := addChannelRequest.Channel
+		localChannel := *addChannelRequest.Channel
 		localChannel.Key = key
 		if addChannelRequest.BatchAddSetKeyPrefix2Name && len(keys) > 1 {
 			keyPrefix := localChannel.Key
@@ -846,7 +851,7 @@ func AddChannel(c *gin.Context) {
 			}
 			localChannel.Name = fmt.Sprintf("%s %s", localChannel.Name, keyPrefix)
 		}
-		channels = append(channels, *localChannel)
+		channels = append(channels, localChannel)
 		if addChannelRequest.Mode == "multi_to_single" {
 			channelInputIndices = append(channelInputIndices, inputIndices)
 		} else {
@@ -1023,6 +1028,10 @@ func EditTagChannels(c *gin.Context) {
 		trimmed := strings.TrimSpace(*channelTag.ParamOverride)
 		if trimmed != "" && !json.Valid([]byte(trimmed)) {
 			common.ApiErrorT(c, "Parameter override must be valid JSON format")
+			return
+		}
+		if err := relaycommon.ValidateParamOverride(trimmed); err != nil {
+			common.ApiErrorT(c, "Invalid parameter override: {{error}}", map[string]any{"error": err.Error()})
 			return
 		}
 		channelTag.ParamOverride = common.GetPointer[string](trimmed)

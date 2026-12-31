@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -416,6 +417,108 @@ func TestDistributeModelAvailability(t *testing.T) {
 						}
 					})
 				}
+			}
+		})
+	}
+}
+
+// An administrator can switch a multi-key channel on again while all its keys
+// stay disabled. No attempt runs on it: the request takes the next channel,
+// also when a retry meets it, and the channel is disabled again unless its
+// automatic disabling is off.
+func TestDistributePassesOverChannelsWithoutAnEnabledKey(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	autoDisable := common.AutomaticDisableChannelEnabled
+	common.AutomaticDisableChannelEnabled = true
+	t.Cleanup(func() { common.AutomaticDisableChannelEnabled = autoDisable })
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := setupChannelRoutingTestDB(t, dialect)
+			for _, tc := range []struct {
+				name    string
+				cache   bool
+				autoBan int
+				status  int
+			}{
+				{name: "database", autoBan: 1, status: common.ChannelStatusAutoDisabled},
+				{name: "cache", cache: true, autoBan: 1, status: common.ChannelStatusAutoDisabled},
+				{name: "cache, automatic disabling off", cache: true, status: common.ChannelStatusEnabled},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					for _, table := range []any{&model.Ability{}, &model.Channel{}} {
+						require.NoError(t, db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
+					}
+					create := func(name, models string, priority int64, keyless bool) *model.Channel {
+						channel := &model.Channel{Name: name, Type: constant.ChannelTypeOpenAI, Group: "default", Models: models, Key: "sk-" + name, Status: common.ChannelStatusEnabled, AutoBan: &tc.autoBan, Priority: &priority}
+						if keyless {
+							channel.Key = "sk-a\nsk-b"
+							channel.ChannelInfo = model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyStatusList: map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}}
+						}
+						require.NoError(t, db.Create(channel).Error)
+						require.NoError(t, channel.AddAbilities(db))
+						return channel
+					}
+					keylessFirst := create("keyless-first", "first", 9, true)
+					firstOther := create("first-other", "first", 1, false)
+					retryFails := create("retry-fails", "retry", 9, false)
+					keylessRetry := create("keyless-retry", "retry", 5, true)
+					retryOther := create("retry-other", "retry", 1, false)
+					alone := create("alone", "alone", 1, true)
+					pinned := create("pinned", "pinned", 1, true)
+					common.MemoryCacheEnabled = tc.cache
+					model.InitChannelCache()
+
+					serve := func(modelName string, pin int, next gin.HandlerFunc) *httptest.ResponseRecorder {
+						router := gin.New()
+						router.POST("/v1/chat/completions", func(c *gin.Context) {
+							common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+							common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+							if pin != 0 {
+								service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{ChannelId: pin, Source: taskdto.PinSourceToken, Rank: taskdto.PinRankToken, RetryMode: taskdto.PinRetrySingleAttempt})
+							}
+						}, Distribute(), next)
+						req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(fmt.Sprintf(`{"model":%q}`, modelName)))
+						req.Header.Set("Content-Type", "application/json")
+						w := httptest.NewRecorder()
+						router.ServeHTTP(w, req)
+						return w
+					}
+					unexpected := func(c *gin.Context) {
+						t.Errorf("the request reached channel #%d", c.GetInt("channel_id"))
+					}
+
+					response := serve("first", 0, func(c *gin.Context) {
+						assert.Equal(t, firstOther.Id, c.GetInt("channel_id"))
+						assert.Equal(t, firstOther.Key, common.GetContextKeyString(c, constant.ContextKeyChannelKey))
+						c.Status(http.StatusNoContent)
+					})
+					assert.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
+					response = serve("retry", 0, func(c *gin.Context) {
+						assert.Equal(t, retryFails.Id, c.GetInt("channel_id"))
+						service.AppendUsedChannel(c, retryFails.Id)
+						next, _, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{Ctx: c, TokenGroup: "default", ModelName: "retry", RequestPath: "/v1/chat/completions", Retry: common.GetPointer(1)})
+						require.NoError(t, err)
+						require.NotNil(t, next)
+						assert.Equal(t, retryOther.Id, next.Id)
+						c.Status(http.StatusNoContent)
+					})
+					assert.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
+					assert.Equal(t, http.StatusServiceUnavailable, serve("alone", 0, unexpected).Code)
+					assert.Equal(t, http.StatusForbidden, serve("pinned", pinned.Id, unexpected).Code)
+
+					for _, channel := range []*model.Channel{keylessFirst, keylessRetry, alone, pinned} {
+						var stored *model.Channel
+						require.Eventually(t, func() bool {
+							var err error
+							stored, err = model.GetChannelById(channel.Id, true)
+							return err == nil && stored.Status == tc.status
+						}, 5*time.Second, 20*time.Millisecond, channel.Name)
+						assert.Equal(t, map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}, stored.ChannelInfo.MultiKeyStatusList)
+						if tc.status == common.ChannelStatusAutoDisabled {
+							assert.Equal(t, model.ChannelStatusReasonAllKeysDisabled, stored.GetOtherInfo()["status_reason"])
+						}
+					}
+				})
 			}
 		})
 	}

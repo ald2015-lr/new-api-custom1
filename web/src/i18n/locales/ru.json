@@ -4403,6 +4403,7 @@
     "Invalid model square order setting": "Недопустимая настройка порядка витрины моделей",
     "Invalid NovelAI Anlas choice": "Недопустимый вариант NovelAI Anlas",
     "invalid or expired link": "ссылка недействительна или устарела",
+    "Invalid parameter override: {{error}}": "Неверное переопределение параметра: {{error}}",
     "Invalid parameters": "Недопустимые параметры",
     "Invalid Passkey domain. Enter a domain without a scheme, port, path or wildcard.": "Недопустимый домен ключа доступа. Введите домен без протокола, порта, пути и подстановочных символов.",
     "Invalid Passkey login state": "Недопустимое состояние входа по Passkey",
