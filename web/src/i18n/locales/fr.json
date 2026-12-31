@@ -8182,6 +8182,7 @@
     "socks5://user:pass@host:port": "socks5://user:pass@host:port",
     "Soft Errors": "Erreurs douces",
     "Some channels failed: {{errorMsg}}": "Certains canaux ont échoué : {{errorMsg}}",
+    "Some changes were not completed": "Certaines modifications n’ont pas abouti",
     "Some chat apps add tags to conversations automatically, and your client sent this request for that.": "Certaines applications de chat ajoutent automatiquement des tags aux conversations, et votre application a envoyé cette requête pour cela.",
     "Some chat apps add tags to conversations automatically, and your client sent this request for that. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you do not need it, check whether your client's settings let you turn off automatic tags or pick a cheaper model for them.": "Certaines applications de chat ajoutent automatiquement des tags aux conversations, et votre application a envoyé cette requête pour cela. Ce n’est pas une question que vous avez saisie, mais elle utilise aussi le modèle : elle est donc facturée séparément. Il ne s’agit pas d’une double facturation. Si vous n’en avez pas besoin, regardez si les réglages de votre application permettent de désactiver les tags automatiques ou de choisir un modèle moins cher.",
     "Some files could not be deleted ({{failed}}/{{total}})": "Certains fichiers n'ont pas pu être supprimés ({{failed}}/{{total}})",

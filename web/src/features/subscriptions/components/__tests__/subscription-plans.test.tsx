@@ -22,6 +22,8 @@ import userEvent from '@testing-library/user-event'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { SubscriptionPlansCard } from '@/features/wallet/components/subscription-plans-card'
+import type { TopupInfo } from '@/features/wallet/types'
 import { api } from '@/lib/api'
 import { createAppQueryClient } from '@/lib/query-client'
 import { ROLE } from '@/lib/roles'
@@ -259,5 +261,43 @@ describe('buying a plan', () => {
   it('sends the user to the administrator when nothing can pay for the plan', () => {
     renderPurchase(false, false)
     expect(screen.getByText(contact)).toBeInTheDocument()
+  })
+
+  it('offers only Epay methods in the Epay list of the wallet', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/subscription/plans') return success([plan])
+      if (url === '/api/subscription/self') {
+        return success({ subscriptions: [], all_subscriptions: [] })
+      }
+      throw new Error(`Unexpected GET ${url}`)
+    })
+    render(
+      <QueryClientProvider client={client}>
+        <SubscriptionPlansCard
+          topupInfo={
+            {
+              enable_online_topup: true,
+              enable_waffo_pancake_topup: true,
+              pay_methods: [
+                { name: 'Alipay', type: 'alipay' },
+                { name: 'Stripe', type: 'stripe' },
+                { name: 'Waffo Pancake', type: 'waffo_pancake' },
+                { name: 'Waffo (Global Payment)', type: 'waffo' },
+                { name: 'WeChat', type: 'wxpay' },
+              ],
+            } as TopupInfo
+          }
+        />
+      </QueryClientProvider>
+    )
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: /Subscribe/ }))
+    await user.click(
+      within(await screen.findByRole('dialog')).getByRole('combobox')
+    )
+
+    expect(
+      (await screen.findAllByRole('option')).map((option) => option.textContent)
+    ).toEqual(['Alipay', 'WeChat'])
   })
 })

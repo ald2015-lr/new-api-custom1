@@ -25,6 +25,7 @@ import type {
   ProcessedUserChartData,
 } from '@/features/dashboard/types'
 import { getCurrencyDisplay } from '@/lib/currency'
+import dayjs from '@/lib/dayjs'
 import { formatChartTime, type TimeGranularity } from '@/lib/time'
 
 type TFunction = (key: string) => string
@@ -62,6 +63,31 @@ function renderQuotaCompat(rawQuota: number, digits = 4): string {
     return symbol + Math.pow(10, -digits).toFixed(digits)
   }
   return symbol + fixed
+}
+
+/**
+ * Names the chart bucket of a moment. A week is seven days counted from the
+ * day of the earliest usage, so a bar holds exactly the days its label names.
+ */
+function createBucketLabeler(
+  data: QuotaDataItem[],
+  granularity: TimeGranularity
+): (timestamp: number) => string {
+  if (granularity !== 'week') {
+    return (timestamp) => formatChartTime(timestamp, granularity)
+  }
+
+  let earliest = Infinity
+  for (const item of data) {
+    const timestamp = Number(item.created_at)
+    if (timestamp < earliest) earliest = timestamp
+  }
+  const firstDay = dayjs(earliest * 1000).startOf('day')
+  return (timestamp) => {
+    const day = dayjs(timestamp * 1000).startOf('day')
+    const week = Math.floor(day.diff(firstDay, 'day') / 7)
+    return formatChartTime(firstDay.add(week * 7, 'day').unix(), granularity)
+  }
 }
 
 /**
@@ -225,10 +251,11 @@ export function processChartData(
     { quota: number; count: number; tokens: number }
   >()
   const timeTimestamps = new Map<string, number>()
+  const labelOf = createBucketLabeler(data, timeGranularity)
 
   data.forEach((item) => {
     const timestamp = Number(item.created_at)
-    const timeKey = formatChartTime(timestamp, timeGranularity)
+    const timeKey = labelOf(timestamp)
     timeTimestamps.set(
       timeKey,
       Math.min(timeTimestamps.get(timeKey) ?? timestamp, timestamp)
@@ -265,9 +292,6 @@ export function processChartData(
   })
 
   const allModels = [...modelTotalsMap.keys()]
-  const sortedTimes = [...timeTimestamps]
-    .sort((a, b) => a[1] - b[1])
-    .map(([time]) => time)
   const sortedModels = [...allModels].sort()
   const modelColorDomain = [...new Set([...sortedModels, otherLabel])]
   const modelColorRange = getDashboardChartColors(modelColorDomain.length)
@@ -280,28 +304,19 @@ export function processChartData(
     range: modelColorRange,
   }
 
-  // Pad time points if too few (default 7 points)
-  const MAX_TREND_POINTS = MAX_CHART_TREND_POINTS
-  const fillTimePoints = (times: string[]) => {
-    if (times.length >= MAX_TREND_POINTS) return times
-    const lastTime = Math.max(
-      ...data.map((item) => Number(item.created_at) || 0)
-    )
-    let intervalSec = 3600
-    if (timeGranularity === 'week') {
-      intervalSec = 604800
-    } else if (timeGranularity === 'day') {
-      intervalSec = 86400
+  // Too few time points: add the ones up to the last usage, so that there are
+  // at least 7. Older usage keeps its own.
+  if (timeTimestamps.size < MAX_CHART_TREND_POINTS) {
+    const last = dayjs(Math.max(...timeTimestamps.values()) * 1000)
+    for (let i = 0; i < MAX_CHART_TREND_POINTS; i++) {
+      const timestamp = last.subtract(i, timeGranularity).unix()
+      const timeKey = labelOf(timestamp)
+      if (!timeTimestamps.has(timeKey)) timeTimestamps.set(timeKey, timestamp)
     }
-    const padded = Array.from({ length: MAX_TREND_POINTS }, (_, i) =>
-      formatChartTime(
-        lastTime - (MAX_TREND_POINTS - 1 - i) * intervalSec,
-        timeGranularity
-      )
-    )
-    return padded
   }
-  const chartTimes = fillTimePoints(sortedTimes)
+  const chartTimes = [...timeTimestamps]
+    .sort((a, b) => a[1] - b[1])
+    .map(([time]) => time)
 
   const totalTimes = [...modelTotalsMap.values()].reduce(
     (sum, x) => sum + (Number(x.count) || 0),
@@ -784,10 +799,11 @@ export function processUserChartData(
 
   const timeUserMap = new Map<string, Map<string, number>>()
   const timeTimestamps = new Map<string, number>()
+  const labelOf = createBucketLabeler(data, timeGranularity)
 
   data.forEach((item) => {
     const ts = Number(item.created_at)
-    const timeKey = formatChartTime(ts, timeGranularity)
+    const timeKey = labelOf(ts)
     timeTimestamps.set(timeKey, Math.min(timeTimestamps.get(timeKey) ?? ts, ts))
     const user = item.username || 'unknown'
     if (item.others || !topUserSet.has(user)) return

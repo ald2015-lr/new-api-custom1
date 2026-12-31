@@ -534,6 +534,41 @@ func TestPrivilegedSignInReviewHoldIsSetByAdminChanges(t *testing.T) {
 	assert.False(t, held(), "deleting a provider cannot forge a sign-in")
 }
 
+// The settings page always sends the four optional fields. One it sends empty
+// goes back to the standard value, as for a new provider; one that is not sent
+// keeps what is stored.
+func TestUpdateCustomOAuthProviderClearsOptionalFields(t *testing.T) {
+	db := setupOptionAccessTest(t)
+	require.NoError(t, db.AutoMigrate(&model.CustomOAuthProvider{}))
+	provider := &model.CustomOAuthProvider{
+		Name: "IdP", Slug: "clear-idp", ClientId: "client", ClientSecret: "secret",
+		AuthorizationEndpoint: "https://idp.example/auth", TokenEndpoint: "https://idp.example/token", UserInfoEndpoint: "https://idp.example/userinfo",
+		Scopes: "user:email", UserIdField: "id", UsernameField: "login", DisplayNameField: "full_name", EmailField: "contact",
+	}
+	require.NoError(t, model.CreateCustomOAuthProvider(provider))
+	t.Cleanup(func() { oauth.UnregisterCustomProvider("clear-idp") })
+	id := strconv.Itoa(provider.Id)
+	update := func(body string) [5]string {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPut, "/api/custom-oauth-provider/"+id, strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Params = gin.Params{{Key: "id", Value: id}}
+		c.Set("id", optionTestRoot)
+		c.Set("role", common.RoleRootUser)
+		UpdateCustomOAuthProvider(c)
+		require.Contains(t, recorder.Body.String(), `"success":true`, recorder.Body.String())
+		stored, err := model.GetCustomOAuthProviderById(provider.Id)
+		require.NoError(t, err)
+		return [5]string{stored.Scopes, stored.UserIdField, stored.UsernameField, stored.DisplayNameField, stored.EmailField}
+	}
+
+	assert.Equal(t, [5]string{"user:email", "id", "login", "full_name", "contact"}, update(`{"name":"Renamed"}`))
+	assert.Equal(t, [5]string{"openid profile email", "id", "preferred_username", "name", "email"},
+		update(`{"scopes":"","user_id_field":"","username_field":"","display_name_field":"","email_field":""}`))
+}
+
 // Deleting a model's pricing is a pricing write: a deputy admin (no
 // billing:write) is refused, an admin is not.
 func TestPricingRemovalNeedsBillingWrite(t *testing.T) {

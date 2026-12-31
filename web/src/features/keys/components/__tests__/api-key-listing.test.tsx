@@ -306,7 +306,8 @@ function KeysPage() {
 async function renderKeysPage(
   status = 1,
   overrides: Partial<ApiKey> = {},
-  systemStatus: Record<string, unknown> = {}
+  systemStatus: Record<string, unknown> = {},
+  address = '/keys/'
 ) {
   let currentKey = { ...key, status, ...overrides }
   vi.mocked(api.get).mockImplementation(async (url) => {
@@ -339,7 +340,7 @@ async function renderKeysPage(
   })
   const router = createRouter({
     routeTree: root.addChildren([auth.addChildren([keysRoute])]),
-    history: createMemoryHistory({ initialEntries: ['/keys/'] }),
+    history: createMemoryHistory({ initialEntries: [address] }),
   })
   await router.load()
   render(
@@ -391,6 +392,26 @@ it('restores dates hidden by the old default and preserves unrelated column pref
     screen.queryByRole('columnheader', { name: 'Models' })
   ).not.toBeInTheDocument()
 })
+
+it.each([
+  ['the list', '', '/api/token/?p=1&size=20&status=2'],
+  [
+    'the search',
+    '&filter=production',
+    '/api/token/search?keyword=production&p=1&size=20&status=2',
+  ],
+])(
+  'asks the server for the chosen status in %s and shows what it answers',
+  async (_name, filter, expected) => {
+    // The key is enabled by now: the page shows the answer without filtering
+    // it again.
+    await renderKeysPage(1, {}, {}, `/keys/?status=%5B%222%22%5D${filter}`)
+
+    expect(vi.mocked(api.get).mock.calls.map(([url]) => url)).toContain(
+      expected
+    )
+  }
+)
 
 it.each([
   [1, 'Disable', 2, 'Disabled'],

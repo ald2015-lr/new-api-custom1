@@ -225,7 +225,7 @@ function buildAnthropicSample(lang: Lang, ctx: SampleContext): string {
 }
 
 function buildGeminiSample(lang: Lang, ctx: SampleContext): string {
-  const url = `${ctx.baseUrl}${ctx.endpointPath}?key=$${ctx.apiKeyEnv}`
+  const url = `${ctx.baseUrl}${ctx.endpointPath}`
   const userMessage = 'Explain quantum entanglement in one paragraph.'
 
   if (lang === 'curl') {
@@ -235,38 +235,53 @@ function buildGeminiSample(lang: Lang, ctx: SampleContext): string {
       2
     )
     return [
-      `curl '${url}' \\`,
-      `  -H 'Content-Type: application/json' \\`,
+      `curl ${url} \\`,
+      `  -H "x-goog-api-key: $${ctx.apiKeyEnv}" \\`,
+      `  -H "Content-Type: application/json" \\`,
       `  -d '${body.replaceAll('\n', '\n     ')}'`,
     ].join('\n')
   }
   if (lang === 'python') {
     return [
-      'import google.generativeai as genai',
+      'from google import genai',
       '',
-      `genai.configure(api_key="<YOUR_API_KEY>")`,
+      'client = genai.Client(',
+      `    api_key="<YOUR_API_KEY>",`,
+      `    http_options={"base_url": "${ctx.baseUrl}"},`,
+      ')',
       '',
-      `model = genai.GenerativeModel("${ctx.modelName}")`,
-      `response = model.generate_content("${userMessage}")`,
+      'response = client.models.generate_content(',
+      `    model="${ctx.modelName}",`,
+      `    contents="${userMessage}",`,
+      ')',
       '',
       `print(response.text)`,
     ].join('\n')
   }
   if (lang === 'typescript') {
     return [
-      `import { GoogleGenerativeAI } from '@google/generative-ai'`,
+      `import { GoogleGenAI } from '@google/genai'`,
       '',
-      `const genAI = new GoogleGenerativeAI(process.env.${ctx.apiKeyEnv}!)`,
-      `const model = genAI.getGenerativeModel({ model: '${ctx.modelName}' })`,
+      `const client = new GoogleGenAI({`,
+      `  apiKey: process.env.${ctx.apiKeyEnv},`,
+      `  httpOptions: { baseUrl: '${ctx.baseUrl}' },`,
+      `})`,
       '',
-      `const result = await model.generateContent('${userMessage}')`,
-      `console.log(result.response.text())`,
+      `const response = await client.models.generateContent({`,
+      `  model: '${ctx.modelName}',`,
+      `  contents: '${userMessage}',`,
+      `})`,
+      '',
+      `console.log(response.text)`,
     ].join('\n')
   }
   return [
     `const response = await fetch('${url}', {`,
     `  method: 'POST',`,
-    `  headers: { 'Content-Type': 'application/json' },`,
+    `  headers: {`,
+    `    'x-goog-api-key': process.env.${ctx.apiKeyEnv},`,
+    `    'Content-Type': 'application/json',`,
+    `  },`,
     `  body: JSON.stringify({`,
     `    contents: [{ parts: [{ text: '${userMessage}' }] }],`,
     `  }),`,
@@ -336,6 +351,71 @@ function buildEmbeddingSample(lang: Lang, ctx: SampleContext): string {
     '',
     `const data = await response.json()`,
     `console.log(data.data[0].embedding.slice(0, 8))`,
+  ].join('\n')
+}
+
+// The OpenAI SDK has no rerank call, so every sample sends a plain request.
+function buildRerankSample(lang: Lang, ctx: SampleContext): string {
+  const url = `${ctx.baseUrl}${ctx.endpointPath}`
+  const query = 'What is the capital of France?'
+  const documents = [
+    'Paris is the capital of France.',
+    'Berlin is the capital of Germany.',
+  ]
+
+  if (lang === 'curl') {
+    const body = JSON.stringify(
+      { model: ctx.modelName, query, documents },
+      null,
+      2
+    )
+    return [
+      `curl ${url} \\`,
+      `  -H "Authorization: Bearer $${ctx.apiKeyEnv}" \\`,
+      `  -H "Content-Type: application/json" \\`,
+      `  -d '${body.replaceAll('\n', '\n     ')}'`,
+    ].join('\n')
+  }
+  if (lang === 'python') {
+    return [
+      'import requests',
+      '',
+      'response = requests.post(',
+      `    "${url}",`,
+      `    headers={"Authorization": "Bearer <YOUR_API_KEY>"},`,
+      '    json={',
+      `        "model": "${ctx.modelName}",`,
+      `        "query": "${query}",`,
+      '        "documents": [',
+      ...documents.map((text) => `            "${text}",`),
+      '        ],',
+      '    },',
+      ')',
+      '',
+      'for result in response.json()["results"]:',
+      '    print(result["index"], result["relevance_score"])',
+    ].join('\n')
+  }
+  return [
+    `const response = await fetch('${url}', {`,
+    `  method: 'POST',`,
+    `  headers: {`,
+    `    Authorization: \`Bearer \${process.env.${ctx.apiKeyEnv}}\`,`,
+    `    'Content-Type': 'application/json',`,
+    `  },`,
+    `  body: JSON.stringify({`,
+    `    model: '${ctx.modelName}',`,
+    `    query: '${query}',`,
+    `    documents: [`,
+    ...documents.map((text) => `      '${text}',`),
+    `    ],`,
+    `  }),`,
+    `})`,
+    '',
+    `const data = await response.json()`,
+    `for (const result of data.results) {`,
+    `  console.log(result.index, result.relevance_score)`,
+    `}`,
   ].join('\n')
 }
 
@@ -455,9 +535,8 @@ function buildSample(
 ): string {
   if (endpointType === 'anthropic') return buildAnthropicSample(lang, ctx)
   if (endpointType === 'gemini') return buildGeminiSample(lang, ctx)
-  if (endpointType === 'embeddings' || endpointType === 'jina-rerank') {
-    return buildEmbeddingSample(lang, ctx)
-  }
+  if (endpointType === 'embeddings') return buildEmbeddingSample(lang, ctx)
+  if (endpointType === 'jina-rerank') return buildRerankSample(lang, ctx)
   if (endpointType === 'image-generation') return buildImageSample(lang, ctx)
   return buildChatSample(lang, ctx)
 }

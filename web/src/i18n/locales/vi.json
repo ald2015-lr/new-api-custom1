@@ -8182,6 +8182,7 @@
     "socks5://user:pass@host:port": "socks5://user:pass@host:port",
     "Soft Errors": "Lỗi mềm",
     "Some channels failed: {{errorMsg}}": "Một số kênh thất bại: {{errorMsg}}",
+    "Some changes were not completed": "Một số thay đổi chưa hoàn tất",
     "Some chat apps add tags to conversations automatically, and your client sent this request for that.": "Một số ứng dụng chat tự động gắn thẻ cho cuộc trò chuyện, và ứng dụng của bạn đã gửi yêu cầu này để làm việc đó.",
     "Some chat apps add tags to conversations automatically, and your client sent this request for that. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you do not need it, check whether your client's settings let you turn off automatic tags or pick a cheaper model for them.": "Một số ứng dụng chat tự động gắn thẻ cho cuộc trò chuyện, và ứng dụng của bạn đã gửi yêu cầu này để làm việc đó. Đây không phải là câu hỏi bạn đã nhập, nhưng vẫn sử dụng mô hình nên được tính phí riêng. Đây không phải là tính phí trùng lặp. Nếu không cần, hãy xem trong cài đặt của ứng dụng có thể tắt tính năng tự động gắn thẻ hoặc chọn mô hình rẻ hơn hay không.",
     "Some files could not be deleted ({{failed}}/{{total}})": "Không thể xóa một số tệp ({{failed}}/{{total}})",

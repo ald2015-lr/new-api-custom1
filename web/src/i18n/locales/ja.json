@@ -8182,6 +8182,7 @@
     "socks5://user:pass@host:port": "socks5://user:pass@host:port",
     "Soft Errors": "ソフトエラー",
     "Some channels failed: {{errorMsg}}": "一部のチャネルが失敗しました：{{errorMsg}}",
+    "Some changes were not completed": "一部の変更は完了しませんでした",
     "Some chat apps add tags to conversations automatically, and your client sent this request for that.": "一部のチャットアプリは会話に自動でタグを付けており、これはお使いのクライアントがそのために送信したリクエストです。",
     "Some chat apps add tags to conversations automatically, and your client sent this request for that. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you do not need it, check whether your client's settings let you turn off automatic tags or pick a cheaper model for them.": "一部のチャットアプリは会話に自動でタグを付けており、これはお使いのクライアントがそのために送信したリクエストです。入力された質問ではありませんが、同じようにモデルを使用するため、個別に課金されます。二重課金ではありません。不要な場合は、クライアントの設定で自動タグ付けをオフにできるか、より安いモデルに変更できるかをご確認ください。",
     "Some files could not be deleted ({{failed}}/{{total}})": "一部のファイルを削除できませんでした（{{failed}}/{{total}}）",

@@ -215,7 +215,7 @@ function DrawingLogsCard<TData>({
         <SummaryField label={t('Submit Time')} cell={submitTimeCell} />
         <SummaryField
           label={t('Channel')}
-          cell={cells.get('channel')}
+          cell={cells.get('channel_id')}
           primaryOnly
         />
         <SummaryField label={t('Task ID')} cell={cells.get('mj_id')} />

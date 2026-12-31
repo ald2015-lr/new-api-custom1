@@ -8182,6 +8182,7 @@
     "socks5://user:pass@host:port": "socks5://user:pass@host:port",
     "Soft Errors": "Мягкие ошибки",
     "Some channels failed: {{errorMsg}}": "Некоторые каналы не удались: {{errorMsg}}",
+    "Some changes were not completed": "Некоторые изменения не выполнены",
     "Some chat apps add tags to conversations automatically, and your client sent this request for that.": "Некоторые приложения для чата автоматически добавляют к беседам теги, и ваше приложение отправило этот запрос именно для этого.",
     "Some chat apps add tags to conversations automatically, and your client sent this request for that. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you do not need it, check whether your client's settings let you turn off automatic tags or pick a cheaper model for them.": "Некоторые приложения для чата автоматически добавляют к беседам теги, и ваше приложение отправило этот запрос именно для этого. Это не вопрос, который вы ввели, но модель при этом тоже используется, поэтому запрос оплачивается отдельно. Это не повторное списание. Если это вам не нужно, проверьте, можно ли в настройках приложения отключить автоматические теги или выбрать для них модель дешевле.",
     "Some files could not be deleted ({{failed}}/{{total}})": "Не удалось удалить некоторые файлы ({{failed}}/{{total}})",

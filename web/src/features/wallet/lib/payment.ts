@@ -66,6 +66,22 @@ function isSafePaymentRedirectUrl(url: string): boolean {
 }
 
 /**
+ * Open a hosted checkout page in a new tab. The order request answers after
+ * the click, so the browser may block the new tab; the checkout then replaces
+ * this page instead of being lost.
+ */
+export function openCheckoutPage(
+  url: string,
+  navigate: (targetUrl: string) => void = (targetUrl) => {
+    window.location.assign(targetUrl)
+  }
+): void {
+  if (!window.open(url, '_blank')) {
+    navigate(url)
+  }
+}
+
+/**
  * Submit payment form (for non-Stripe payments), or redirect directly when
  * the server created the order out-of-band and returned no form fields.
  */

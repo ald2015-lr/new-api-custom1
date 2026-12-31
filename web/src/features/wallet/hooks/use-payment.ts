@@ -36,6 +36,7 @@ import {
   isStripePayment,
   isWaffoPayment,
   isWaffoPancakePayment,
+  openCheckoutPage,
   parsePromotionQuote,
   submitPaymentForm,
 } from '../lib'
@@ -164,7 +165,7 @@ export function usePayment() {
 
         // Handle Stripe payment
         if (isStripe && response.data?.pay_link) {
-          window.open(response.data.pay_link as string, '_blank')
+          openCheckoutPage(response.data.pay_link as string)
           toast.success(i18next.t('Redirecting to payment page...'))
           return true
         }

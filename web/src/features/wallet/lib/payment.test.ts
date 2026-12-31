@@ -24,6 +24,7 @@ import {
   isStripePayment,
   isWaffoPayment,
   isWaffoPancakePayment,
+  openCheckoutPage,
   submitPaymentForm,
 } from './payment'
 
@@ -82,6 +83,28 @@ describe('payment dispatch', () => {
 
     expect(success).toBe(false)
     expect(called).toBe(false)
+  })
+})
+
+describe('openCheckoutPage', () => {
+  test.each([
+    { name: 'a new tab when the browser allows it', tab: window, expected: [] },
+    {
+      name: 'this page when the browser blocks the new tab',
+      tab: null,
+      expected: [['https://pay.example.com/checkout/1']],
+    },
+  ])('opens the checkout in $name', ({ tab, expected }) => {
+    const navigate = vi.fn()
+    const open = vi.spyOn(window, 'open').mockReturnValue(tab)
+
+    openCheckoutPage('https://pay.example.com/checkout/1', navigate)
+
+    expect(open).toHaveBeenCalledWith(
+      'https://pay.example.com/checkout/1',
+      '_blank'
+    )
+    expect(navigate.mock.calls).toEqual(expected)
   })
 })
 

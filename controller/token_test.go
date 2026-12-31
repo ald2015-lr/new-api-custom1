@@ -560,6 +560,67 @@ func TestSearchTokensMasksKeyInResponse(t *testing.T) {
 	}
 }
 
+// Both lists of the API keys page filter by status over all pages, and the
+// total is that of the filtered keys.
+func TestTokenListsFilterByStatus(t *testing.T) {
+	for _, dialect := range []struct {
+		kind, env string
+		typ       common.DatabaseType
+	}{
+		{"sqlite", "", common.DatabaseTypeSQLite},
+		{"mysql", "TEST_MYSQL_DSN", common.DatabaseTypeMySQL},
+		{"postgres", "TEST_POSTGRES_DSN", common.DatabaseTypePostgreSQL},
+	} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			dsn := os.Getenv(dialect.env)
+			if dialect.env != "" && dsn == "" {
+				t.Skip(dialect.env + " is not configured")
+			}
+			setupTokenControllerTestDB(t)
+			db, _ := newAuditTestDatabase(t, dialect.kind, dsn)
+			model.DB, model.LOG_DB = db, db
+			common.SetDatabaseTypes(dialect.typ, dialect.typ)
+			t.Cleanup(func() { common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite) })
+			migrateTokenControllerTestDB(t, db)
+			for i := range 5 {
+				token := seedToken(t, db, 1, "key", fmt.Sprintf("status-filter-key-%d", i))
+				if i < 3 {
+					require.NoError(t, db.Model(token).Update("status", common.TokenStatusDisabled).Error)
+				}
+			}
+			other := seedToken(t, db, 2, "key", "status-filter-other")
+			require.NoError(t, db.Model(other).Update("status", common.TokenStatusDisabled).Error)
+
+			for _, list := range []struct {
+				target  string
+				handler gin.HandlerFunc
+			}{{"/api/token/?", GetAllTokens}, {"/api/token/search?keyword=key&", SearchTokens}} {
+				for _, want := range []struct {
+					status       string
+					total, count int
+				}{{"", 5, 2}, {"2", 3, 2}, {"1", 2, 2}, {"3", 0, 0}} {
+					ctx, recorder := newAuthenticatedContext(t, http.MethodGet, list.target+"p=1&size=2&status="+want.status, nil, 1)
+					list.handler(ctx)
+					response := decodeAPIResponse(t, recorder)
+					require.True(t, response.Success, response.Message)
+					var page struct {
+						tokenPageResponse
+						Total int `json:"total"`
+					}
+					require.NoError(t, common.Unmarshal(response.Data, &page))
+					assert.Equal(t, want.total, page.Total, "%s status %q", list.target, want.status)
+					assert.Len(t, page.Items, want.count, "%s status %q", list.target, want.status)
+					for _, item := range page.Items {
+						if want.status != "" {
+							assert.Equal(t, want.status, strconv.Itoa(item.Status))
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestGetTokenMasksKeyInResponse(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
 	token := seedToken(t, db, 1, "detail-token", "qrst1234uvwx5678")

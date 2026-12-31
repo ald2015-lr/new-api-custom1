@@ -8182,6 +8182,7 @@
     "socks5://user:pass@host:port": "socks5://user:pass@host:port",
     "Soft Errors": "软错误",
     "Some channels failed: {{errorMsg}}": "部分渠道失败：{{errorMsg}}",
+    "Some changes were not completed": "部分修改没有完成",
     "Some chat apps add tags to conversations automatically, and your client sent this request for that.": "有些聊天软件会自动给对话打标签，这条就是你的客户端为此发出的请求。",
     "Some chat apps add tags to conversations automatically, and your client sent this request for that. It is not a question you typed, but it uses the model as well, so it has its own charge. This is not a duplicate charge. If you do not need it, check whether your client's settings let you turn off automatic tags or pick a cheaper model for them.": "有些聊天软件会自动给对话打标签，这条就是你的客户端为此发出的请求。它不是你输入的提问，但同样调用了模型，所以单独计费，不是重复扣费。不需要的话，可以看看客户端设置里能不能关闭自动打标签，或者换成便宜的模型。",
     "Some files could not be deleted ({{failed}}/{{total}})": "部分文件删除失败（{{failed}}/{{total}}）",

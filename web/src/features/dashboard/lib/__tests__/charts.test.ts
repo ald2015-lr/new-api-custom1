@@ -155,6 +155,82 @@ describe.each(cases)('dashboard $granularity chart chronology', (scenario) => {
   })
 })
 
+describe('week buckets of daily usage', () => {
+  const daily: QuotaDataItem[] = Array.from({ length: 30 }, (_, day) => ({
+    created_at: new Date(2026, 11, 2 + day, 23 - (day % 24)).getTime() / 1000,
+    model_name: 'model-a',
+    username: 'alice',
+    quota: 100,
+    count: 1,
+  })).reverse()
+  const weeks = [
+    '12-02 - 12-08',
+    '12-09 - 12-15',
+    '12-16 - 12-22',
+    '12-23 - 12-29',
+    '12-30 - 01-05',
+  ]
+
+  test('gives one model bar per week with the usage of the days its label names', () => {
+    const result = processChartData(daily, 'week')
+
+    for (const key of ['spec_line', 'spec_area', 'spec_model_line'] as const) {
+      const values: Array<{ Time: string; rawQuota: number; Count: number }> =
+        result[key].data[0].values
+      expect(
+        values
+          .map((row) => [
+            row.Time,
+            key === 'spec_model_line' ? row.Count : row.rawQuota / 100,
+          ])
+          .slice(-5)
+      ).toEqual(weeks.map((week, i) => [week, i === 4 ? 2 : 7]))
+    }
+  })
+
+  test('gives one user point per week with the usage of the days its label names', () => {
+    const values: Array<{ Time: string; rawQuota: number }> =
+      processUserChartData(daily, 'week').spec_user_trend.data[0].values
+
+    expect(values.map((row) => [row.Time, row.rawQuota])).toEqual(
+      weeks.map((week, i) => [week, i === 4 ? 200 : 700])
+    )
+  })
+})
+
+describe('model charts of an account with little usage', () => {
+  test('keep usage that is older than the padded time points', () => {
+    const last = new Date('2026-12-30T20:00:00').getTime() / 1000
+    const usage = [0, 3, 20].map((hoursBefore) => ({
+      created_at: last - hoursBefore * 3600,
+      model_name: 'model-a',
+      quota: 100,
+      count: 1,
+    }))
+    const result = processChartData(usage, 'hour')
+
+    for (const key of ['spec_line', 'spec_area', 'spec_model_line'] as const) {
+      const values: Array<{ Time: string; rawQuota: number; Count: number }> =
+        result[key].data[0].values
+      expect(
+        values.map((row) => [
+          row.Time,
+          key === 'spec_model_line' ? row.Count : row.rawQuota / 100,
+        ])
+      ).toEqual([
+        ['12-30 00:00', 1],
+        ['12-30 14:00', 0],
+        ['12-30 15:00', 0],
+        ['12-30 16:00', 0],
+        ['12-30 17:00', 1],
+        ['12-30 18:00', 0],
+        ['12-30 19:00', 0],
+        ['12-30 20:00', 1],
+      ])
+    }
+  })
+})
+
 describe('user charts with the usage of all other users', () => {
   test('ranks named users only and keeps the hours in which only others used something', () => {
     const start = new Date('2026-01-05T10:00:00').getTime() / 1000

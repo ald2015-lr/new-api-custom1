@@ -809,6 +809,55 @@ describe('counters and bulk actions', () => {
     )
     expect(sizes).toEqual([200, 50])
     expect(api.post.mock.calls[0][1]).toMatchObject({ deep: true })
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('names what a bulk change could not do, and why', async () => {
+    const api = serve({
+      targets: [
+        listedTarget({ id: 1, public_name: 'ok-name', model_key: 'ok-name' }),
+        listedTarget({ id: 2, public_name: 'bad-name', model_key: 'bad-name' }),
+      ],
+    })
+    api.post.mockResolvedValue({
+      data: ok({
+        updated: 1,
+        deep_enabled: [1],
+        deep_waiting: [],
+        deep_stopped: [],
+        annotated: 0,
+        annotation_failed: ['stopped-model'],
+        failed: [
+          {
+            id: 2,
+            public_name: 'bad-name',
+            error: {
+              key: 'Reference channel {{id}} must belong only to group {{group}}',
+              params: { id: 5, group: 'ref' },
+            },
+          },
+        ],
+      }),
+    })
+    renderWithClient(<StatusSection />)
+    await screen.findByText('bad-name')
+
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Select all' }))
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Turn on deep comparison' })
+    )
+
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Some changes were not completed',
+    })
+    expect(
+      within(dialog)
+        .getAllByRole('listitem')
+        .map((item) => item.textContent)
+    ).toEqual([
+      'bad-name: Reference channel 5 must belong only to group ref',
+      'stopped-model: Audits were stopped, but the transparency log annotation failed; add it on the log page',
+    ])
   })
 })
 
