@@ -47,6 +47,20 @@ func TestErrorMaskingExemptionRequiresLocalTokenCountError(t *testing.T) {
 	}
 }
 
+// The body of an HTTP error of an Anthropic upstream has a type and no code.
+func TestClaudeErrorTypeOfAnErrorWithoutACode(t *testing.T) {
+	for _, tc := range []struct {
+		upstream OpenAIError
+		want     string
+	}{
+		{OpenAIError{Type: "overloaded_error", Message: "Overloaded"}, "overloaded_error"},
+		{OpenAIError{Message: "Overloaded"}, "upstream_error"},
+		{OpenAIError{Type: "server_error", Code: "rate_limit_exceeded", Message: "Slow down"}, "rate_limit_exceeded"},
+	} {
+		assert.Equal(t, ClaudeError{Type: tc.want, Message: tc.upstream.Message}, WithOpenAIError(tc.upstream, http.StatusServiceUnavailable).ToClaudeError())
+	}
+}
+
 func TestChannelErrorClassificationRequiresLocalConstruction(t *testing.T) {
 	const code = ErrorCodeChannelNoAvailableKey
 	cases := []struct {

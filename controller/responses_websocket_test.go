@@ -1721,14 +1721,16 @@ func TestStreamThatGaveNothingIsTriedAgain(t *testing.T) {
 		common.RetryTimes, constant.ErrorLogEnabled = previousRetries, previousErrorLog
 		model_setting.GetGlobalSettings().ChatCompletionsToResponsesPolicy = previousPolicy
 	})
-	const chat, responses, messages = "/v1/chat/completions", "/v1/responses", "/v1/messages"
+	const chat, responses, messages, gemini = "/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1beta/models"
 	answers := map[string][]string{
 		chat: {`{"id":"c","choices":[{"index":0,"delta":{"content":"hello"}}]}`, `{"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, `{"id":"c","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`, "[DONE]"},
 		responses: {`{"type":"response.created","response":{"id":"r","status":"in_progress"}}`, `{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"hello"}`,
 			`{"type":"response.completed","response":{"id":"r","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}`},
 		messages: {`{"type":"message_start","message":{"id":"m","model":"gpt-4o","usage":{"input_tokens":3}}}`, `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}`, `{"type":"content_block_stop","index":0}`,
 			`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`, `{"type":"message_stop"}`},
+		gemini: {`{"candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4}}`},
 	}
+	const geminiError = `{"error":{"code":503,"message":"Overloaded","status":"UNAVAILABLE"}}`
 	const chatError = `{"error":{"type":"server_error","message":"Overloaded"}}`
 	const claudeError = `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`
 	for _, tc := range []struct {
@@ -1742,6 +1744,8 @@ func TestStreamThatGaveNothingIsTriedAgain(t *testing.T) {
 		{"chat error for Responses", types.RelayFormatOpenAIResponses, chat, chatError},
 		{"Claude error", types.RelayFormatClaude, messages, claudeError},
 		{"Claude error for chat", types.RelayFormatOpenAI, messages, claudeError},
+		{"Gemini error for chat", types.RelayFormatOpenAI, gemini, geminiError},
+		{"Gemini error for Responses", types.RelayFormatOpenAIResponses, gemini, geminiError},
 		{"no event", types.RelayFormatOpenAI, chat, ""},
 		{"no event but the end", types.RelayFormatOpenAI, chat, "[DONE]"},
 		{"no event for Claude", types.RelayFormatClaude, chat, ""},
@@ -1762,6 +1766,8 @@ func TestStreamThatGaveNothingIsTriedAgain(t *testing.T) {
 			channelType := constant.ChannelTypeOpenAI
 			if tc.upstream == messages {
 				channelType = constant.ChannelTypeAnthropic
+			} else if tc.upstream == gemini {
+				channelType = constant.ChannelTypeGemini
 			} else if tc.upstream == chat && tc.format == types.RelayFormatOpenAIResponses {
 				channelType = constant.ChannelTypeAdvancedCustom
 				fixture.channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{
@@ -1820,6 +1826,7 @@ func TestGeminiEmptyFailureBilling(t *testing.T) {
 		{name: "input only", format: types.RelayFormatGemini},
 		{name: "switch off", format: types.RelayFormatGemini, disabled: true, wantQuota: 1000},
 		{name: "inline error", format: types.RelayFormatGemini, frame: upstreamError},
+		{name: "inline error for Responses", format: types.RelayFormatOpenAIResponses, frame: upstreamError, disabled: true},
 		{name: "no image", format: types.RelayFormatGemini, frame: `{"candidates":[{"finishReason":"NO_IMAGE"}]}`},
 		{name: "malformed response", format: types.RelayFormatGemini, frame: `{"candidates":[{"finishReason":"MALFORMED_RESPONSE"}]}`},
 		{name: "failure after output", format: types.RelayFormatGemini, frame: `{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"MALFORMED_FUNCTION_CALL"}]}`, wantQuota: 1000},
@@ -1853,7 +1860,8 @@ func TestGeminiEmptyFailureBilling(t *testing.T) {
 			if tc.frame == upstreamError {
 				// An error event of Google fails the request, which is refunded.
 				assertResponsesWSAccounting(t, fixture, nil)
-				assert.Equal(t, 1, strings.Count(body, `data: {"error":{"code":503,`), body)
+				failure := map[types.RelayFormat]string{types.RelayFormatGemini: `data: {"error":{"code":503,`, types.RelayFormatOpenAIResponses: "event: response.failed\n"}[tc.format]
+				assert.Equal(t, 1, strings.Count(body, failure), body)
 				assert.Contains(t, body, "Overloaded")
 				return
 			}

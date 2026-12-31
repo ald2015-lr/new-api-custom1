@@ -282,7 +282,7 @@ rc.51 → rc.52（2026-11-28，合并提交 `0ab02e0fc`）：上游这一版有�
 - 选渠道：上游重构了 `CacheGetRandomSatisfiedChannel`，模型不在任何可用分组时返回 404、否则 503；定制的已试渠道和渠道限额用完的 429 都保留，429 在上游的判断之前。`ShouldDisableChannel`、`RecordPolicyFailure` 改用上游的 `RelayErrorSource`，NovelAI / Gemini 免费 key 忙碌仍不禁用渠道，客户端断开仍单独归类。
 - 任务插件和外部审查：上游 #8335 去掉了「一种内置渠道类型只能由一个插件声明」的限制，Sora 以外的任务插件也能在 OpenAI 渠道上提交任务，而审查只认得 Sora 的请求（`relay/moderation` 的 `CheckTask` 只看 `prompt`）。现在开启审查的 OpenAI 渠道上，其他任务插件的提交一律按「不支持」拒绝（第十八节限制 7）；`relay/relay_task.go` 把执行插件的 key（新文件 `relay/channel/task/jsplugin/plugin_key.go`）传给 `CheckTask`。
 - relaykit 的 Gemini 转换：思考和正文照旧分字段，同时用上游的逐字拼接文本和 grounding 偏移（只按正文计算）。
-- 上游 #8474 让 Claude 格式的每个事件只以一个空行结尾，定制版的流内错误事件（`WriteStreamError`）跟着变。上游新的 Gemini 音频计费测试假设流里的 `{"error":…}` 被丢掉、照常计费；定制版按上游给的状态码报错（第七节），和 Claude 流内的 `error` 事件一样退还预扣额度，出错前已输出的部分不计费，这个测试改成期望报错。（1.0 起 Claude 改为按已输出的部分扣费，Gemini 仍然全部退还，见第七节。）
+- 上游 #8474 让 Claude 格式的每个事件只以一个空行结尾，定制版的流内错误事件（`WriteStreamError`）跟着变。上游新的 Gemini 音频计费测试假设流里的 `{"error":…}` 被丢掉、照常计费；定制版按上游给的状态码报错（第七节），和 Claude 流内的 `error` 事件一样退还预扣额度，出错前已输出的部分不计费，这个测试改成期望报错。（1.0 起 Claude 和 Gemini 都改为：已经输出过的按输出的部分扣费，一个字都没输出的退还，见第五十二节。）
 - i18n：前端 7 个语言包按 key 取并集，没有两边都改过的 key，`node scripts/sync-i18n.mjs` 无差异。
 
 下次合并还要注意：上游再改找回密码或登录时，确认改动落在定制版实际调用的 `FindPasswordLoginUser` 和 `SendPasswordResetEmail` 的分支里，每个请求仍写一条审计、未注册的邮箱仍得到同样的回答；上游的测试连续给同一邮箱发重置邮件时，要在测试里关掉定制的找回密码验证码和每邮箱限额（`controller/email_delivery_test.go` 就是这样做的）；上游给 `model_square_setting.go` 加设置项时，分清它属于显示设置还是排序设置，两者各走各的保存接口；上游改模型广场的排序时，同时看 `lib/model-family.ts` 里系列卡片的排序；定制版或上游新增顶层路由时，同步 `pluginkit/host.go` 的 `newAPIReservedKeys`；上游给 Sora 以外的内置任务插件加上 OpenAI 渠道类型（1）时，开启审查的渠道会拒绝它的任务，要支持就先在 `relay/moderation` 里为它的请求写文字提取。
@@ -515,7 +515,7 @@ curl -sI -H 'Accept-Encoding: gzip, br' https://<你的域名>/static/js/index.$
 | 思考链 → 正文 → 思考链 → 正文 … | 上游渠道在流传输中途返回错误事件（Claude 的 `overloaded_error` 等）时，网关按 500 走**换渠道重试**，但没有检查"已经给客户端发过内容"，于是把第二份完整回答（从思考链开始）**拼接到同一个 HTTP 响应里**，重试几次就重复几次 | 只要已向客户端写出过字节，一律不再重试 |
 | 回复中途报错 | 重试耗尽或不可重试时，网关把 JSON 错误体 `c.JSON(...)` **直接拼到已经开始的 SSE 流后面**，客户端 SDK 解析失败 | 改为按协议发送流内错误事件：OpenAI 格式 `data: {"error":…}` + `[DONE]`，Claude 格式 `event: error`，客户端能正确显示错误信息 |
 | 回复被截断，客户端却当成已经答完 | 上游（中转站空闲超时、Cloudflare、Kiro 封号等）在发出结束事件前断开时，网关仍按正常结束收尾：OpenAI 补 usage 和 `[DONE]`，Claude 既没有 `message_stop` 也没有错误，Responses 没有 `response.completed`；Responses 上游发出 `error` 或 `response.cancelled` 事件后，转成 Chat / Claude 格式的流同样补一个正常结束；Gemini 流里的 `{"error":…}` 被直接丢弃 | 在结束符前补发一条客户端协议的流内错误（code `upstream_stream_interrupted`，502），日志记一行 `stream interrupted: upstream ended before completion (reason=…)`，消费日志的 `stream_status.response_status` 为 `failed`；已输出的部分照常计费，也不会重试。Responses 上游的 `error` / `response.cancelled` 事件也作为流内错误发给 Chat / Claude 客户端（`error` 带上游的错误信息）。Gemini 流内错误按上游给的状态码和信息报给客户端 |
-| 上游回答到一半发来错误事件（不是断开），用户已经收到一部分回答，却整笔退款 | 流里只要出现错误，就按整个请求失败处理 | 1.0 起，Claude 和 AWS Bedrock 渠道按已经发给用户的部分扣费，用户同时收到错误提示；一个字都没输出就报错的仍然全部退还，还什么都没发给用户的会按重试设置换渠道。OpenAI 类型渠道的第一个事件就是错误时，以前把错误直接给用户，还可能扣提示词的钱，现在退款并按重试设置换渠道。Gemini 渠道不变，流里的错误一律全部退还 |
+| 上游回答到一半发来错误事件（不是断开），用户已经收到一部分回答，却整笔退款 | 流里只要出现错误，就按整个请求失败处理 | 1.0 起，Claude、AWS Bedrock 和 Gemini 渠道按已经发给用户的部分扣费，用户同时收到错误提示；一个字都没输出就报错的仍然全部退还，还什么都没发给用户的会按重试设置换渠道。OpenAI 类型渠道的第一个事件就是错误时，以前把错误直接给用户，还可能扣提示词的钱，现在退款并按重试设置换渠道。Gemini 渠道不变，流里的错误一律全部退还 |
 | Gemini 渠道思考和正文混在一起、正文跑进思考框 | Gemini 同一个 chunk 里同时有 thought 和答案时，整个 chunk 被标成 `reasoning_content` | thought 进 `reasoning_content`，答案进 `content` |
 | 上游以裸 `[DONE]` 结束时报错 | 解析器把裸 `[DONE]` 切成 `]` 交给适配器 | 正确识别为结束 |
 | 生成很久后最后一个 chunk 发不出 | 30 秒写超时只在循环内续期，收尾写入可能撞上过期的超时 | 每次写入都续期 |
@@ -3773,7 +3773,7 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
    | 分组的「充值倍率」（计费与支付 → 分组定价），例如 1.2 | 充 100 份：收 100 份的钱，到账 120 份 | 收 120 份的钱，到账 120 份 |
    | 「充值活动」里的折扣（第三十一节） | 对 Stripe 不起作用 | 起作用。不想给 Stripe 用户的，先关掉 |
 
-   没有折扣、倍率是 1 或没填的，收款和以前一样。易支付、Waffo 和 Waffo Pancake 不变；
+   没有折扣、倍率是 1 或没填的，收款和以前一样。易支付、Waffo 和 Waffo Pancake 不变。**用 Stripe 收款的分组，充值倍率建议填 1，优惠用折扣做：** Stripe 到账的也是乘过倍率的数量，例如倍率 0.8、用户填 100，收 80 份的钱，到账也是 80 份，但钱包页显示的是他填的 100；其他支付方式只有收款乘倍率，到账是 100；
 3. **Stripe 用受限密钥（`rk_` 开头）的，** 在 Stripe 后台给它加上读取 Prices 的权限。不加的话，有折扣、有倍率、或者金额不是整数份的充值会失败，普通的整数充值不受影响；
 4. **有几台服务器的，要一起更新完。** 先在每一台上运行 `docker compose pull`，都下载好了，再马上在每一台上运行 `docker compose up -d`，设了 `NODE_TYPE=slave` 的放在后面。只更新了一部分的那段时间里：
    - 新服务器开的 Stripe 付款，通知如果发到旧服务器，会被当成已经处理，**用户付了钱却不到账**（怎么补见下面）；
@@ -3791,7 +3791,7 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 
 **收费和充值的变化：**
 
-- **回答到一半上游报错：** Claude 和 AWS Bedrock 渠道以前整笔退款，现在按已经发给用户的部分扣费；一个字都没输出的仍然全部退还。OpenAI 类型渠道一开头就报错的，现在退款并换渠道重试（见第七节）；
+- **回答到一半上游报错：** Claude、AWS Bedrock 和 Gemini 渠道以前整笔退款，现在按已经发给用户的部分扣费；一个字都没输出的仍然全部退还。OpenAI 类型渠道一开头就报错的，现在退款并换渠道重试（见第七节）；
 - **DeepSeek 自带的价格，** 在中国法定节假日按闲时价收，和 DeepSeek 官方一样。你自己保存过 DeepSeek 计费表达式的不会自动变，想要这个效果，就在高峰时段的条件后面加上 `&& !holiday("CN")`；
 - **Gemini 原生格式出图、价格按张数（`image_count`）算的，** 现在按实际给出的成品图张数收。按次的固定价格不变；
 - 语音转写模型 `qwen-audio-3.0-asr-flash` 和 `qwen-audio-3.0-asr-flash-filetrans` 有了自带价格，每秒 0.000035 美元。要卖它们的话，看看是不是想收这么多；
@@ -3811,7 +3811,7 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 **管理员会看到的变化：**
 
 - **手动测试任务插件提供的生图模型，会真的生成一张图，上游会收费**，本站不扣用户的钱，模型广场的「立即检测」也一样（见第三十节）。绑定任务插件的渠道，定期检查时不会这样做。不能测试的模型显示「已跳过」，不再算失败；
-- 上游在回答过程中发来的错误，不再按里面的文字（例如余额不足）自动禁用渠道，只写进日志。连接时就报错的（密钥无效、余额不足等）照旧会自动禁用；Gemini 渠道，和 Claude 渠道一开头就报错的，也照旧；
+- 上游在回答过程中发来的错误，不再按里面的文字（例如余额不足）自动禁用渠道，只写进日志。连接时就报错的（密钥无效、余额不足等）照旧会自动禁用；Gemini 和 Claude 渠道一开头就报错的，也照旧；
 - 多密钥渠道的密钥列表只显示每个密钥的前 4 个字符，很短的密钥只显示 `****`；
 - 被你取消了「编辑敏感渠道设置」的管理员，看不到渠道的代理、系统提示词和各种覆盖（见第二十八节）；
 - 视频、图片等任务的使用日志里，管理员能看到用的是哪一份价格；
@@ -3870,6 +3870,7 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 
 **渠道和模型：**
 
+- 用 Codex 这类 Responses 格式的客户端时：上游一开头就报错的，现在会退款并换渠道，以前直接把错误给用户；渠道开了「隐藏上游余额错误」的，回答过程中的余额错误也会隐藏；
 - 参数覆盖里的 `operations` 漏写 `mode` 或条件写错时，保存会提示是第几条。以前已经存着的，和原来一样不生效，渠道照常用，服务器日志里有一行「有渠道的参数覆盖里 operations 读不懂」；
 - 多密钥渠道的密钥全部被禁用时，请求换到别的渠道，这个渠道自动停用；
 - 批量编辑、编辑标签只提交改过的内容，不会再把别的渠道的模型列表改成一样；

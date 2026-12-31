@@ -227,6 +227,57 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 	}
 }
 
+// A channel that hides its upstream's balance errors hides them in the failure
+// events that go out as the upstream sent them, over SSE and WebSocket; every
+// other failure stays as it is.
+func TestResponsesFailureEventsHideBalanceErrors(t *testing.T) {
+	setupStreamInterruptionTest(t)
+	const balance = `"code":"insufficient_quota","message":"user quota is not enough on relay.example"`
+	for _, tc := range []struct {
+		name, event, want string
+		shown             bool
+	}{
+		{name: "error event", event: `{"type":"error",` + balance + `,"param":null}`, want: `{"type":"error","code":"service_quota_exhausted","message":"ask us","param":null}`},
+		{name: "failed response", event: `{"type":"response.failed","response":{"id":"r","status":"failed","error":{` + balance + `}}}`, want: `{"type":"response.failed","response":{"id":"r","status":"failed","error":{"code":"service_quota_exhausted","message":"ask us"}}}`},
+		{name: "WebSocket error", event: `{"type":"error","status":429,"error":{"type":"insufficient_quota",` + balance + `}}`, want: `{"type":"error","status":403,"error":{"type":"new_api_error","code":"service_quota_exhausted","message":"ask us"}}`},
+		{name: "other failure", event: `{"type":"error","code":"server_error","message":"Overloaded"}`},
+		{name: "text about a balance", event: `{"type":"response.output_text.delta","delta":"insufficient balance"}`},
+		{name: "channel that shows them", event: `{"type":"error",` + balance + `}`, shown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder, resp, info := newResponsesChatTestContext(t, "data: {\"type\":\"response.created\"}\n\ndata: "+tc.event+"\n\n", true)
+			info.RelayFormat = types.RelayFormatOpenAIResponses
+			common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{UpstreamQuotaErrorMaskEnabled: !tc.shown, UpstreamQuotaErrorMessage: "ask us"})
+
+			_, apiErr := OaiResponsesStreamHandler(c, info, resp)
+
+			require.Nil(t, apiErr)
+			_, sent, _ := strings.Cut(recorder.Body.String(), "data: ")
+			_, sent, _ = strings.Cut(sent, "data: ")
+			sent, _, _ = strings.Cut(sent, "\n")
+			assert.JSONEq(t, cmp.Or(tc.want, tc.event), strings.Replace(sent, " (request id: responses-test)", "", 1))
+		})
+	}
+}
+
+// A failure that comes before anything else is returned, so that it is refunded
+// and another channel may answer.
+func TestResponsesStreamThatStartsWithAFailureIsReturned(t *testing.T) {
+	setupStreamInterruptionTest(t)
+	for _, event := range []string{`{"type":"error","code":"server_error","message":"Overloaded"}`, `{"type":"response.failed","response":{"id":"r","status":"failed","error":{"code":"server_error","message":"Overloaded"}}}`} {
+		c, recorder, resp, info := newResponsesChatTestContext(t, "data: "+event+"\n\n", true)
+		info.RelayFormat = types.RelayFormatOpenAIResponses
+
+		usage, apiErr := OaiResponsesStreamHandler(c, info, resp)
+
+		require.NotNil(t, apiErr, event)
+		assert.Nil(t, usage)
+		assert.Equal(t, "Overloaded", apiErr.ForClient().Error())
+		assert.False(t, types.IsSkipRetryError(apiErr))
+		assert.Empty(t, recorder.Body.String())
+	}
+}
+
 func TestOaiResponsesHandlerCountsOutputCallsNotDeclarations(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	operation_setting.SetToolPriceForTest("priced_fn", 5.0)

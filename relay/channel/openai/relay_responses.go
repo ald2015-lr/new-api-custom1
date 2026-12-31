@@ -63,6 +63,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	defer service.CloseResponseBodyGracefully(resp)
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
+	var refused *types.NewAPIError
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
@@ -76,8 +77,16 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		if streamResponse.Response != nil {
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
+		if streamResponse.IsFailure() && !c.Writer.Written() && (streamResponse.Response == nil || streamResponse.Response.Usage == nil) {
+			// The client got nothing, and the upstream counted nothing: the
+			// attempt fails as a whole and another channel may answer.
+			refused = responsesStreamAPIError(streamResponse)
+			sr.Stop(refused)
+			return
+		}
 		info.ObserveResponsesEventClientTools(streamResponse)
 		NoteResponsesContentFilter(c, streamResponse.Response)
+		data = string(MaskResponsesQuotaError(c, streamResponse, []byte(data)))
 		if err := helper.ResponseChunkData(c, *streamResponse, data); err != nil {
 			sr.Stop(err)
 			return
@@ -88,6 +97,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 	})
 
+	if refused != nil {
+		return nil, refused
+	}
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()
 	// Settled before a cut is reported, so the failure it records leaves the
@@ -95,6 +107,52 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	usage := accumulator.Finish()
 	helper.ReportStreamInterruption(c, info)
 	return usage, nil
+}
+
+// MaskResponsesQuotaError puts the channel's message and code in place of an
+// upstream balance error in a failure event that goes out as the upstream sent
+// it, over SSE or WebSocket, on a channel that hides those. Every other event
+// and field stays.
+func MaskResponsesQuotaError(c *gin.Context, event *dto.ResponsesStreamResponse, data []byte) []byte {
+	if !event.IsFailure() {
+		return data
+	}
+	// The error is an object, of the response or of the event, or the event
+	// itself.
+	prefix := ""
+	for _, path := range []string{"response.error", "error"} {
+		if ojson.GetBytes(data, path).IsObject() {
+			prefix = path + "."
+			break
+		}
+	}
+	detail := types.OpenAIError{
+		Type:    ojson.GetBytes(data, prefix+"type").String(),
+		Message: ojson.GetBytes(data, prefix+"message").String(),
+		Code:    ojson.GetBytes(data, prefix+"code").String(),
+	}
+	masked := service.MaskUpstreamQuotaError(c, types.WithOpenAIError(detail, http.StatusInternalServerError))
+	if masked == nil {
+		return data
+	}
+	fields := map[string]any{
+		prefix + "message": common.MessageWithRequestId(masked.Error(), c.GetString(common.RequestIdKey)),
+		prefix + "code":    masked.GetErrorCode(),
+	}
+	if prefix != "" && detail.Type != "" {
+		fields[prefix+"type"] = masked.GetErrorType()
+	}
+	if ojson.GetBytes(data, "status").Exists() {
+		fields["status"] = masked.StatusCode
+	}
+	for path, value := range fields {
+		patched, err := ojson.SetBytes(data, path, value)
+		if err != nil {
+			continue
+		}
+		data = patched
+	}
+	return data
 }
 
 func rewriteSGLangResponsesCreatedAt(info *relaycommon.RelayInfo, payload []byte, path string, createdAt dto.IntValue) []byte {

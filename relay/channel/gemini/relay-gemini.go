@@ -224,6 +224,18 @@ func billsGeminiImages(info *relaycommon.RelayInfo) bool {
 		info.TieredBillingSnapshot != nil && info.TieredBillingSnapshot.EstimatedImageCount != nil
 }
 
+// geminiEnvelopeError is the error of a body {"error": {...}} that came with
+// status 200, with the status it names.
+func geminiEnvelopeError(envelope ojson.Result) *types.NewAPIError {
+	var upstreamError types.OpenAIError
+	_ = common.UnmarshalJsonStr(envelope.Raw, &upstreamError)
+	statusCode := int(envelope.Get("code").Int())
+	if statusCode < http.StatusBadRequest {
+		statusCode = http.StatusInternalServerError
+	}
+	return types.WithOpenAIError(upstreamError, statusCode)
+}
+
 // decodeGeminiResponse 统一处理原生、Chat、Claude 和 Responses 使用的非流式回包。
 func decodeGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, body []byte, response *dto.GeminiChatResponse) (*dto.Usage, *types.NewAPIError) {
 	if err := common.Unmarshal(body, response); err != nil {
@@ -444,14 +456,9 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		// envelope; it ends the response like the same body sent as an HTTP
 		// error would.
 		if envelope := ojson.Get(data, "error"); envelope.IsObject() {
-			var upstreamError types.OpenAIError
-			_ = common.UnmarshalJsonStr(envelope.Raw, &upstreamError)
-			statusCode := int(envelope.Get("code").Int())
-			if statusCode < http.StatusBadRequest {
-				statusCode = http.StatusInternalServerError
-			}
-			info.StreamStatus.MarkFailed(envelope.Get("status").Str, "", statusCode)
-			streamErr = types.WithOpenAIError(upstreamError, statusCode)
+			failure := geminiEnvelopeError(envelope)
+			info.StreamStatus.MarkFailed(envelope.Get("status").Str, "", failure.StatusCode)
+			streamErr = failure
 			sr.Stop(streamErr)
 			return
 		}
@@ -697,6 +704,9 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 		}
 		response = helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason)
 		response.Usage = usage
+		// Also for a reason that counts as a failure of Gemini, such as a
+		// malformed tool call: the client has the answer up to there.
+		info.ClaudeConvertInfo.FinishReason = finishReason
 	}
 	handleErr := handleFinalStream(c, info, response)
 	if handleErr != nil {

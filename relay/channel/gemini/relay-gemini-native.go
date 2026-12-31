@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 )
 
@@ -32,6 +33,10 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 	usage, apiErr := decodeGeminiResponse(c, info, responseBody, &geminiResponse)
 	if apiErr != nil {
 		return nil, apiErr
+	}
+	// Some forwarders answer a failure with status 200.
+	if envelope := ojson.GetBytes(responseBody, "error"); envelope.IsObject() && len(geminiResponse.Candidates) == 0 {
+		return nil, geminiEnvelopeError(envelope)
 	}
 	if len(geminiResponse.Candidates) == 0 && geminiResponse.HasUsageMetadata &&
 		(geminiResponse.PromptFeedback == nil || geminiResponse.PromptFeedback.BlockReason == nil) {

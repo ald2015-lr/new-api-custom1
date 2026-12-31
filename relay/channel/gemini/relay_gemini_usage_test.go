@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -1434,6 +1435,44 @@ func TestGeminiChatHandlerReturnsAnswersWithoutCandidatesAsErrors(t *testing.T) 
 			})
 		}
 	}
+}
+
+// Gemini ends an answer for reasons of its own, which counts as a failure, but
+// the client has the answer: a Claude client gets the usual ending.
+func TestGeminiAnswerWithAMalformedCallEndsForClaudeClients(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, IsStream: true, DisablePing: true, StartTime: time.Now(), OriginModelName: "gemini-2.5-flash", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"}}
+	body := `data: {"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"Hello"}]}}]}` + "\n\n" +
+		`data: {"candidates":[{"index":0,"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4}}` + "\n\n"
+
+	_, apiErr := GeminiChatStreamHandler(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))})
+
+	require.Nil(t, apiErr)
+	assert.Equal(t, 1, strings.Count(recorder.Body.String(), "event: message_stop\n"), recorder.Body.String())
+	assert.NotContains(t, recorder.Body.String(), "event: error\n")
+}
+
+// A native client gets such an error as an error too: it is refunded and another
+// channel may answer.
+func TestGeminiNativeHandlerReturnsAnErrorBodyAsAnError(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-flash:generateContent", nil)
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatGemini, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"}}
+
+	usage, apiErr := GeminiTextGenerationHandler(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"error":{"code":503,"message":"The model is overloaded.","status":"UNAVAILABLE"}}`))})
+
+	require.NotNil(t, apiErr)
+	assert.Nil(t, usage)
+	assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+	assert.Equal(t, "The model is overloaded.", apiErr.Error())
+	assert.Empty(t, recorder.Body.String())
 }
 
 // A 200 without candidates counts for the model status as a call Gemini

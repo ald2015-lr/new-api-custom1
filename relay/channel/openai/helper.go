@@ -194,7 +194,9 @@ func finishClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.
 	if state.Done {
 		return
 	}
-	if info.StreamStatus.ResponseFailed() {
+	// A failed answer has a finish reason only when Gemini ended it for a reason
+	// of its own (GeminiChatStreamHandler), and then ends like any other.
+	if info.StreamStatus.ResponseFailed() && (state.FinishReason == "" || state.FinishReason == "error") {
 		state.Done = true
 		helper.ReportStreamFailure(c, info, types.NewError(fmt.Errorf("upstream chat stream failed"), types.ErrorCodeBadResponse))
 		return
