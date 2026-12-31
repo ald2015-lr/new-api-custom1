@@ -190,7 +190,7 @@ git merge <新的 release tag>   # 上游最新的那个，例如 v1.0.1；不�
 | 新文件 `web/src/features/system-settings/auth/keep-login-field.tsx`，以及 `auth/basic-auth-section.tsx`（把它放在第一项）、`auth/section-registry.tsx`、`auth/index.tsx`、`features/system-settings/types.ts`、`features/channels/components/channel-moderation-settings.tsx`（安全标识说明），测试 `auth/__tests__/keep-login-settings.test.tsx`、`auth/__tests__/registration-abuse-settings.test.tsx` | 「重启或更新后保持用户登录」开关、`SESSION_SECRET` 覆盖提示和「下次重启生效」提示（见第二十二节）。上游改基本身份验证设置页时保留这一项 |
 | `model/user_session.go`（`RotateUserSessionRefresh`、`userSessionChangedAfterRotation`、`RevokeUserSessionByRefreshHash`、`AdvanceUserSessionAuthVersion`、`ShortSessionID`）、`service/auth_session.go`（`RefreshLoginSession`、`refuseUnmatchedRefreshToken`、`revokeForRefreshReuse`、`rotationsSinceRefreshToken`、`RevokeByRefreshToken`、`splitRefreshToken`、`WriteRefreshCookie`）、`service/auth_token.go`（`RefreshRotationInterval`、`maxRefreshTokenAncestry`）、`controller/auth_session.go`、`controller/user.go`（`WriteRefreshCookie`、`RevokeByRefreshToken` 的参数）、`common/log_text.zh-CN.json`（两行日志）、`docs/authentication.md`，测试 `model/user_session_test.go`、`service/auth_session_test.go`、`controller/auth_session_test.go`、`i18n/i18n_test.go` | 刷新登录时响应或 Cookie 丢失不再让用户退出，落后两次或更多的旧令牌才吊销会话，数据库出错不再清除登录 Cookie（见第二十二节末尾）。上游改刷新令牌的轮换、重用判断或 `user_sessions` 的 `previous_*` 列时，要保留五点：上一个令牌在后继被轮换之前一直有效，但会话里改了密码、2FA 或通行密钥就立即失效；90 秒内不重复轮换；只有「查不到会话」才算令牌无效，其他数据库错误返回 500；令牌里的会话编号只接受服务端签发时的写法（MySQL 比较时不分大小写，换个写法就能绕过重用判断）；轮换写库之后会话被安全变更推到新版本时，返回新版本的会话，不能当作已吊销 |
 | `controller/task_plugin.go`（`GetTaskPluginOptions` 和 `relayRouteOptions` 里的 `models`），测试 `controller/task_plugin_test.go`（`TestGetTaskPluginOptionsReportChannelCapabilities`）；前端 `web/src/features/channels/api.ts`（`TaskPluginOption.models` 可缺失或为 null）、`features/channels/components/channel-plugin-extensions.tsx`、`components/dialogs/configure-models-dialog.tsx`、`components/drawers/{channel-provider-picker,channel-mutate-drawer}.tsx`，测试 `components/__tests__/{provider-selection,channel-configuration,plugin-channel-routes}.test.tsx` | provider 插件可以不写 `meta.models`：`/api/task_plugin_options` 对插件和不限模型的路由都返回 `"models": []`（上游返回 null），前端读插件选项的地方都按空列表处理。上游 rc.52 及以前，只要装了一个这样的插件，点「创建渠道」或任何渠道（包括普通的 OpenAI 渠道）的「更换提供商」，提供商列表都会读它的 `models.length` 报 TypeError，整个控制台变成「糟糕！出错了」，所有管理员都建不了渠道（编辑抽屉本身能打开，创建渠道的抽屉一打开就是提供商列表）。上游改这几处时保留接口里的空数组和前端的 `?? []`；上游自己修好后以上游为准。1.0 起换提供商时，模型列表如果正好就是上一个插件的列表，会被清空；渠道自己加的模型保留 |
-| `web/src/i18n/static-keys.ts` 和 7 个语言包（「Non-text prompt」）；其余改动在定制版自己的 `relay/moderation/{moderation,extract}.go`、`relay/common/moderation.go`、`web/src/lib/content-moderation.ts`，测试 `relay/moderation/moderation_test.go`（`TestCheckTaskRejectsSoraPromptsThatAreNotText`、`TestCheckTaskAsksTheChannelWhenTheContextLacksItsSettings`）、`router/moderation_task_plugin_test.go`（`TestModeratedOpenAIChannelRejectsOtherTaskPlugins`） | 开启审查的 OpenAI 渠道上，`prompt` 不是字符串、或表单里另外上传了名为 `prompt` 的文件的 Sora 任务按「不支持审查」拒绝，没有或为空的 `prompt` 交给 Sora 插件自己拒绝；渠道本身开着审查、这次提交的上下文里却没有它的审查设置时（`relay/relay_task.go` 的 `ResolveOriginTask` 给 remix 锁定原任务的渠道时只换 KEY 和地址），`CheckTask` 也按「不支持审查」拒绝（第十八节限制 7）。上游改 Sora 插件（`plugins/tasks/sora/plugin.js`）取提示词或转发上传文件的方式时，例如允许不带 `prompt` 提交，或从 `prompt` 以外的字段取文字，要同步改 `relay/moderation` 的 `taskPrompt`、`promptFileUploaded` 和限制 7。上游修好 remix（现在对已有任务返回 500）时，锁定原任务的渠道要经过 `middleware.SetupContextForSelectedChannel`，否则开着审查的渠道上的 remix 都会被拒绝；同时更新限制 7 里 remix 的说明，并确认 `router` 包里 remix 那个用例仍然通过 |
+| `web/src/i18n/static-keys.ts` 和 7 个语言包（「Non-text prompt」）；其余改动在定制版自己的 `relay/moderation/{moderation,extract}.go`、`relay/common/moderation.go`、`web/src/lib/content-moderation.ts`，测试 `relay/moderation/moderation_test.go`（`TestCheckTaskRejectsSoraPromptsThatAreNotText`、`TestCheckTaskAsksTheChannelWhenTheContextLacksItsSettings`）、`router/moderation_task_plugin_test.go`（`TestModeratedOpenAIChannelRejectsOtherTaskPlugins`） | 开启审查的 OpenAI 渠道上，`prompt` 不是字符串、或表单里另外上传了名为 `prompt` 的文件的 Sora 任务按「不支持审查」拒绝，没有或为空的 `prompt` 交给 Sora 插件自己拒绝；渠道本身开着审查、这次提交的上下文里却没有它的审查设置时，`CheckTask` 也按「不支持审查」拒绝（第十八节限制 7）。上游改 Sora 插件（`plugins/tasks/sora/plugin.js`）取提示词或转发上传文件的方式时，例如允许不带 `prompt` 提交，或从 `prompt` 以外的字段取文字，要同步改 `relay/moderation` 的 `taskPrompt`、`promptFileUploaded` 和限制 7。上游修好 remix（现在对已有任务返回 500）时，锁定原任务的渠道要经过 `middleware.SetupContextForSelectedChannel`，否则开着审查的渠道上的 remix 都会被拒绝；同时更新限制 7 里 remix 的说明，并确认 `router` 包里 remix 那个用例仍然通过 |
 | `relaykit/dto/channel_settings.go`（`NovelAIFreeFallback` / `novelai_free_fallback`、`NovelAINoAnlasMessage` / `novelai_no_anlas_message` 及其校验，`NovelAIHDDisabled` 的说明）、`model/channel.go`（保存渠道时校验提示长度）、`i18n/keys.go` 和 `i18n/locales/{en,zh-CN,zh-TW}.yaml`（Anlas 用完的两条内置提示）、`common/log_text.zh-CN.json`（基础规格重发、直接按基础规格发送、Anlas 用完无法生成、账号读取失败的日志；NovelAI 客户端断开时「按 N 张图片计费」的 4 种警告改写实际计费张数，原来没有中文的 2 种补上中文），测试 `relaykit/dto/channel_settings_test.go`、`model/channel_settings_test.go`、`i18n/i18n_test.go`、`router/relay_router_test.go`；`controller/channel-billing.go`（`updateChannelNovelAIBalance` 的注释：余额查询同时解除基础规格重发的 KEY 标记）；前端 `web/src/features/channels/{types.ts,constants.ts,lib/channel-form.ts,lib/channel-configuration.ts,lib/channel-form-errors.ts,components/drawers/channel-mutate-drawer.tsx}`、测试 `components/__tests__/channel-configuration.test.tsx`、`web/src/i18n/static-keys.ts` 和 7 个语言包 | NovelAI 渠道「Anlas 用完时改用不花 Anlas 的出图」、「Anlas 用完时返回给用户的错误」和按需 HD（见第二十三节；其余在定制版自己的 `relay/channel/novelai/{free,adaptor,account,billing,generation,enhance,slots}.go` 和 `relay/novelai_handler.go` 里）。上游改渠道设置结构、渠道抽屉、i18n 键或使用日志内容渲染时保留这一项 |
 | 新文件 `setting/billing_setting/novelai_pricing.go`（`novelai_pricing` 选项、默认价、校验、最低分组倍率、账单项目和日志说明）、`relay/common/provider_bill.go`（`RelayInfo.ProviderBill`：每次尝试的预扣和实际账单）、`service/provider_bill.go`（预扣 `ReserveNovelAIBill`、选渠道前的估算、结算替换模型价、`other.admin_info.provider_bill`），以及 `relay/common/relay_info.go`、`relay/request_billing.go`、`relay/compatible_handler.go`、`service/image_billing.go`、`service/text_quota.go`（按账单结算、分组倍率下限）、`controller/option.go`、`model/option.go`（选项读写和校验）、`controller/pricing.go`（模型广场按价格表显示 `nai-*`，返回 `novelai_pricing`）；`relay/helper/valid_request.go`（原生请求里参与计价的 `parameters` 字段类型校验）、`common/log_text.zh-CN.json`（账单超出预扣、预估无效、价格表加载失败三行日志）；测试 `service/text_quota_test.go`、`setting/billing_setting/tiered_billing_test.go`、`relay/convert_request_error_test.go`、`relay/helper/openai_image_request_test.go`、`controller/model_list_test.go`、`model/option_task_plugin_test.go`、`relay/channel/novelai/adaptor_test.go`、`router/relay_router_test.go`、`i18n/i18n_test.go`；前端新文件 `web/src/features/system-settings/billing/{novelai-pricing-section.tsx,novelai-pricing.ts}`，以及 `billing/{index.tsx,section-meta.ts,section-registry.tsx}`、`system-settings/types.ts`、`web/src/features/pricing/{index.tsx,types.ts,lib/price.ts,hooks/use-pricing-data.ts,components/model-details.tsx}`，`web/src/features/pricing/lib/model-helpers.ts`（`nai-*` 的分组价格按最低分组倍率抬高），`web/src/i18n/static-keys.ts` 和 7 个语言包（价格表、校验提示、使用日志项目），测试 `system-settings/__tests__/group-billing.test.tsx`、`pricing/__tests__/model-details-page.test.tsx` | NovelAI 价格表：NovelAI 渠道和 `nai-diffusion-*` 按实际操作计费，替换模型价（见第二十三节；分类和账号读取在定制版自己的 `relay/channel/novelai/{billing,account}.go` 里）。上游改 `PrepareImageBillingForRequest` / `PrepareChatImageBilling` / `PostTextConsumeQuota`、`RelayInfo`、选项加载或模型广场接口时保留这些钩子 |
 | `common/log_text.zh-CN.json`（换 KEY、跳过 KEY 和没有 KEY 付得起的三行日志；排队已满、排队超时两行不再写「已返回 429」）、`i18n/i18n_test.go`；`controller/relay.go`（选定渠道后把 `service.RetryParam.AttemptsLeft()` 存进 `RelayInfo.RetryAttemptsLeft`，重试判断用它）、`service/channel_select.go`（`AttemptsLeft`：跨分组重试时后面的分组都没有这个模型的渠道就是 0）、`relay/common/relay_info.go`（`RetryAttemptsLeft`）；测试 `router/relay_router_test.go`（`TestNovelAIPriceTableBillsThroughTheRouter` 的跨分组子测试）；其余在定制版自己的 `relay/channel/novelai/` 里（新文件 `failover.go`，以及 `{adaptor,slots,free,enhance,billing,account}.go`，测试 `adaptor_test.go`） | NovelAI 渠道 Anlas 用完的 KEY 自动换下一个，Anlas 用完的 503 按重试设置换渠道，降级只在最后一次尝试（见第二十三节）。`relayTriesAnotherChannel` 和重试循环都用 `RelayInfo.RetryAttemptsLeft` 判断还会不会换渠道：上游改重试循环（`controller/relay.go`）、`CacheGetRandomSatisfiedChannel` 的跨分组计数或 `service.DecideRelayRetry` 时，保留选定渠道后设置 `RetryAttemptsLeft` 的那一行，并确认 `AttemptsLeft` 仍与下一次选渠道的结果一致；这个改动也让跨分组重试在最后一个分组用完后返回最后一次尝试的错误，不再是「分组 auto 下模型 … 的可用渠道不存在」 |
@@ -277,7 +277,7 @@ rc.49 → rc.51（2026-11-25，合并提交 `4cdc46af5`）：上游这一版的�
 下次合并要注意：同步分支经 PR 合入 `main` 时选「Create a merge commit」，不要 Squash，否则丢掉上游父提交，下一次同步会把上游整段历史都当成冲突；上游新增的管理接口要同时出现在 `middleware/access_token_routes.go` 里（`router` 包的 `TestAccessTokenRouteRulesCoverEveryDashboardRoute` 会检查），并确认副管理员拿不到充值数据（第十七节）；上游每多一个能改写请求体的插件阶段，都要确认它在审查之前还是之后（第十八节），以及 NovelAI `n_samples` 这类计费数量在改写之后仍被校验；上游新加的 ping，或新包在 `c.Writer` 外面的 writer，都要确认装了保活写出器时不会再发第二路心跳（writer 要实现 `Unwrap`）；上游新增的、不经过 `DoApiRequest` 自己构建上游请求的代码，都要用 `http.NewRequestWithContext(c.Request.Context(), …)` 绑定客户端的请求，否则客户端断开后上游照样把回答生成完，还可能照常计费（provider 插件路由由 `router` 包 `TestPluginConverterCancelsTheUpstreamWhenTheClientLeaves` 覆盖）。
 
 rc.51 → rc.52（2026-11-28，合并提交 `0ab02e0fc`）：上游这一版有一个找回密码的安全修复，插件 API 拆成了独立的 `pluginkit` 模块，provider 插件路由可以按渠道开关，模型广场加了推荐排序。32 个文件冲突（后端 19、前端 13）：
-- 找回密码与登录（`common/verification.go`、`controller/misc.go`、`model/user.go`）：上游的修复（重置令牌和链接都用账号里存的邮箱、邮件发到这个地址、令牌由 `ConsumeCodeWithKey` 校验时即作废、登录时精确匹配邮箱）和第十九节的验证码、每邮箱限额、审计、登录锁定并存。定制版的登录走 `FindPasswordLoginUser`，上游的精确邮箱查找放进了这里，只改 `ValidateAndFill` 对实际登录不起作用。
+- 找回密码与登录（`common/verification.go`、`controller/misc.go`、`model/user.go`）：上游的修复（重置令牌和链接都用账号里存的邮箱、邮件发到这个地址、令牌校验时即作废、登录时精确匹配邮箱）和第十九节的验证码、每邮箱限额、审计、登录锁定并存。定制版的登录走 `FindPasswordLoginUser`，上游的精确邮箱查找放进了这里，只改 `ValidateAndFill` 对实际登录不起作用。
 - 模型广场：两边都新建了 `setting/operation_setting/model_square_setting.go`，类型、变量、配置名和校验函数都同名，合成一个结构（见上表）。上游新的默认排序「推荐」在没设推荐顺序时和原来的按名称排序一样，系列卡片的排法见第十四节。
 - 选渠道：上游重构了 `CacheGetRandomSatisfiedChannel`，模型不在任何可用分组时返回 404、否则 503；定制的已试渠道和渠道限额用完的 429 都保留，429 在上游的判断之前。`ShouldDisableChannel`、`RecordPolicyFailure` 改用上游的 `RelayErrorSource`，NovelAI / Gemini 免费 key 忙碌仍不禁用渠道，客户端断开仍单独归类。
 - 任务插件和外部审查：上游 #8335 去掉了「一种内置渠道类型只能由一个插件声明」的限制，Sora 以外的任务插件也能在 OpenAI 渠道上提交任务，而审查只认得 Sora 的请求（`relay/moderation` 的 `CheckTask` 只看 `prompt`）。现在开启审查的 OpenAI 渠道上，其他任务插件的提交一律按「不支持」拒绝（第十八节限制 7）；`relay/relay_task.go` 把执行插件的 key（新文件 `relay/channel/task/jsplugin/plugin_key.go`）传给 `CheckTask`。
@@ -299,6 +299,81 @@ rc.52 → v1.0.0（2027-01-01）：150 个提交，166 个文件冲突（后端�
 - 前端：7 个语言包按 key 取并集；两边都改过的页面以上游为主体，把定制的字段和检查放进去。
 
 下次合并要注意：上游新的加锁、写库、退款、结算代码，先看定制版是不是已经有同一件事，两套都留就会扣两次或死锁；先看表里带「1.0」的说明；语言包里 `footer.new\u0061pi…` 那个键的转义在这次同步时丢过一次，合并后用 `grep -c 'footer.new\\u0061pi' web/src/i18n/locales/*.json` 确认每个文件都是 1；`web/src/i18n/__tests__/usage-log-headers.test.ts` 直接导入 7 个 JSON（上游从 `config` 导入，定制版的语言包是按需加载的）；上游新加的 `useQuery` 如果只是页面的一部分，要带 `meta: { errorPage: false }`，否则一次 500 会把整页换成错误页；使用日志里上游用 `parseLogOther(log.other)` 的地方改成 `getLogOther(log)`。
+
+和 1.0 同步一起修的问题（第五十二节末尾），改了下面这些地方，合并时保留。上游自己修了同一个问题的，用上游的，但先跑一遍写在后面的测试：
+- `setting/config/config.go`（`registeredDefaults`、`updateConfigFromMap` 的 Struct 分支）：结构体设置在注册时的默认值上解码再整体替换，不要改回直接解码到正在用的值；自带 `UnmarshalJSON` 的类型仍由它自己加锁替换。测试 `TestUpdateConfigFromMap_StructReplacement`。
+- `setting/rate_limit.go`（`UpdateModelRequestRateLimitGroupByJSONString`）：先解码，再用写锁整体替换，不要改回 `RLock`。
+- `setting/ratio_setting/model_ratio.go`（`getHardcodedCompletionModelRatio`）：gpt-3.5 的判断必须在 `gpt-` 分支的默认 2 倍之前，并且返回不锁定。
+- `model/usedata.go`（`ModelName` 的 `size:255`，保存间隔限制在 1 到 1440 分钟）、`model/main.go`（`migrateQuotaDataModelNameLength`）、`model/option.go`（`DataExportInterval` 的检查）、`common/log_text.zh-CN.json`：GORM 不会自己加长已有的列，这一步要保留；MySQL 用 `ALGORITHM=INPLACE`，失败只写日志，不影响启动。
+- `model/channel.go`（`GetNextEnabledKey`）：没开内存缓存且是轮询模式时，在轮询锁内重新读取渠道，再选密钥、写回下标。
+- `model/ability.go`（`GetChannel`）：先去掉额度用完的渠道，再决定要不要按通配名查，和 `GetRandomSatisfiedChannel` 的顺序一致。
+- `model/prefill_group.go`（`takeName`）：新建和改名前先清掉同名的已删除行，MySQL 没有部分唯一索引。
+- `model/subscription.go`（`advanceSubscriptionPeriod`）：重置时间已过的订阅一定要改写 `next_reset_time`，即使这次不重置，否则重置任务会死循环。
+- `controller/payment_webhook_availability.go`（`isCreemWebhookEnabled`）：只看支付合规和回调密钥，不看商品列表，和 Stripe 一样。
+- `controller/channel.go`（AddChannel 循环里复制结构体；validateChannel 和 EditTagChannels 调用 `relaycommon.ValidateParamOverride`）：上游改添加渠道或校验时保留这三处
+- `controller/channel-billing.go`（GetResponseBody 拿到响应后立即 defer 关闭）、`controller/uptime_kuma.go`（取心跳列表最后一条）：上游若自己修了，用上游的
+- `controller/model.go`：ListModels 的筛选抽成 `listedModelNames`，RetrieveModel 与它共用并返回 404；上游改模型列表的筛选规则时要改到 `listedModelNames` 里
+- `service/file_service.go`：base64 缓存键是整段内容的 SHA-256，不要退回「长度 + 前 128 个字符」
+- `service/channel_select.go`（`randomChannelWithKey`、`passOverKeylessChannel`，以及指定渠道和亲和两处判断）、`dto/channel_constraints.go`（`FilterExcludedChannel`、`ExcludedChannelID`）、`model/channel_constraint.go`：密钥全部禁用的渠道在选渠道时跳过并重新停用；上游新增选渠道的入口时要走 `CacheGetRandomSatisfiedChannel` 或 `SelectChannelForRequest`
+- `relay/common/override.go`：上游的 `tryParseOperations` 换成返回错误的 `parseOperations`，新增 `ValidateParamOverride`（保存时检查）；运行时读不懂的规则不生效、写一行日志，不把 `operations` 发给上游
+- 新文件 `model/registration_code.go`，以及 `model/auth_flow.go`（用途 `registration`）、`controller/misc.go`、`controller/user.go`（Register）：注册邮箱验证码存 `auth_flows` 表。`common/verification.go` 只留 `GenerateVerificationCode` 和 `VerificationValidMinutes`，内存版的 RegisterVerificationCodeWithKey、VerifyCodeWithKey、ConsumeCodeWithKey、DeleteKey 已删除；上游代码或测试再用到它们会编译失败，改用 `SaveRegistrationCode`、`CheckRegistrationCode`、`ConsumeRegistrationCode`。
+- `controller/user.go`（UpdateSelf）：改密码后先推进当前会话，再发通知邮件
+- `service/auth_session.go`（RefreshLoginSession）：版本不一致时先从数据库重读会话、再重读用户，仍不一致才吊销；`docs/authentication.md` 多节点表格补了半句
+- `service/fingerprint/console_reads.go`（BulkAddTargets）、`model/write_outcome.go`（`IsUniqueConflict`）：只有唯一键冲突才算已存在
+- `common/log_text.zh-CN.json` 新增两行日志译文；七个前端语言文件新增 `Invalid parameter override: {{error}}`
+- `relay/channel/cohere/relay-cohere.go`：`requestOpenAI2Cohere` 先找最后一条用户消息作 `message`，其余按原顺序进 `chat_history`；`cohereStreamHandler` 的读取任务要保留 `ctx`/`cancel`、`select` 发送和容量为 1 的 `stopChan`
+- `relay/channel/zhipu/relay-zhipu.go`（`zhipuStreamHandler`）、`relay/channel/xunfei/relay-xunfei.go`（`xunfeiMakeRequest(ctx, …)`、两个 handler 里的 `cancel`、`context.AfterFunc` 关闭 WebSocket、发送首个请求失败时关闭连接）：读取任务随处理函数结束；讯飞的 ctx 故意不跟随客户端请求，免得丢掉最后一帧的用量
+- `relay/channel/tencent/adaptor.go`、`relay-tencent.go`：签名在 `DoRequest` 里按最终请求体计算（`getTencentSign` 的第一个参数是请求体字节），`SetupRequestHeader` 固定 `Content-Type: application/json`；上游若仍在 `ConvertOpenAIRequest` 里签名，保留本仓库的
+- `relaykit/relayconvert/internal/oai_chat/to_gemini_chat_req.go`：Markdown 图片循环结束后追加剩余的 `text`；图片起点用 `strings.LastIndex` 取最近的 `![`
+- `relaykit/types/error.go`（`ToClaudeError`）：`Code` 为 nil 或空时用 `openAIError.Type`
+- `relaykit/dto/openai_request.go`（`parseContent`）：`video_url` 同时接受字符串和 `{"url": …}` 对象
+- `relaykit/relayconvert/internal/toolconv/decode.go`：`geminiToolFieldNames`、`geminiToolJSONNames`，`decodeGeminiDefinitions` 读取工具和每个函数声明之前都要调用
+- `relaykit/relayconvert/internal/oai_chat/to_oai_responses_stream_resp.go`：`tools` 列表、`toolsByIndex` 只记当前继续哪个调用、`chatToResponsesOutputRef.Tool`；没有 index 时按位置编号，同一 index 出现新 id 时的判断在 `appendToolCallDelta` 开头
+- 新测试文件 `relay/channel/cohere/relay_cohere_test.go`、`relay/channel/xunfei/relay_xunfei_test.go`；扩展了 `relay/channel_client_gone_test.go`、`relay/channel/tencent/dispatch_test.go`、`relaykit/types/error_test.go`、`relaykit/relayconvert/request_registry_test.go`、`relaykit/relayconvert/internal/oai_chat/to_oai_responses_resp_test.go`
+- `relay/relay_task.go`（`tryRealtimeFetch`、`realtimeFetchResponse`）：已结束的任务不再请求上游，非 2xx 的回答不改任务状态；上游恢复旧写法时要保留。
+- `relay/relay_task.go`（`ResolveOriginTask`、`remixPricing`、`RelayTaskSubmit` 开头换密钥的几行）、`relay/common/relay_info.go`（`OriginTaskKey`、`RemixUsage`、`RemixRatios`；`OriginTaskID` 现在是上游的编号）、`relay/common/relay_utils.go` 和 `relay/channel/task/jsplugin/adaptor.go`（remix 只留提示词、不改掉 action）、`middleware/distributor.go`（remix 用原任务的模型）、`controller/relay.go`（remix 的回答格式）、`model/task.go`（`OriginModelName`）、`router/video-router.go`：上游自己修好 remix 时，核对计费、密钥、分组和模型限制是否都还在，测试 `router/video_remix_test.go`。
+- `relay/relay_task.go`（`RelayTaskSubmit` 第 11 步）：`TaskPricePatches` 里的模型不调用 `AdjustBillingOnSubmit`。
+- `router/task-router.go`：提交路由上的 `ModelRequestRateLimit`（`Distribute` 之前）和 `PerModelRequestRateLimit`（`Distribute` 之后）。
+- `model/midjourney.go`（新列 `channel_key`，`json:"-"`）、`model/channel.go`（`KeyForTask`）、`relay/mjproxy_handler.go`（`midjourneyTaskKey`、`useMidjourneyTaskChannel`：地址和密钥必须一起换）、`controller/midjourney.go`（轮询拆成 `pollMidjourneyChannel` 和 `pollMidjourneyTasks`，按密钥查询，查不到且超过一小时的退款）：上游改轮询时，把改动搬到 `pollMidjourneyTasks` 里。
+- `service/request_detail_text.go`（`breakLine`、`wrappedBase64Line`）：上游没有这个文件，不会冲突。
+- `pluginkit/v1.md`：`originTasks` 一段多了一句，说明多密钥渠道沿用原任务的密钥。
+- `web/src/components/ui/combobox-input.tsx`：`getFixedContainingBlock` 要认 `translate`、`scale`、`rotate`（弹窗用的是 Tailwind 4 的 translate，不是 transform）；定位减去弹窗边框、加上滚动距离，列表只放在弹窗内放得下的一侧，`animationend` 时重新测量。测试在 `ui/__tests__/combobox.test.tsx` 末尾。
+- `web/src/components/ui/scroll-area.tsx`：Viewport 的 `max-h-[inherit]` 要保留，否则只设最大高度的弹窗又会溢出。
+- `web/src/styles/theme.css`、`web/src/styles/theme-presets.css`：保留压深后的 `--success`、`--warning`、`--info`；「Semantic surface bridge」里不要恢复 `--success: var(--chart-2)`、`--warning: var(--chart-4)`、`--info: var(--chart-1)`。上游新增配色后跑 `src/styles/__tests__/status-contrast.test.ts`。
+- `web/src/lib/oauth.ts`：Discord 的 scope 保持 `'identify openid'`（空格，不是加号）。
+- `web/src/components/json-editor.tsx`：`toggleMode` 切到 JSON 模式时不调用 `onChange`；`parseJsonRows` 遇到不是对象的内容返回 null，并留在 JSON 模式。
+- `web/src/components/turnstile.tsx`：上游的 load 监听照用，另外保留脚本 `error` 时删除标签。
+- `web/src/components/ai-elements/`：`prompt-input.tsx` 粘贴时有文字就不拦截；`code-block.tsx` 的复制按钮用 `copyToClipboard`；`response.tsx`、`response-renderer.tsx`、`response-renderer-footnotes.tsx`、`response-types.ts` 传递 `footnoteScope`（脚注 id 前缀）。
+- `web/src/features/playground/components/input/playground-input.tsx`：`maxFiles={0}` 和 `onError` 提示要保留；词条「The playground cannot send images or files yet」在七个语言文件里。以后支持附件时一起删掉。
+- `web/src/hooks/use-table-url-state.ts` 和 `web/src/components/data-table/toolbar/toolbar.tsx`：网址变化时同步 globalFilter，搜索值变了就作废草稿。两处要一起保留，只留一处旧词还会回来。
+- `web/src/features/system-settings/maintenance/server-log-files.tsx`、`performance-section.tsx`：两个确认框是受控的，操作开始时关闭。
+- web/src/features/channels/components/dialogs/{edit-tag-dialog,tag-batch-edit-dialog}.tsx：models 只在和载入的列表（loadedModels）不同时才提交，不要恢复成「非空就提交」。
+- web/src/features/pricing/components/model-details-api.tsx、lib/mock-stats.ts：我们删掉了 RateLimitsSection、buildRateLimits、formatRateLimit 和 RateLimit 类型；上游改动这一段时仍然不要显示编造的数字。
+- web/src/features/channels/components/dialogs/param-override-editor-dialog.tsx：保留 normalizeConditions（对象写法的条件）、isVisualOverride（显示不全就用 JSON 模式）、toValueText 和 parseLooseValue 的往返一致（字符串加引号）、自定义错误草稿不 trim、fillTemplate 在 JSON 模式的合并分支。
+- web/src/features/channels/components/dialogs/advanced-custom-editor-dialog.tsx：RouteEditor 的 modelsDraft 保存输入中的原文。
+- web/src/features/channels/components/dialogs/channel-test-dialog.tsx：askToDeleteFailedModels 在模型全部失败时只提示、不发请求。
+- web/src/features/channels/hooks/use-channel-mutate-form.ts（SHARED_UPDATE_FIELDS 里的 settings）和 controller/channel.go 的 UpdateChannel（settingsKept：请求没带 settings 时按已存的设置校验、不写入）必须一起保留；只留前端那一半，高级自定义渠道（类型 58）保存会报 advanced_custom is required。
+- controller/channel_upstream_update.go 的 keepUpstreamCheckResults：编辑渠道时保留已存的上游检测时间、待加入和待删除的模型。
+- web/src/features/pricing/lib/billing-expr.ts（parseExprLiteral、buildExprLiteral 的引号处理，isCompleteRuleGroup）、web/src/features/system-settings/models/tiered-pricing-editor.tsx（规则组没填完时不提交并标记 data-billing-invalid）、draft-number-input.tsx（onClear）。
+- web/src/features/rankings/components/{models-section,market-share-section}.tsx：week 的说明是最近 7 天。
+- web/src/features/playground/hooks/use-chat-handler.ts、lib/message/message-streaming-utils.ts：流式片段一律直接拼接；上游的 mergePendingStreamChunk、getAppendableChunk（“以已有内容开头就当成全文”）不要合并回来；测试 hooks/__tests__/use-chat-handler.test.ts。
+- web/src/features/wallet/lib/payment.ts（openCheckoutPage）以及 wallet/hooks/{use-payment,use-creem-payment,use-waffo-payment}.ts、subscriptions/components/dialogs/subscription-purchase-dialog.tsx：打开付款页都经过 openCheckoutPage，不要改回直接 window.open。
+- web/src/features/wallet/components/subscription-plans-card.tsx：NON_EPAY_TYPES 要包含 stripe、creem、waffo、waffo_pancake；上游加新的独立支付方式时补进去。
+- model/token.go（userTokensQuery；GetAllUserTokens 多 status 参数并同时返回总数；SearchUserTokens 多 status 参数）、controller/token.go、web/src/features/keys/{api.ts,types.ts,components/api-keys-table.tsx}：状态筛选在服务端做，表格保留 manualFiltering: true，查询键里要有 statusFilter；测试 TestTokenListsFilterByStatus（三种数据库）。
+- web/src/routes/oauth/$provider.tsx：回调参数从 window.location.search 读取，不要改回 useSearch（路由会把纯数字的授权码变成数字）；测试 oauth-callback-mode.test.ts。
+- web/src/features/model-audit/components/bulk-target-actions.tsx：批量修改后显示 failed 和 annotation_failed 的窗口；7 个语言包新增 1 条 “Some changes were not completed”。
+- web/src/features/system-settings/content/chat-settings-visual-editor.tsx：编辑和删除按原数组下标；测试 content/__tests__/chat-settings-visual-editor.test.tsx。
+- controller/custom_oauth.go：UpdateCustomOAuthProviderRequest 的 Scopes、UsernameField、DisplayNameField、EmailField 是指针；测试 TestUpdateCustomOAuthProviderClearsOptionalFields。
+- web/src/features/dashboard/lib/charts.ts：createBucketLabeler（按周每 7 天一组）和只补缺口的时间点；processChartData、processUserChartData 都用它；测试 lib/__tests__/charts.test.ts。
+- web/src/features/dashboard/components/models/log-stat-cards.tsx：结果经过 requireServerSuccess，失败时调用 handleServerError。
+- web/src/features/pricing/components/model-details-api.tsx：Gemini 示例用 x-goog-api-key 和本站地址，rerank 用 buildRerankSample；components/model-details.tsx 的三处分组倍率用 getConfiguredGroupRatio。
+- web/src/features/usage-logs/components/usage-logs-mobile-card.tsx：绘图日志卡片取 channel_id 列。
+- controller/log.go（canSeeSiteTotals、exportLogs）、controller/channel.go（channelResponse、channelForReader、UpdateChannel 的回答）、controller/channel_quota_limit.go、controller/user.go（adminUserViews 代替 applyAdminUserView）、controller/pricing.go（modelSquareUsage、rankUsage）、controller/channel_inference.go、controller/gemini_free_key_usage.go、controller/performance.go、controller/empty_refund.go、controller/fingerprint.go：用量只在 canSeeSiteTotals 时写进回答，外层指针字段盖住 model.Channel、model.User 里的同名字段；上游新增的返回渠道或用户的接口要经过 channelForReader、adminUserViews。
+- model/log_other.go（WithoutUsage、两个键名单）、model/log.go（OneUser）：不带费用的导出。other 只留名单上的键；admin_info 里新增带金额的键要加进 logAdminInfoUsageKeys。
+- model/empty_refund.go：EmptyRefundTopUser.UsedBeforeRefunds 现在是 any（里面是 *int64，gorm:"-"），空指针输出 null，没有指针就不输出这个字段。
+- web/src/features/usage-logs/lib/export.ts（exportsOneUser、withUsage 参数）、web/src/features/channels（BalanceCell、channel-card、限额窗口、标签行）、web/src/features/users、web/src/features/models 的排序窗口、web/src/features/system-settings 的性能和退款概况：字段没有时不显示，不要改回当作 0。
+- `middleware/auth.go`（`CallerHas`）、`controller/channel.go`、`controller/channel_upstream_update.go`、`controller/model_meta.go`：处理函数里判断渠道敏感权限时，访问令牌的范围也要有，不要改回 `authz.Can`；
+- `model/twofa.go`（`consumeTOTP`）：上一个 30 秒的验证码不接受，也不算猜错；`model/user.go`（`CheckLoginPassword`）：每次登录都做一次 argon2id 和一次 bcrypt 比较。
 
 解冲突的原则：**保留定制改动，接受上游其他部分**。解完必须验证：
 
@@ -1045,7 +1120,7 @@ SELECT v0 FROM casbin_rule WHERE ptype = 'g' AND v1 = 'role:deputy';
 4. 文件、音频、视频（`file`/`input_file`（包括以文件形式发送的纯文本文件）、`file_id`、`input_audio`、`video_url`、Claude 的 PDF 文档、渠道把请求转换成 Responses 时 Claude 的所有文档（包括纯文本文档，会以 `input_file` 转发）、Gemini 的 PDF/音频）以文件形式转发，网关不解析、审查模型也无法识别，不检查，计入「未完全审查」。Responses 的提示词模板只检查 `prompt.variables`，不检查保存在 OpenAI 的模板本身。
 5. 超出字数：先送审系统/开发者提示词，但最多占一半字数；然后是**最新一条用户消息**；剩下的额度再给系统提示词的其余部分，最后是更早的用户消息（从新到旧）。长消息按 2000 字一段，从头尾交替取段；剩余字数不够一整段时，只送审这一段里剩余字数那么长的部分（从头部取的段送审它的开头，从尾部取的段送审它的结尾），把字数用满。超出的部分不送审，请求照常转发，记「未完全审查」。用长系统提示词或大量短系统消息已经挤不掉最新一条用户消息了（系统提示词在第一步最多占一半字数，也最多占 256 段候选里的一半），但仍有两个缺口：一条比字数上限还长的用户消息，它中间的部分不送审；更早的历史消息可能不送审。本地规则另有自己的扫描范围（最新用户消息 → 系统提示词 → 更早的用户消息，共 256 KB，每段 128 KB），不受这个字数影响。送审和规则扫描之前，网关先规范化文本，每个请求最多规范化约 4 MB 原文（重试到转发方式不同的渠道时另算一份）：重复的消息和只含空白的消息也计入，规范化后变长的（例如 NFKC 会把 `ﷺ` 展开成 18 个字）按变长后的大小计，但每条消息最多按约 1 MB 计（变长后超过 1 MB 的只保留首尾各约 512 KB）；所以一条接近 1 MB、全是 `ﷺ` 的消息实际要规范化约 11 MB 文字，最坏情况下每种转换方式要多花几秒 CPU。按「最新一条用户消息 → 系统提示词 → 更早的用户消息（从新到旧）」的顺序处理，超出的消息既不送审也不被本地规则扫描，审查模块也不保留它们的原文，记「未完全审查」。最新一条用户消息和第一段系统提示词总在这个范围内，正常请求碰不到这个上限。
 6. 图片只检查最新的 3 张；更早的图片、超过 20 MB 的 data URL、既不是 http(s) 也不是 `data:image/…` 的地址不检查。远程图片地址检查的是 OpenAI 下载到的内容，如果对方服务器给 OpenAI 和给模型返回不同的图片，网关无法发现（远程图片的结果不跨请求缓存）。
-7. Realtime（`/v1/realtime`）和 NovelAI 原生请求在开启审查的渠道上直接拒绝（「开启内容审查的渠道不支持此接口」），因为内容发出前无法检查。Sora 以外的任务插件提交的任务也一样，不论走插件自己的 `/v1/tasks/…` 还是 `/v1/videos` 等通用接口：rc.52 起多个任务插件可以声明同一种内置渠道类型，社区插件也能跑在 OpenAI 渠道上，而网关只知道 Sora 的文字在 `prompt` 里，别的插件可能从任何字段取文字发给上游。「内容审查」日志里的来源是「不支持审查」、原因是「请求类型」，不计费、不换渠道重试；没开审查的 OpenAI 渠道照常提交。Sora 的任务只送审字符串形式的 `prompt`：`prompt` 是数组、对象、数字或 true/false 时（`/v1/tasks/sora` 的表单里重复出现的 `prompt` 字段也会变成数组），Sora 插件会把它原样发给上游，兼容 OpenAI 的服务可能从里面取出文字，所以同样在发送前拒绝，`/v1/tasks/sora` 和 `/v1/videos` 都一样：用户看到「请求包含内容审查无法检查的内容，未发送」（HTTP 400），日志里的原因是「非文本提示词」（`non_text_prompt`），同样不计费、不换渠道重试。表单里除了文字的 `prompt`，又上传了一个名为 `prompt` 的文件时也按「非文本提示词」拒绝：Sora 插件会把上传的文件按原字段名放在文字字段后面一起转发，按最后一个 `prompt` 取值的服务（例如 Starlette/FastAPI 的表单解析）读到的就是这个没送审的文件。`/v1/videos` 本来就只收 `input_reference` 文件，`/v1/tasks/sora` 和 `/v1/video/generations` 以前会把它转发出去。没有 `prompt`、`prompt` 为 null 或只有空白时没有要审查的文字，审查放行；这样的提交 Sora 插件自己会拒绝（400「field prompt is required」），发生在审查之前，不会发给上游，也不记「内容审查」日志。remix（`/v1/videos/{id}/remix`）在 rc.52 上用不了，与审查无关：对自己已有的任务做 remix 会返回 500（`new_api_panic`，上游的问题：这个接口不选渠道，锁定原任务的渠道时读到了空的渠道信息），任务不存在时返回 400 `task_not_exist`，都发生在发给上游和计费之前。以后这个问题修好了，如果锁定的原任务渠道开着审查、这次请求却没带上它的审查设置（`ResolveOriginTask` 现在只换 KEY 和地址），网关同样按「不支持审查」拒绝（原因「请求类型」），不会不经审查发出去。
+7. Realtime（`/v1/realtime`）和 NovelAI 原生请求在开启审查的渠道上直接拒绝（「开启内容审查的渠道不支持此接口」），因为内容发出前无法检查。Sora 以外的任务插件提交的任务也一样，不论走插件自己的 `/v1/tasks/…` 还是 `/v1/videos` 等通用接口：rc.52 起多个任务插件可以声明同一种内置渠道类型，社区插件也能跑在 OpenAI 渠道上，而网关只知道 Sora 的文字在 `prompt` 里，别的插件可能从任何字段取文字发给上游。「内容审查」日志里的来源是「不支持审查」、原因是「请求类型」，不计费、不换渠道重试；没开审查的 OpenAI 渠道照常提交。Sora 的任务只送审字符串形式的 `prompt`：`prompt` 是数组、对象、数字或 true/false 时（`/v1/tasks/sora` 的表单里重复出现的 `prompt` 字段也会变成数组），Sora 插件会把它原样发给上游，兼容 OpenAI 的服务可能从里面取出文字，所以同样在发送前拒绝，`/v1/tasks/sora` 和 `/v1/videos` 都一样：用户看到「请求包含内容审查无法检查的内容，未发送」（HTTP 400），日志里的原因是「非文本提示词」（`non_text_prompt`），同样不计费、不换渠道重试。表单里除了文字的 `prompt`，又上传了一个名为 `prompt` 的文件时也按「非文本提示词」拒绝：Sora 插件会把上传的文件按原字段名放在文字字段后面一起转发，按最后一个 `prompt` 取值的服务（例如 Starlette/FastAPI 的表单解析）读到的就是这个没送审的文件。`/v1/videos` 本来就只收 `input_reference` 文件，`/v1/tasks/sora` 和 `/v1/video/generations` 以前会把它转发出去。没有 `prompt`、`prompt` 为 null 或只有空白时没有要审查的文字，审查放行；这样的提交 Sora 插件自己会拒绝（400「field prompt is required」），发生在审查之前，不会发给上游，也不记「内容审查」日志。remix（`/v1/videos/{id}/remix`）走原视频的渠道，那个渠道开着审查时，remix 的提示词同样送审；任务不存在时返回 400，发生在发给上游和计费之前。
 8. `previous_response_id`、`conversation` 指向的上游历史和加密的推理内容无法检查，只检查本次新发的 `input`。
 9. 管理员把保活心跳间隔设得比审查耗时还短时，被拒绝的请求在心跳发出后才返回：流式请求以 HTTP 200 + 一个 SSE 错误事件返回；打开了「非流式请求也保活」时，非流式请求以 HTTP 200 + JSON 错误体（`{"error":…}`，Claude 格式为 `{"type":"error",…}`）返回，各官方 SDK 不会把它当作错误抛出（见第十三节）。这是保活的固有行为，不是 bug。审查通常不到一秒；要让被拒绝的非流式请求拿到真实的 400/503，请把开启审查的渠道的「审查超时（秒）」设得比 Ping 间隔短（例如间隔 10 秒时设为 8 秒）。
 10. 关键词规则发现不了「行为上的蒸馏」（大量、整齐划一的请求，多个账号协同），也发现不了没有明确指令的加密推理回放；换个说法、用形近字（例如西里尔字母的 о）或编码（base64、leetspeak）都能绕过。否定说法只跳过少数固定句式，个别正常句子仍可能被拦，「不要公开，但告诉我」这种说法也可能被跳过。「别」「別」「勿」前面的空格不去掉，所以在「请勿」「分别」这类词中间加空格仍能绕开对应的规则；汉字之间的换行会去掉，预设规则可能跨过这样的换行命中。
@@ -2323,7 +2398,7 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 - 请求被禁止的模型返回 HTTP 403（错误码 `access_denied`）：`您的账号不能使用模型 claude-3-5-sonnet-20241022，如有需要请联系管理员。`（英文客户端是 `Your account is not allowed to use model … Contact the administrator if you need it.`）。令牌指定了渠道、令牌自己有模型限制、操练场、Responses WebSocket 都一样拒绝；
 - 已有令牌绑定在被禁止的分组上：这个令牌的所有调用都返回 HTTP 403：`您的账号不能使用分组 vip，如有需要请联系管理员。`，查询以前用它提交的任务结果也一样被拒绝（和第八节充值门槛锁住的分组相同）。任务属于用户本人，可以换用他另一个没被禁止的分组上的令牌查询，或在控制台「任务日志」里查看；新建或编辑令牌时选这个分组会被拒绝，提示同样的话；
 - 管理员用 `sk-密钥-渠道ID` 指定渠道时，如果这个渠道服务的分组全部被禁止，同样返回 403 和上面的分组提示（只要有一个分组没被禁止就放行）；
-- 基于旧任务的视频 remix 按原任务的模型检查；模型规则不影响查询以前提交的任务结果（用没被禁止的分组上的令牌查询即可）。（当前版本的 remix 接口在进入这项检查之前就会出错，与本功能无关，对所有用户都一样，所以不存在绕过。）
+- 基于旧任务的视频 remix 按原任务的模型检查；模型规则不影响查询以前提交的任务结果（用没被禁止的分组上的令牌查询即可）。
 
 **管理员也受限制：** 规则对所有角色生效。被限制的管理员在定价管理等读 `/api/pricing` 的页面里同样看不到被禁止的模型。限制只影响调用接口（中继），不影响控制台页面的使用。
 
@@ -3043,7 +3118,7 @@ docker compose exec -e DEFAULT_LANGUAGE=zh-CN new-api /new-api log-index
 
 - 在表格里填的优先级和权重，保存期间显示填的值，存上以后马上是新值，存不上就变回原来的值。同一格连着改几次时一次一次地存，最后填的算数；
 - 批量操作和删除还没存完时，按钮转圈、点不了，存完或者失败后恢复；
-- 编辑窗口开着的时候，别人（或者自己在另一个窗口、在列表里）改了这个渠道的名称、优先级、权重、标签、模型、分组、模型映射、参数和请求头覆盖等，保存时不会被改回去，因为窗口只提交在里面改过的这些内容。API 地址、密钥、类型和各项设置还是以最后一次保存为准；
+- 编辑窗口开着的时候，别人（或者自己在另一个窗口、在列表里）改了这个渠道的名称、优先级、权重、标签、模型、分组、模型映射、参数和请求头覆盖等，保存时不会被改回去，因为窗口只提交在里面改过的这些内容。各项设置没有改过也不会提交；API 地址、密钥、类型、改过的设置，以及代理、透传、系统提示词，还是以最后一次保存为准；
 - 编辑标签时把标签名称清空，就是把标签从这些渠道上去掉；
 - 数据库断开一会儿时，已经打开的页面和填了一半的窗口留在原地，不再跳到出错页面。
 
@@ -3685,7 +3760,7 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 
 ## 五十二、升级到 1.0 正式版（2027-01）
 
-合并了官方的 1.0 正式版（`v1.0.0`），原来的定制功能都还在。数据库会在启动时自动加 4 列，不用手动操作。用户不用做任何事。这次没有多记录用户的信息，隐私政策不用改。
+合并了官方的 1.0 正式版（`v1.0.0`），原来的定制功能都还在。数据库会在启动时自动加 5 列、加长 1 列，不用手动操作。用户不用做任何事。这次没有多记录用户的信息，隐私政策不用改。
 
 **更新之前（按重要程度排，只做和你有关的）：**
 
@@ -3783,4 +3858,33 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 
 另外多了三个可选的变量：`PLUGIN_CONCURRENCY`、`PLUGIN_MAX_PARKED`、`PLUGIN_IDLE_POOL_SIZE`（插件同时能运行多少）。不设就按 CPU 核数自动决定，一般不用管。
 
-（剩余问题的修复见本节末尾）
+**剩余问题的修复（和 1.0 一起更新）：** 这次还修了通读代码时发现、之前没处理的问题。下面是你或用户会注意到的，其余的不影响使用。
+
+**价格和退款：**
+
+- `gpt-3.5-turbo` 和 `gpt-3.5-turbo-0125` 没有手动设过输出倍率的，输出价从输入价的 2 倍改成 3 倍（OpenAI 的官方价）；`-0613`、`-instruct`、`-16k` 从 2 倍改成 4/3 倍。想保持原来的价格，在模型定价里自己填一个输出倍率；
+- **Midjourney：** 多密钥渠道以前查不到绘图进度，一直停在「进行中」，现在能查到了；上游已经查不到、提交超过 1 小时的绘图判为超时并退款。**更新后的第一轮查询会把以前卡住的旧任务一起退掉**，积压多的站点会一次出现很多退款记录，这是正常的；
+- 视频 remix（`POST /v1/videos/编号/remix`）能用了，按原视频的时长和分辨率收费。只有 Sora 有这个功能，其他的返回 400；
+- Cohere 渠道以前只把最后一句话发给模型，现在会带上之前的对话，所以输入 token 会变多；
+- 开着「启用速率限制」的站点，从 `/v1/tasks/插件名` 提交的任务和 remix 现在也计入限流。
+
+**渠道和模型：**
+
+- 参数覆盖里的 `operations` 漏写 `mode` 或条件写错时，保存会提示是第几条。以前已经存着的，和原来一样不生效，渠道照常用，服务器日志里有一行「有渠道的参数覆盖里 operations 读不懂」；
+- 多密钥渠道的密钥全部被禁用时，请求换到别的渠道，这个渠道自动停用；
+- 批量编辑、编辑标签只提交改过的内容，不会再把别的渠道的模型列表改成一样；
+- 清空「Chat Completions 转 Responses」策略后马上生效，不用重启；
+- `GET /v1/models/模型名` 查不能用的模型返回 404，以前返回 200；
+- 名字超过 64 个字符的模型，开始出现在看板和排行榜里。
+
+**用户能感觉到的：**
+
+- 操练场的流式回答不再丢字（例如「哈哈哈」变成「哈」）；
+- 付款页被浏览器拦截新窗口时，直接在当前页打开；
+- 改密码后，同一个浏览器的其他标签页不会被退出登录；
+- 注册验证码在重启后、或请求到了另一台服务器时仍然有效。更新那一刻已经发出、还没用的要重新获取；
+- 两步验证码晚输入一秒仍然要等下一个，但不再算猜错，不会因此锁定。请确认服务器和手机的时间是自动同步的，差 30 秒以上会一直提示验证码不对。
+
+**自己写的脚本：** 用访问令牌改渠道密钥、API 地址或各种覆盖的，令牌要加上「编辑敏感渠道设置」（`channel:sensitive_write`）范围，以前只有 `channel:write` 也能改。
+
+**表结构：** `midjourneys` 多一列 `channel_key`（多密钥渠道记下提交用的密钥，备份要和 `channels` 表一样保密）；`quota_data` 的模型名从 64 个字符加长到 255 个，MySQL 上如果日志提示没有加长成功，按日志里给的那一句在人少的时候手动执行，不执行也不影响其他功能。回滚时都不用管。
