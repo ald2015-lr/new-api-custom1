@@ -2,12 +2,16 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"net"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/bytedance/gopkg/util/gopool"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -238,6 +242,46 @@ func TestReserveFallsBackToDatabaseWhenRedisIsUnavailable(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, reserved)
 	assert.Equal(t, 15, getUserQuotaFromDB(t, user.Id))
+}
+
+// The client waits for the settlement: it must not wait for a Redis that takes
+// the connection and does not answer.
+func TestChargesDoNotWaitForAHangingRedis(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("batch=%t", batch), func(t *testing.T) {
+			truncateTables(t)
+			resetBatchUpdateTestState(t)
+			user, token := createReserveTestUser(t, 1000), createReserveTestToken(t, 1000)
+			useUserCacheMiniRedis(t) // restores the client
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			client := redis.NewClient(&redis.Options{Addr: listener.Addr().String(), ReadTimeout: time.Hour, MaxRetries: -1})
+			t.Cleanup(func() {
+				_ = client.Close()
+				_ = listener.Close()
+				require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 30*time.Second, time.Millisecond, "the updates in the background still use the client")
+			})
+			common.RDB, common.BatchUpdateEnabled = client, batch
+
+			charged := make(chan error, 1)
+			go func() {
+				charged <- errors.Join(
+					SettleWalletQuota(user.Id, 30, &SettlementToken{ID: token.Id, Key: token.Key}, 0),
+					DecreaseUserQuota(user.Id, 20, false),
+					RefundUserQuota(user.Id, 10, 0),
+				)
+			}()
+			select {
+			case err := <-charged:
+				require.NoError(t, err)
+			case <-time.After(30 * time.Second):
+				require.Fail(t, "the charges wait for Redis")
+			}
+			require.NoError(t, batchUpdate())
+			assert.Equal(t, 960, getUserQuotaFromDB(t, user.Id))
+			assert.Equal(t, 970, getTokenFromDB(t, token.Id).RemainQuota)
+		})
+	}
 }
 
 func TestSynchronousReserveCompensatesCacheWhenPersistenceFails(t *testing.T) {

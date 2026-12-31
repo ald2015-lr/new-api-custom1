@@ -372,6 +372,8 @@ rc.52 → v1.0.0（2027-01-01）：150 个提交，166 个文件冲突（后端�
 - model/log_other.go（WithoutUsage、两个键名单）、model/log.go（OneUser）：不带费用的导出。other 只留名单上的键；admin_info 里新增带金额的键要加进 logAdminInfoUsageKeys。
 - model/empty_refund.go：EmptyRefundTopUser.UsedBeforeRefunds 现在是 any（里面是 *int64，gorm:"-"），空指针输出 null，没有指针就不输出这个字段。
 - web/src/features/usage-logs/lib/export.ts（exportsOneUser、withUsage 参数）、web/src/features/channels（BalanceCell、channel-card、限额窗口、标签行）、web/src/features/users、web/src/features/models 的排序窗口、web/src/features/system-settings 的性能和退款概况：字段没有时不显示，不要改回当作 0。
+- `model/user_cache.go`（`syncChargedQuotaCache`）、`common/redis_pause.go`（`RedisPaused`）、`model/quota_settlement.go`：扣费后同步 Redis 里的余额最多等 1 秒，Redis 刚刚没有回应时不等。上游是一直等，Redis 卡住时每个请求都会多等几秒；
+- `relay/channel/gemini/relay-gemini.go`（`billFailedGeminiStream`）：流中途报错，有输出的按输出扣费，没有的返回错误；`relay/channel/openai/relay_responses.go`（`MaskResponsesQuotaError`，以及第一个事件就失败、又没有用量时返回错误去重试）；
 - `middleware/auth.go`（`CallerHas`）、`controller/channel.go`、`controller/channel_upstream_update.go`、`controller/model_meta.go`：处理函数里判断渠道敏感权限时，访问令牌的范围也要有，不要改回 `authz.Can`；
 - `model/twofa.go`（`consumeTOTP`）：上一个 30 秒的验证码不接受，也不算猜错；`model/user.go`（`CheckLoginPassword`）：每次登录都做一次 argon2id 和一次 bcrypt 比较。
 

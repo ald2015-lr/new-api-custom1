@@ -40,6 +40,15 @@ type redisPause struct {
 	until atomic.Int64 // when calls with a fallback are let through again
 }
 
+// serverRedisPause is that of RDB as InitRedisClient opened it.
+var serverRedisPause redisPause
+
+// RedisPaused reports whether Redis did not answer in time lately. A call
+// without a fallback should then not hold up a client.
+func RedisPaused() bool {
+	return serverRedisPause.until.Load() != 0
+}
+
 func (p *redisPause) allow(ctx context.Context) error {
 	until := p.until.Load()
 	if until == 0 || ctx.Value(redisFallbackKey{}) == nil {

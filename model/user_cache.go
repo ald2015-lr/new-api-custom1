@@ -3,11 +3,13 @@ package model
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 )
 
@@ -173,6 +175,32 @@ func cacheIncrUserQuota(userId int, delta int64) error {
 
 func cacheDecrUserQuota(userId int, delta int64) error {
 	return cacheIncrUserQuota(userId, -delta)
+}
+
+// quotaCacheWait is how long a charge or a refund waits for Redis.
+const quotaCacheWait = time.Second
+
+// syncChargedQuotaCache runs update, which repeats a charge or a refund in the
+// cached balances. It returns when that is done, because the reminder of a low
+// balance reads the cache next. But the client waits for it too: when Redis does
+// not answer within quotaCacheWait, or did not answer another call lately, update
+// goes on in the background.
+func syncChargedQuotaCache(update func()) {
+	if !common.RedisEnabled {
+		return
+	}
+	done := make(chan struct{})
+	gopool.Go(func() {
+		defer close(done)
+		update()
+	})
+	if common.RedisPaused() {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(quotaCacheWait):
+	}
 }
 
 // syncCreditUserQuotaCache 在授信事务（充值/兑换等）提交后同步把增量补进缓存

@@ -1686,10 +1686,11 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	} else if err := repeatTransaction(func(tx *gorm.DB) error { return increaseUserQuotaTx(tx, id, quota) }); err != nil {
 		return err
 	}
-	// Not in the background: the reminder of a low balance reads it next.
-	if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-		common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
-	}
+	syncChargedQuotaCache(func() {
+		if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
+			common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
+		}
+	})
 	return nil
 }
 
@@ -1752,9 +1753,11 @@ func RefundUserQuota(id int, quota int, chargedAt int64) error {
 			return err
 		}
 	}
-	if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-		common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
-	}
+	syncChargedQuotaCache(func() {
+		if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
+			common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
+		}
+	})
 	return nil
 }
 
@@ -1822,9 +1825,11 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 	}); err != nil {
 		return err
 	}
-	if err := cacheDecrUserQuota(id, int64(quota)); err != nil {
-		common.SysLog(common.LogText("failed to decrease user quota: %s", err.Error()))
-	}
+	syncChargedQuotaCache(func() {
+		if err := cacheDecrUserQuota(id, int64(quota)); err != nil {
+			common.SysLog(common.LogText("failed to decrease user quota: %s", err.Error()))
+		}
+	})
 	return nil
 }
 

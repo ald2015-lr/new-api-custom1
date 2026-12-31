@@ -56,8 +56,10 @@ func settlementCacheGenerations(walletID int, token *SettlementToken) (*string, 
 	if !common.RedisEnabled || (walletID == 0 && token == nil) {
 		return nil, ""
 	}
-	// Both rows may be locked until COMMIT. Bound this single Redis round trip.
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	// Both rows may be locked until COMMIT. Bound this single Redis round trip,
+	// and leave it out while Redis does not answer: the requests of a user wait
+	// for his row one after the other.
+	ctx, cancel := context.WithTimeout(common.RedisWithFallback(context.Background()), 250*time.Millisecond)
 	defer cancel()
 	var wallet, tokenHash *redis.Cmd
 	_, err := common.RDB.Pipelined(ctx, func(pipe redis.Pipeliner) error {
@@ -69,7 +71,7 @@ func settlementCacheGenerations(walletID int, token *SettlementToken) (*string, 
 		}
 		return nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, common.ErrRedisPaused) {
 		common.SysError(common.LogText("failed to identify quota cache generations: %s", err))
 	}
 	var userGeneration *string
@@ -258,19 +260,21 @@ func (s *quotaSettlement) commit() error {
 
 	// Apply a delta only to the same live counters. Never replace a balance
 	// that may include reservations from other requests or other instances.
-	ctx := context.Background()
-	if userGeneration != nil {
-		if err := common.RDB.Eval(ctx, settleWalletCacheScript,
-			[]string{getUserCacheKey(s.userID)}, -s.wallet, s.userID, userCacheSchemaVersion, *userGeneration).Err(); err != nil {
-			common.SysError(common.LogText("failed to sync settlement for user %d: %s", s.userID, err))
+	syncChargedQuotaCache(func() {
+		ctx := context.Background()
+		if userGeneration != nil {
+			if err := common.RDB.Eval(ctx, settleWalletCacheScript,
+				[]string{getUserCacheKey(s.userID)}, -s.wallet, s.userID, userCacheSchemaVersion, *userGeneration).Err(); err != nil {
+				common.SysError(common.LogText("failed to sync settlement for user %d: %s", s.userID, err))
+			}
 		}
-	}
-	if tokenGeneration != "" {
-		if err := common.RDB.Eval(ctx, matchQuotaGeneration+tokenQuotaDeltaScript,
-			[]string{getTokenCacheKey(s.token.Key)}, -s.total, s.token.ID, common.GetTimestamp(), tokenGeneration).Err(); err != nil {
-			common.SysError(common.LogText("failed to sync settlement for token %d: %s", s.token.ID, err))
+		if tokenGeneration != "" {
+			if err := common.RDB.Eval(ctx, matchQuotaGeneration+tokenQuotaDeltaScript,
+				[]string{getTokenCacheKey(s.token.Key)}, -s.total, s.token.ID, common.GetTimestamp(), tokenGeneration).Err(); err != nil {
+				common.SysError(common.LogText("failed to sync settlement for token %d: %s", s.token.ID, err))
+			}
 		}
-	}
+	})
 	return nil
 }
 
@@ -314,18 +318,20 @@ func (s *quotaSettlement) queue() error {
 	case s.wallet < 0:
 		addNewRecord(BatchUpdateTypeUserQuota, s.userID, int(-s.wallet))
 	}
-	if s.wallet != 0 {
-		if err := cacheDecrUserQuota(s.userID, s.wallet); err != nil {
-			common.SysError(common.LogText("failed to sync settlement for user %d: %s", s.userID, err))
-		}
-	}
 	if s.token != nil {
 		addNewRecord(BatchUpdateTypeTokenQuota, s.token.ID, -int(s.total))
-		if common.RedisEnabled {
+	}
+	syncChargedQuotaCache(func() {
+		if s.wallet != 0 {
+			if err := cacheDecrUserQuota(s.userID, s.wallet); err != nil {
+				common.SysError(common.LogText("failed to sync settlement for user %d: %s", s.userID, err))
+			}
+		}
+		if s.token != nil {
 			if _, err := cacheApplyTokenQuotaDelta(s.token.ID, s.token.Key, -s.total); err != nil {
 				common.SysError(common.LogText("failed to sync settlement for token %d: %s", s.token.ID, err))
 			}
 		}
-	}
+	})
 	return nil
 }
