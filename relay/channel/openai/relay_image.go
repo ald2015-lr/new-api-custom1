@@ -140,7 +140,9 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 	// field (real OpenAI image events keep event == type).
 	usage := &dto.Usage{}
 	var lastStreamData []byte
-	var completedImages int64
+	// OpenAI ends each image with a completed event. VolcEngine sends each image
+	// in a partial_succeeded event and one completed event for the request.
+	var completedImages, succeededImages int64
 	clientWriteFailed := false
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
@@ -160,8 +162,13 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 			if service.ValidUsage(&chunk.Usage) {
 				usage = &chunk.Usage
 			}
-			if chunk.Type == "image_generation.completed" || chunk.Type == "image_edit.completed" {
+			switch chunk.Type {
+			case "image_generation.completed", "image_edit.completed":
 				completedImages++
+			case "image_generation.partial_succeeded":
+				if event := ojson.Parse(data); openaiImageDataHasField(event, "url") || openaiImageDataHasField(event, "b64_json") {
+					succeededImages++
+				}
 			}
 		}
 		if err := writeOpenaiImageStreamChunk(c, raw); err != nil {
@@ -177,6 +184,7 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 	}
 
 	applyUsagePostProcessing(info, usage, lastStreamData)
+	completedImages = max(completedImages, succeededImages)
 	// Only trust completedImages when upstream finished the stream (done/eof).
 	// On client-side aborts (client_gone, or handler_stop from a failed client
 	// write) the counter undercounts what upstream actually generated and

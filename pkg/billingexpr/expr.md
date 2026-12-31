@@ -105,6 +105,9 @@ Anthropic 的独立缓存计数语义不采用这一 OpenAI 图片拆分。
 表达式同时引用 `cr` 和 `ai` 时，缓存的音频（`cached_tokens_details.audio_tokens`）只算 `cr`，不再算 `ai`；
 上游没有给出这项明细时，`ai` 最多为没有命中缓存的输入数量。图片输入不单独拆分，留在 `p`。
 
+上游报的数量不可信，每次回答先校正再累加：负数按 0，`cached_tokens` 和输入的 `audio_tokens` 不超过
+`input_tokens`，输出的 `audio_tokens` 不超过 `output_tokens`。所以一次回答不会让会话倒退额度，也不会超出它的总量收费。
+
 ### 旧定价转换
 
 旧倍率和旧按次模式仍可运行，管理界面标记为弃用，新建定价默认使用表达式。

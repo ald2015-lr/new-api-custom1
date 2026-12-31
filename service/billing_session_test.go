@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -816,6 +817,59 @@ func TestRealtimeOverflowWithALostConnection(t *testing.T) {
 			default:
 				assert.Contains(t, logs, fmt.Sprintf(tc.wantLogged, tc.amount))
 			}
+		})
+	}
+}
+
+// The images of a chat are reserved before it is sent: 100 more from the
+// subscription and 400 from the wallet. When a connection is lost on the way the
+// chat is refused, and its refund gives back everything but the part whose COMMIT
+// got no answer, which one log line names with its payer.
+func TestChatImagesOverflowWithALostConnection(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const quota, image, total = 1_000_000, 500, 600
+	pool := dbfault.Use(t, model.DB)
+	for i, tc := range []struct {
+		name                         string
+		before                       int // commits
+		applied                      bool
+		wantSubscription, wantWallet int
+		amount                       int
+		payer                        string
+	}{
+		{"subscription charged", 0, true, 100, 0, 100, BillingSourceSubscription},
+		{"subscription not charged", 0, false, 0, 0, 100, BillingSourceSubscription},
+		{"wallet charged", 1, true, 0, 400, 400, BillingSourceWallet},
+		{"wallet not charged", 1, false, 0, 0, 400, BillingSourceWallet},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			truncate(t)
+			userId := 1230 + i
+			requestId := fmt.Sprintf("req-images-%d", userId)
+			seedUser(t, userId, quota)
+			seedActiveSubscription(t, userId, userId, userId)
+			require.NoError(t, model.DB.Model(&model.UserSubscription{}).Where("id = ?", userId).Update("amount_total", total).Error)
+			relayInfo := &relaycommon.RelayInfo{
+				UserId: userId, RequestId: requestId, IsPlayground: true, OriginModelName: "gpt-test", StartTime: time.Now(), ChannelMeta: &relaycommon.ChannelMeta{}, RelayFormat: types.RelayFormatOpenAI,
+				PriceData: hosttypes.PriceData{UsePrice: true, ModelPrice: image / common.QuotaPerUnit, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+			}
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			require.Nil(t, PreConsumeBilling(ctx, image, relayInfo))
+			require.Equal(t, BillingSourceSubscription, relayInfo.BillingSource)
+
+			pool.LoseCommit, pool.SkipCommits, pool.Applied = true, tc.before, tc.applied
+			var apiErr *types.NewAPIError
+			logs := captureErrorLog(func() { apiErr = PrepareChatImageBilling(ctx, relayInfo, 2) })
+			assert.False(t, pool.LoseCommit, "nothing was lost")
+			require.NotNil(t, apiErr)
+			assert.Equal(t, image, relayInfo.Billing.GetPreConsumedQuota())
+			assert.Equal(t, 1, strings.Count(logs, "it is not known whether"), logs)
+			assert.Contains(t, logs, fmt.Sprintf("%d quota was reserved for request %s, it is not known whether it was charged, please check: user %d, %s,", tc.amount, requestId, userId, tc.payer))
+
+			relayInfo.Billing.Refund(ctx)
+			assert.Eventually(t, func() bool { return getSubscriptionUsed(t, userId) == int64(tc.wantSubscription) }, 3*time.Second, 5*time.Millisecond)
+			assert.Equal(t, quota-tc.wantWallet, getUserQuota(t, userId))
 		})
 	}
 }

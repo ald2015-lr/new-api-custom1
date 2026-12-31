@@ -59,6 +59,16 @@ func TestImageExpressionUsesCompletedCountAndProtectsAbortedStreams(t *testing.T
 	const threeImages = "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"first\"}\n\n" +
 		"data: {\"type\":\"image_generation.completed\",\"b64_json\":\"second\"}\n\n" +
 		"data: {\"type\":\"image_generation.completed\",\"b64_json\":\"third\"}\n\n"
+	// VolcEngine reports each image in an event of its own and completes the
+	// request with one more.
+	const (
+		imageURL   = "data: {\"type\":\"image_generation.partial_succeeded\",\"image_index\":0,\"url\":\"https://ark.example/first.png\"}\n\n"
+		imageB64   = "data: {\"type\":\"image_generation.partial_succeeded\",\"image_index\":1,\"b64_json\":\"second\"}\n\n"
+		noImage    = "data: {\"type\":\"image_generation.partial_succeeded\",\"image_index\":2,\"url\":\"\"}\n\n"
+		imageError = "data: {\"type\":\"image_generation.partial_failed\",\"image_index\":3,\"url\":\"https://ark.example/failed.png\",\"error\":{\"code\":\"OutputImageSensitiveContentDetected\"}}\n\n"
+		preview    = "data: {\"type\":\"image_generation.partial_image\",\"b64_json\":\"preview\"}\n\n"
+		completed  = "data: {\"type\":\"image_generation.completed\",\"usage\":{\"generated_images\":2,\"output_tokens\":1,\"total_tokens\":1}}\n\ndata: [DONE]\n\n"
+	)
 	for _, tc := range []struct {
 		name, body      string
 		stream, abort   bool
@@ -74,6 +84,12 @@ func TestImageExpressionUsesCompletedCountAndProtectsAbortedStreams(t *testing.T
 		{"JSON wrapped as SSE counts object data once", `{"data":{"b64_json":"first"}}`, true, false, 3, 1, false},
 		{"completed stream refunds missing images", "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"first\"}\n\ndata: [DONE]\n\n", true, false, 3, 1, false},
 		{"client abort cannot reduce count", "data: {\"type\":\"image_generation.completed\",\"b64_json\":\"first\"}\n\n", true, true, 3, 3, false},
+		{"an event for each image and one for the request", imageURL + imageB64 + noImage + imageError + completed, true, false, 1, 2, false},
+		{"an event for one image of three", imageURL + completed, true, false, 3, 1, false},
+		{"an abort after more images than requested", imageURL + imageB64, true, true, 1, 2, false},
+		{"an abort after fewer images than requested", imageURL + imageB64, true, true, 3, 3, false},
+		{"previews are no images", preview + preview + preview + completed, true, false, 1, 1, false},
+		{"more images than any request may have", strings.Repeat(imageURL, dto.MaxImageN+1) + completed, true, false, 3, 3, false},
 		{"failed write after [DONE] cannot reduce count", threeImages + "data: [DONE]\n\n", true, false, 3, 3, true},
 		{"failed write after the end of the body cannot reduce count", threeImages, true, false, 3, 3, true},
 	} {
@@ -84,7 +100,11 @@ func TestImageExpressionUsesCompletedCountAndProtectsAbortedStreams(t *testing.T
 			}
 			c, _, resp, info := newImageTestContext(t, tc.body, contentType, tc.stream)
 			if tc.abort {
-				c, _, resp, info = newDisconnectingImageStream(t, tc.body, "first")
+				last := "first"
+				if strings.Contains(tc.body, "second") {
+					last = "second"
+				}
+				c, _, resp, info = newDisconnectingImageStream(t, tc.body, last)
 			}
 			if tc.writeFails {
 				body := &closeNotifyBody{Reader: resp.Body, closed: make(chan struct{})}

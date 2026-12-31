@@ -449,6 +449,29 @@ func TestSubscriptionUsageDatabaseMatrix(t *testing.T) {
 			if ending.EndTime < nextDay {
 				assert.Equal(t, [2]int64{0, 0}, [2]int64{ending.LastResetTime, ending.NextResetTime}, "no reset after the end")
 			}
+
+			// Stripe has been paid for three more hours: the reset in four falls in
+			// the grace after them. Another gateway's subscription ends at the same
+			// time and is paid until then.
+			require.NoError(t, DB.Model(plan).Updates(map[string]any{"quota_reset_period": SubscriptionResetCustom, "quota_reset_custom_seconds": 4 * 3600}).Error)
+			InvalidateSubscriptionPlanCache(plan.Id)
+			resets := map[int]bool{21: false, 22: false, 23: true}
+			for id, source := range map[int]string{21: subscriptionSourceStripe, 22: subscriptionSourceRenewal, 23: "order"} {
+				seedSubscriptionResetSub(t, &UserSubscription{Id: id, UserId: 5, PlanId: plan.Id, AmountTotal: 100, AmountUsed: 7, Source: source, StartTime: now, EndTime: now + 3*3600 + stripeChargeGrace, Status: "active"})
+			}
+			for name, reset := range map[string]func() error{
+				"plan": func() error { _, err := AdminResetPlanSubscriptions(plan.Id, true); return err },
+				"user": func() error { _, err := AdminResetUserSubscriptionsByPlan(5, plan.Id, true); return err },
+			} {
+				require.NoError(t, DB.Model(&UserSubscription{}).Where("user_id = ?", 5).Updates(map[string]any{"last_reset_time": 1, "next_reset_time": 1}).Error)
+				require.NoError(t, reset())
+				for id, again := range resets {
+					sub := getSubscriptionResetSub(t, id)
+					assert.Zero(t, sub.AmountUsed)
+					assert.Equal(t, again, sub.NextResetTime != 0, "%s %s", name, sub.Source)
+					assert.Equal(t, again, sub.LastResetTime != 0, "%s %s", name, sub.Source)
+				}
+			}
 		})
 	}
 }

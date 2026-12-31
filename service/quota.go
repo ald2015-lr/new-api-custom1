@@ -104,11 +104,36 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	return quota, nil
 }
 
+// BoundRealtimeUsage returns usage without counts that cannot be, because an
+// upstream may state any: a negative one would give quota back, and a part that
+// an expression prices on its own is at most the whole it belongs to. The ratios
+// price nothing but the parts, also those of an upstream that states no whole, so
+// for them the parts have no upper bound.
+func BoundRealtimeUsage(relayInfo *relaycommon.RelayInfo, usage dto.RealtimeUsage) *dto.RealtimeUsage {
+	input, output := &usage.InputTokenDetails, &usage.OutputTokenDetails
+	for _, count := range []*int{&usage.TotalTokens, &usage.InputTokens, &usage.OutputTokens,
+		&input.CachedTokens, &input.TextTokens, &input.AudioTokens, &output.TextTokens, &output.AudioTokens} {
+		*count = max(*count, 0)
+	}
+	if relayInfo.TieredBillingSnapshot == nil {
+		return &usage
+	}
+	input.CachedTokens = min(input.CachedTokens, usage.InputTokens)
+	input.AudioTokens = min(input.AudioTokens, usage.InputTokens)
+	output.AudioTokens = min(output.AudioTokens, usage.OutputTokens)
+	if cached := input.CachedTokensDetails; cached != nil && cached.AudioTokens != nil {
+		audio := max(min(*cached.AudioTokens, input.CachedTokens, input.AudioTokens), 0)
+		input.CachedTokensDetails = &dto.CachedTokenDetails{AudioTokens: &audio}
+	}
+	return &usage
+}
+
 // realtimeSessionQuota is the price of a whole Realtime session. A price per call
 // is charged once for the session, when the upstream has answered: what the client
 // sent counts as tokens before that. billable is false, and the price 0, when there
 // is nothing to charge.
 func realtimeSessionQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (quota int, billable bool, result *billingexpr.TieredResult) {
+	usage = BoundRealtimeUsage(relayInfo, *usage)
 	billable = usage.TotalTokens != 0
 	if relayInfo.PriceData.UsePrice {
 		billable = usage.OutputTokens > 0 || requestAnswered(ctx, relayInfo)
@@ -124,7 +149,7 @@ func realtimeSessionQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		// say how much of the cache is audio, the audio input is at most what was
 		// not cached.
 		if cached := input.CachedTokensDetails; cached != nil && cached.AudioTokens != nil {
-			input.AudioTokens -= max(*cached.AudioTokens, 0)
+			input.AudioTokens -= *cached.AudioTokens
 		}
 		input.AudioTokens = max(min(input.AudioTokens, usage.InputTokens-input.CachedTokens), 0)
 	}

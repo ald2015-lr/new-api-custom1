@@ -227,6 +227,7 @@
   "Stripe invoice cannot be read event_type=%s client_ip=%s error=%q": "Stripe 账单解析失败 event_type=%s client_ip=%s error=%q",
   "Stripe invoice is no renewal, ignored invoice=%s billing_reason=%s client_ip=%s": "Stripe 账单不是续费，忽略处理 invoice=%s billing_reason=%s client_ip=%s",
   "Stripe order completion missing order number client_ip=%s": "Stripe 完成订单时缺少订单号 client_ip=%s",
+  "Stripe renewal has a price that no plan has, the plan first bought is renewed invoice=%s subscription=%s price=%s plan_id=%d plan_price=%s client_ip=%s": "Stripe 续费的价格不属于任何套餐，按最初购买的套餐续期 invoice=%s subscription=%s price=%s plan_id=%d plan_price=%s client_ip=%s",
   "Stripe renewal is not of a plan sold here, ignored invoice=%s subscription=%s first_trade_no=%s client_ip=%s": "Stripe 续费不属于本站卖出的套餐，忽略处理 invoice=%s subscription=%s first_trade_no=%s client_ip=%s",
   "Stripe renewal names no invoice or subscription, ignored invoice=%s subscription=%s client_ip=%s": "Stripe 续费缺少账单号或订阅号，忽略处理 invoice=%s subscription=%s client_ip=%s",
   "Stripe renewal processed invoice=%s subscription=%s first_trade_no=%s event_type=%s client_ip=%s": "Stripe 续费处理成功 invoice=%s subscription=%s first_trade_no=%s event_type=%s client_ip=%s",

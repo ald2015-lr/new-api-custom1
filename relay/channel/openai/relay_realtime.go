@@ -279,11 +279,13 @@ func (m *realtimeMeter) countFromUpstream(c *gin.Context, info *relaycommon.Rela
 	switch event.Type {
 	case dto.RealtimeEventTypeResponseDone:
 		if event.Response != nil && event.Response.Usage != nil {
-			usage := *event.Response.Usage
+			// Bounded answer by answer: odd counts of one must not change what
+			// the others cost.
+			usage := service.BoundRealtimeUsage(info, *event.Response.Usage)
 			if usage.TotalTokens == 0 {
 				usage.TotalTokens = usage.InputTokens + usage.OutputTokens
 			}
-			addRealtimeUsage(&m.answered, &usage)
+			addRealtimeUsage(&m.answered, usage)
 		} else {
 			if err := m.countLocked(c, info, event, true); err != nil {
 				return nil, err

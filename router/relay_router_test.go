@@ -6252,10 +6252,10 @@ func TestGeminiEmptyCandidatesRejectReasonStaysWithItsAttempt(t *testing.T) {
 // depend on the count.
 func TestRebuiltImageAnswersAreBilledByDeliveredImages(t *testing.T) {
 	setupRelayRouterTestDB(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}))
 	require.NoError(t, i18n.Init())
 	service.InitHttpClient()
-	logConsume, batchUpdate, retryTimes := common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes
+	logConsume, batchUpdate, retryTimes, quotaRemind := common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes, common.QuotaRemindEnabled
 	streamingTimeout, maxDownload := constant.StreamingTimeout, constant.MaxFileDownloadMB
 	retryCodes := operation_setting.AutomaticRetryStatusCodesToString()
 	fetchSetting := *system_setting.GetFetchSetting()
@@ -6268,7 +6268,7 @@ func TestRebuiltImageAnswersAreBilledByDeliveredImages(t *testing.T) {
 	t.Cleanup(func() {
 		// Refunds finish on gopool workers.
 		assert.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
-		common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes = logConsume, batchUpdate, retryTimes
+		common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes, common.QuotaRemindEnabled = logConsume, batchUpdate, retryTimes, quotaRemind
 		constant.StreamingTimeout, constant.MaxFileDownloadMB = streamingTimeout, maxDownload
 		require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString(retryCodes))
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
@@ -6276,7 +6276,7 @@ func TestRebuiltImageAnswersAreBilledByDeliveredImages(t *testing.T) {
 		require.NoError(t, config.GlobalConfig.LoadFromDB(savedOptions))
 		*system_setting.GetFetchSetting() = fetchSetting
 	})
-	common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes = true, false, 1
+	common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes, common.QuotaRemindEnabled = true, false, 1, false
 	constant.StreamingTimeout, constant.MaxFileDownloadMB = 30, 20
 	// A site may retry 400s: a filtered prompt is not sent again even there.
 	require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("400-599"))
@@ -6391,11 +6391,13 @@ func TestRebuiltImageAnswersAreBilledByDeliveredImages(t *testing.T) {
 	const (
 		images = "/v1/images/generations"
 		chat   = "/v1/chat/completions"
+		edits  = "/v1/images/edits"
 
 		oneOfFour   = `{"predictions":[{"mimeType":"image/png","bytesBase64Encoded":"AAAA"},{"raiFilteredReason":"violates the policy"},{"raiFilteredReason":"violates the policy"},{"raiFilteredReason":"violates the policy"}]}`
 		allFiltered = `{"predictions":[{"raiFilteredReason":"violates the policy"},{"raiFilteredReason":"violates the policy"}]}`
 		four        = `{"predictions":[{"bytesBase64Encoded":"AAAA"},{"bytesBase64Encoded":"AAAB"},{"bytesBase64Encoded":"AAAC"},{"bytesBase64Encoded":"AAAD"}]}`
 		fourImages  = `"data":[{"url":"","b64_json":"AAAA","revised_prompt":""},{"url":"","b64_json":"AAAB","revised_prompt":""},{"url":"","b64_json":"AAAC","revised_prompt":""},{"url":"","b64_json":"AAAD","revised_prompt":""}]`
+		jimengOne   = `{"code":10000,"message":"Success","data":{"binary_data_base64":["AAAA"],"image_urls":["https://jimeng.example/1.png"]}}`
 		filtered    = `"message":"request blocked by Gemini API: violates the policy`
 		noImages    = `"message":"no images generated`
 	)
@@ -6427,6 +6429,10 @@ func TestRebuiltImageAnswersAreBilledByDeliveredImages(t *testing.T) {
 		{name: "jimeng delivers one of four", model: "jimeng", path: images, request: `"prompt":"p","n":4`, answer: `{"code":10000,"data":{"image_urls":["https://jimeng.example/1.png"]}}`, charged: 10_000, count: 1},
 		{name: "jimeng delivers one image as base64 and as a URL", model: "jimeng", path: images, request: `"prompt":"p","n":4`, answer: `{"code":10000,"data":{"binary_data_base64":["AAAA"],"image_urls":["https://jimeng.example/1.png"]}}`, charged: 10_000, count: 1},
 		{name: "jimeng delivers nothing", model: "jimeng", path: images, request: `"prompt":"p"`, answer: `{"code":10000,"data":{"binary_data_base64":[""],"image_urls":[]}}`, status: http.StatusInternalServerError, contains: noImages},
+		// An edit is answered with Jimeng's own JSON, which is never a stream.
+		{name: "jimeng edit asked to stream", model: "jimeng", path: edits, request: `"prompt":"p","image":"https://client.example/0.png","n":4,"stream":true`, answer: jimengOne, contains: jimengOne, charged: 10_000, count: 1},
+		{name: "jimeng edit delivers one of four", model: "jimeng", path: edits, request: `"prompt":"p","image":"https://client.example/0.png","n":4`, answer: jimengOne, contains: jimengOne, charged: 10_000, count: 1},
+		{name: "jimeng edit delivers two for one", model: "jimeng", path: edits, request: `"prompt":"p","image":"https://client.example/0.png"`, answer: `{"code":10000,"data":{"binary_data_base64":["AAAA","AAAB"]}}`, contains: `{"code":10000,"data":{"binary_data_base64":["AAAA","AAAB"]}}`, charged: 20_000, count: 2},
 		{name: "zhipu loses one of two downloads", model: "zhipu", path: images, request: `"prompt":"p","n":2`, answer: `{"created":1,"data":[{"url":"{server}/image.png"},{"url":"{server}/missing.png"}]}`, contains: `{"created":1,"data":[{"b64_json":"cG5n"}]}`, charged: 10_000, count: 1},
 		{name: "zhipu loses its only download", model: "zhipu", path: images, request: `"prompt":"p"`, answer: `{"created":1,"data":[{"url":"{server}/missing.png"}]}`, status: http.StatusInternalServerError, contains: noImages},
 		{name: "zhipu names no URL", model: "zhipu", path: images, request: `"prompt":"p"`, answer: `{"created":1,"data":[{}]}`, status: http.StatusInternalServerError, contains: noImages},
@@ -6501,6 +6507,85 @@ func TestRebuiltImageAnswersAreBilledByDeliveredImages(t *testing.T) {
 				} else {
 					assert.Contains(t, rows[0].Content, fmt.Sprintf("Image count %d", tc.count))
 				}
+			})
+		}
+	}
+
+	// A chat reserves one image before a channel is chosen, and the others when
+	// Imagen is to generate them. What the subscription cannot cover then is the
+	// wallet's, when the plan lets it be.
+	for _, tc := range []struct {
+		name       string
+		model      string // "vertex" when empty
+		left       int64  // of the subscription
+		wallet     int
+		strict     bool // the plan does not allow the wallet
+		preference string
+		answer     string
+		status     int
+
+		fromSubscription int64
+		fromWallet       int
+		unsent           bool
+	}{
+		{name: "the subscription covers them", left: 100_000, wallet: 1_000_000, answer: four, fromSubscription: 40_000},
+		{name: "the wallet covers the rest", left: 25_000, wallet: 1_000_000, answer: four, fromSubscription: 25_000, fromWallet: 15_000},
+		{name: "the wallet covers exactly the rest", left: 25_000, wallet: 15_000, answer: four, fromSubscription: 25_000, fromWallet: 15_000},
+		{name: "one image delivered", left: 25_000, wallet: 1_000_000, answer: oneOfFour, fromSubscription: 10_000},
+		{name: "no image delivered", left: 25_000, wallet: 1_000_000, answer: allFiltered, status: http.StatusBadRequest},
+		{name: "retried on a chat channel", model: "retried", left: 25_000, wallet: 1_000_000, fromSubscription: 10_000},
+		{name: "the wallet cannot cover the rest", left: 25_000, wallet: 14_999, status: http.StatusForbidden, unsent: true},
+		{name: "the plan does not allow the wallet", left: 25_000, wallet: 1_000_000, strict: true, status: http.StatusForbidden, unsent: true},
+		{name: "the user does not allow the wallet", left: 25_000, wallet: 1_000_000, preference: "subscription_only", status: http.StatusForbidden, unsent: true},
+	} {
+		for _, pricing := range []string{"fixed", "expr"} {
+			t.Run("imagen chat, "+tc.name+"/"+pricing, func(t *testing.T) {
+				require.NoError(t, model.DB.Model(&user).Updates(map[string]any{"quota": tc.wallet, "setting": encode(dto.UserSetting{BillingPreference: tc.preference})}).Error)
+				plan := &model.SubscriptionPlan{Title: "Images", DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1, TotalAmount: tc.left, AllowWalletOverflow: common.GetPointer(!tc.strict)}
+				require.NoError(t, model.DB.Create(plan).Error)
+				model.InvalidateSubscriptionPlanCache(plan.Id)
+				_, err := model.AdminBindSubscription(user.Id, plan.Id, "")
+				require.NoError(t, err)
+				var subscription model.UserSubscription
+				require.NoError(t, model.DB.Where("user_id = ?", user.Id).Take(&subscription).Error)
+				t.Cleanup(func() {
+					_, err := model.AdminDeleteUserSubscription(subscription.Id)
+					require.NoError(t, err)
+				})
+				mu.Lock()
+				answer, bodies = tc.answer, nil
+				mu.Unlock()
+				recorder := httptest.NewRecorder()
+				request := httptest.NewRequest(http.MethodPost, chat, strings.NewReader(`{"model":"`+cmp.Or(tc.model, "vertex")+"-"+pricing+`","messages":[{"role":"user","content":"a cat"}],"n":4}`))
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("Authorization", "Bearer rebuiltimageskey")
+				engine.ServeHTTP(recorder, request)
+				assert.Equal(t, cmp.Or(tc.status, http.StatusOK), recorder.Code, recorder.Body.String())
+				mu.Lock()
+				assert.Equal(t, tc.unsent, len(bodies) == 0)
+				mu.Unlock()
+
+				require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+				left, err := model.GetUserQuota(user.Id, true)
+				require.NoError(t, err)
+				assert.Equal(t, tc.fromWallet, tc.wallet-left)
+				require.NoError(t, model.DB.Take(&subscription, subscription.Id).Error)
+				assert.Equal(t, tc.fromSubscription, subscription.AmountUsed)
+				var rows []model.Log
+				require.NoError(t, model.LOG_DB.Where("request_id = ? AND type = ?", recorder.Header().Get(common.RequestIdKey), model.LogTypeConsume).Find(&rows).Error)
+				if tc.status != 0 {
+					assert.Empty(t, rows)
+					return
+				}
+				require.Len(t, rows, 1)
+				var paid struct {
+					Subscription int64 `json:"subscription_consumed"`
+					Wallet       int   `json:"wallet_quota_deducted"`
+				}
+				require.NoError(t, common.UnmarshalJsonStr(rows[0].Other, &paid))
+				assert.Equal(t, tc.fromSubscription+int64(tc.fromWallet), int64(rows[0].Quota))
+				assert.Equal(t, tc.fromSubscription, paid.Subscription)
+				assert.Equal(t, tc.fromWallet, paid.Wallet)
 			})
 		}
 	}

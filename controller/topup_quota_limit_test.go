@@ -751,7 +751,7 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 			}
 			setupTopUpPromotionTest(t, "[]")
 			db := modelManagementDB(t, dialect.kind, dsn)
-			require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}, &model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.UserSubscription{}, &model.InviteCommission{}, &model.InviteReward{}, &model.BonusGrant{}))
+			require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}, &model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.InviteCommission{}, &model.InviteReward{}, &model.BonusGrant{}))
 			previousSecret, previousCommission := setting.StripeWebhookSecret, operation_setting.GetInviteCommissionSettings()
 			t.Cleanup(func() {
 				setting.StripeWebhookSecret = previousSecret
@@ -801,6 +801,22 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 			invoice := func(id string, reason string, subscription string) string {
 				return fmt.Sprintf(`{"id":%q,"object":"invoice","billing_reason":%q,"customer":"cus_1","amount_paid":2000,"currency":"usd",%s}`, id, reason, subscription)
 			}
+			// renewal is a renewal's invoice with its lines, before and since API
+			// version 2025-03-31: what an earlier change of the plan still costs, a
+			// one-time item, and the subscription for the period that has begun.
+			renewal := func(id string, subscription string, paid int, currency string, priceId string, periodEnd int64) []string {
+				const object = `{"id":%q,"object":"invoice","billing_reason":"subscription_cycle","customer":"cus_1","amount_paid":%d,"currency":%q,%s,"lines":{"object":"list","data":[%s]}}`
+				before := fmt.Sprintf(`{"type":"invoiceitem","proration":true,"price":{"id":"price_other"},"period":{"start":1,"end":4102444800}},
+					{"type":"subscription","proration":true,"price":{"id":"price_other"},"period":{"start":1,"end":4102444800}},
+					{"type":"subscription","proration":false,"price":{"id":%q},"period":{"start":%d,"end":%d}}`, priceId, common.GetTimestamp()-3600, periodEnd)
+				since := fmt.Sprintf(`{"parent":{"type":"invoice_item_details","invoice_item_details":{"proration":false},"subscription_item_details":null},"pricing":{"type":"price_details","price_details":{"price":"price_other"}},"period":{"start":1,"end":4102444800}},
+					{"parent":{"type":"subscription_item_details","invoice_item_details":null,"subscription_item_details":{"proration":true}},"pricing":{"type":"price_details","price_details":{"price":"price_other"}},"period":{"start":1,"end":4102444800}},
+					{"parent":{"type":"subscription_item_details","invoice_item_details":null,"subscription_item_details":{"proration":false}},"pricing":{"type":"price_details","price_details":{"price":%q}},"period":{"start":%d,"end":%d}}`, priceId, common.GetTimestamp()-3600, periodEnd)
+				return []string{
+					fmt.Sprintf(object, id+"_before", paid, currency, topLevel(subscription), before),
+					fmt.Sprintf(object, id+"_since", paid, currency, inParent(subscription), since),
+				}
+			}
 
 			type buyer struct {
 				id, inviter  int
@@ -808,17 +824,24 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 				order        model.SubscriptionOrder
 				subscription string // at Stripe
 			}
-			// buy has a new user, invited by another, pay a plan that each user can
-			// buy once.
-			buy := func(t *testing.T) buyer {
+			// newPlan is a plan that each user can buy once.
+			newPlan := func(t *testing.T, change func(*model.SubscriptionPlan)) *model.SubscriptionPlan {
+				t.Helper()
+				plan := &model.SubscriptionPlan{Title: "Monthly", PriceAmount: 20, DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1, Enabled: true, TotalAmount: 1000, MaxPurchasePerUser: 1, StripePriceId: "price_" + common.GetRandomString(12)}
+				if change != nil {
+					change(plan)
+				}
+				require.NoError(t, db.Create(plan).Error)
+				model.InvalidateSubscriptionPlanCache(plan.Id)
+				return plan
+			}
+			// buyPlan has a new user, invited by another, pay plan.
+			buyPlan := func(t *testing.T, plan *model.SubscriptionPlan) buyer {
 				t.Helper()
 				inviter := &model.User{Username: "i" + common.GetRandomString(10), AffCode: common.GetRandomString(12), Group: "default", Status: common.UserStatusEnabled}
 				require.NoError(t, db.Create(inviter).Error)
 				user := &model.User{Username: "b" + common.GetRandomString(10), AffCode: common.GetRandomString(12), Group: "default", Status: common.UserStatusEnabled, InviterId: inviter.Id}
 				require.NoError(t, db.Create(user).Error)
-				plan := &model.SubscriptionPlan{Title: "Monthly", PriceAmount: 20, DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1, Enabled: true, TotalAmount: 1000, MaxPurchasePerUser: 1, StripePriceId: "price_monthly"}
-				require.NoError(t, db.Create(plan).Error)
-				model.InvalidateSubscriptionPlanCache(plan.Id)
 				ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/api/subscription/stripe/pay", SubscriptionStripePayRequest{PlanId: plan.Id}, user.Id)
 				SubscriptionRequestStripePay(ctx)
 				require.Contains(t, recorder.Body.String(), `"message":"success"`)
@@ -828,6 +851,9 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 				require.Equal(t, http.StatusOK, send("checkout.session.completed", fmt.Sprintf(`{"client_reference_id":%q,"customer":"cus_1","mode":"subscription","status":"complete","payment_status":"paid","subscription":%q}`, bought.order.TradeNo, bought.subscription)))
 				return bought
 			}
+			buy := func(t *testing.T) buyer { return buyPlan(t, newPlan(t, nil)) }
+			// Stripe charges about an hour after a period ends.
+			const grace = 6 * 60 * 60
 			subscriptions := func(t *testing.T, userId int) (rows []model.UserSubscription) {
 				t.Helper()
 				require.NoError(t, db.Where("user_id = ?", userId).Order("id").Find(&rows).Error)
@@ -862,7 +888,7 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 					assert.EqualValues(t, 1000, renewed.AmountTotal)
 					assert.Zero(t, renewed.AmountUsed)
 					assert.InDelta(t, common.GetTimestamp(), renewed.StartTime, 60)
-					assert.Equal(t, time.Unix(renewed.StartTime, 0).AddDate(0, 1, 0).Unix(), renewed.EndTime)
+					assert.Equal(t, time.Unix(renewed.StartTime, 0).AddDate(0, 1, 0).Unix()+grace, renewed.EndTime)
 				}
 
 				var orders []model.SubscriptionOrder
@@ -888,6 +914,158 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 				assert.EqualValues(t, 3, commissions)
 				require.NoError(t, db.Model(&model.Log{}).Where("user_id = ? AND type = ? AND content LIKE ?", bought.id, model.LogTypeTopup, "Subscription purchased%").Count(&logs).Error)
 				assert.EqualValues(t, 3, logs)
+			})
+
+			t.Run("a period lasts as long as Stripe charged for", func(t *testing.T) {
+				bought := buy(t)
+				first := subscriptions(t, bought.id)[0]
+				assert.Equal(t, time.Unix(first.StartTime, 0).AddDate(0, 1, 0).Unix()+grace, first.EndTime)
+				// Bought on the 31st, renewed on the 28th: Stripe's next charge is 31 days away.
+				periodEnd := common.GetTimestamp() + 31*86400 - 3600
+				for i, object := range renewal("in_period_"+bought.subscription, bought.subscription, 2000, "usd", bought.plan.StripePriceId, periodEnd) {
+					assert.Equal(t, http.StatusOK, send("invoice.paid", object))
+					rows := subscriptions(t, bought.id)
+					require.Len(t, rows, i+2)
+					assert.Equal(t, periodEnd+grace, rows[i+1].EndTime)
+					assert.InDelta(t, common.GetTimestamp(), rows[i+1].StartTime, 60)
+				}
+				// Sent again after the period: the buyer still gets what was paid.
+				for i, object := range renewal("in_late_"+bought.subscription, bought.subscription, 2000, "usd", bought.plan.StripePriceId, common.GetTimestamp()-1) {
+					assert.Equal(t, http.StatusOK, send("invoice.paid", object))
+					rows := subscriptions(t, bought.id)
+					require.Len(t, rows, i+4)
+					assert.Equal(t, time.Unix(rows[i+3].StartTime, 0).AddDate(0, 1, 0).Unix()+grace, rows[i+3].EndTime)
+				}
+			})
+
+			t.Run("what Stripe does not charge again ends with its period", func(t *testing.T) {
+				plan := newPlan(t, func(plan *model.SubscriptionPlan) { plan.MaxPurchasePerUser = 0 })
+				user := &model.User{Username: "o" + common.GetRandomString(10), AffCode: common.GetRandomString(12), Group: "default", Status: common.UserStatusEnabled, Quota: 20 * 500000}
+				require.NoError(t, db.Create(user).Error)
+				for i, provider := range []string{model.PaymentProviderEpay, model.PaymentProviderCreem, model.PaymentProviderWaffoPancake} {
+					tradeNo := fmt.Sprintf("other_%d_%d", user.Id, i)
+					require.NoError(t, (&model.SubscriptionOrder{UserId: user.Id, PlanId: plan.Id, Money: 20, TradeNo: tradeNo, PaymentMethod: provider, PaymentProvider: provider, Status: common.TopUpStatusPending}).Insert())
+					require.NoError(t, model.CompleteSubscriptionOrder(tradeNo, "", provider, ""))
+				}
+				quotaSetting := operation_setting.GetQuotaSetting()
+				previousBalancePay := quotaSetting.EnableSubscriptionBalancePay
+				t.Cleanup(func() { quotaSetting.EnableSubscriptionBalancePay = previousBalancePay })
+				quotaSetting.EnableSubscriptionBalancePay = true
+				require.NoError(t, model.PurchaseSubscriptionWithBalance(user.Id, plan.Id))
+				_, err := model.AdminBindSubscription(user.Id, plan.Id, "")
+				require.NoError(t, err)
+				rows := subscriptions(t, user.Id)
+				require.Len(t, rows, 5)
+				for _, row := range rows {
+					assert.Equal(t, time.Unix(row.StartTime, 0).AddDate(0, 1, 0).Unix(), row.EndTime, row.Source)
+				}
+			})
+
+			t.Run("the plan and the money are those Stripe charged", func(t *testing.T) {
+				large := newPlan(t, func(plan *model.SubscriptionPlan) {
+					plan.PriceAmount, plan.TotalAmount, plan.UpgradeGroup = 100, 50_000_000, "vip"
+				})
+				small := newPlan(t, func(plan *model.SubscriptionPlan) {
+					plan.PriceAmount, plan.TotalAmount, plan.UpgradeGroup = 5, 2_000_000, "basic"
+				})
+				newPlan(t, func(plan *model.SubscriptionPlan) { plan.StripePriceId = "" })
+				bought := buyPlan(t, large)
+				periodEnd := common.GetTimestamp() + 30*86400
+				logged := &strings.Builder{}
+				previousWriter := gin.DefaultErrorWriter
+				gin.DefaultErrorWriter = logged
+				t.Cleanup(func() { gin.DefaultErrorWriter = previousWriter })
+				for i, charged := range []struct {
+					name     string
+					priceId  string
+					paid     int
+					currency string
+					plan     *model.SubscriptionPlan
+					money    float64
+					warned   bool
+				}{
+					{"the same plan", large.StripePriceId, 10000, "usd", large, 100, false},
+					{"the same plan with a coupon", large.StripePriceId, 7550, "usd", large, 75.5, false},
+					{"a free month", large.StripePriceId, 0, "usd", large, 0, false},
+					{"the same plan in another currency", large.StripePriceId, 1500000, "jpy", large, 100, false},
+					{"another plan", small.StripePriceId, 500, "usd", small, 5, false},
+					{"another plan in another currency", small.StripePriceId, 460, "eur", small, 5, false},
+					{"the old price of the plan", "price_old", 9000, "usd", large, 90, true},
+					{"a line without a price", "", 9000, "usd", large, 90, false},
+				} {
+					for j, object := range renewal(fmt.Sprintf("in_charged_%d_%s", i, bought.subscription), bought.subscription, charged.paid, charged.currency, charged.priceId, periodEnd) {
+						logged.Reset()
+						assert.Equal(t, http.StatusOK, send("invoice.paid", object), charged.name)
+						rows := subscriptions(t, bought.id)
+						require.Len(t, rows, 2*i+j+2, charged.name)
+						got := rows[len(rows)-1]
+						assert.Equal(t, [2]int64{int64(charged.plan.Id), charged.plan.TotalAmount}, [2]int64{int64(got.PlanId), got.AmountTotal}, charged.name)
+						assert.Equal(t, periodEnd+grace, got.EndTime, charged.name)
+						var order model.SubscriptionOrder
+						require.NoError(t, db.Where("user_id = ?", bought.id).Order("id desc").First(&order).Error)
+						assert.Equal(t, charged.plan.Id, order.PlanId, charged.name)
+						assert.InDelta(t, charged.money, order.Money, 1e-9, charged.name)
+						var topUp model.TopUp
+						require.NoError(t, db.Where("trade_no = ?", order.TradeNo).Take(&topUp).Error)
+						assert.InDelta(t, charged.money, topUp.Money, 1e-9, charged.name)
+						var commissions []model.InviteCommission
+						require.NoError(t, db.Where("ref_type = ? AND ref_id = ?", model.InviteCommissionRefSubscription, order.Id).Find(&commissions).Error)
+						if charged.money == 0 {
+							assert.Empty(t, commissions, charged.name)
+						} else if assert.Len(t, commissions, 1, charged.name) {
+							assert.Equal(t, int64(charged.money*500000), commissions[0].BaseQuota, charged.name)
+						}
+						warning := strings.Contains(logged.String(), "[WARN]") && strings.Contains(logged.String(), "price_old") && strings.Contains(logged.String(), large.StripePriceId)
+						assert.Equal(t, charged.warned, warning, "%s: %s", charged.name, logged.String())
+					}
+				}
+			})
+
+			// With the grace the old plan still runs when the new one begins.
+			t.Run("a changed plan changes the group, and its end gives the first one back", func(t *testing.T) {
+				vip := newPlan(t, func(plan *model.SubscriptionPlan) { plan.UpgradeGroup = "vip" })
+				pro := newPlan(t, func(plan *model.SubscriptionPlan) { plan.UpgradeGroup = "pro" })
+				bought := buyPlan(t, vip)
+				group := func() (group string) {
+					var user model.User
+					require.NoError(t, db.Take(&user, bought.id).Error)
+					return user.Group
+				}
+				assert.Equal(t, "vip", group())
+				assert.Equal(t, http.StatusOK, send("invoice.paid", renewal("in_group_"+bought.subscription, bought.subscription, 2000, "usd", pro.StripePriceId, common.GetTimestamp()+30*86400)[0]))
+				assert.Equal(t, "pro", group())
+				rows := subscriptions(t, bought.id)
+				require.Len(t, rows, 2)
+				for i, want := range []string{"pro", "default"} {
+					require.NoError(t, db.Model(&model.UserSubscription{}).Where("id = ?", rows[i].Id).Update("end_time", common.GetTimestamp()-10+int64(i)).Error)
+					_, err := model.ExpireDueSubscriptions(10)
+					require.NoError(t, err)
+					assert.Equal(t, want, group())
+				}
+			})
+
+			// The quota of a period is given once: the grace only lets the buyer use
+			// what is left of it.
+			t.Run("no quota is given anew in the grace", func(t *testing.T) {
+				const week = 7 * 86400
+				bought := buyPlan(t, newPlan(t, func(plan *model.SubscriptionPlan) {
+					plan.DurationUnit, plan.CustomSeconds = model.SubscriptionDurationCustom, week
+					plan.QuotaResetPeriod, plan.QuotaResetCustomSeconds = model.SubscriptionResetCustom, week
+				}))
+				start := common.GetTimestamp()
+				assert.Equal(t, http.StatusOK, send("invoice.paid", renewal("in_reset_"+bought.subscription, bought.subscription, 2000, "usd", bought.plan.StripePriceId, start+week)[0]))
+				rows := subscriptions(t, bought.id)
+				require.Len(t, rows, 2)
+				for _, row := range rows {
+					assert.Zero(t, row.NextResetTime, row.Source)
+					// The period ended an hour ago and its quota is used up.
+					require.NoError(t, db.Model(&model.UserSubscription{}).Where("id = ?", row.Id).Updates(map[string]any{"start_time": row.StartTime - week - 3600, "end_time": row.EndTime - week - 3600, "amount_used": 1000}).Error)
+				}
+				_, err := model.PreConsumeUserSubscription("grace-"+bought.subscription, bought.id, "m", 0, 1)
+				assert.ErrorIs(t, err, model.ErrSubscriptionQuotaInsufficient)
+				require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ?", bought.id).Update("amount_used", 400).Error)
+				_, err = model.PreConsumeUserSubscription("rest-"+bought.subscription, bought.id, "m", 0, 1)
+				assert.NoError(t, err)
 			})
 
 			t.Run("an order from before payment_provider existed", func(t *testing.T) {
@@ -938,7 +1116,9 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 				results := make([]error, 6)
 				var servers sync.WaitGroup
 				for i := range results {
-					servers.Go(func() { results[i] = model.RenewStripeSubscription(&bought.order, id, "") })
+					servers.Go(func() {
+						results[i] = model.RenewStripeSubscription(&bought.order, model.StripeRenewal{InvoiceId: id, PlanId: bought.plan.Id, Money: 20})
+					})
 				}
 				servers.Wait()
 				for _, err := range results {

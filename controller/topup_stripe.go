@@ -337,8 +337,8 @@ func fulfillOrder(ctx context.Context, event stripe.Event, referenceId string, c
 // every other invoice of the account here too. An endpoint may subscribe to
 // both events of a paid invoice.
 func invoicePaid(ctx context.Context, event stripe.Event, callerIp string) error {
-	// The API version of the endpoint decides where the subscription is: it moved
-	// into parent with 2025-03-31.
+	// The API version of the endpoint decides where the subscription and the price
+	// of a line are: they moved with 2025-03-31.
 	var invoice struct {
 		ID            string                      `json:"id"`
 		BillingReason stripe.InvoiceBillingReason `json:"billing_reason"`
@@ -351,6 +351,29 @@ func invoicePaid(ctx context.Context, event stripe.Event, callerIp string) error
 				Subscription string `json:"subscription"`
 			} `json:"subscription_details"`
 		} `json:"parent"`
+		Lines struct {
+			Data []struct {
+				Type      string `json:"type"`
+				Proration bool   `json:"proration"`
+				Period    struct {
+					End int64 `json:"end"`
+				} `json:"period"`
+				Price struct {
+					ID string `json:"id"`
+				} `json:"price"`
+				Parent struct {
+					Type                    string `json:"type"`
+					SubscriptionItemDetails struct {
+						Proration bool `json:"proration"`
+					} `json:"subscription_item_details"`
+				} `json:"parent"`
+				Pricing struct {
+					PriceDetails struct {
+						Price string `json:"price"`
+					} `json:"price_details"`
+				} `json:"pricing"`
+			} `json:"data"`
+		} `json:"lines"`
 	}
 	if err := common.Unmarshal(event.Data.Raw, &invoice); err != nil {
 		logger.LogError(ctx, common.LogText("Stripe invoice cannot be read event_type=%s client_ip=%s error=%q", string(event.Type), callerIp, err.Error()))
@@ -396,15 +419,50 @@ func invoicePaid(ctx context.Context, event stripe.Event, callerIp string) error
 		return nil
 	}
 
-	payload := map[string]any{
+	// The line of the subscription itself names the period and the price that were
+	// charged. An invoice can also bill one-time items and, as prorations, what an
+	// earlier change of the subscription still costs.
+	charged := model.StripeRenewal{InvoiceId: invoice.ID, PlanId: order.PlanId, Money: order.Money}
+	priceId := ""
+	for _, line := range invoice.Lines.Data {
+		if line.Type != "subscription" && line.Parent.Type != "subscription_item_details" || line.Proration || line.Parent.SubscriptionItemDetails.Proration {
+			continue
+		}
+		charged.PeriodEnd, priceId = line.Period.End, cmp.Or(line.Price.ID, line.Pricing.PriceDetails.Price)
+		break
+	}
+	// The subscription can be moved to another price at Stripe. A price that no
+	// plan has is mostly an old one of the same plan, which subscribers keep
+	// after its owner has raised the price.
+	plan, err := model.FindStripePricePlan(priceId, order.PlanId)
+	if err != nil {
+		logger.LogError(ctx, common.LogText("Stripe renewal processing failed invoice=%s subscription=%s first_trade_no=%s client_ip=%s error=%q", invoice.ID, subscriptionId, referenceId, callerIp, err.Error()))
+		return err
+	}
+	if plan != nil && plan.Id != order.PlanId {
+		charged.PlanId, charged.Money = plan.Id, plan.PriceAmount
+	} else if plan == nil && priceId != "" {
+		planPriceId := ""
+		if bought, err := model.GetSubscriptionPlanById(order.PlanId); err == nil {
+			planPriceId = bought.StripePriceId
+		}
+		logger.LogWarn(ctx, common.LogText("Stripe renewal has a price that no plan has, the plan first bought is renewed invoice=%s subscription=%s price=%s plan_id=%d plan_price=%s client_ip=%s", invoice.ID, subscriptionId, priceId, order.PlanId, planPriceId, callerIp))
+	}
+	// Orders are in USD. What another currency is worth in it is not known here,
+	// so the price of the plan stands for it.
+	if strings.EqualFold(invoice.Currency, string(stripe.CurrencyUSD)) {
+		charged.Money = decimal.New(invoice.AmountPaid, -2).InexactFloat64()
+	}
+
+	charged.ProviderPayload = common.GetJsonString(map[string]any{
 		"customer":       invoice.Customer,
 		"amount_paid":    invoice.AmountPaid,
 		"currency":       strings.ToUpper(invoice.Currency),
 		"event_type":     string(event.Type),
 		"subscription":   subscriptionId,
 		"first_trade_no": referenceId,
-	}
-	if err := model.RenewStripeSubscription(order, invoice.ID, common.GetJsonString(payload)); err != nil {
+	})
+	if err := model.RenewStripeSubscription(order, charged); err != nil {
 		logger.LogError(ctx, common.LogText("Stripe renewal processing failed invoice=%s subscription=%s first_trade_no=%s client_ip=%s error=%q", invoice.ID, subscriptionId, referenceId, callerIp, err.Error()))
 		return err
 	}
