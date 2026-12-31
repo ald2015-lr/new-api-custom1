@@ -98,6 +98,13 @@ Anthropic 的独立缓存计数语义不采用这一 OpenAI 图片拆分。
 文本/图片日志的 `cache_tokens` 继续保留上游缓存总量。Images 的 `output_tokens` 是图片输出，
 内置图片价格使用 `c`，无需上游额外报告 `output_tokens_details.image_tokens`。
 
+#### Realtime 会话
+
+一个会话的用量是各次回答用量之和，边用边扣和结束时的结算按同一个表达式计价。上游的 `input_tokens`
+是文本、音频、图片输入之和，`cached_tokens` 是其中命中缓存的部分，所以缓存的音频同时计在 `audio_tokens` 里。
+表达式同时引用 `cr` 和 `ai` 时，缓存的音频（`cached_tokens_details.audio_tokens`）只算 `cr`，不再算 `ai`；
+上游没有给出这项明细时，`ai` 最多为没有命中缓存的输入数量。图片输入不单独拆分，留在 `p`。
+
 ### 旧定价转换
 
 旧倍率和旧按次模式仍可运行，管理界面标记为弃用，新建定价默认使用表达式。

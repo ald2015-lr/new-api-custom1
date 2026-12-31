@@ -113,11 +113,28 @@ func realtimeSessionQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	if relayInfo.PriceData.UsePrice {
 		billable = usage.OutputTokens > 0 || requestAnswered(ctx, relayInfo)
 	}
-	tiered, quota, result := TryTieredSettle(relayInfo, billingexpr.TokenParams{
-		P:   float64(usage.InputTokens),
-		C:   float64(usage.OutputTokens),
-		Len: float64(usage.InputTokens),
-	})
+	var usedVars map[string]bool
+	if snap := relayInfo.TieredBillingSnapshot; snap != nil {
+		usedVars = billingexpr.UsedVarsByHash(snap.ExprString, snap.ExprHash)
+	}
+	input := usage.InputTokenDetails
+	if usedVars["cr"] {
+		// Cached audio counts in cached_tokens and in audio_tokens. It is paid at
+		// the cache price, so it leaves the audio input. When the upstream does not
+		// say how much of the cache is audio, the audio input is at most what was
+		// not cached.
+		if cached := input.CachedTokensDetails; cached != nil && cached.AudioTokens != nil {
+			input.AudioTokens -= max(*cached.AudioTokens, 0)
+		}
+		input.AudioTokens = max(min(input.AudioTokens, usage.InputTokens-input.CachedTokens), 0)
+	}
+	tiered, quota, result := TryTieredSettle(relayInfo, BuildTieredTokenParams(&dto.Usage{
+		PromptTokens:           usage.InputTokens,
+		CompletionTokens:       usage.OutputTokens,
+		TotalTokens:            usage.TotalTokens,
+		PromptTokensDetails:    input,
+		CompletionTokenDetails: usage.OutputTokenDetails,
+	}, false, usedVars))
 	if !billable {
 		return 0, false, result
 	}
@@ -194,6 +211,8 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usa
 		completionRatio.InexactFloat64(), audioRatio.InexactFloat64(), audioCompletionRatio.InexactFloat64(), modelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	if tieredResult != nil {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
+		// Unlike the ratios, the expression can price cached input.
+		other.SetPublic("cache_tokens", usage.InputTokenDetails.CachedTokens)
 	}
 	attachQuotaSaturation(ctx, relayInfo, other)
 	attachSettlementFailure(relayInfo, other)

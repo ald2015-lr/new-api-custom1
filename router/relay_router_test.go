@@ -6670,6 +6670,140 @@ func TestConsumeLogShowsToolUse(t *testing.T) {
 	}
 }
 
+// panicOnMarker is the client's connection on a gateway with a bug: writing an
+// answer that contains panicMarker panics.
+type panicOnMarker struct{ gin.ResponseWriter }
+
+const panicMarker = "the bug of this test"
+
+func (w panicOnMarker) Write(data []byte) (int, error) {
+	if bytes.Contains(data, []byte(panicMarker)) {
+		panic("answer writer broke")
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+// A request that ends without an answer costs nothing, also on a channel type
+// that cannot take it and when the gateway itself panics. A panic after the
+// settlement gives nothing back.
+func TestFailedRelayGivesTheReservationBack(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}))
+	require.NoError(t, i18n.Init())
+	logConsume, batchUpdate, retryTimes := common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes
+	savedPrices := ratio_setting.ModelPrice2JSONString()
+	// What a request gave back is written in the background.
+	settled := func() bool { return gopool.WorkerCount() == 0 }
+	t.Cleanup(func() {
+		assert.Eventually(t, settled, 5*time.Second, 5*time.Millisecond)
+		common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes = logConsume, batchUpdate, retryTimes
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+	})
+	common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes = true, false, 1
+
+	const start, price = 1_000_000, 50_000 // $2, of which the request costs $0.10; less than what is trusted without a reservation
+	const answer = `{"id":"c","choices":[{"index":0,"message":{"role":"assistant","content":"%s"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`
+	var received atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Header.Get("Authorization") {
+		case "Bearer fails":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":{"message":"upstream is down"}}`)
+		case "Bearer panics":
+			_, _ = fmt.Fprintf(w, answer, panicMarker)
+		default:
+			_, _ = fmt.Fprintf(w, answer, "hi")
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	user := model.User{Id: 7000000 + int(relayRouterTestUsers.Add(1)), Username: "refunded-user", Status: common.UserStatusEnabled, Group: "default", Quota: start}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "refundedtestkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, RemainQuota: start}
+	require.NoError(t, model.DB.Create(&token).Error)
+
+	engine := gin.New()
+	engine.Use(middleware.PanicRecover(), middleware.RequestId(), func(c *gin.Context) { c.Writer = panicOnMarker{c.Writer} })
+	SetRelayRouter(engine)
+	SetTaskPluginProtocolRouter(engine)
+
+	// serve sends one request to the channels, the first of which has the highest
+	// priority.
+	type target struct {
+		channelType int
+		key         string
+	}
+	serve := func(t *testing.T, modelName, path string, targets ...target) *httptest.ResponseRecorder {
+		encodedPrices, err := common.Marshal(map[string]float64{modelName: 0.1})
+		require.NoError(t, err)
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(string(encodedPrices)))
+		for i, target := range targets {
+			priority := int64(len(targets) - i)
+			channel := model.Channel{Name: modelName, Key: target.key, Status: common.ChannelStatusEnabled, Type: target.channelType, Group: "default", Models: modelName, BaseURL: &upstream.URL, Priority: &priority}
+			require.NoError(t, model.DB.Create(&channel).Error)
+			require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: modelName, Group: "default", Enabled: true, Priority: &priority}).Error)
+		}
+		require.NoError(t, model.DB.Model(&user).Updates(map[string]any{"quota": start, "used_quota": 0}).Error)
+		require.NoError(t, model.DB.Model(&token).Updates(map[string]any{"remain_quota": start, "used_quota": 0}).Error)
+		received.Store(0)
+		recorder := httptest.NewRecorder()
+		request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, modelName)))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer "+token.Key)
+		engine.ServeHTTP(recorder, request)
+		require.Eventually(t, settled, 5*time.Second, 5*time.Millisecond)
+		return recorder
+	}
+	assertPaid := func(t *testing.T, want int) {
+		var paidBy model.User
+		require.NoError(t, model.DB.First(&paidBy, user.Id).Error)
+		var paidWith model.Token
+		require.NoError(t, model.DB.First(&paidWith, token.Id).Error)
+		assert.Equal(t, [3]int{start - want, start - want, want}, [3]int{paidBy.Quota, paidWith.RemainQuota, paidWith.UsedQuota}, "wallet, token and what the token used")
+	}
+
+	for name, channelType := range map[string]int{
+		"baidu": constant.ChannelTypeBaidu, "cloudflare": constant.ChannelCloudflare, "cohere": constant.ChannelTypeCohere, "dify": constant.ChannelTypeDify,
+		"jina": constant.ChannelTypeJina, "mistral": constant.ChannelTypeMistral, "mokaai": constant.ChannelTypeMokaAI, "palm": constant.ChannelTypePaLM,
+		"tencent": constant.ChannelTypeTencent, "xunfei": constant.ChannelTypeXunfei, "zhipu": constant.ChannelTypeZhipu,
+	} {
+		t.Run("claude request on a "+name+" channel", func(t *testing.T) {
+			recorder := serve(t, "claude-on-"+name, "/v1/messages", target{channelType, "1|2|3"})
+			require.Equal(t, http.StatusInternalServerError, recorder.Code)
+			assert.JSONEq(t, fmt.Sprintf(`{"type":"error","error":{"type":"new_api_error","message":"%s channel: /v1/messages endpoint not supported (request id: %s)"}}`, name, recorder.Header().Get(common.RequestIdKey)), recorder.Body.String())
+			assert.Zero(t, received.Load(), "requests upstream")
+			assertPaid(t, 0)
+		})
+	}
+
+	const chat = "/v1/chat/completions"
+	t.Run("panic in the first attempt", func(t *testing.T) {
+		recorder := serve(t, "panic-first", chat, target{constant.ChannelTypeOpenAI, "panics"})
+		assert.Equal(t, http.StatusInternalServerError, recorder.Code)
+		assert.Contains(t, recorder.Body.String(), "Panic detected, error: answer writer broke")
+		assertPaid(t, 0)
+	})
+	t.Run("panic in the second attempt", func(t *testing.T) {
+		recorder := serve(t, "panic-second", chat, target{constant.ChannelTypeOpenAI, "fails"}, target{constant.ChannelTypeOpenAI, "panics"})
+		assert.Contains(t, recorder.Body.String(), "Panic detected, error: answer writer broke")
+		assert.EqualValues(t, 2, received.Load(), "requests upstream")
+		assertPaid(t, 0)
+	})
+	t.Run("panic after the settlement", func(t *testing.T) {
+		const callback = "test:broken_consume_log"
+		require.NoError(t, model.LOG_DB.Callback().Create().Before("gorm:begin_transaction").Register(callback, func(tx *gorm.DB) {
+			if row, ok := tx.Statement.Dest.(*model.Log); ok && row.Type == model.LogTypeConsume {
+				panic("log writer broke")
+			}
+		}))
+		defer func() { require.NoError(t, model.LOG_DB.Callback().Create().Remove(callback)) }()
+		recorder := serve(t, "panic-settled", chat, target{constant.ChannelTypeOpenAI, "answers"})
+		assert.Contains(t, recorder.Body.String(), "Panic detected, error: log writer broke")
+		assertPaid(t, price)
+	})
+}
+
 // A consume log without output tokens says whether the client got an answer
 // all the same: the empty response refund pays for the others only.
 func TestConsumeLogSaysWhetherTheRequestWasAnswered(t *testing.T) {

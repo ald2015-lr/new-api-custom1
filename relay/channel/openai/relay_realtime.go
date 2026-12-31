@@ -343,6 +343,13 @@ func addRealtimeUsage(total *dto.RealtimeUsage, usage *dto.RealtimeUsage) {
 	total.InputTokens += usage.InputTokens
 	total.OutputTokens += usage.OutputTokens
 	total.InputTokenDetails.CachedTokens += usage.InputTokenDetails.CachedTokens
+	if details := usage.InputTokenDetails.CachedTokensDetails; details != nil && details.AudioTokens != nil {
+		audio := *details.AudioTokens
+		if before := total.InputTokenDetails.CachedTokensDetails; before != nil {
+			audio += *before.AudioTokens
+		}
+		total.InputTokenDetails.CachedTokensDetails = &dto.CachedTokenDetails{AudioTokens: &audio}
+	}
 	total.InputTokenDetails.TextTokens += usage.InputTokenDetails.TextTokens
 	total.InputTokenDetails.AudioTokens += usage.InputTokenDetails.AudioTokens
 	total.OutputTokenDetails.TextTokens += usage.OutputTokenDetails.TextTokens
