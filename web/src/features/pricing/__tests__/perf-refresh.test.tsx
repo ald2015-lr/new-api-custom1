@@ -40,6 +40,9 @@ import { ModelDetailsPerformance } from '../components/model-details-performance
 import type { PricingModel } from '../types'
 
 vi.mock('@visactor/react-vchart', () => ({ VChart: () => null }))
+vi.mock('@visactor/vchart', () => ({
+  ThemeManager: { setCurrentTheme: vi.fn() },
+}))
 
 vi.mock('@/components/layout', () => ({
   PublicLayout: (props: { children: ReactNode }) => <div>{props.children}</div>,

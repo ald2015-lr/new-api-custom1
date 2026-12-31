@@ -33,6 +33,9 @@ import { useModelSquarePerfSummary } from '../hooks/use-perf-summary'
 import type { PricingModel } from '../types'
 
 vi.mock('@visactor/react-vchart', () => ({ VChart: () => null }))
+vi.mock('@visactor/vchart', () => ({
+  ThemeManager: { setCurrentTheme: vi.fn() },
+}))
 
 const model: PricingModel = {
   id: 1,

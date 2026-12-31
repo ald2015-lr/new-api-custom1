@@ -43,6 +43,9 @@ import {
 import type { PricingModel, BillingUsageSchema } from '../types'
 
 vi.mock('@visactor/react-vchart', () => ({ VChart: () => null }))
+vi.mock('@visactor/vchart', () => ({
+  ThemeManager: { setCurrentTheme: vi.fn() },
+}))
 
 it('shows an explicit free request price alongside token prices with distinct units', () => {
   render(

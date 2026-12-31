@@ -23,6 +23,10 @@ import { MarketShareSection } from '../components/market-share-section'
 import { ModelsSection } from '../components/models-section'
 
 vi.mock('@visactor/react-vchart', () => ({ VChart: () => null }))
+// The theme is loaded in the background, and would still be after the test.
+vi.mock('@visactor/vchart', () => ({
+  ThemeManager: { setCurrentTheme: vi.fn() },
+}))
 
 // The server answers "week" with the last 7 days, one bar a day.
 it('describes the week as the last 7 days', () => {
