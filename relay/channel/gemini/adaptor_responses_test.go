@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/geminifreekey"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaymode "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -457,7 +458,7 @@ func TestFreeKeyModeSendsEachRequestToAKeyWithRoom(t *testing.T) {
 	t.Run("countTokens counts each content of a batch embedding, which counts per item", func(t *testing.T) {
 		f := newFreeKeyFixture(t, keys, nil)
 		c, info := f.request("gemini-embedding-001", on)
-		info.IsGeminiBatchEmbedding = true
+		info.RelayMode, info.Request, info.IsGeminiBatchEmbedding = relaymode.RelayModeGemini, &dto.GeminiBatchEmbeddingRequest{}, true
 		const batch = `{"requests":[{"model":"models/gemini-embedding-001","content":{"parts":[{"text":"a"}]}},{"model":"models/gemini-embedding-001","content":{"parts":[{"text":"b"}]}}]}`
 		f.google.generateAnswer = func(string) (int, string) { return http.StatusOK, `{"embeddings":[{"values":[1]},{"values":[2]}]}` }
 		_, err := doFreeKeyRequest(t, c, info, batch)

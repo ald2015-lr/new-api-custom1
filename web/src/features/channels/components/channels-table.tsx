@@ -682,6 +682,7 @@ export function ChannelsTable() {
                 title: t('Group'),
                 options: groupFilterOptions,
                 singleSelect: true,
+                translateOptionLabels: false,
               },
               ...(Number(typeCounts?.[CHANNEL_TYPE_NOVELAI]) > 0 ||
               novelaiV5Filter.length > 0

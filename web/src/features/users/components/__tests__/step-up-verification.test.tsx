@@ -126,10 +126,11 @@ afterEach(() => {
 
 it('deleting a user sends the request only with a single-use proof for that user', async () => {
   const proof = mockVerification('admin.user.delete', 'delete-proof')
-  const post = vi.spyOn(api, 'post').mockResolvedValue(proof)
-  const del = vi
-    .spyOn(api, 'delete')
-    .mockResolvedValue({ data: { success: true } })
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/verify') return proof
+    if (url === '/api/user/2/delete') return { data: { success: true } }
+    throw new Error(`Unexpected POST ${url}`)
+  })
   renderInProvider(
     <>
       <OpenDeleteDialog />
@@ -139,11 +140,12 @@ it('deleting a user sends the request only with a single-use proof for that user
   await userEvent.click(await screen.findByRole('button', { name: 'Delete' }))
   await screen.findByLabelText('Authenticator code or backup code')
   expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
-  expect(del).not.toHaveBeenCalled()
+  expect(post).not.toHaveBeenCalled()
   await completeTwoFactorVerification()
   await waitFor(() =>
-    expect(del).toHaveBeenCalledWith(
-      '/api/user/2',
+    expect(post).toHaveBeenCalledWith(
+      '/api/user/2/delete',
+      undefined,
       expect.objectContaining({
         headers: { 'X-Security-Proof': 'delete-proof' },
         singleUseAuthorization: true,
@@ -162,7 +164,7 @@ it('deleting a user sends the request only with a single-use proof for that user
 
 it('cancelling verification leaves the user untouched and returns to the confirmation', async () => {
   mockVerification('admin.user.delete', 'delete-proof')
-  const del = vi.spyOn(api, 'delete')
+  const post = vi.spyOn(api, 'post')
   renderInProvider(
     <>
       <OpenDeleteDialog />
@@ -173,7 +175,7 @@ it('cancelling verification leaves the user untouched and returns to the confirm
   await screen.findByLabelText('Authenticator code or backup code')
   await userEvent.keyboard('{Escape}')
   await screen.findByRole('alertdialog')
-  expect(del).not.toHaveBeenCalled()
+  expect(post).not.toHaveBeenCalled()
 })
 
 it('disabling a user from the row menu binds the proof to the user and action', async () => {
@@ -420,10 +422,11 @@ it.each(withoutRecharge)(
 
 it('an admin with billing read resets the 2FA of a user with a proof bound to that user', async () => {
   const proof = mockVerification('admin.user.2fa.disable', 'twofa-proof')
-  const post = vi.spyOn(api, 'post').mockResolvedValue(proof)
-  const del = vi
-    .spyOn(api, 'delete')
-    .mockResolvedValue({ data: { success: true } })
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/verify') return proof
+    if (url === '/api/user/2/2fa/disable') return { data: { success: true } }
+    throw new Error(`Unexpected POST ${url}`)
+  })
   await openRowMenu(adminViewer('admin'), target)
   expect(screen.getByRole('menuitem', { name: 'Reset Passkey' })).toBeVisible()
 
@@ -436,8 +439,9 @@ it('an admin with billing read resets the 2FA of a user with a proof bound to th
   await completeTwoFactorVerification()
 
   await waitFor(() =>
-    expect(del).toHaveBeenCalledWith(
-      '/api/user/2/2fa',
+    expect(post).toHaveBeenCalledWith(
+      '/api/user/2/2fa/disable',
+      undefined,
       expect.objectContaining({
         headers: { 'X-Security-Proof': 'twofa-proof' },
         singleUseAuthorization: true,
@@ -632,6 +636,7 @@ function mockRecentVerification(scope: string) {
   const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
     if (url === '/api/verify/session') return proof.promise
     if (url === '/api/user/manage') return { data: { success: true } }
+    if (url === '/api/user/2/delete') return { data: { success: true } }
     throw new Error(`Unexpected POST ${url}`)
   })
   return {
@@ -707,10 +712,9 @@ it('a confirmed deletion can no longer be cancelled while its remembered verific
   await waitFor(() => expect(earlier.post).toHaveBeenCalledOnce())
   page.unmount()
 
-  const { answer } = mockRecentVerification('admin.user.delete')
-  const del = vi
-    .spyOn(api, 'delete')
-    .mockResolvedValue({ data: { success: true } })
+  const { answer, post } = mockRecentVerification('admin.user.delete')
+  const deletions = () =>
+    post.mock.calls.filter(([url]) => url === '/api/user/2/delete')
   renderInProvider(
     <>
       <OpenDeleteDialog />
@@ -728,10 +732,10 @@ it('a confirmed deletion can no longer be cancelled while its remembered verific
   expect(screen.getByRole('alertdialog')).toBeVisible()
   await userEvent.keyboard('{Escape}')
   expect(screen.getByRole('alertdialog')).toBeVisible()
-  expect(del).not.toHaveBeenCalled()
+  expect(deletions()).toHaveLength(0)
 
   answer()
-  await waitFor(() => expect(del).toHaveBeenCalledOnce())
+  await waitFor(() => expect(deletions()).toHaveLength(1))
   await waitFor(() =>
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
   )

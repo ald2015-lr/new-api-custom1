@@ -127,7 +127,7 @@ func TestWebRouterAPIMissesAreJSON404WithoutCache(t *testing.T) {
 	}
 }
 
-func TestWebRouterSPAFallbackIsNoCacheHTML(t *testing.T) {
+func TestWebRouterSPAFallbackIsNeverStoredHTML(t *testing.T) {
 	engine := newWebRouterTest(t)
 
 	for _, path := range []string{"/", "/?utm=1", "/console/token", "/index.html"} {
@@ -139,7 +139,7 @@ func TestWebRouterSPAFallbackIsNoCacheHTML(t *testing.T) {
 			continue
 		}
 		assert.Equal(t, http.StatusOK, response.Code, path)
-		assert.Equal(t, "no-cache", response.Header().Get("Cache-Control"), path)
+		assert.Equal(t, "no-store", response.Header().Get("Cache-Control"), path)
 		assert.Contains(t, response.Header().Get("Content-Type"), "text/html", path)
 		assert.Equal(t, webRouterTestIndex, response.Body.String(), path)
 	}

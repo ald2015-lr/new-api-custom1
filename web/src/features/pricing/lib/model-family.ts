@@ -31,6 +31,7 @@ import type { ModelOrder, PricingModel } from '../types'
 import {
   getDynamicDisplayGroupRatio,
   getDynamicPricingSummary,
+  hasProviderGroups,
   isUnconfiguredTaskUsageModel,
   type DynamicPriceEntry,
   type DynamicPriceOptions,
@@ -118,11 +119,15 @@ export type ModelPricePoint =
     }
 
 /**
- * Why a model or a line has no comparable headline price: the price is not
- * configured, it is a special (non-tiered) expression, or it is another
- * dynamic price without a primary entry.
+ * Why a model or a line has no comparable headline price: no price applies to
+ * the group, the price is not configured, it is a special (non-tiered)
+ * expression, or it is another dynamic price without a primary entry.
  */
-export type MissingPriceReason = 'unconfigured' | 'special' | 'dynamic'
+export type MissingPriceReason =
+  | 'unavailable'
+  | 'unconfigured'
+  | 'special'
+  | 'dynamic'
 
 export type PricePointResult =
   | { point: ModelPricePoint; reason?: undefined }
@@ -146,13 +151,17 @@ export function getModelPricePoint(
 ): PricePointResult {
   // The model-level price when ordinary requests still pay it, like the
   // model cards and table cells.
-  const model = withBasePricing(listedModel)
+  const model = withBasePricing(listedModel, options.selectedGroup)
+  if (model.price_unavailable) return missing('unavailable')
+  const useProviderGroups =
+    !options.selectedGroup || options.selectedGroup === FILTER_ALL
   const groupRatioMultiplier = getDynamicDisplayGroupRatio(
     model,
     options.selectedGroup
   )
   const summary = getDynamicPricingSummary(model, {
     ...options,
+    useProviderGroups,
     groupRatioMultiplier,
   })
   if (summary) {
@@ -166,7 +175,11 @@ export function getModelPricePoint(
     return {
       point: {
         kind: 'dynamic',
-        value: entry.value * groupRatioMultiplier,
+        // Provider prices of all groups already include each one's ratio.
+        value:
+          useProviderGroups && hasProviderGroups(model)
+            ? entry.value
+            : entry.value * groupRatioMultiplier,
         formatted: entry.formatted,
         entry,
       },
@@ -311,7 +324,8 @@ function groupPriceSignature(
   listedModel: PricingModel,
   group: string
 ): string | null {
-  const model = withBasePricing(listedModel)
+  const model = withBasePricing(listedModel, group)
+  if (model.price_unavailable) return 'unavailable'
   const summary = getDynamicPricingSummary(model, {
     tokenUnit: 'M',
     groupRatioMultiplier: getDynamicDisplayGroupRatio(model, group),
@@ -503,10 +517,11 @@ function familySortName(family: ModelFamily): string {
 
 function lowestSortPrice(
   family: ModelFamily,
-  kind: SortPriceKind
+  kind: SortPriceKind,
+  selectedGroup?: string
 ): number | undefined {
   const prices = family.models
-    .map((model) => getSortPrice(model, kind))
+    .map((model) => getSortPrice(model, kind, selectedGroup))
     .filter((price) => price !== undefined)
   return prices.length > 0 ? Math.min(...prices) : undefined
 }
@@ -536,7 +551,8 @@ function compareFamilyNames(a: ModelFamily, b: ModelFamily): number {
 export function sortModelFamilies(
   families: ModelFamily[],
   sortBy: string,
-  modelOrder?: ModelOrder
+  modelOrder?: ModelOrder,
+  selectedGroup?: string
 ): ModelFamily[] {
   if (MODEL_ORDER_SORTS.has(sortBy)) {
     const order = modelOrder?.[sortBy as keyof ModelOrder] ?? []
@@ -565,7 +581,7 @@ export function sortModelFamilies(
     const lowest = new Map(
       families.map((family) => [
         family,
-        lowestSortPrice(family, priceSort.kind),
+        lowestSortPrice(family, priceSort.kind, selectedGroup),
       ])
     )
     return [...families].sort((a, b) =>

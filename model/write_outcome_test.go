@@ -30,22 +30,23 @@ func onWriteOutcomeDialects(t *testing.T, test func(t *testing.T, pool *dbfault.
 	models := []any{&User{}, &Log{}, &Token{}, &TopUp{}, &Redemption{}, &Task{}, &Midjourney{}, &SubscriptionPlan{}, &SubscriptionOrder{}, &UserSubscription{}, &SubscriptionPreConsumeRecord{}, &BonusGrant{}, &InviteReward{}, &InviteCommission{}}
 	for _, dialect := range []common.DatabaseType{common.DatabaseTypeSQLite, common.DatabaseTypeMySQL, common.DatabaseTypePostgreSQL} {
 		t.Run(string(dialect), func(t *testing.T) {
-			dialector := sqlite.Open(":memory:")
+			var dialector gorm.Dialector = sqliteDialector{sqlite.Dialector{DSN: ":memory:"}}
 			switch dialect {
 			case common.DatabaseTypeMySQL:
 				dsn := os.Getenv("TEST_MYSQL_DSN")
 				if dsn == "" {
 					t.Skip("TEST_MYSQL_DSN is not configured")
 				}
-				dialector = mysql.Open(dsn)
+				dialector = newMySQLMigrationDialector(&mysql.Config{DSN: dsn})
 			case common.DatabaseTypePostgreSQL:
 				dsn := os.Getenv("TEST_POSTGRES_DSN")
 				if dsn == "" {
 					t.Skip("TEST_POSTGRES_DSN is not configured")
 				}
-				dialector = postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true})
+				dialector = postgresMigrationDialector{postgres.Dialector{Config: &postgres.Config{DSN: dsn, PreferSimpleProtocol: true}}}
 			}
-			db, err := gorm.Open(dialector, &gorm.Config{})
+			// As in production, where every database error carries a message.
+			db, err := openDatabase(dialector, false)
 			require.NoError(t, err)
 			sqlDB, err := db.DB()
 			require.NoError(t, err)

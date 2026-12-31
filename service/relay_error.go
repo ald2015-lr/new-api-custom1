@@ -98,7 +98,7 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err, u
 		c.Set(common.UpstreamRequestIdKey, "")
 	}
 	upstreamURLs := common.UpstreamAddresses(c)
-	logger.LogError(c, common.LogText("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.MaskSensitiveErrorWithStatusCode(upstreamURLs...))))
+	logger.LogError(c, common.LogText("channel error (channel #%d, status code: %d): %s", channelError.ChannelId, err.StatusCode, common.LocalLogPreview(err.ForClient().MaskSensitiveErrorWithStatusCode(upstreamURLs...))))
 	if ShouldDisableChannel(err) && channelError.AutoBan {
 		reason := err.MaskSensitiveErrorWithStatusCode(upstreamURLs...)
 		gopool.Go(func() {
@@ -110,7 +110,8 @@ func ProcessChannelError(c *gin.Context, channelError types.ChannelError, err, u
 }
 
 // RecordRelayErrorLog writes the error log of a failed relay request when
-// error logs are on. channelId is 0 for a request that reached no channel.
+// error logs are on, and always for a stream the upstream ended without
+// output. channelId is 0 for a request that reached no channel.
 func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, relayInfo *relaycommon.RelayInfo) {
 	recordRelayErrorLog(c, channelId, err, nil, c.GetString(common.UpstreamRequestIdKey), relayInfo)
 }
@@ -120,7 +121,10 @@ func RecordRelayErrorLog(c *gin.Context, channelId int, err *types.NewAPIError, 
 // the upstream request id of err: the log shows it when the user is told
 // err, and keeps it for administrators only when the user is told userErr.
 func recordRelayErrorLog(c *gin.Context, channelId int, err, userErr *types.NewAPIError, upstreamRequestId string, relayInfo *relaycommon.RelayInfo) {
-	if !constant.ErrorLogEnabled || !types.IsRecordErrorLog(err) {
+	// A stream the upstream ended without output leaves no consume log once
+	// it is refunded, so it is logged even with error logs off.
+	emptyFailure := relayInfo != nil && relayInfo.StreamStatus.EndedWithoutEvent()
+	if (!constant.ErrorLogEnabled && !emptyFailure) || !types.IsRecordErrorLog(err) {
 		return
 	}
 	upstreamURLs := common.UpstreamAddresses(c)
@@ -133,20 +137,24 @@ func recordRelayErrorLog(c *gin.Context, channelId int, err, userErr *types.NewA
 	if c.Request != nil && c.Request.URL != nil {
 		other.SetPublic("request_path", c.Request.URL.Path)
 	}
-	shown := err
+	// What the upstream said inside a stream, not the gateway's name for it.
+	shown := err.ForClient()
 	if userErr != nil {
-		shown = userErr
-		other.SetAdmin("upstream_error", err.MaskSensitiveErrorWithStatusCode(upstreamURLs...))
+		other.SetAdmin("upstream_error", shown.MaskSensitiveErrorWithStatusCode(upstreamURLs...))
 		other.SetAdmin("upstream_status_code", err.StatusCode)
-		other.SetAdmin("upstream_error_code", err.GetErrorCode())
+		other.SetAdmin("upstream_error_code", shown.GetErrorCode())
 		if upstreamRequestId != "" {
 			other.SetAdmin("upstream_request_id", upstreamRequestId)
 			upstreamRequestId = ""
 		}
+		shown = userErr
 	}
 	other.SetPublic("error_type", shown.GetErrorType())
 	other.SetPublic("error_code", shown.GetErrorCode())
 	other.SetPublic("status_code", shown.StatusCode)
+	if emptyFailure {
+		other.SetPublic("empty_failure", true)
+	}
 	AppendRelayLogAdminInfo(c, relayInfo, other)
 	appendRequestPluginRecord(relayInfo, other)
 	AppendResponseModelLogInfo(relayInfo, other)

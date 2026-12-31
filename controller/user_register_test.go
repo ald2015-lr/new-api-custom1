@@ -69,6 +69,7 @@ func performRegisterTestRequest(t *testing.T, router http.Handler, method string
 	request.Header.Set("User-Agent", "register-test-agent")
 	request.RemoteAddr = "203.0.113.7:4321"
 	router.ServeHTTP(recorder, request)
+	require.NoError(t, WaitForAccountEmails(t.Context()))
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	var response registerTestResponse
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response), recorder.Body.String())
@@ -188,7 +189,7 @@ func TestRegisterWithEmailVerificationAsksForTheCaptchaBeforeTheCode(t *testing.
 // A registration code only serves password registration with email
 // verification: while registration or password registration is closed, the
 // request is refused with Register's message, while email verification is
-// off with the unavailable verification method, and nothing is mailed.
+// off with its own, and nothing is mailed.
 func TestSendEmailVerificationIsRefusedWhileRegistrationTakesNoCode(t *testing.T) {
 	setupRegisterTest(t, true, false)
 	mailbox := newSecurityMailbox(t)
@@ -200,7 +201,7 @@ func TestSendEmailVerificationIsRefusedWhileRegistrationTakesNoCode(t *testing.T
 	}{
 		{"registration closed", false, true, true, "New user registration has been disabled by administrator"},
 		{"password registration closed", true, false, true, "Password registration has been disabled by administrator, please use third-party account verification"},
-		{"email verification off", true, true, false, "This verification method is currently unavailable."},
+		{"email verification off", true, true, false, "Email verification for registration is disabled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = tc.register, tc.password, tc.verification

@@ -58,9 +58,7 @@ type Handler = (request: {
   params?: unknown
   body?: unknown
 }) => unknown | Promise<unknown>
-type Routes = Partial<
-  Record<'get' | 'post' | 'put' | 'delete', Record<string, Handler>>
->
+type Routes = Partial<Record<'get' | 'post' | 'put', Record<string, Handler>>>
 
 /**
  * Serves the given routes from the shared API client and throws for any
@@ -88,9 +86,6 @@ export function mockApi(routes: Routes) {
     put: vi
       .spyOn(api, 'put')
       .mockImplementation((url, body) => answer('put', url, { body })),
-    delete: vi
-      .spyOn(api, 'delete')
-      .mockImplementation((url) => answer('delete', url, {})),
   }
 }
 

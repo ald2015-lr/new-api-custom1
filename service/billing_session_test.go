@@ -706,7 +706,7 @@ func TestRealtimeChargeWithoutAnAnswer(t *testing.T) {
 // The subscription pays the first 100 of an answer that costs 300 more and is used
 // up then, the wallet pays the rest. Whatever connection is lost on the way, only
 // the part whose own COMMIT got no answer is left open, and the log names it with
-// its payer.
+// its payer. A settlement has one COMMIT for both.
 func TestRealtimeOverflowWithALostConnection(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	const quota, reserved, left, cost = 1_000_000, 500, 100, 800
@@ -731,6 +731,7 @@ func TestRealtimeOverflowWithALostConnection(t *testing.T) {
 		return func() { pool.LoseCommit, pool.SkipCommits, pool.Applied = true, before, applied }
 	}
 	const unknown, kept = "%d quota was reserved for request %s, it is not known whether it was charged, please check: user %d, %s,", "reserved quota was not given back: user %[3]d, %[4]s, %[1]d quota"
+	const unsettled = "still to be charged %d (negative: to be given back), result unknown: true"
 
 	for i, tc := range []struct {
 		name         string
@@ -757,9 +758,9 @@ func TestRealtimeOverflowWithALostConnection(t *testing.T) {
 		{name: "nothing left, wallet not charged", full: true, lose: loseCommit(0, false), wantSubscription: 500, wantWallet: 0, wantLogged: unknown, amount: 300, payer: BillingSourceWallet},
 		{name: "token too small, wallet not given back", smallToken: true, lose: loseCommit(2, false), wantRefused: true, wantSubscription: 600, wantWallet: 400, wantLogged: kept, amount: 200, payer: BillingSourceWallet},
 		{name: "token too small, subscription not given back", smallToken: true, lose: loseCommit(3, false), wantRefused: true, wantSubscription: 600, wantWallet: 300, wantLogged: kept, amount: 100, payer: BillingSourceSubscription},
-		{name: "settlement, subscription charged", atSettlement: true, lose: loseCommit(0, true), wantSubscription: 600, wantWallet: 200, wantLogged: "whether its last %d quota were charged", amount: 100},
-		{name: "settlement, subscription not charged", atSettlement: true, lose: loseCommit(0, false), wantSubscription: 500, wantWallet: 200, wantLogged: "whether its last %d quota were charged", amount: 100},
-		{name: "settlement below the reservation, wallet not given back", atSettlement: true, settledAt: 550, lose: loseCommit(0, false), wantSubscription: 550, wantWallet: 200, wantLogged: kept, amount: 200, payer: BillingSourceWallet},
+		{name: "settlement, charged", atSettlement: true, lose: loseCommit(0, true), wantSubscription: 600, wantWallet: 200, wantLogged: unsettled, amount: 300},
+		{name: "settlement, not charged", atSettlement: true, lose: loseCommit(0, false), wantSubscription: 500, wantWallet: 0, wantLogged: unsettled, amount: 300},
+		{name: "settlement below the reservation, not given back", atSettlement: true, settledAt: 550, lose: loseCommit(0, false), wantSubscription: 600, wantWallet: 200, wantLogged: unsettled, amount: -250},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			truncate(t)

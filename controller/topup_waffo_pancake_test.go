@@ -22,6 +22,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestFormatWaffoPancakeAmount_UsesDisplayPriceString(t *testing.T) {
@@ -37,7 +38,8 @@ func TestFormatWaffoPancakeAmount_UsesDisplayPriceString(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.expected, formatWaffoPancakeAmount(tc.amount))
+			amount, _ := formatWaffoPancakeAmount(tc.amount)
+			require.Equal(t, tc.expected, amount)
 		})
 	}
 }
@@ -100,10 +102,9 @@ func TestGetWaffoPancakePayMoney(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			operation_setting.GetGeneralSetting().QuotaDisplayType = tc.quotaDisplayType
-			// Without a live promotion the pay rate is the amount_discount factor.
-			promotion, err := resolveTopUpPromotion(0, tc.amount, model.PaymentProviderWaffoPancake, 0)
+			quantity, err := parseTopUpQuantity(0, tc.amount)
 			require.NoError(t, err)
-			actual := getWaffoPancakePayMoney(tc.amount, tc.group, promotion.PayRate)
+			actual, _ := getWaffoPancakePayMoney(quantity, tc.group)
 			require.InDelta(t, tc.expected, actual, 0.000001)
 		})
 	}
@@ -132,26 +133,33 @@ func TestGetWaffoPancakePayMoney_FeePassThrough(t *testing.T) {
 	setting.WaffoPancakeUnitPrice = 1
 	setting.WaffoPancakeFeePassThrough = true
 	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
-	operation_setting.GetPaymentSetting().AmountDiscount = map[int]float64{}
+	operation_setting.GetPaymentSetting().AmountDiscount = map[int]float64{1000: 0.9}
 	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"default":1}`))
 
 	testCases := []struct {
 		name        string
 		amount      int64
+		wantNet     float64
 		expectedPay float64
 	}{
-		{name: "minimum top up", amount: 50, expectedPay: 55.78},
-		{name: "hundred", amount: 100, expectedPay: 107.80},
-		{name: "five hundred", amount: 500, expectedPay: 524.04},
+		{name: "minimum top up", amount: 50, wantNet: 50, expectedPay: 55.78},
+		{name: "hundred", amount: 100, wantNet: 100, expectedPay: 107.80},
+		{name: "five hundred", amount: 500, wantNet: 500, expectedPay: 524.04},
+		{name: "with a preset discount", amount: 1000, wantNet: 900, expectedPay: 940.27},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			payMoney := getWaffoPancakePayMoney(tc.amount, "default", 1)
+			quantity, err := parseTopUpQuantity(0, tc.amount)
+			require.NoError(t, err)
+			payMoney, regular := getWaffoPancakePayMoney(quantity, "default")
 			require.InDelta(t, tc.expectedPay, payMoney, 0.005)
 
-			net := payMoney - payMoney*setting.WaffoPancakeFeeRate - setting.WaffoPancakeFeeFixed
-			assert.InDelta(t, float64(tc.amount), net, 0.01)
+			net := func(charged float64) float64 {
+				return charged - charged*setting.WaffoPancakeFeeRate - setting.WaffoPancakeFeeFixed
+			}
+			assert.InDelta(t, tc.wantNet, net(payMoney), 0.01)
+			assert.InDelta(t, float64(tc.amount), net(regular), 0.01)
 		})
 	}
 }
@@ -174,7 +182,10 @@ func TestGetWaffoPancakePayMoney_FeePassThroughDisabled(t *testing.T) {
 	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
 	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"default":1}`))
 
-	assert.InDelta(t, 50.0, getWaffoPancakePayMoney(50, "default", 1), 0.000001)
+	quantity, err := parseTopUpQuantity(0, 50)
+	require.NoError(t, err)
+	payMoney, _ := getWaffoPancakePayMoney(quantity, "default")
+	assert.InDelta(t, 50.0, payMoney, 0.000001)
 }
 
 // pancakeTransport stands in for Waffo Pancake and notes the merchant of each
@@ -302,4 +313,69 @@ func TestWaffoPancakeReadsCredentialsOfChunkedRequests(t *testing.T) {
 		assert.Empty(t, transport.merchants, name)
 	}
 	assert.Contains(t, send(CreateWaffoPancakeSubscriptionProduct, `{"name":"Plan","amount":"10"}`), `"product_name":"Plan"`)
+}
+
+func TestPancakeOrderLookupRetry(t *testing.T) {
+	oldDB, oldLog, oldRedis := model.DB, model.LOG_DB, common.RedisEnabled
+	oldMain, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB, common.RedisEnabled = oldDB, oldLog, oldRedis
+		common.SetDatabaseTypes(oldMain, oldLogType)
+		_ = model.PurgeSubscriptionPlanCache()
+	})
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}, &model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.UserSubscription{}))
+	user := model.User{Username: "pancake-retry", Quota: 7}
+	require.NoError(t, db.Create(&user).Error)
+	plan := model.SubscriptionPlan{Title: "Pancake", PriceAmount: 2, Enabled: true, DurationUnit: "day", DurationValue: 1, TotalAmount: 5000}
+	require.NoError(t, db.Create(&plan).Error)
+	_ = model.PurgeSubscriptionPlanCache()
+	const topup = "WAFFO_PANCAKE-retry"
+	const subscription = "WAFFO_PANCAKE_SUB-retry"
+	walletOrder := model.TopUp{
+		UserId: user.Id, TradeNo: topup, Money: 2, CreditQuota: common.GetPointer(10000),
+		PaymentProvider: model.PaymentProviderWaffoPancake, PaymentMethod: model.PaymentMethodWaffoPancake, Status: common.TopUpStatusPending,
+	}
+	planOrder := model.SubscriptionOrder{
+		UserId: user.Id, PlanId: plan.Id, TradeNo: subscription, Money: 2,
+		PaymentProvider: model.PaymentProviderWaffoPancake, PaymentMethod: model.PaymentMethodWaffoPancake, Status: common.TopUpStatusPending,
+	}
+	require.NoError(t, walletOrder.Insert())
+	require.NoError(t, planOrder.Insert())
+
+	buyer := service.WaffoPancakeBuyerIdentityFromUserID(user.Id)
+	deliver := func(tradeNo, identity string) int {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/", nil)
+		event := &service.WaffoPancakeWebhookEvent{
+			EventType: "order.completed",
+			Data:      service.WaffoPancakeWebhookData{OrderMerchantExternalID: tradeNo, MerchantProvidedBuyerIdentity: identity},
+		}
+		handleWaffoPancakeOrderCompleted(c, event, []byte("{}"))
+		return w.Code
+	}
+	for _, order := range []struct {
+		tradeNo string
+		table   any
+	}{{topup, &model.TopUp{}}, {subscription, &model.SubscriptionOrder{}}} {
+		assert.Equal(t, http.StatusOK, deliver(order.tradeNo+"-missing", buyer))
+		assert.Equal(t, http.StatusOK, deliver(order.tradeNo, "wrong-buyer"))
+		const hook = "pancake:lookup_timeout"
+		require.NoError(t, db.Callback().Query().Before("gorm:query").Register(hook, func(tx *gorm.DB) { tx.AddError(context.DeadlineExceeded) }))
+		status := deliver(order.tradeNo, buyer)
+		require.NoError(t, db.Callback().Query().Remove(hook))
+		assert.Equal(t, http.StatusServiceUnavailable, status, order.tradeNo)
+		var state string
+		require.NoError(t, db.Model(order.table).Where("trade_no = ?", order.tradeNo).Select("status").Scan(&state).Error)
+		require.Equal(t, common.TopUpStatusPending, state)
+		for range 2 {
+			require.Equal(t, http.StatusOK, deliver(order.tradeNo, buyer))
+		}
+	}
+	require.NoError(t, db.First(&user, user.Id).Error)
+	assert.Equal(t, 10007, user.Quota)
+	var count int64
+	require.NoError(t, db.Model(&model.UserSubscription{}).Where("user_id = ? AND plan_id = ?", user.Id, plan.Id).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
 }

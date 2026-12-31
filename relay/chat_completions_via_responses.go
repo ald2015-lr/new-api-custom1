@@ -164,7 +164,8 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 			}
 		}
 	}
-	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
+	jsonData, apiErr := finalizeTextRequest(c, info, adaptor, jsonData)
+	if apiErr != nil {
 		return nil, apiErr
 	}
 
@@ -199,6 +200,9 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 
 	if upstreamStream && clientStream {
 		usage, newApiErr := openaichannel.OaiResponsesToChatStreamHandler(c, info, httpResp)
+		if newApiErr == nil {
+			newApiErr = WaiveEmptyStreamFailure(c, info)
+		}
 		if newApiErr != nil {
 			service.ResetStatusCode(newApiErr, statusCodeMappingStr)
 			return nil, newApiErr

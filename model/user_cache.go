@@ -194,6 +194,7 @@ func syncCreditUserQuotaCache(userId int, quota int, operation string) {
 	if err := GrantInviteRewardIfQualified(userId); err != nil {
 		common.SysError(common.LogText("failed to grant the invite reward of user %d: %s", userId, err.Error()))
 	}
+	rearmWalletQuotaReminderIfRecovered(userId)
 }
 
 // Helper functions to get individual fields if needed

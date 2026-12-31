@@ -93,7 +93,7 @@ import {
   getApiKey,
   getTokenAutoGroups,
 } from '../api'
-import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
+import { DEFAULT_GROUP, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import {
   getApiKeyFormSchema,
   type ApiKeyFormValues,
@@ -204,9 +204,13 @@ export function ApiKeysMutateDrawer({
       })),
     [groupsData]
   )
-  const groupOptions = useMemo(
-    () => [...groups, ...lockedGroups],
-    [groups, lockedGroups]
+  const groupOptions = useMemo<ApiKeyGroupOption[]>(
+    () => [
+      { value: DEFAULT_GROUP, label: t('Follow user group') },
+      ...groups,
+      ...lockedGroups,
+    ],
+    [groups, lockedGroups, t]
   )
   const backendHasAuto = groups.some((g) => g.value === 'auto')
   const availableAutoGroupNames = useMemo(

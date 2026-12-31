@@ -10,6 +10,8 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
@@ -69,6 +71,60 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 // SettleBilling — 后结算辅助函数
 // ---------------------------------------------------------------------------
 
+func settlementToken(info *relaycommon.RelayInfo) *model.SettlementToken {
+	// Legacy wallet-only calls can have neither a session nor a token.
+	if info.IsPlayground || (info.Billing == nil && info.TokenId == 0 && info.TokenKey == "") {
+		return nil
+	}
+	return &model.SettlementToken{ID: info.TokenId, Key: info.TokenKey}
+}
+
+// isEmptyGenerationFailure 只识别生成失败且没有实际产出的请求。
+// 禁止仅凭输出 Token 为 0 免扣费。Embedding、重排、审核等接口本来就可能只计输入，
+// Gemini 的生成和向量接口还共用同一个 RelayMode，必须按原始请求类型区分。
+func isEmptyGenerationFailure(info *relaycommon.RelayInfo, usage *dto.Usage) bool {
+	if info.Generation.HasOutput || info.Generation.DownstreamStopped || info.PerformanceBusinessRejection {
+		return false
+	}
+	switch info.RelayFormat {
+	case types.RelayFormatOpenAI:
+		if info.RelayMode != relayconstant.RelayModeChatCompletions && info.RelayMode != relayconstant.RelayModeCompletions {
+			return false
+		}
+	case types.RelayFormatClaude, types.RelayFormatOpenAIResponses:
+		// Messages and Responses are generation protocols.
+	case types.RelayFormatGemini:
+		if _, ok := info.Request.(*dto.GeminiChatRequest); !ok || info.RelayMode != relayconstant.RelayModeGemini {
+			return false
+		}
+	default:
+		return false
+	}
+	failed := info.Generation.JSONUnfinished
+	if info.StreamStatus != nil {
+		failed = info.StreamStatus.FailedOrInterrupted()
+	}
+	return failed && !hasBillableOutput(info, usage)
+}
+
+// settleUsageQuota 在定价后、扣款和更新用量前统一判断「无输出失败不扣费」，返回消费
+// 日志该写的扣费金额（见 SettleRequest）。
+// 协议层只记录响应事实，不能为免扣费改写响应或触发重试。命中后仍须以 0 结算，
+// 提前返回会留下预扣额度。
+func settleUsageQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage, quota int, billable bool) int {
+	// NoteAnswerOutput also sees output that the protocol layer has no facts for.
+	info.EmptyFailure = isEmptyGenerationFailure(info, usage) && !common.GetContextKeyBool(ctx, constant.ContextKeyAnswered)
+	if info.EmptyFailure && info.HasChannelMeta() && info.ChannelSetting.NoChargeEmptyFailure {
+		quota, billable = 0, false
+	}
+	quota = SettleRequest(ctx, info, quota)
+	if billable || quota > 0 {
+		model.UpdateUserUsedQuotaAndRequestCount(info.UserId, quota)
+		model.UpdateChannelUsedQuotaForRequest(info.ChannelId, quota)
+	}
+	return quota
+}
+
 // SettleRequest settles a request whose answer is out and returns the quota its
 // usage log may claim. That is quota, unless the settlement failed for good:
 // then the request has paid what was reserved for it, no more and no less. The
@@ -82,11 +138,6 @@ func SettleRequest(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, quota int
 	if relayInfo.Billing != nil {
 		reserved = relayInfo.Billing.GetPreConsumedQuota()
 	}
-	if errors.As(err, new(tokenQuotaError)) {
-		logger.LogError(ctx, common.LogText("user %d was charged %d quota, but the settlement did not take the last %d (negative: give back) from the remaining quota of token %d (result unknown: %t): %s",
-			relayInfo.UserId, quota, quota-reserved, relayInfo.TokenId, model.IsWriteResultUnknown(err), err.Error()))
-		return quota
-	}
 	failure := &relaycommon.SettlementFailure{Quota: quota, Charged: reserved, ResultUnknown: model.IsWriteResultUnknown(err)}
 	relayInfo.SettlementFailure = failure
 	logger.LogError(ctx, common.LogText("settlement failed: user %d, token %d, billing source %s, subscription %d, cost %d quota, charged so far %d, still to be charged %d (negative: to be given back), result unknown: %t: %s",
@@ -97,15 +148,14 @@ func SettleRequest(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, quota int
 	return reserved
 }
 
-// tokenQuotaError is a settlement that charged the user and failed to change
-// the remaining quota of the token after that.
-type tokenQuotaError struct{ error }
-
-func (e tokenQuotaError) Unwrap() error { return e.error }
-
-// SettleBilling 执行计费结算。如果 RelayInfo 上有 BillingSession 则通过 session 结算，
+// SettleBilling 执行调用方确定的最终扣款。不要在这里重新判断免扣费，
+// 否则扣款会和 settleUsageQuota 记录的用量、消费日志不一致。
+// 如果 RelayInfo 上有 BillingSession 则通过 session 结算，
 // 否则回退到旧的 PostConsumeQuota 路径（兼容按次计费等场景）。
 func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) error {
+	if actualQuota < 0 {
+		return errors.New("actual quota cannot be negative")
+	}
 	if isFreeGroupRequest(relayInfo) {
 		// The final group is free: charge the user nothing. A session created for
 		// an earlier paid group (auto retry) is settled at 0, refunding it.
@@ -148,7 +198,7 @@ func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuo
 			if relayInfo.BillingSource == BillingSourceSubscription {
 				checkAndSendSubscriptionQuotaNotify(relayInfo)
 			} else {
-				checkAndSendQuotaNotify(relayInfo, actualQuota-preConsumed, preConsumed)
+				checkAndSendQuotaNotify(relayInfo)
 			}
 		}
 		return nil

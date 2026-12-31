@@ -786,7 +786,7 @@ describe('registration queue', () => {
         [`${ADMIN}/registration-queue`]: () =>
           ok([queueEntry({ id: 2, status: 'dropped' })]),
       },
-      delete: { [`${ADMIN}/registration-queue/2`]: () => ok(null) },
+      post: { [`${ADMIN}/registration-queue/2/delete`]: () => ok(null) },
     })
     renderWithClient(<RegistrationQueue onEstimateAgain={vi.fn()} />)
 
@@ -799,14 +799,17 @@ describe('registration queue', () => {
     )
 
     await waitFor(() =>
-      expect(api.delete).toHaveBeenCalledWith(`${ADMIN}/registration-queue/2`)
+      expect(api.post).toHaveBeenCalledWith(
+        `${ADMIN}/registration-queue/2/delete`,
+        {}
+      )
     )
   })
 
   it('removes a queued registration after confirmation', async () => {
     const api = mockApi({
       get: { [`${ADMIN}/registration-queue`]: () => ok([queueEntry()]) },
-      delete: { [`${ADMIN}/registration-queue/1`]: () => ok(null) },
+      post: { [`${ADMIN}/registration-queue/1/delete`]: () => ok(null) },
     })
     renderWithClient(<RegistrationQueue onEstimateAgain={vi.fn()} />)
 
@@ -819,7 +822,10 @@ describe('registration queue', () => {
     )
 
     await waitFor(() =>
-      expect(api.delete).toHaveBeenCalledWith(`${ADMIN}/registration-queue/1`)
+      expect(api.post).toHaveBeenCalledWith(
+        `${ADMIN}/registration-queue/1/delete`,
+        {}
+      )
     )
   })
 })

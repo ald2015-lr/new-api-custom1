@@ -109,7 +109,7 @@ it.each([200, 400])(
         }
       }
       if (
-        config.method === 'patch' &&
+        config.method === 'post' &&
         config.url === '/api/option/model_pricing'
       ) {
         requests.push(config.data)
@@ -245,16 +245,26 @@ describe('a save whose answer does not arrive', () => {
     data: { success: true, data: { entries: [entry], not_stored: notStored } },
   })
 
-  beforeEach(() => vi.useFakeTimers())
+  // The save and the look at what is stored are both POST requests.
+  const save = vi.fn()
+  const check = vi.fn()
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    save.mockReset()
+    check.mockReset()
+    vi.spyOn(api, 'post').mockImplementation((...request) =>
+      (request[0] === '/api/option/model_pricing' ? save : check)(...request)
+    )
+  })
   afterEach(() => vi.useRealTimers())
 
   it.each([
     ['a lost connection', noAnswer],
     ['a proxy timeout', gatewayTimeout],
   ])('is saved when the server has the prices (%s)', async (_name, error) => {
-    vi.spyOn(api, 'patch').mockRejectedValue(error())
-    const check = vi
-      .spyOn(api, 'post')
+    save.mockRejectedValue(error())
+    check
       .mockResolvedValueOnce(checked(['example']))
       .mockResolvedValue(checked([]))
 
@@ -271,8 +281,8 @@ describe('a save whose answer does not arrive', () => {
   })
 
   it('is not saved when the server cannot be saving any more and has no prices', async () => {
-    vi.spyOn(api, 'patch').mockImplementation(failsAfterAMinute)
-    const check = vi.spyOn(api, 'post').mockResolvedValue(checked(['example']))
+    save.mockImplementation(failsAfterAMinute)
+    check.mockResolvedValue(checked(['example']))
 
     const failure = expect(saveModelPricing(changes)).rejects.toThrow(
       'The server did not answer and the prices are not saved. Please try again.'
@@ -286,8 +296,8 @@ describe('a save whose answer does not arrive', () => {
     ['the server may still be saving', async () => checked(['example'])],
     ['the server cannot be asked either', failsAtOnce],
   ])('is not known yet while %s', async (_name, answer) => {
-    vi.spyOn(api, 'patch').mockRejectedValue(noAnswer())
-    vi.spyOn(api, 'post').mockImplementation(answer)
+    save.mockRejectedValue(noAnswer())
+    check.mockImplementation(answer)
 
     const failure = expect(saveModelPricing(changes)).rejects.toThrow(
       'it is not known yet whether the prices were saved. You can safely save the same prices again.'
@@ -317,16 +327,15 @@ describe('a save whose answer does not arrive', () => {
     ['the answer was for somebody else', answeredForAnotherUser],
     ['a proxy answers with a page of its own', undefined],
   ])('is looked up when %s', async (_name, error) => {
-    const patch = vi.spyOn(api, 'patch')
-    if (error) patch.mockRejectedValue(error())
-    else patch.mockResolvedValue({ data: '<html>Please sign in</html>' })
-    vi.spyOn(api, 'post').mockResolvedValue(checked([]))
+    if (error) save.mockRejectedValue(error())
+    else save.mockResolvedValue({ data: '<html>Please sign in</html>' })
+    check.mockResolvedValue(checked([]))
     await expect(saveModelPricing(changes)).resolves.toEqual([entry])
   })
 
   it('says that saving again is safe when neither the server nor the look can tell', async () => {
-    vi.spyOn(api, 'patch').mockRejectedValue(databaseGone())
-    vi.spyOn(api, 'post').mockImplementation(failsAtOnce)
+    save.mockRejectedValue(databaseGone())
+    check.mockImplementation(failsAtOnce)
 
     const failure = saveModelPricing(changes).catch(getServerErrorMessage)
     await vi.runAllTimersAsync()
@@ -340,8 +349,8 @@ describe('a save whose answer does not arrive', () => {
       ...changes,
       { ...changes[0], model_name: 'overtaken', expected_version: 'v1' },
     ]
-    vi.spyOn(api, 'patch').mockImplementation(failsAfterAMinute)
-    vi.spyOn(api, 'post').mockResolvedValue(checked(['overtaken']))
+    save.mockImplementation(failsAfterAMinute)
+    check.mockResolvedValue(checked(['overtaken']))
 
     const failure = saveModelPricing(sent).catch((error: unknown) => error)
     await vi.runAllTimersAsync()
@@ -356,8 +365,7 @@ describe('a save whose answer does not arrive', () => {
   })
 
   it('does not ask when the server itself refused the save', async () => {
-    const check = vi.spyOn(api, 'post')
-    vi.spyOn(api, 'patch').mockRejectedValue(
+    save.mockRejectedValue(
       new AxiosError('failed', 'ERR_BAD_RESPONSE', undefined, undefined, {
         data: { success: false, message: 'Nothing was saved' },
         status: 500,
@@ -465,12 +473,30 @@ describe('the prices after a save', () => {
           'billing_setting.billing_expr': 'tier("base", p * 1)',
         },
       },
+      {
+        model_name: 'served-task',
+        version: 'empty',
+        configured: {},
+        effective: {},
+        plugin_variants: [
+          {
+            plugin_key: 'plug',
+            plugin_name: 'Plug',
+            channel_ids: [3],
+            usage_schema: {},
+            configured: '',
+            effective: '',
+            compatible: true,
+          },
+        ],
+      },
     ])
     expect(
       merged.entries.map((item) => [item.model_name, item.version])
     ).toEqual([
       ['built-in', 'empty'],
       ['first', 'v2'],
+      ['served-task', 'empty'],
     ])
     const options = Object.fromEntries(
       Object.entries(merged.options).map(([key, text]) => [

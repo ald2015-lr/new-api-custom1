@@ -159,7 +159,9 @@ function mockTurnstile() {
   window.turnstile = {
     render: (_element, options) => {
       widgets.push(options.callback as (token: string) => void)
+      return `widget-${widgets.length}`
     },
+    remove: () => undefined,
   }
   return widgets
 }

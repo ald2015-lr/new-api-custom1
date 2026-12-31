@@ -21,7 +21,6 @@ import type { TFunction } from 'i18next'
 import { formatNumber } from '@/lib/format'
 
 import type {
-  TopupInfo,
   TopupPromotionActivity,
   TopupPromotionKind,
   TopupPromotionOffer,
@@ -38,18 +37,11 @@ import type {
 // top-up promotions spec, so the labels match what the quote returns.
 // ============================================================================
 
-/**
- * Stripe cannot charge less than its configured price, so it takes bonus
- * offers only and has no permanent-discount candidate.
- */
-export type PromotionProvider = 'stripe' | 'other'
-
 export type TopupPromotionSelectionInput = {
   /** Activities in stored order, each offer with the user's status */
   activities: readonly TopupPromotionActivity[]
   /** Top-up amount in the top-up amount unit */
   amount: number
-  provider: PromotionProvider
   /** Unix seconds */
   now: number
   /** The permanent per-amount discount (`amount_discount`) */
@@ -215,7 +207,6 @@ export function selectTopupPromotion(
     for (const [offerIndex, offer] of activity.offers.entries()) {
       if (input.amount < offer.min_amount) continue
       if (offer.max_amount > 0 && input.amount > offer.max_amount) continue
-      if (input.provider === 'stripe' && offer.kind === 'discount') continue
       if (offer.once_per_user && offer.user_status === 'used') continue
       if (offer.new_users_only && offer.user_status === 'not_new') continue
       const value = offerValue(offer, amount)
@@ -233,10 +224,7 @@ export function selectTopupPromotion(
   }
 
   const permanentRate =
-    input.provider !== 'stripe' &&
-    typeof permanent === 'number' &&
-    permanent > 0 &&
-    permanent < 1
+    typeof permanent === 'number' && permanent > 0 && permanent < 1
       ? decimalOf(permanent)
       : null
   if (permanentRate) {
@@ -261,21 +249,6 @@ export function selectTopupPromotion(
     return { applied, payRate: best.offer.rate, bonus: 0 }
   }
   return { applied, payRate: 1, bonus: best.offer.bonus }
-}
-
-/**
- * The provider the preset labels assume: Stripe only when it is the sole
- * way to top up an amount of one's choice.
- */
-export function getPresetPromotionProvider(
-  topupInfo: TopupInfo | null
-): PromotionProvider {
-  if (!topupInfo?.enable_stripe_topup) return 'other'
-  const otherAmountMethods =
-    topupInfo.enable_online_topup ||
-    topupInfo.enable_waffo_topup ||
-    topupInfo.enable_waffo_pancake_topup
-  return otherAmountMethods ? 'other' : 'stripe'
 }
 
 // ============================================================================

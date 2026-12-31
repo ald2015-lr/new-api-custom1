@@ -57,6 +57,10 @@ func VerifyLogin(c *gin.Context) {
 	bundle, migration, err := service.CompleteLoginCode(request.FlowToken, verification, request.Code, c.ClientIP(), c.Request.UserAgent())
 	if err != nil {
 		switch {
+		case errors.Is(err, service.ErrVerificationCodeSpent):
+			// A repeated right code, not a guess: it does not count toward the lock.
+			writeSecurityOperationError(c, err)
+			recordLogin2FAFailureAudit(c, userID, loginMethod, "invalid_code", 0, false)
 		case errors.Is(err, service.ErrVerificationFailed):
 			lockSeconds, started := attempt.Fail(ctx)
 			if lockSeconds > 0 {

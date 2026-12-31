@@ -7,12 +7,15 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
 )
 
 const (
+	streamErrorSentKey       = "stream_error_sent"
 	streamInterruptedCode    = relaycommon.StreamInterruptedErrorCode
 	streamInterruptedMessage = "upstream stream ended before the response was complete"
 )
@@ -22,17 +25,20 @@ const (
 // an event in the dialect the client speaks and the stream is terminated.
 // Writing a JSON body at that point would glue a non-SSE object onto the
 // stream, which every strict client reports as a parse error mid-answer.
+// A stream ends once: after a handler reported its failure, an error returned
+// for the refund adds no second event.
 func WriteStreamError(c *gin.Context, relayFormat types.RelayFormat, apiErr *types.NewAPIError, upstreamURLs ...string) {
-	if c == nil || c.Writer == nil || apiErr == nil {
+	if c == nil || c.Writer == nil || apiErr == nil || c.GetBool(streamErrorSentKey) {
 		return
 	}
+	c.Set(streamErrorSentKey, true)
 	switch relayFormat {
 	case types.RelayFormatClaude:
 		payload, err := common.Marshal(gin.H{"type": "error", "error": apiErr.ToClaudeError(upstreamURLs...)})
 		if err != nil {
 			return
 		}
-		ClaudeChunkData(c, dto.ClaudeResponse{Type: "error"}, string(payload))
+		_ = ClaudeChunkData(c, dto.ClaudeResponse{Type: "error"}, string(payload))
 	case types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponsesCompaction:
 		openaiErr := apiErr.ToOpenAIError(upstreamURLs...)
 		payload, err := common.Marshal(gin.H{
@@ -68,6 +74,39 @@ func WriteStreamError(c *gin.Context, relayFormat types.RelayFormat, apiErr *typ
 	}
 }
 
+// ReportStreamFailure tells the client that its stream failed after output had
+// reached it. The handler bills that output and returns no error, so the event
+// is prepared here as the relay prepares the error of a failed request: an
+// upstream balance error that the channel hides goes out, and into the usage
+// log, as the channel's message, and the request id is part of the message.
+// The stream status already holds the outcome: a failure, or a cancellation,
+// which is not held against the channel.
+func ReportStreamFailure(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) {
+	shown := service.MaskUpstreamQuotaError(c, apiErr)
+	if shown != nil {
+		logger.LogInfo(c, common.LogText("upstream balance error hidden behind the message of channel #%d", c.GetInt("channel_id")))
+		info.StreamStatus.ReplaceErrors(shown.Error())
+	} else {
+		// A copy: the stream status keeps the error as the upstream sent it.
+		clientErr := *apiErr.ForClient()
+		shown = &clientErr
+	}
+	shown.SetMessage(common.MessageWithRequestId(shown.Error(), c.GetString(common.RequestIdKey)))
+	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	WriteStreamError(c, info.RelayFormat, shown, common.UpstreamAddresses(c)...)
+}
+
+// EmptyStreamWaived reports a text stream that the upstream ended without one
+// event, on a channel that does not charge for those, while the client got
+// nothing yet. relay.WaiveEmptyStreamFailure turns it into an error next,
+// which is refunded and can move to another channel, so the handler writes no
+// ending of its own.
+func EmptyStreamWaived(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	return info.ChannelMeta != nil && info.ChannelSetting.NoChargeEmptyFailure &&
+		info.RelayFormat != types.RelayFormatOpenAIImage && info.RelayFormat != relayconstant.RelayFormatNovelAI &&
+		info.StreamStatus.EndedWithoutEvent() && !c.Writer.Written()
+}
+
 // ReportStreamInterruption ends a stream that the upstream cut before its
 // terminal event with an error event in the client's dialect, so the client
 // does not take the partial answer for a complete one, and records the stream
@@ -75,9 +114,16 @@ func WriteStreamError(c *gin.Context, relayFormat types.RelayFormat, apiErr *typ
 // did before. For every other stream, including one whose client is gone, it
 // writes nothing and reports false. Callers call it where their terminator
 // goes and write the terminator only on false; the chat completions error
-// event already ends with [DONE].
+// event already ends with [DONE]. It also reports true, with nothing written,
+// for a stream that EmptyStreamWaived leaves to the relay.
 func ReportStreamInterruption(c *gin.Context, info *relaycommon.RelayInfo) bool {
-	if c == nil || info == nil || !info.StreamStatus.Interrupted() || requestContextDone(c) {
+	if c == nil || info == nil {
+		return false
+	}
+	if EmptyStreamWaived(c, info) {
+		return true
+	}
+	if !info.StreamStatus.Interrupted() || requestContextDone(c) {
 		return false
 	}
 	info.StreamStatus.MarkFailed(streamInterruptedCode, string(types.ErrorTypeUpstreamError), http.StatusBadGateway)

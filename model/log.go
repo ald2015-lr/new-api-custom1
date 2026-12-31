@@ -591,9 +591,10 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 	}
 }
 
-// LogFilter is the usage-log search shared by the log list and the log export.
-// Username and Channel are administrator filters. ExcludeTypes removes log
-// types whatever Type asks for.
+// LogFilter holds usage-log search criteria, shared by the log list and the log
+// export. Personal queries scope the logs by user ID before applying these
+// filters: Username and Channel are administrator filters. ExcludeTypes removes
+// log types whatever Type asks for.
 type LogFilter struct {
 	Type              int
 	ExcludeTypes      []int
@@ -983,7 +984,10 @@ func streamLogsAtOnce(ctx context.Context, userId int, filter LogFilter, fn func
 			return err
 		}
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return reportDirectDatabaseError(tx, err)
+	}
+	return nil
 }
 
 type Stat struct {

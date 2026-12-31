@@ -121,7 +121,7 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 		}
 	}
 	if task.Status == model.TaskStatusFailure {
-		reason := strings.TrimSpace(task.FailReason)
+		reason := strings.TrimSpace(task.PublicFailReason())
 		if reason == "" {
 			reason = "image generation failed"
 		}

@@ -599,6 +599,10 @@ func novelAIKeyView(index int, enabled bool, r *NovelAIKeyReading, now time.Time
 		return view
 	}
 	view.Error, view.ErrorAt, view.ErrorKey, view.ErrorParams = r.Error, r.ErrorAt, r.ErrorKey, r.ErrorParams
+	if public := common.PublicErrorText(r.Error); public != r.Error {
+		// An older version stored the address of a failed connection.
+		view.Error, view.ErrorKey, view.ErrorParams = public, public, nil
+	}
 	if r.ReadAt == 0 {
 		return view
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -134,6 +135,49 @@ func TestReportStreamInterruptionLeavesOtherStreamsAlone(t *testing.T) {
 			assert.False(t, ReportStreamInterruption(c, tc.info))
 			assert.Equal(t, before, recorder.Body.Len())
 			assert.False(t, tc.info.StreamStatus.ResponseFailed())
+		})
+	}
+}
+
+// A stream that failed after output is reported by the handler that bills it:
+// the client gets one error event, whatever the relay adds later, and neither
+// the event nor the usage log shows a balance error that the channel hides.
+func TestReportStreamFailureEndsTheStreamOnce(t *testing.T) {
+	overloaded := types.OpenAIError{Type: "server_error", Code: "overloaded", Message: "upstream overloaded"}
+	balance := types.OpenAIError{Type: "insufficient_quota", Code: "insufficient_quota", Message: "You exceeded your current quota"}
+	for _, tc := range []struct {
+		name     string
+		upstream types.OpenAIError
+		hidden   bool
+		want     string
+	}{
+		{name: "upstream error", upstream: overloaded, hidden: true, want: overloaded.Message},
+		{name: "balance error passed on", upstream: balance, want: balance.Message},
+		{name: "balance error hidden", upstream: balance, hidden: true, want: "ask the administrator (request id: req-failed)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder := newStartedStream(t)
+			c.Set(common.RequestIdKey, "req-failed")
+			common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, dto.ChannelOtherSettings{UpstreamQuotaErrorMaskEnabled: tc.hidden, UpstreamQuotaErrorMessage: "ask the administrator"})
+			info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatOpenAI, StreamStatus: relaycommon.NewStreamStatus()}
+			apiErr := types.WithOpenAIError(tc.upstream, http.StatusInternalServerError)
+			newStreamResult(info.StreamStatus).Stop(apiErr)
+
+			ReportStreamFailure(c, info, apiErr)
+			StreamErrorData(c, types.RelayFormatOpenAI, apiErr)
+
+			body := recorder.Body.String()
+			assert.Equal(t, 1, strings.Count(body, `"error"`), body)
+			assert.Equal(t, 1, strings.Count(body, "data: [DONE]"), body)
+			assert.Contains(t, body, tc.want)
+			assert.True(t, info.StreamStatus.ResponseFailed())
+			require.Len(t, info.StreamStatus.Errors, 1)
+			assert.Equal(t, info.StreamStatus.EndError.Error(), info.StreamStatus.Errors[0].Message)
+			if tc.name == "balance error hidden" {
+				assert.NotContains(t, body+info.StreamStatus.Errors[0].Message, "current quota")
+			} else {
+				assert.Equal(t, tc.upstream.Message, info.StreamStatus.Errors[0].Message)
+			}
 		})
 	}
 }

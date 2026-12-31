@@ -19,6 +19,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -3487,6 +3488,46 @@ func TestGeminiRelayHandsLongRunningPredictionToPluginRoute(t *testing.T) {
 	}
 }
 
+func TestFrontendBaseURLRedirectPreservesHost(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	originalIsMasterNode := common.IsMasterNode
+	common.IsMasterNode = false
+	t.Cleanup(func() { common.IsMasterNode = originalIsMasterNode })
+	t.Setenv("FRONTEND_BASE_URL", "https://frontend.example.com/")
+
+	engine := gin.New()
+	SetRouter(engine, WebAssets{})
+
+	tests := []struct {
+		target       string
+		wantLocation string
+	}{
+		{"/console/token?page=2", "https://frontend.example.com/console/token?page=2"},
+		{"a.attacker.test://x/console/token?page=2", "https://frontend.example.com/console/token?page=2"},
+		{"a.attacker.test:@evil.test/console", "https://frontend.example.com/"},
+		{"//attacker.test/console", "https://frontend.example.com/attacker.test/console"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.target, func(t *testing.T) {
+			parsedTarget, err := url.ParseRequestURI(tt.target)
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.URL = parsedTarget
+			req.RequestURI = tt.target
+			recorder := httptest.NewRecorder()
+
+			engine.ServeHTTP(recorder, req)
+
+			require.Equal(t, http.StatusMovedPermanently, recorder.Code)
+			location := recorder.Header().Get("Location")
+			assert.Equal(t, tt.wantLocation, location)
+			parsedLocation, err := url.Parse(location)
+			require.NoError(t, err)
+			assert.Equal(t, "frontend.example.com", parsedLocation.Host)
+		})
+	}
+}
+
 // setupRelayRouterTestDB opens the test's database through model.InitDB, as
 // the gateway does, and uses it for the logs too. By default it is an
 // in-memory SQLite database of the test's own. TEST_RELAY_ROUTER_DIALECT=mysql
@@ -6866,12 +6907,14 @@ func TestFailedRelayGivesTheReservationBack(t *testing.T) {
 	t.Run("panic in the first attempt", func(t *testing.T) {
 		recorder := serve(t, "panic-first", chat, target{constant.ChannelTypeOpenAI, "panics"})
 		assert.Equal(t, http.StatusInternalServerError, recorder.Code)
-		assert.Contains(t, recorder.Body.String(), "Panic detected, error: answer writer broke")
+		assert.Contains(t, recorder.Body.String(), `"type":"new_api_panic"`)
+		assert.NotContains(t, recorder.Body.String(), "answer writer broke")
 		assertPaid(t, 0)
 	})
 	t.Run("panic in the second attempt", func(t *testing.T) {
 		recorder := serve(t, "panic-second", chat, target{constant.ChannelTypeOpenAI, "fails"}, target{constant.ChannelTypeOpenAI, "panics"})
-		assert.Contains(t, recorder.Body.String(), "Panic detected, error: answer writer broke")
+		assert.Contains(t, recorder.Body.String(), `"type":"new_api_panic"`)
+		assert.NotContains(t, recorder.Body.String(), "answer writer broke")
 		assert.EqualValues(t, 2, received.Load(), "requests upstream")
 		assertPaid(t, 0)
 	})
@@ -6884,7 +6927,8 @@ func TestFailedRelayGivesTheReservationBack(t *testing.T) {
 		}))
 		defer func() { require.NoError(t, model.LOG_DB.Callback().Create().Remove(callback)) }()
 		recorder := serve(t, "panic-settled", chat, target{constant.ChannelTypeOpenAI, "answers"})
-		assert.Contains(t, recorder.Body.String(), "Panic detected, error: log writer broke")
+		assert.Contains(t, recorder.Body.String(), `"type":"new_api_panic"`)
+		assert.NotContains(t, recorder.Body.String(), "log writer broke")
 		assertPaid(t, price)
 	})
 }

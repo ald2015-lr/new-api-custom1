@@ -42,6 +42,21 @@ import (
 const responsesWSEventTypeResponseCreate = "response.create"
 const responsesWSWriteTimeout = 30 * time.Second
 
+// responsesWSEventStartsOutput reports whether an upstream Responses
+// WebSocket event starts the response's output rather than only announcing
+// its lifecycle. The created/in-progress events arrive before prefill completes
+// and must not be recorded as TTFT-like first response time.
+func responsesWSEventStartsOutput(eventType string) bool {
+	switch eventType {
+	case "", "error",
+		"response.created", "response.in_progress",
+		"response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+		return false
+	default:
+		return true
+	}
+}
+
 // ResponsesWSRequestRunner executes the existing authentication and rate-limit
 // middleware around one complete request, without a second HTTP connection.
 // admit runs after the user's global limit and before the per-model limit,
@@ -570,7 +585,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
 				return nil
 			}
-			info.SetFirstResponseTime()
+			// The upstream answered, which the model status counts even when
+			// no output followed (the first response time waits for output).
+			info.ReceivedResponseCount++
 			var event struct {
 				dto.ResponsesStreamResponse
 				StreamID string `json:"stream_id"`
@@ -648,13 +665,15 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						responseID = event.Response.ID
 					}
 				}
+				if info.IsFirstResponsePending() && responsesWSEventStartsOutput(event.Type) {
+					info.SetFirstResponseTime()
+				}
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
 				service.NoteAnswerOutput(c, incoming.body)
 				info.ObserveResponsesEventClientTools(&event.ResponsesStreamResponse)
 				openaichannel.NoteResponsesContentFilter(c, event.Response)
 			}
-			switch event.Type {
-			case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
+			if event.IsTerminal() {
 				if event.Response != nil {
 					s.lastResponseID = event.Response.ID
 				}

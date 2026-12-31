@@ -427,7 +427,7 @@ func confirmMailSettings(c *gin.Context, account *model.User, mail common.MailSe
 		}
 	}
 	if err != nil {
-		params := map[string]any{"email": account.Email, "error": err.Error()}
+		params := map[string]any{"email": account.Email, "error": common.PublicError(err).Error()}
 		if isOn {
 			common.ApiErrorT(c, "While sign-in asks for an email code, mail settings are only saved after a test. The test email to {{email}} could not be sent: {{error}}", params)
 		} else {

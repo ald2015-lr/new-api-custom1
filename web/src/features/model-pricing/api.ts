@@ -65,6 +65,11 @@ export type ModelPricingDescription = {
 }
 
 export type ModelPricingPluginVariant = {
+  channel_ids?: number[]
+  price_source?: 'model' | 'plugin' | 'per_call' | 'ratio' | ''
+  price_model?: string
+  issue?: 'unconfigured' | 'incompatible'
+
   plugin_key: string
   plugin_name: string
   icon?: string
@@ -80,6 +85,8 @@ export type ModelPricingPluginVariant = {
 }
 
 export type ModelPricingEntry = ModelPricingDescription & {
+  ordinary_channel_ids?: number[]
+  ordinary_priced?: boolean
   plugin_variants?: ModelPricingPluginVariant[]
   model_name: string
   version: string
@@ -250,6 +257,8 @@ export async function previewModelPricing(request: {
 }): Promise<{
   effective: PricingValues
   cacheWriteMode?: CacheWriteMode
+  ordinaryPriced?: boolean
+  variants?: ModelPricingPluginVariant[]
   billingDetails?: LegacyBillingDetails
 }> {
   const response = await api.post('/api/option/model_pricing/preview', request)
@@ -259,6 +268,8 @@ export async function previewModelPricing(request: {
   return {
     effective: response.data.data.effective,
     cacheWriteMode: response.data.data.cache_write_mode,
+    ordinaryPriced: response.data.data.ordinary_priced,
+    variants: response.data.data.plugin_variants,
     billingDetails: response.data.data.billing_details,
   }
 }
@@ -454,7 +465,7 @@ export async function saveModelPricing(
   if (!changes.length) return []
   const sentAt = performance.now()
   try {
-    const res = await api.patch(
+    const res = await api.post(
       '/api/option/model_pricing',
       { changes },
       { timeout: SAVE_TIMEOUT_MS }
@@ -535,7 +546,12 @@ export function mergeModelPricing(
     }
     return { entry, values }
   })
-  const listed = shown.filter((item) => Object.keys(item.values).length > 0)
+  // A task model that a channel serves is listed without a price as well.
+  const listed = shown.filter(
+    ({ entry, values }) =>
+      Object.keys(values).length > 0 ||
+      entry.plugin_variants?.some((variant) => variant.channel_ids?.length)
+  )
   const options = Object.fromEntries(
     PRICING_KEYS.map((key) => {
       const map: Record<string, number | string> = JSON.parse(
@@ -650,7 +666,10 @@ export function buildPricingChanges(
         Object.assign(pricing, { [key]: newValues[key] })
       }
     }
-    if (newValues['billing_setting.billing_mode'] === 'tiered_expr') {
+    if (
+      newValues['billing_setting.billing_mode'] === 'tiered_expr' &&
+      dirty.some((key) => key !== 'billing_setting.plugin_billing_expr')
+    ) {
       pricing['billing_setting.billing_mode'] = 'tiered_expr'
       pricing['billing_setting.billing_expr'] =
         newValues['billing_setting.billing_expr']

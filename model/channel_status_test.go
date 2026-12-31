@@ -925,3 +925,50 @@ func sortedKeys[V any](values map[string]V) []string {
 	slices.Sort(keys)
 	return keys
 }
+
+// A test that succeeds enables a channel that failing requests disabled, in the
+// database and in memory, but not one that an administrator disabled on another
+// node while the test ran. The recovery locks the row it reads, so nothing
+// changes the status after that.
+func TestRecoverAutoDisabledChannelKeepsConcurrentManualDisable(t *testing.T) {
+	setupChannelStatusTest(t)
+	setMemoryCache(true)
+	single := Channel{Name: "recovery", Key: "fixture-key", Status: common.ChannelStatusAutoDisabled, Models: "test-model", Group: "default"}
+	multi := Channel{Name: "recovery-keys", Key: "key-a\nkey-b", Status: common.ChannelStatusAutoDisabled, Models: "test-model", Group: "default",
+		ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyStatusList: map[int]int{0: common.ChannelStatusManuallyDisabled, 1: common.ChannelStatusAutoDisabled}}}
+	for _, tc := range []struct {
+		name, usingKey string
+		channel        Channel
+		disabledByHand bool
+		wantStatus     int
+	}{
+		{"disabled by hand meanwhile", "fixture-key", single, true, common.ChannelStatusManuallyDisabled},
+		{"single key", "fixture-key", single, false, common.ChannelStatusEnabled},
+		{"multi-key", "key-b", multi, false, common.ChannelStatusEnabled},
+		{"key gone", "key-c", multi, false, common.ChannelStatusAutoDisabled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channel := tc.channel
+			require.NoError(t, channel.Insert())
+			require.NoError(t, ReloadChannelCache())
+			if tc.disabledByHand {
+				require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("status", common.ChannelStatusManuallyDisabled).Error)
+			}
+			enabled := tc.wantStatus == common.ChannelStatusEnabled
+			assert.Equal(t, enabled, RecoverAutoDisabledChannel(channel.Id, tc.usingKey))
+			stored, err := GetChannelById(channel.Id, true)
+			require.NoError(t, err)
+			cached, err := CacheGetChannel(channel.Id)
+			require.NoError(t, err)
+			for _, got := range []*Channel{stored, cached} {
+				assert.Equal(t, tc.wantStatus, got.Status)
+				if tc.channel.ChannelInfo.IsMultiKey && enabled {
+					assert.Equal(t, map[int]int{0: common.ChannelStatusManuallyDisabled}, got.ChannelInfo.MultiKeyStatusList)
+				}
+			}
+			var ability Ability
+			require.NoError(t, DB.First(&ability, "channel_id = ?", channel.Id).Error)
+			assert.Equal(t, enabled, ability.Enabled)
+		})
+	}
+}

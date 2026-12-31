@@ -275,10 +275,14 @@ func publicRejectCode(values map[string]json.RawMessage) string {
 // format shapes the log for a reader. Every list, search and export of logs goes
 // through it. The address stays only for root when the site recorded it, and when
 // other cannot tell whether it did. requestDetails is whether an administrator may
-// read the detailed logs of requests.
+// read the detailed logs of requests. Nobody gets the network details of a failure.
 func (log *Log) format(visibility logOtherVisibility, requestDetails bool) {
+	if log.Type == LogTypeError || log.Type == LogTypeRefund {
+		log.Content = common.PublicErrorText(log.Content)
+	}
 	var siteIp bool
 	log.Other, siteIp = formatLogOtherJSON(log.Other, visibility, requestDetails)
+	log.Other = common.PublicErrorFieldsJSON(log.Other)
 	if siteIp && visibility != logOtherVisibilityRoot {
 		log.Ip = ""
 	}

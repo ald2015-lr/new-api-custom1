@@ -114,7 +114,9 @@ func countSystemLogs(t *testing.T, userId int, key string) int64 {
 
 func seedTestTopUp(t *testing.T, topUp TopUp) {
 	t.Helper()
-	topUp.TradeNo = "bonus-test-" + common.GetRandomString(12)
+	if topUp.TradeNo == "" {
+		topUp.TradeNo = "bonus-test-" + common.GetRandomString(12)
+	}
 	if topUp.Status == "" {
 		topUp.Status = common.TopUpStatusSuccess
 	}
@@ -183,7 +185,10 @@ func TestUserRechargeQuotaCountsTopUpsAndRedemptionsOnly(t *testing.T) {
 			seedTestTopUp(t, TopUp{UserId: userId, Amount: 300_000, Money: 3, PaymentMethod: PaymentMethodCreem, PaymentProvider: PaymentProviderCreem})
 		}},
 		{name: "legacy creem order without provider", want: 200_000, setup: func(t *testing.T, userId int) {
-			seedTestTopUp(t, TopUp{UserId: userId, Amount: 200_000, Money: 2, PaymentMethod: PaymentMethodCreem})
+			seedTestTopUp(t, TopUp{UserId: userId, Amount: 200_000, Money: 2, TradeNo: "ref_legacy_creem", PaymentMethod: PaymentMethodCreem})
+		}},
+		{name: "token purchase of less than one unit", want: 250_000, setup: func(t *testing.T, userId int) {
+			seedTestTopUp(t, TopUp{UserId: userId, CreditQuota: new(250_000), Money: 3.5, PaymentMethod: "alipay", PaymentProvider: PaymentProviderEpay})
 		}},
 		{name: "used redemption codes, also deleted ones", want: 150_000, setup: func(t *testing.T, userId int) {
 			seedUsedRedemption(t, userId, 100_000)

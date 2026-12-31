@@ -1005,6 +1005,29 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	return changed
 }
 
+// RecoverAutoDisabledChannel enables a channel that failing requests disabled,
+// and the key usingKey of a multi-key channel, after a test succeeded, and
+// reports whether it did. An administrator may have disabled the channel while
+// the test ran.
+func RecoverAutoDisabledChannel(channelID int, usingKey string) bool {
+	saved, err := channelSave{id: channelID, change: func(stored *Channel) (bool, error) {
+		if stored.Status == common.ChannelStatusAutoDisabled {
+			stored.changeStatusAutomatically(usingKey, common.ChannelStatusEnabled, "")
+		}
+		// The recovery of a key is left to the periodic channel sync, as its
+		// disable is, see SetChannelStatus.
+		return usingKey == "", nil
+	}}.run(context.Background())
+	if err != nil {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			common.SysLog(common.LogText("failed to update channel status: channel_id=%d, status=%d, error=%v", channelID, common.ChannelStatusEnabled, err))
+		}
+		return false
+	}
+	saved.publish()
+	return saved.written
+}
+
 // changeStatusByHand sets the status an administrator chose, with its reason,
 // and reports whether anything changed.
 func (channel *Channel) changeStatusByHand(status int, reason string) bool {

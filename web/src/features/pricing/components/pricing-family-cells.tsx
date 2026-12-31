@@ -27,6 +27,7 @@ import { cn } from '@/lib/utils'
 
 import { getBillingModeLabelKey } from '../lib/billing-mode'
 import type { ModelFamily } from '../lib/model-variants'
+import { withBasePricing } from '../lib/plugin-pricing'
 import type { PricingModel } from '../types'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
 
@@ -87,11 +88,14 @@ export function FamilyNameCell(props: {
   )
 }
 
-/** Distinct billing modes of a family, one badge each. */
-export function FamilyBillingModes(props: { family: ModelFamily }) {
+/** Distinct billing modes of a family in the selected group, one badge each. */
+export function FamilyBillingModes(props: {
+  family: ModelFamily
+  selectedGroup?: string
+}) {
   const seen = new Set<string>()
   const models = props.family.variants
-    .map((variant) => variant.model)
+    .map((variant) => withBasePricing(variant.model, props.selectedGroup))
     .filter((model) => {
       const key = getBillingModeLabelKey(model)
       if (seen.has(key)) return false

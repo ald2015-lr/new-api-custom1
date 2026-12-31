@@ -296,14 +296,14 @@ describe('deleting and disabling a site name', () => {
 
   it('keeps a busy refusal in the dialog and offers to cancel the run', async () => {
     const api = mockApi({
-      delete: {
-        [`${ADMIN}/audit-targets/7`]: () =>
+      post: {
+        [`${ADMIN}/audit-targets/7/delete`]: () =>
           refused(
             'Site name {{name}} cannot be deleted: run #{{run}} has not finished',
             { id: 7, name: '[Build]gemini-3.8-flash', run: 812 }
           ),
+        [`${ADMIN}/runs/812/cancel`]: () => ok({ run_id: 812 }),
       },
-      post: { [`${ADMIN}/runs/812/cancel`]: () => ok({ run_id: 812 }) },
     })
     renderAction({ kind: 'delete', target: auditTarget() })
     const dialog = await screen.findByRole('alertdialog')

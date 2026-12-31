@@ -49,14 +49,17 @@ type QuotaDataLogParams struct {
 	NodeName            string
 }
 
-func UpdateQuotaData() {
-	for {
-		if common.DataExportEnabled {
-			common.SysLog(common.LogText("updating dashboard data..."))
-			SaveQuotaDataCache()
+// StartQuotaDataUpdater saves the dashboard data every DataExportInterval. When
+// the server stops, SaveUsageDuringShutdown saves what is left.
+func StartQuotaDataUpdater() {
+	go func() {
+		for {
+			if common.DataExportEnabled {
+				SaveQuotaDataCache()
+			}
+			time.Sleep(time.Duration(max(1, common.DataExportInterval)) * time.Minute)
 		}
-		time.Sleep(time.Duration(common.DataExportInterval) * time.Minute)
-	}
+	}()
 }
 
 var CacheQuotaData = make(map[string]*QuotaData)
@@ -143,6 +146,9 @@ func SaveQuotaDataCache() {
 		quotaDataSaving[quotaData] = struct{}{}
 	}
 	CacheQuotaDataLock.Unlock()
+	if len(cache) == 0 {
+		return
+	}
 	var kept, lost atomic.Int64
 	// 停机时已经记过日志的不再放回
 	keep := func(quotaData *QuotaData) {
@@ -171,6 +177,7 @@ func SaveQuotaDataCache() {
 			return
 		}
 		if !IsWriteResultUnknown(err) && quotaData.CreatedAt > common.GetTimestamp()-quotaDataKeepSeconds {
+			common.SysError(common.LogText("failed to save dashboard data: %v", loggedError(err)))
 			keep(quotaData)
 			return
 		}
@@ -182,18 +189,20 @@ func SaveQuotaDataCache() {
 		keep(quotaData)
 	}
 	if err != nil {
-		common.SysError(common.LogText("the database cannot be reached, dashboard data is kept for the next save: %v", err))
+		common.SysError(common.LogText("the database cannot be reached, dashboard data is kept for the next save: %v", loggedError(err)))
 	}
 	if kept.Load() > 0 || lost.Load() > 0 {
 		common.SysError(common.LogText("dashboard data: %d records are kept for the next save, %d were lost", kept.Load(), lost.Load()))
 	}
-	common.SysLog(common.LogText("saved dashboard data, %d records", int64(len(cache))-kept.Load()-lost.Load()))
+	if saved := int64(len(cache)) - kept.Load() - lost.Load(); saved > 0 {
+		common.SysLog(common.LogText("saved dashboard data, %d records", saved))
+	}
 }
 
 // logLost 记下看板少了的一条。
 func (quotaData *QuotaData) logLost(err error) {
 	common.SysError(common.LogText("dashboard data: a record could not be saved, or its write got no answer, and is not written again: user %d, model %s, hour %d, requests %d, quota %d, tokens %d: %v",
-		quotaData.UserID, quotaData.ModelName, quotaData.CreatedAt, quotaData.Count, quotaData.Quota, quotaData.TokenUsed, err))
+		quotaData.UserID, quotaData.ModelName, quotaData.CreatedAt, quotaData.Count, quotaData.Quota, quotaData.TokenUsed, loggedError(err)))
 }
 
 // logUnsavedQuotaData 在停机时把没有写进库的看板数据逐条记日志，并从内存里去掉。
@@ -225,11 +234,7 @@ func increaseQuotaData(db *gorm.DB, quotaData *QuotaData) (bool, error) {
 			"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", quotaData.CacheReadTokens),
 			"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", quotaData.CacheCreationTokens),
 		})
-	if result.Error != nil {
-		common.SysLog(common.LogText("increaseQuotaData error: %s", result.Error))
-		return false, result.Error
-	}
-	return result.RowsAffected > 0, nil
+	return result.RowsAffected > 0, result.Error
 }
 
 // quotaDataTimeout bounds what a page of the dashboard, the rankings and the

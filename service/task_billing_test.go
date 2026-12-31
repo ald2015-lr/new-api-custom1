@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -82,6 +83,69 @@ type fpTestObserver struct{}
 
 func (fpTestObserver) Sample(string) (bool, bool)           { return true, true }
 func (fpTestObserver) Observe(relaycommon.UsageObservation) {}
+
+type shutdownRefundFunding struct {
+	FundingSource
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (f *shutdownRefundFunding) Refund() error {
+	close(f.entered)
+	<-f.release
+	return f.FundingSource.Refund()
+}
+
+// The exit waits for the refunds that failed requests started, also for one that
+// starts while it waits.
+func TestWaitForBillingJoinsRefunds(t *testing.T) {
+	truncate(t)
+	seedUser(t, 1, 920)
+	seedToken(t, 1, 1, "shutdown-refund-token", 920)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	refund := func(amount int) func() {
+		funding := &shutdownRefundFunding{
+			FundingSource: &WalletFunding{userId: 1, consumed: amount},
+			entered:       make(chan struct{}),
+			release:       make(chan struct{}),
+		}
+		release := sync.OnceFunc(func() { close(funding.release) })
+		t.Cleanup(release)
+		session := &BillingSession{
+			relayInfo:     &relaycommon.RelayInfo{UserId: 1, TokenId: 1, TokenKey: "shutdown-refund-token"},
+			funding:       funding,
+			tokenConsumed: amount,
+		}
+		session.Refund(c)
+		session.Refund(c) // Duplicate calls must not start a second worker.
+		select {
+		case <-funding.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("refund worker did not start")
+		}
+		return release
+	}
+
+	first := refund(50)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		WaitForBilling(5 * time.Second)
+	}()
+	late := refund(30) // A relay handler outlived the first wait.
+	first()
+	require.Eventually(t, func() bool { return getUserQuota(t, 1) == 970 }, 5*time.Second, time.Millisecond)
+	select {
+	case <-done:
+		t.Fatal("the exit does not wait for the late refund")
+	case <-time.After(20 * time.Millisecond):
+	}
+	late()
+	<-done
+	assert.Equal(t, 1000, getUserQuota(t, 1))
+	assert.Equal(t, 1000, getTokenRemainQuota(t, 1))
+}
 
 // ---------------------------------------------------------------------------
 // Seed helpers

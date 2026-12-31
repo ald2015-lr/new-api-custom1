@@ -634,8 +634,8 @@ func TestOaiResponsesToChatStreamHandlerReportsCutUpstream(t *testing.T) {
 		outcome             relaycommon.ResponseOutcome
 	}{
 		{name: "error event", last: `{"type":"error","code":"server_error","message":"upstream boom"}`, message: "upstream boom", outcome: relaycommon.ResponseOutcomeFailed},
-		{name: "cancelled", last: `{"type":"response.cancelled","response":{"id":"resp_1","status":"cancelled"}}`, message: "responses stream error: response.cancelled", outcome: relaycommon.ResponseOutcomeCancelled},
-		{name: "canceled", last: `{"type":"response.canceled","response":{"id":"resp_1","status":"cancelled"}}`, message: "responses stream error: response.canceled", outcome: relaycommon.ResponseOutcomeCancelled},
+		{name: "cancelled", last: `{"type":"response.cancelled","response":{"id":"resp_1","status":"cancelled"}}`, message: "upstream response cancelled", outcome: relaycommon.ResponseOutcomeCancelled},
+		{name: "canceled", last: `{"type":"response.canceled","response":{"id":"resp_1","status":"cancelled"}}`, message: "upstream response cancelled", outcome: relaycommon.ResponseOutcomeCancelled},
 	} {
 		for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude} {
 			t.Run(tc.name+" "+string(format), func(t *testing.T) {

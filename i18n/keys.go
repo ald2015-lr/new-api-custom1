@@ -62,6 +62,7 @@ const (
 	MsgRelayRequestRejected              = "relay.request_rejected"
 	MsgRelayRequestPluginFailed          = "relay.request_plugin_failed"
 	MsgRelayResponseRejected             = "relay.response_rejected"
+	MsgRelayUpstreamNoOutput             = "relay.upstream_no_output"
 
 	// NovelAI native image routes (/ai/generate-image and /v1/ai/generate-image)
 	MsgNovelAIRequestInvalid      = "novelai.request_invalid"

@@ -109,15 +109,8 @@ async function readData<T>(url: string, params?: Record<string, unknown>) {
 }
 
 /** The envelope of a write; a `success: false` answer throws. */
-async function write<T>(
-  method: 'post' | 'put' | 'delete',
-  url: string,
-  body?: unknown
-) {
-  const res =
-    method === 'delete'
-      ? await api.delete<ApiEnvelope<T>>(url)
-      : await api[method]<ApiEnvelope<T>>(url, body ?? {})
+async function write<T>(method: 'post' | 'put', url: string, body?: unknown) {
+  const res = await api[method]<ApiEnvelope<T>>(url, body ?? {})
   return requireServerSuccess(res.data)
 }
 
@@ -145,7 +138,7 @@ export function updateTarget(id: number, body: AuditTargetRequest) {
 }
 
 export function deleteTarget(id: number) {
-  return write<{ id: number }>('delete', `${BASE}/audit-targets/${id}`)
+  return write<{ id: number }>('post', `${BASE}/audit-targets/${id}/delete`)
 }
 
 export function startAudit(id: number) {
@@ -200,7 +193,7 @@ export function getReferences(options?: ReadOptions) {
 }
 
 export function deleteReference(id: number) {
-  return write<{ id: number }>('delete', `${BASE}/references/${id}`)
+  return write<{ id: number }>('post', `${BASE}/references/${id}/delete`)
 }
 
 export function createReference(body: ReferenceRequest) {
@@ -347,8 +340,8 @@ export function saveVendorKey(source: VendorKeySource, apiKey: string) {
 
 export function deleteVendorKey(source: VendorKeySource) {
   return write<{ source: string; references_using: number }>(
-    'delete',
-    `${BASE}/vendor-keys/${source}`
+    'post',
+    `${BASE}/vendor-keys/${source}/delete`
   )
 }
 
@@ -535,7 +528,7 @@ export function getRegistrationQueue(options?: ReadOptions) {
 }
 
 export function removeRegistrationQueueEntry(id: number) {
-  return write<unknown>('delete', `${BASE}/registration-queue/${id}`)
+  return write<unknown>('post', `${BASE}/registration-queue/${id}/delete`)
 }
 
 // Setup status (spec 4.6)

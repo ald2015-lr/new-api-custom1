@@ -362,10 +362,7 @@ func GetLogByKey(c *gin.Context) {
 	}
 	logs, err := model.GetLogByTokenId(tokenId)
 	if err != nil {
-		c.JSON(200, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		common.ApiError(c, err)
 		return
 	}
 	c.JSON(200, gin.H{
@@ -440,22 +437,19 @@ func GetLogsSelfStat(c *gin.Context) {
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
 	filter := model.LogFilter{StartTimestamp: startTimestamp, EndTimestamp: endTimestamp, TokenName: tokenName, ModelName: modelName, Channel: channel, Group: group}
+	userId := c.GetInt("id")
+	if userId <= 0 {
+		// 0 would be all users.
+		common.ApiErrorT(c, "Invalid user ID")
+		return
+	}
 	if answerLogSum(c, false, filter) {
 		return
 	}
-	quotaNum, err := model.SumUsedQuota(c.GetInt("id"), filter)
+	stat, err := model.SumUsedQuota(userId, filter)
 	if err != nil {
 		answerUsageError(c, err)
 		return
 	}
-	c.JSON(200, gin.H{
-		"success": true,
-		"message": "",
-		"data": gin.H{
-			"quota": quotaNum.Quota,
-			"rpm":   quotaNum.Rpm,
-			"tpm":   quotaNum.Tpm,
-		},
-	})
-	return
+	common.ApiSuccess(c, stat)
 }

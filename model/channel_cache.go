@@ -8,7 +8,6 @@ import (
 	"math/rand"
 	"runtime/debug"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 
@@ -146,6 +145,8 @@ func GetRandomSatisfiedChannel(
 	filters []dto.ChannelFilter,
 	tried ...int,
 ) (*Channel, error) {
+	retry = max(retry, 0)
+
 	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
 		return GetChannel(group, model, retry, filters, tried...)
@@ -184,58 +185,145 @@ func GetRandomSatisfiedChannel(
 		return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channels[0])
 	}
 
-	uniquePriorities := make(map[int]bool)
-	for _, channelId := range channels {
-		if channel, ok := channelsIDM[channelId]; ok {
-			uniquePriorities[int(channel.GetPriority())] = true
-		} else {
+	// Cached lists are maintained in descending priority order. Walk once to
+	// validate every channel ID and locate the retry-th distinct priority band
+	// without allocating maps, slices, or sorting.
+	sorted := true
+	var prevPriority int64
+	distinctCount := 0
+	bandStart, bandEnd, bandWeight := 0, 0, 0
+	curStart, curWeight := 0, 0
+	for i, channelId := range channels {
+		channel, ok := channelsIDM[channelId]
+		if !ok {
 			return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channelId)
 		}
+		priority := channel.GetPriority()
+		if i == 0 {
+			prevPriority = priority
+			distinctCount = 1
+			curWeight = channel.GetWeight()
+			continue
+		}
+		if priority > prevPriority {
+			sorted = false
+			continue
+		}
+		if !sorted {
+			continue
+		}
+		if priority == prevPriority {
+			curWeight += channel.GetWeight()
+			continue
+		}
+		if distinctCount-1 == retry {
+			bandStart, bandEnd, bandWeight = curStart, i, curWeight
+		}
+		prevPriority = priority
+		distinctCount++
+		curStart = i
+		curWeight = channel.GetWeight()
 	}
-	var sortedUniquePriorities []int
-	for priority := range uniquePriorities {
-		sortedUniquePriorities = append(sortedUniquePriorities, priority)
-	}
-	sort.Sort(sort.Reverse(sort.IntSlice(sortedUniquePriorities)))
 
-	if retry >= len(uniquePriorities) {
-		retry = len(uniquePriorities) - 1
+	var candidates []int
+	var targetPriority int64
+	sumWeight, count := 0, 0
+	if sorted {
+		if retry >= distinctCount-1 {
+			bandStart, bandEnd, bandWeight = curStart, len(channels), curWeight
+		}
+		candidates = channels[bandStart:bandEnd]
+		count = len(candidates)
+		sumWeight = bandWeight
+		if count == 1 {
+			return channelsIDM[candidates[0]], nil
+		}
+	} else {
+		priorities := make([]int64, 0, len(channels))
+		for _, channelId := range channels {
+			priorities = append(priorities, channelsIDM[channelId].GetPriority())
+		}
+		slices.SortFunc(priorities, func(a, b int64) int {
+			return cmp.Compare(b, a)
+		})
+		priorities = slices.Compact(priorities)
+		targetPriority = priorities[min(retry, len(priorities)-1)]
+		candidates = channels
+		for _, channelId := range channels {
+			channel := channelsIDM[channelId]
+			if channel.GetPriority() == targetPriority {
+				sumWeight += channel.GetWeight()
+				count++
+			}
+		}
 	}
-	targetPriority := int64(sortedUniquePriorities[retry])
 
 	// A free key channel the request tried and exhausted keeps its tier but
 	// is chosen only when nothing else in the tier is left.
-	candidates := channels
 	if len(freeKeyExhausted) > 0 {
 		var withRoom []int
-		for _, channelId := range channels {
-			if channel, ok := channelsIDM[channelId]; ok && channel.GetPriority() == targetPriority && !freeKeyExhausted[channelId] {
+		roomWeight := 0
+		for _, channelId := range candidates {
+			channel := channelsIDM[channelId]
+			if (sorted || channel.GetPriority() == targetPriority) && !freeKeyExhausted[channelId] {
 				withRoom = append(withRoom, channelId)
+				roomWeight += channel.GetWeight()
 			}
 		}
 		if len(withRoom) > 0 {
-			candidates = withRoom
+			candidates, count, sumWeight = withRoom, len(withRoom), roomWeight
 		}
 	}
 
-	// get the priority for the given retry number
-	var sumWeight = 0
-	var targetChannels []*Channel
+	if count == 0 {
+		return nil, fmt.Errorf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority)
+	}
+
+	// smoothing factor and adjustment
+	smoothingFactor := 1
+	smoothingAdjustment := 0
+
+	if sumWeight == 0 {
+		// when all channels have weight 0, set sumWeight to the number of channels and set smoothing adjustment to 100
+		// each channel's effective weight = 100
+		sumWeight = count * 100
+		smoothingAdjustment = 100
+	} else if sumWeight/count < 10 {
+		// when the average weight is less than 10, set smoothing factor to 100
+		smoothingFactor = 100
+	}
+
+	// Calculate the total weight of all channels in the selected priority band
+	totalWeight := sumWeight * smoothingFactor
+
+	// Generate a random value in the range [0, totalWeight)
+	randomWeight := rand.Intn(totalWeight)
+
+	// Find a channel based on its weight
 	for _, channelId := range candidates {
-		if channel, ok := channelsIDM[channelId]; ok {
-			if channel.GetPriority() == targetPriority {
-				sumWeight += channel.GetWeight()
-				targetChannels = append(targetChannels, channel)
-			}
-		} else {
-			return nil, fmt.Errorf("database consistency error: channel #%d does not exist, please contact the administrator", channelId)
+		channel := channelsIDM[channelId]
+		if !sorted && channel.GetPriority() != targetPriority {
+			continue
+		}
+		randomWeight -= channel.GetWeight()*smoothingFactor + smoothingAdjustment
+		if randomWeight < 0 {
+			return channel, nil
 		}
 	}
+	// return null if no channel is not found
+	return nil, errors.New("channel not found")
+}
 
+// PickWeightedChannel selects among channels at the same priority. A set
+// with only zero weights is distributed uniformly.
+func PickWeightedChannel(targetChannels []*Channel) (*Channel, error) {
 	if len(targetChannels) == 0 {
-		return nil, errors.New(fmt.Sprintf("no channel found, group: %s, model: %s, priority: %d", group, model, targetPriority))
+		return nil, errors.New("no channel found")
 	}
-
+	sumWeight := 0
+	for _, channel := range targetChannels {
+		sumWeight += channel.GetWeight()
+	}
 	// smoothing factor and adjustment
 	smoothingFactor := 1
 	smoothingAdjustment := 0

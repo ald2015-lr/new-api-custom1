@@ -563,6 +563,10 @@ func TestEnabledModelsCacheMatchesTheAbilitiesQueries(t *testing.T) {
 			prices[memoryCache] = map[string]Pricing{}
 			for _, price := range GetPricing() {
 				slices.Sort(price.EnableGroup)
+				slices.Sort(price.OrdinaryPricingGroups)
+				for _, variant := range price.BillingPluginVariants {
+					slices.Sort(variant.EnableGroups)
+				}
 				price.PricingVersion = "" // on the first entry of an unordered list
 				prices[memoryCache][price.ModelName] = price
 			}

@@ -281,17 +281,148 @@ func TestEmailKeyStatusIsDerivedAndReadOnly(t *testing.T) {
 	assert.Contains(t, response.Body.String(), "read-only")
 }
 
+func TestPublicEmailResponsesDoNotWaitForDelivery(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.PasswordResetToken{}))
+	const signup, reset = "new@example.org", "existing@example.org"
+	require.NoError(t, db.Create(&model.User{Username: "existing", Email: reset, Status: common.UserStatusEnabled}).Error)
+	register, password := common.RegisterEnabled, common.PasswordRegisterEnabled
+	verification, login := common.EmailVerificationEnabled, common.PasswordLoginEnabled
+	common.RegisterEnabled, common.PasswordRegisterEnabled = true, true
+	common.EmailVerificationEnabled, common.PasswordLoginEnabled = true, true
+	t.Cleanup(func() {
+		common.RegisterEnabled, common.PasswordRegisterEnabled = register, password
+		common.EmailVerificationEnabled, common.PasswordLoginEnabled = verification, login
+		common.DeleteKey(signup, common.EmailVerificationPurpose)
+	})
+	resetCaptcha := common.PasswordResetCaptchaEnabled
+	common.PasswordResetCaptchaEnabled = false
+	t.Cleanup(func() { common.PasswordResetCaptchaEnabled = resetCaptcha })
+	configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.org"})
+	engine := gin.New()
+	engine.GET("/api/verification", SendEmailVerification)
+	engine.GET("/api/reset_password", SendPasswordResetEmail)
+	for _, path := range []string{"/api/verification?email=" + signup, "/api/reset_password?email=" + reset} {
+		t.Run(path, func(t *testing.T) {
+			// Not in a synctest bubble: the MySQL driver has goroutines outside.
+			delivering, release := make(chan struct{}), make(chan struct{})
+			http.DefaultTransport = emailHTTPTransport(func(req *http.Request) (*http.Response, error) {
+				close(delivering)
+				<-release
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"sent"}`))}, nil
+			})
+			answered := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				rec := httptest.NewRecorder()
+				engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+				answered <- rec
+			}()
+			<-delivering
+			select {
+			case result := <-answered:
+				assert.Equal(t, http.StatusOK, result.Code)
+				assert.JSONEq(t, `{"success":true,"message":""}`, result.Body.String())
+			case <-time.After(10 * time.Second):
+				t.Error("the handler must return while the provider is still blocked")
+			}
+			close(release)
+			require.NoError(t, WaitForAccountEmails(t.Context()))
+		})
+	}
+}
+
+func TestRegistrationEmailRequiresSuccessfulLookupAndSingleUseCode(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	const email = "signup@example.org"
+	register, password, verification := common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled
+	common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = true, true, true
+	t.Cleanup(func() {
+		common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = register, password, verification
+		common.DeleteKey(email, common.EmailVerificationPurpose)
+	})
+	configureEmailDelivery(t, map[string]string{"EmailProvider": "resend", "ResendApiKey": "test-key", "ResendFrom": "sender@example.org"})
+	var code string
+	codePattern := regexp.MustCompile(`<strong>([0-9a-f]{6})</strong>`)
+	failDelivery := true
+	http.DefaultTransport = emailHTTPTransport(func(req *http.Request) (*http.Response, error) {
+		var mail struct{ HTML string }
+		if err := common.DecodeJson(req.Body, &mail); err != nil {
+			return nil, err
+		}
+		match := codePattern.FindStringSubmatch(mail.HTML)
+		if len(match) != 2 {
+			return nil, errors.New("missing verification code")
+		}
+		code = match[1]
+		if failDelivery {
+			return nil, errors.New("delivery unavailable")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"test-email"}`))}, nil
+	})
+	engine := gin.New()
+	engine.GET("/api/verification", SendEmailVerification)
+	engine.POST("/api/user/register", Register)
+	const path = "/api/verification?email=" + email
+	const accepted = `{"success":true,"message":""}`
+
+	model.DB = db.Session(&gorm.Session{})
+	model.DB.AddError(errors.New("lookup unavailable"))
+	rec := httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	require.NoError(t, WaitForAccountEmails(t.Context()))
+	model.DB = db
+	assert.JSONEq(t, accepted, rec.Body.String())
+	assert.Empty(t, code, "lookup failures must not trigger delivery")
+
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	require.NoError(t, WaitForAccountEmails(t.Context()))
+	require.NotEmpty(t, code)
+	assert.JSONEq(t, accepted, rec.Body.String())
+	assert.False(t, common.VerifyCodeWithKey(email, code, common.EmailVerificationPurpose))
+
+	failDelivery = false
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+	require.NoError(t, WaitForAccountEmails(t.Context()))
+	require.JSONEq(t, accepted, rec.Body.String())
+	available := rec
+	body, err := common.Marshal(model.User{Username: "signup", Password: "Test-password-123", Email: email, VerificationCode: code})
+	require.NoError(t, err)
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(string(body))))
+	require.Contains(t, rec.Body.String(), `"success":true`)
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/user/register", strings.NewReader(string(body))))
+	assert.Contains(t, rec.Body.String(), `"message_key":"Verification code is incorrect or has expired"`)
+
+	// The same request after registration must look identical, without issuing a new code.
+	code = ""
+	common.RegisterVerificationCodeWithKey(email, "previous", common.EmailVerificationPurpose)
+	rec = httptest.NewRecorder()
+	engine.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/verification?email=Signup@Example.ORG", nil))
+	require.NoError(t, WaitForAccountEmails(t.Context()))
+	assert.Equal(t, available.Code, rec.Code)
+	assert.Equal(t, available.Header(), rec.Header())
+	assert.Equal(t, available.Body.String(), rec.Body.String())
+	assert.Empty(t, code)
+	assert.True(t, common.VerifyCodeWithKey(email, "previous", common.EmailVerificationPurpose))
+}
+
 func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.PasswordResetToken{}))
 	previousDB, previousRedis, previousServerAddress := model.DB, common.RedisEnabled, system_setting.ServerAddress
+	previousLogin := common.PasswordLoginEnabled
+	common.PasswordLoginEnabled = true
 	model.DB, common.RedisEnabled, system_setting.ServerAddress = db, false, "https://gateway.example"
 	t.Cleanup(func() {
 		model.DB = previousDB
 		common.RedisEnabled = previousRedis
 		system_setting.ServerAddress = previousServerAddress
+		common.PasswordLoginEnabled = previousLogin
 	})
 	// This test sends several reset mails to one address at once, so the
 	// fork's captcha and per-email limit (auth_guard_test.go covers them) are off.
@@ -325,8 +456,8 @@ func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
 		To   []string
 		HTML string
 	}
-	// Reset mails are sent while the request runs; the security notice after
-	// a reset is sent in the background, so both lists are guarded.
+	// Both the reset mails and the security notice after a reset are sent in
+	// the background, so both lists are guarded.
 	var mutex sync.Mutex
 	var delivered, notices []deliveredEmail
 	failDelivery, failNotice := false, false
@@ -340,7 +471,9 @@ func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
 			To   []string `json:"to"`
 			HTML string   `json:"html"`
 		}
-		require.NoError(t, common.DecodeJson(request.Body, &body))
+		if err := common.DecodeJson(request.Body, &body); err != nil {
+			return nil, err
+		}
 		mutex.Lock()
 		defer mutex.Unlock()
 		failed := failDelivery
@@ -372,6 +505,7 @@ func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
 		ctx, _ := gin.CreateTestContext(resp)
 		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/reset_password?email="+url.QueryEscape(email), nil)
 		SendPasswordResetEmail(ctx)
+		require.NoError(t, WaitForAccountEmails(t.Context()))
 		require.Equal(t, http.StatusOK, resp.Code)
 		assert.Contains(t, resp.Body.String(), `"success":true`)
 		if deliveredCount() == before {
@@ -401,6 +535,11 @@ func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
 	require.NotEmpty(t, token)
 	assert.Equal(t, []string{victim.Email}, delivered[0].To)
 	assert.NotContains(t, delivered[0].HTML, "email=")
+
+	// Closing password login must also block redemption of a previously issued link.
+	common.PasswordLoginEnabled = false
+	require.Contains(t, redeem(`{"token":"`+token+`"}`), `"message_key":"Password login has been disabled by administrator"`)
+	common.PasswordLoginEnabled = true
 
 	// 3. Redeeming with look-alike email fails even with the real token.
 	body := redeem(`{"email":"victim+tag@exámple.com","token":"` + token + `"}`)

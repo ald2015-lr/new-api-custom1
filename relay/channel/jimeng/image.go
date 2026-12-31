@@ -2,7 +2,6 @@ package jimeng
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -33,6 +32,9 @@ type ImageResponse struct {
 	TimeElapsed string `json:"time_elapsed"`
 }
 
+// responseJimeng2OpenAIImage also settles on the images in the answer: Jimeng is
+// not told n, so only its answer says how many there are. One image can be in both
+// lists.
 func responseJimeng2OpenAIImage(_ *gin.Context, response *ImageResponse, info *relaycommon.RelayInfo) *dto.ImageResponse {
 	imageResponse := dto.ImageResponse{
 		Created: info.StartTime.Unix(),
@@ -49,6 +51,7 @@ func responseJimeng2OpenAIImage(_ *gin.Context, response *ImageResponse, info *r
 		})
 	}
 
+	info.UpdateImageCount(relaycommon.DeliveredImageCount(imageResponse.Data))
 	return &imageResponse
 }
 
@@ -62,7 +65,7 @@ func jimengImageEditHandler(c *gin.Context, resp *http.Response, info *relaycomm
 	}
 	var jimengResponse ImageResponse
 	if err := common.Unmarshal(responseBody, &jimengResponse); err == nil {
-		info.UpdateImageCount(relaycommon.DeliveredImageCount(responseJimeng2OpenAIImage(c, &jimengResponse, info).Data))
+		responseJimeng2OpenAIImage(c, &jimengResponse, info)
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(responseBody))
 	return openai.OpenaiHandler(c, info, resp)
@@ -77,7 +80,7 @@ func jimengImageHandler(c *gin.Context, resp *http.Response, info *relaycommon.R
 	}
 	service.CloseResponseBodyGracefully(resp)
 
-	err = json.Unmarshal(responseBody, &jimengResponse)
+	err = common.Unmarshal(responseBody, &jimengResponse)
 	if err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
@@ -94,14 +97,10 @@ func jimengImageHandler(c *gin.Context, resp *http.Response, info *relaycommon.R
 
 	// Convert Jimeng response to OpenAI format
 	fullTextResponse := responseJimeng2OpenAIImage(c, &jimengResponse, info)
-	// Jimeng is not told n, so only its answer says how many images there are.
-	// One image can be in both lists.
-	images := relaycommon.DeliveredImageCount(fullTextResponse.Data)
-	if images == 0 {
+	if relaycommon.DeliveredImageCount(fullTextResponse.Data) == 0 {
 		return nil, types.NewOpenAIError(errors.New("no images generated"), types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	info.UpdateImageCount(images)
-	jsonResponse, err := json.Marshal(fullTextResponse)
+	jsonResponse, err := common.Marshal(fullTextResponse)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}

@@ -57,17 +57,12 @@ interface SaveState {
   channel_ids: number[] | null
 }
 
-async function askAboutSave(
-  method: 'get' | 'delete',
-  saveId: string
-): Promise<SaveState> {
-  const response = await api[method]<{ success: boolean; data: SaveState }>(
+const ABOUT_A_SAVE = { skipErrorHandler: true, timeout: 20_000 }
+
+async function askAboutSave(saveId: string): Promise<SaveState> {
+  const response = await api.get<{ success: boolean; data: SaveState }>(
     `/api/channel/save/${encodeURIComponent(saveId)}`,
-    {
-      ...(method === 'get' && { disableDuplicate: true }),
-      skipErrorHandler: true,
-      timeout: 20_000,
-    }
+    { ...ABOUT_A_SAVE, disableDuplicate: true }
   )
   return requireServerSuccess(response.data).data
 }
@@ -86,7 +81,7 @@ async function settleSave(saveId: string): Promise<SaveState> {
   while (looks < SAVE_CHECK_DELAYS_MS.length) {
     await wait(delay)
     // A look that fails counts too; the next one may get through.
-    const state = await askAboutSave('get', saveId).catch(() => null)
+    const state = await askAboutSave(saveId).catch(() => null)
     if (state?.saved || state?.withdrawn) return state
     if (state?.running) {
       if (Date.now() > giveUpAt) return state
@@ -96,7 +91,12 @@ async function settleSave(saveId: string): Promise<SaveState> {
     looks++
     delay = SAVE_CHECK_DELAYS_MS[looks]
   }
-  return askAboutSave('delete', saveId)
+  const withdrawn = await api.post<{ success: boolean; data: SaveState }>(
+    `/api/channel/save/${encodeURIComponent(saveId)}/withdraw`,
+    undefined,
+    ABOUT_A_SAVE
+  )
+  return requireServerSuccess(withdrawn.data).data
 }
 
 /**

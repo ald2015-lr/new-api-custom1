@@ -65,8 +65,8 @@ func ClassifyRelayOutcome(ctx context.Context, info *relaycommon.RelayInfo, apiE
 	if info.PerformanceBusinessRejection {
 		return OutcomeSuccess
 	}
-	// The first data event of the upstream: the stream was answered.
-	answered := info.HasSendResponse()
+	// A data event of the upstream: the stream was answered.
+	answered := info.HasSendResponse() || info.ReceivedResponseCount > 0
 	if stream.Response == relaycommon.ResponseOutcomeFailed {
 		// Cut by the upstream before its terminal event, or stopped by the
 		// gateway's own error: an answer if data had arrived. The error type
@@ -190,6 +190,10 @@ func isLocalRejection(root *types.NewAPIError) bool {
 		return false
 	}
 	code := strings.ToLower(string(root.GetErrorCode()))
+	if types.ErrorCode(code) == types.ErrorCodeCountTokenFailed {
+		// Media of the request that cannot be read, not a failure to count.
+		return root.StatusCode >= 400 && root.StatusCode < 500
+	}
 	return strings.HasPrefix(code, "violation_fee.") || slices.Contains(localRejectionCodes, types.ErrorCode(code))
 }
 
@@ -258,6 +262,8 @@ var upstreamFailureCodes = []string{
 var upstreamRejectionCodes = []string{
 	"context_length_exceeded", "invalid_request", "invalid_request_error", "invalid_argument",
 	"sensitive_words_detected", "prompt_blocked", "content_filter", "content_policy_violation", "safety", "recitation",
+	// Gemini's finish reasons without a usable answer
+	"malformed_function_call", "malformed_response", "unexpected_tool_call", "no_image", "image_other",
 }
 
 // genericRejectionCodes are the protocol's broad request error types among

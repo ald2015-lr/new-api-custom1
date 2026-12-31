@@ -24,7 +24,8 @@ var MailOptionKeys = []string{
 
 // MailSettings decide how mail is sent: those in force (CurrentMailSettings),
 // or what they would be after a change (With), which can be tried before it is
-// saved.
+// saved. A delivery uses one copy throughout, even if the administrator edits
+// the settings during the handshake.
 type MailSettings struct {
 	Provider string
 
@@ -40,6 +41,8 @@ type MailSettings struct {
 
 	ResendAPIKey string
 	ResendFrom   string
+
+	systemName string // not a mail option: a test email proves nothing about it
 }
 
 func CurrentMailSettings() MailSettings {
@@ -50,6 +53,7 @@ func CurrentMailSettings() MailSettings {
 		Server:   SMTPServer, Port: SMTPPort, Account: SMTPAccount, From: SMTPFrom, Token: SMTPToken,
 		SSL: SMTPSSLEnabled, StartTLS: SMTPStartTLSEnabled, InsecureSkipVerify: SMTPInsecureSkipVerify, ForceAuthLogin: SMTPForceAuthLogin,
 		ResendAPIKey: OptionMap["ResendApiKey"], ResendFrom: OptionMap["ResendFrom"],
+		systemName: SystemName,
 	}
 }
 
@@ -127,9 +131,9 @@ func (settings MailSettings) tlsConfig() *tls.Config {
 	}
 }
 
-// The sign-up and binding requests wait for the mail, and binding sends two in
-// a row, so two of them have to fit into the 60 seconds a web server in front
-// of this one usually gives a request.
+// The binding requests wait for the mail and send two in a row, so two of them
+// have to fit into the 60 seconds a web server in front of this one usually
+// gives a request.
 var (
 	smtpConnectTimeout = 10 * time.Second
 	smtpTimeout        = 25 * time.Second // for connecting and the whole conversation
@@ -166,7 +170,6 @@ func (settings MailSettings) newSMTPClient(addr string) (*smtp.Client, error) {
 			return nil, err
 		}
 	}
-
 	return client, nil
 }
 
@@ -182,22 +185,22 @@ func (settings MailSettings) Send(subject string, receiver string, content strin
 	// a failed response does not prove that the first provider did not send.
 	switch settings.Provider {
 	case "resend":
-		return sendResendEmail(settings.ResendAPIKey, settings.ResendFrom, subject, receiver, content)
+		return sendResendEmail(settings.ResendAPIKey, settings.ResendFrom, settings.systemName, subject, receiver, content)
 	case "", "smtp": // Preserve existing installations without a selector.
 	default:
 		return NewMessage("Email sending method must be SMTP or Resend")
 	}
 	from := cmp.Or(settings.From, settings.Account) // for compatibility
-	id, err2 := generateMessageID(from)
-	if err2 != nil {
-		return err2
+	id, err := generateMessageID(from)
+	if err != nil {
+		return err
 	}
 	if settings.Server == "" && settings.Account == "" {
 		return NewMessage("SMTP server is not configured")
 	}
 	// Encodes a site name in Chinese and quotes one with a comma, which strict
 	// mail servers refuse as they are.
-	sender := (&netmail.Address{Name: SystemName, Address: from}).String()
+	sender := (&netmail.Address{Name: settings.systemName, Address: from}).String()
 	encodedSubject := fmt.Sprintf("=?UTF-8?B?%s?=", base64.StdEncoding.EncodeToString([]byte(subject)))
 	mail := []byte(fmt.Sprintf("To: %s\r\n"+
 		"From: %s\r\n"+
@@ -208,8 +211,6 @@ func (settings MailSettings) Send(subject string, receiver string, content strin
 		"Content-Type: text/html; charset=UTF-8\r\n\r\n%s\r\n",
 		receiver, sender, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
 	addr := fmt.Sprintf("%s:%d", settings.Server, settings.Port)
-	to := strings.Split(receiver, ";")
-	var err error
 	client, err := settings.newSMTPClient(addr)
 	if err != nil {
 		return err
@@ -223,7 +224,7 @@ func (settings MailSettings) Send(subject string, receiver string, content strin
 	if err = client.Mail(from); err != nil {
 		return err
 	}
-	for _, receiver := range to {
+	for receiver := range strings.SplitSeq(receiver, ";") {
 		if err = client.Rcpt(receiver); err != nil {
 			return err
 		}

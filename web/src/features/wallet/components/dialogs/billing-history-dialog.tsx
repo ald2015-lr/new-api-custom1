@@ -46,7 +46,11 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { toIntlLocale } from '@/i18n/languages'
-import { formatCurrencyFromUSD } from '@/lib/currency'
+import {
+  formatCurrencyFromUSD,
+  formatQuotaWithCurrency,
+  getCurrencyDisplay,
+} from '@/lib/currency'
 import { formatNumber, formatQuota } from '@/lib/format'
 
 import { useBillingHistory } from '../../hooks/use-billing-history'
@@ -57,6 +61,12 @@ import {
   formatTimestamp,
 } from '../../lib/billing'
 import { promotionDiscountParams } from '../../lib/promotion'
+
+const historyAmountOptions = {
+  digitsLarge: 2,
+  digitsSmall: 2,
+  abbreviate: false,
+}
 
 interface BillingHistoryDialogProps {
   open: boolean
@@ -89,6 +99,7 @@ export function BillingHistoryDialog({
   const { copyToClipboard, copiedText } = useCopyToClipboard({ notify: false })
 
   const totalPages = Math.ceil(total / pageSize)
+  const showTokens = getCurrencyDisplay().meta.kind === 'tokens'
 
   const handleConfirmComplete = async () => {
     if (confirmTradeNo) {
@@ -215,7 +226,7 @@ export function BillingHistoryDialog({
                     >
                       {/* Header Row */}
                       <div className='flex items-start justify-between gap-2'>
-                        <div className='flex-1 space-y-1'>
+                        <div className='min-w-0 flex-1 space-y-1'>
                           <div className='flex min-w-0 items-center gap-2'>
                             <code className='text-foreground truncate font-mono text-sm'>
                               {record.trade_no}
@@ -268,11 +279,15 @@ export function BillingHistoryDialog({
                             {t('Amount')}
                           </Label>
                           <div className='text-sm font-semibold'>
-                            {formatCurrencyFromUSD(record.amount, {
-                              digitsLarge: 2,
-                              digitsSmall: 2,
-                              abbreviate: false,
-                            })}
+                            {showTokens && record.credit_quota != null
+                              ? formatQuotaWithCurrency(
+                                  record.credit_quota,
+                                  historyAmountOptions
+                                )
+                              : formatCurrencyFromUSD(
+                                  record.amount,
+                                  historyAmountOptions
+                                )}
                           </div>
                         </div>
                         <div className='space-y-1'>

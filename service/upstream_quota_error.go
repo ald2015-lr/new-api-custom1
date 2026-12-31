@@ -91,6 +91,8 @@ func IsUpstreamQuotaExhaustedError(err *types.NewAPIError) bool {
 	if err == nil || err.GetErrorType() == types.ErrorTypeNewAPIError || types.IsChannelError(err) {
 		return false
 	}
+	// An error event of a stream has its own text and codes inside.
+	err = err.ForClient()
 	codes := []string{string(err.GetErrorCode())}
 	switch relayError := err.RelayError.(type) {
 	case types.OpenAIError:

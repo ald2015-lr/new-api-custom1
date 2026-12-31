@@ -746,6 +746,7 @@ func (user *User) TransferAffQuotaToQuota(quota int) error {
 	if err := cacheIncrUserQuota(user.Id, int64(quota)); err != nil {
 		common.SysLog(common.LogText("failed to sync invitation quota transfer to user quota cache: %s", err.Error()))
 	}
+	rearmWalletQuotaReminderIfRecovered(user.Id)
 	return nil
 }
 
@@ -1677,24 +1678,12 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	}
 	if !db && common.BatchUpdateEnabled {
 		addNewRecord(BatchUpdateTypeUserQuota, id, quota)
-		if common.RedisEnabled {
-			gopool.Go(func() {
-				if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-					common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
-				}
-			})
-		}
-		return nil
-	}
-	if err := repeatTransaction(func(tx *gorm.DB) error { return increaseUserQuotaTx(tx, id, quota) }); err != nil {
+	} else if err := repeatTransaction(func(tx *gorm.DB) error { return increaseUserQuotaTx(tx, id, quota) }); err != nil {
 		return err
 	}
-	if common.RedisEnabled {
-		gopool.Go(func() {
-			if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-				common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
-			}
-		})
+	// Not in the background: the reminder of a low balance reads it next.
+	if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
+		common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
 	}
 	return nil
 }
@@ -1758,12 +1747,8 @@ func RefundUserQuota(id int, quota int, chargedAt int64) error {
 			return err
 		}
 	}
-	if common.RedisEnabled {
-		gopool.Go(func() {
-			if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
-				common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
-			}
-		})
+	if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
+		common.SysLog(common.LogText("failed to increase user quota: %s", err.Error()))
 	}
 	return nil
 }
@@ -1832,13 +1817,8 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 	}); err != nil {
 		return err
 	}
-	if common.RedisEnabled {
-		gopool.Go(func() {
-			err := cacheDecrUserQuota(id, int64(quota))
-			if err != nil {
-				common.SysLog(common.LogText("failed to decrease user quota: %s", err.Error()))
-			}
-		})
+	if err := cacheDecrUserQuota(id, int64(quota)); err != nil {
+		common.SysLog(common.LogText("failed to decrease user quota: %s", err.Error()))
 	}
 	return nil
 }

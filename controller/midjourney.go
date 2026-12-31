@@ -318,10 +318,11 @@ func GetAllMidjourney(c *gin.Context) {
 		return
 	}
 
-	if setting.MjForwardUrlEnabled {
-		for i, midjourney := range items {
+	for _, midjourney := range items {
+		midjourney.FailReason = common.PublicErrorText(midjourney.FailReason)
+		midjourney.Description = common.PublicErrorText(midjourney.Description)
+		if setting.MjForwardUrlEnabled {
 			midjourney.ImageUrl = system_setting.ServerAddress + "/mj/image/" + midjourney.MjId
-			items[i] = midjourney
 		}
 	}
 	pageInfo.SetItems(items)
@@ -350,10 +351,11 @@ func GetUserMidjourney(c *gin.Context) {
 		return
 	}
 
-	if setting.MjForwardUrlEnabled {
-		for i, midjourney := range items {
+	for _, midjourney := range items {
+		midjourney.FailReason = common.PublicErrorText(midjourney.FailReason)
+		midjourney.Description = common.PublicErrorText(midjourney.Description)
+		if setting.MjForwardUrlEnabled {
 			midjourney.ImageUrl = system_setting.ServerAddress + "/mj/image/" + midjourney.MjId
-			items[i] = midjourney
 		}
 	}
 	pageInfo.SetItems(items)

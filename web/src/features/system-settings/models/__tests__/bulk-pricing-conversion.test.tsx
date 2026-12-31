@@ -181,6 +181,19 @@ function renderCard(
   return { get, post }
 }
 
+/** Saves of the prices, which are POST requests like the ones `post` answers. */
+function answerSaves(answer: unknown) {
+  const post = vi.mocked(api.post)
+  const others = post.getMockImplementation()
+  const save = vi.fn().mockResolvedValue(answer)
+  post.mockImplementation(async (...request) =>
+    request[0] === '/api/option/model_pricing'
+      ? save(...request)
+      : others?.(...request)
+  )
+  return save
+}
+
 it('previews a dry run, then converts every listed model after confirmation and reloads pricing', async () => {
   const user = userEvent.setup()
   const success = vi.spyOn(toast, 'success')
@@ -358,7 +371,7 @@ it('ends a save with its answer while the lists are read again, and a new edit s
   const user = userEvent.setup()
   const success = vi.spyOn(toast, 'success')
   const { get } = renderCard(preview)
-  const patch = vi.spyOn(api, 'patch').mockResolvedValue({
+  const save = answerSaves({
     data: {
       success: true,
       data: {
@@ -390,7 +403,7 @@ it('ends a save with its answer while the lists are read again, and a new edit s
   await waitFor(() =>
     expect(success).toHaveBeenCalledWith('Model pricing saved')
   )
-  expect(patch).toHaveBeenCalledWith(
+  expect(save).toHaveBeenCalledWith(
     '/api/option/model_pricing',
     {
       changes: [
@@ -415,8 +428,8 @@ it('ends a save with its answer while the lists are read again, and a new edit s
   await user.click(
     await screen.findByRole('button', { name: 'Confirm and save' })
   )
-  await waitFor(() => expect(patch).toHaveBeenCalledTimes(2))
-  expect(patch).toHaveBeenLastCalledWith(
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
+  expect(save).toHaveBeenLastCalledWith(
     '/api/option/model_pricing',
     {
       changes: [
@@ -443,7 +456,7 @@ it('warns about unsaved prices only while there are any, and takes the converted
     configured,
     effective: configured,
   })
-  const patch = vi.spyOn(api, 'patch').mockResolvedValue({
+  const save = answerSaves({
     data: {
       success: true,
       data: { entries: [entry({ ModelPrice: 0.35 }, 'v2')] },
@@ -471,7 +484,7 @@ it('warns about unsaved prices only while there are any, and takes the converted
   await user.click(
     await screen.findByRole('button', { name: 'Confirm and save' })
   )
-  await waitFor(() => expect(patch).toHaveBeenCalledTimes(1))
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
   await waitFor(() =>
     expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
   )
@@ -514,7 +527,7 @@ it('lists every model because of which nothing was saved, and the stored prices 
   expect(alert).toHaveTextContent('CompletionRatio: the stored setting')
   expect(alert).toHaveTextContent('ModelRatio: the values of broken')
 
-  vi.spyOn(api, 'patch').mockResolvedValue({
+  answerSaves({
     data: {
       success: false,
       message: 'refused',

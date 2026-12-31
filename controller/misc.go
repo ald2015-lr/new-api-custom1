@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/semaphore"
 )
 
 func TestStatus(c *gin.Context) {
@@ -261,22 +263,60 @@ func GetRegisterCaptcha(c *gin.Context) {
 	common.ApiSuccess(c, captcha)
 }
 
+// Limit anonymous email work independently of the per-IP request limits.
+const maxAccountEmails = 32
+
+var accountEmailSlots = semaphore.NewWeighted(maxAccountEmails)
+
+// WaitForAccountEmails drains accepted work after HTTP shutdown, before the DB closes.
+func WaitForAccountEmails(ctx context.Context) error {
+	if err := accountEmailSlots.Acquire(ctx, maxAccountEmails); err != nil {
+		return err
+	}
+	accountEmailSlots.Release(maxAccountEmails)
+	return nil
+}
+
+// takeAccountEmailSlot reserves the slot that dispatchAccountEmail uses, or
+// answers that the server is busy.
+func takeAccountEmailSlot(c *gin.Context) bool {
+	if accountEmailSlots.TryAcquire(1) {
+		return true
+	}
+	common.ApiErrorStatus(c, http.StatusServiceUnavailable, common.NewMessage("Please try again later."))
+	return false
+}
+
+// dispatchAccountEmail keeps both the account lookup and the provider latency
+// out of the HTTP response. deliver must not touch c or its request: Gin
+// reuses the context as soon as the request is answered.
+func dispatchAccountEmail(c *gin.Context, deliver func(ctx context.Context)) {
+	ctx, requestID := context.WithoutCancel(c.Request.Context()), c.GetString(common.RequestIdKey)
+	go func() {
+		defer accountEmailSlots.Release(1)
+		defer func() {
+			if recover() != nil {
+				common.SysError(common.LogText("Account email worker panicked (request %s)", requestID))
+			}
+		}()
+		deliver(ctx)
+	}()
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": ""})
+}
+
 // SendEmailVerification mails a registration code. The code only serves
 // password registration with email verification, so it is refused while
 // registration is closed (with Register's messages) and while email
 // verification is off (Register then reads no code, and the web sign-up page
-// asks for none).
+// asks for none). The answer never tells whether the address has an account.
 func SendEmailVerification(c *gin.Context) {
-	if !common.RegisterEnabled {
-		common.ApiErrorT(c, "New user registration has been disabled by administrator")
+	requireEmail, err := passwordRegistrationPolicy()
+	if err != nil {
+		common.ApiError(c, err)
 		return
 	}
-	if !common.PasswordRegisterEnabled {
-		common.ApiErrorT(c, "Password registration has been disabled by administrator, please use third-party account verification")
-		return
-	}
-	if !common.EmailVerificationEnabled {
-		common.ApiErrorT(c, "This verification method is currently unavailable.")
+	if !requireEmail {
+		common.ApiErrorT(c, "Email verification for registration is disabled")
 		return
 	}
 	email, err := service.ValidateAccountEmail(c.Query("email"))
@@ -284,44 +324,60 @@ func SendEmailVerification(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
+	lang, requestID := i18n.StatedLang(c), c.GetString(common.RequestIdKey)
+	if takeAccountEmailSlot(c) {
+		dispatchAccountEmail(c, func(context.Context) { deliverRegistrationEmail(email, lang, requestID) })
+	}
+}
 
-	if model.IsEmailAlreadyTaken(email) {
-		common.ApiErrorT(c, "Email address is already in use")
-		return
-	}
-	code := common.GenerateVerificationCode(6)
-	common.RegisterVerificationCodeWithKey(email, code, common.EmailVerificationPurpose)
-	// The address may not belong to an account yet, so the mail follows the
-	// request language.
-	systemName := map[string]any{"SystemName": common.SystemName}
-	subject := i18n.T(c, i18n.MsgEmailVerificationSubject, systemName)
-	content := fmt.Sprintf("<p>%s</p>"+
-		"<p>%s</p>"+
-		"<p>%s</p>",
-		i18n.T(c, i18n.MsgEmailVerificationGreeting, systemName),
-		i18n.T(c, i18n.MsgEmailVerificationCode, map[string]any{"Code": code}),
-		i18n.T(c, i18n.MsgEmailVerificationValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))
-	err = common.SendEmail(subject, email, content)
+func deliverRegistrationEmail(email, lang, requestID string) {
+	count, err := model.CountUsersByEmail(email)
 	if err != nil {
-		common.ApiError(c, err)
+		common.SysError(common.LogText("Registration email lookup failed (request %s): %v", requestID, err))
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
-	return
+	if count > 0 {
+		return
+	}
+	// Registration may have closed while the lookup was in flight.
+	if requireEmail, err := passwordRegistrationPolicy(); err != nil || !requireEmail {
+		return
+	}
+	common.OptionMapRWMutex.RLock()
+	systemName := map[string]any{"SystemName": common.SystemName}
+	common.OptionMapRWMutex.RUnlock()
+	code := common.GenerateVerificationCode(6)
+	subject := i18n.Translate(lang, i18n.MsgEmailVerificationSubject, systemName)
+	content := fmt.Sprintf("<p>%s</p><p>%s</p><p>%s</p>",
+		i18n.Translate(lang, i18n.MsgEmailVerificationGreeting, systemName),
+		i18n.Translate(lang, i18n.MsgEmailVerificationCode, map[string]any{"Code": code}),
+		i18n.Translate(lang, i18n.MsgEmailVerificationValidity, map[string]any{"Minutes": common.VerificationValidMinutes}))
+	common.RegisterVerificationCodeWithKey(email, code, common.EmailVerificationPurpose)
+	if err := common.SendEmail(subject, email, content); err != nil {
+		// A later delivery may already have replaced this code, and a mail that
+		// was handed over without an answer may still arrive with it.
+		var unconfirmed *common.MailUnconfirmedError
+		if !errors.As(err, &unconfirmed) {
+			common.ConsumeCodeWithKey(email, code, common.EmailVerificationPurpose)
+		}
+		// The answer does not tell the user, so the reason has to be here.
+		common.SysError(common.LogText("Registration email delivery failed (request %s): %v", requestID, err))
+	}
 }
 
 // SendPasswordResetEmail mails a reset link when the address belongs to an
 // account. In order: the captcha (while PasswordResetCaptchaEnabled), the
 // address, the per-email limit (while PasswordResetEmailLimitEnabled; every
-// admitted request counts, registered or not), then the lookup and the mail.
+// admitted request counts, registered or not), then, after the answer, the
+// lookup and the mail.
 // An admitted request answers success whether or not the address is
 // registered. Every request writes one audit row with the outcome.
 func SendPasswordResetEmail(c *gin.Context) {
+	if !requirePasswordLogin(c) {
+		return
+	}
 	email := model.NormalizeEmail(c.Query("email"))
-	request := passwordResetRequest{email: email}
+	request := passwordResetRequest{email: email, origin: auditOrigin(c)}
 	defer request.record(c)
 
 	if common.PasswordResetCaptchaEnabled {
@@ -336,7 +392,14 @@ func SendPasswordResetEmail(c *gin.Context) {
 		request.outcome = "invalid_email"
 		return
 	}
+	// Reserved before the limit of the address, so that a request which finds
+	// the server busy does not use it up.
+	if !takeAccountEmailSlot(c) {
+		request.outcome, request.detail = "send_failed", "busy"
+		return
+	}
 	if refusal := middleware.TakePasswordResetEmail(c.Request.Context(), email); refusal != nil {
+		accountEmailSlots.Release(1)
 		writePasswordResetLimited(c, refusal)
 		request.outcome, request.code, request.waitSeconds = "cooldown", refusal.Code, refusal.WaitSeconds
 		if refusal.Code == middleware.PasswordResetEmailDailyLimitCode {
@@ -344,33 +407,43 @@ func SendPasswordResetEmail(c *gin.Context) {
 		}
 		return
 	}
-	user, err := model.GetUniqueUserByEmail(email)
+	accepted := request // the worker writes the audit row of an admitted request
+	accepted.lang, accepted.host = i18n.StatedLang(c), c.Request.Host
+	accepted.origin.Status = http.StatusOK
+	dispatchAccountEmail(c, func(ctx context.Context) { deliverPasswordResetEmail(ctx, accepted) })
+}
+
+func deliverPasswordResetEmail(ctx context.Context, request passwordResetRequest) {
+	defer request.record(nil)
+	user, err := model.GetUniqueUserByEmail(request.email)
+	common.OptionMapRWMutex.RLock()
+	enabled := common.PasswordLoginEnabled
+	common.OptionMapRWMutex.RUnlock()
 	switch {
-	case err == nil && model.NormalizeEmail(user.Email) != email:
+	case err == nil && model.NormalizeEmail(user.Email) != request.email:
 		// GetUniqueUserByEmail only returns the account whose stored address
 		// is this one; anything else gets no mail.
-		logger.LogWarn(c.Request.Context(), common.LogText("skip password reset email for %s: the stored address differs", email))
+		logger.LogWarn(ctx, common.LogText("skip password reset email for %s: the stored address differs", request.email))
 		request.outcome, request.detail = "send_failed", "lookup_error"
+	case err == nil && !enabled:
+		// Password login may have been turned off while the lookup was in flight.
+		request.user, request.outcome, request.detail = user, "send_failed", "password_login_off"
 	case err == nil && privilegedSignInPaused(user):
 		// No mail to an administrator or root while root has not reviewed
 		// the mail and sign-in settings; the answer is the usual success.
 		request.user, request.outcome = user, "privileged_review_required"
 	case err == nil:
 		// The link is stored for the account and mailed to the address on file.
-		sendPasswordResetLink(c, user, &request)
+		sendPasswordResetLink(ctx, user, &request)
 	case errors.Is(err, model.ErrEmailNotFound):
 		request.outcome = "not_registered"
 	default:
-		logger.LogWarn(c.Request.Context(), common.LogText("skip password reset email for %s: %s", email, err.Error()))
+		logger.LogWarn(ctx, common.LogText("skip password reset email for %s: %s", request.email, err.Error()))
 		request.outcome, request.detail = "send_failed", "lookup_error"
 		if errors.Is(err, model.ErrEmailAmbiguous) {
 			request.detail = "email_ambiguous"
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
 }
 
 type PasswordResetRequest struct {
@@ -381,5 +454,8 @@ type PasswordResetRequest struct {
 // ResetPassword completes a reset through the email link
 // (redeemPasswordResetLink in password_reset_link.go).
 func ResetPassword(c *gin.Context) {
+	if !requirePasswordLogin(c) {
+		return
+	}
 	redeemPasswordResetLink(c)
 }

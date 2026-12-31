@@ -415,13 +415,19 @@ func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[st
 		if err := DB.First(&channel, "id = ?", channelID).Error; err != nil {
 			return false, err
 		}
-		read := channel.OtherInfo
+		read, readStatus := channel.OtherInfo, channel.Status
 		updates, err := update(&channel)
 		if err != nil || updates == nil {
 			return false, err
 		}
 		updates["other_info"] = channel.OtherInfo
 		query := autocommit(DB).Model(&Channel{}).Where("id = ?", channelID)
+		// A status-only edit can leave other_info unchanged. Re-evaluate the
+		// transition if another node changed the status after our read.
+		_, writesStatus := updates["status"]
+		if writesStatus {
+			query = query.Where("status = ?", readStatus)
+		}
 		if read == "" {
 			query = query.Where("(other_info IS NULL OR other_info = ?)", "")
 		} else {
@@ -434,14 +440,13 @@ func UpdateChannelOtherInfo(channelID int, update func(channel *Channel) (map[st
 		if result.RowsAffected > 0 {
 			return true, nil
 		}
-		// MySQL counts changed rows only: when other_info is still the one
-		// read, the row matched and already held every value written.
-		if common.UsingMainDatabase(common.DatabaseTypeMySQL) && channel.OtherInfo == read {
+		// MySQL only counts changed rows. A real transition cannot be a no-op.
+		if common.UsingMainDatabase(common.DatabaseTypeMySQL) && channel.OtherInfo == read && channel.Status == readStatus {
 			var stored Channel
-			if err := DB.Select("other_info").First(&stored, "id = ?", channelID).Error; err != nil {
+			if err := DB.Select("other_info", "status").First(&stored, "id = ?", channelID).Error; err != nil {
 				return false, err
 			}
-			if stored.OtherInfo == read {
+			if stored.OtherInfo == read && (!writesStatus || stored.Status == readStatus) {
 				return true, nil
 			}
 		}
@@ -472,37 +477,15 @@ func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...Ch
 	return channels, err
 }
 
-func SearchChannels(keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
-	var channels []*Channel
-	modelsCol := "`models`"
-
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		modelsCol = `"models"`
+func ApplyChannelSearchFilter(query *gorm.DB, keyword, model string, tagMode bool) *gorm.DB {
+	condition := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR base_url LIKE ?) AND models LIKE ?"
+	pattern := "%" + keyword + "%"
+	matches := query.Session(&gorm.Session{}).Where(condition, common.String2Int(keyword), pattern, keyword, pattern, "%"+model+"%")
+	if !tagMode {
+		return matches
 	}
-
-	baseURLCol := "`base_url`"
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		baseURLCol = `"base_url"`
-	}
-
-	order := resolveChannelSortOptions(idSort, sortOptions)
-
-	// 构造基础查询
-	baseQuery := DB.Model(&Channel{}).Omit("key")
-
-	// 构造WHERE子句
-	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-	args := []any{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
-	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
-
-	// 执行查询
-	err := order.Apply(baseQuery).Find(&channels).Error
-	if err != nil {
-		return nil, err
-	}
-	return channels, nil
+	// A keyword or model match selects the tag, including its other channels in this group.
+	return query.Where("tag IN (?)", matches.Select("tag").Where("tag != ''"))
 }
 
 // GetChannelById loads a channel directly from the database, bypassing the
@@ -684,19 +667,27 @@ func WithPluginCredentialRefreshLock(ctx context.Context, channelID int, refresh
 		if deadline, ok := ctx.Deadline(); ok {
 			wait = max(int(time.Until(deadline)/time.Second), 0)
 		}
-		return DB.WithContext(ctx).Connection(func(conn *gorm.DB) error {
+		db := DB.WithContext(ctx)
+		var refreshErr error
+		err := db.Connection(func(conn *gorm.DB) error {
 			var acquired sql.NullInt64
 			if err := conn.Raw("SELECT GET_LOCK(?, ?)", name, wait).Row().Scan(&acquired); err != nil {
 				return err
 			}
 			if acquired.Int64 != 1 {
-				return ErrPluginRefreshLockTimeout
+				refreshErr = ErrPluginRefreshLockTimeout
+				return nil
 			}
 			// The lock belongs to this connection until released, whatever
 			// happened to ctx meanwhile.
 			defer conn.WithContext(context.Background()).Exec("DO RELEASE_LOCK(?)", name)
-			return refresh()
+			refreshErr = refresh()
+			return nil
 		})
+		if err != nil {
+			return reportDirectDatabaseError(db, err)
+		}
+		return refreshErr
 	case common.UsingMainDatabase(common.DatabaseTypePostgreSQL):
 		// The commit releases the lock; it must not fail because ctx ended
 		// while refresh ran.
@@ -733,6 +724,10 @@ func handlerMultiKeyUpdate(channel *Channel, usingKey string, status int, reason
 		common.SysLog(common.LogText("failed to update multi-key status: channel_id=%d, using key not found", channel.Id))
 		return
 	}
+	applyMultiKeyStatusAtIndex(channel, keys, keyIndex, status, reason)
+}
+
+func applyMultiKeyStatusAtIndex(channel *Channel, keys []string, keyIndex, status int, reason string) {
 	if channel.ChannelInfo.MultiKeyStatusList == nil {
 		channel.ChannelInfo.MultiKeyStatusList = make(map[int]int)
 	}
@@ -806,14 +801,13 @@ func updateChannelUsage(id int, quota int, requests int) {
 		addNewRecord(BatchUpdateTypeChannelUsedQuota, id, quota)
 		return
 	}
-	updateChannelUsedQuota(id, quota)
-}
-
-func updateChannelUsedQuota(id int, quota int) {
-	err := autocommit(DB).Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error
-	if err != nil {
+	if err := updateChannelUsedQuota(autocommit(DB), id, quota); err != nil {
 		common.SysLog(common.LogText("failed to update channel used quota: channel_id=%d, delta_quota=%d, error=%v", id, quota, err))
 	}
+}
+
+func updateChannelUsedQuota(db *gorm.DB, id, quota int) error {
+	return db.Model(&Channel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error
 }
 
 func GetPaginatedTags(offset int, limit int) ([]*string, error) {
@@ -830,50 +824,6 @@ func GetPaginatedChannelTags(query *gorm.DB, offset int, limit int) ([]*string, 
 		Limit(limit).
 		Find(&tags).Error
 	return tags, err
-}
-
-func SearchTags(keyword string, group string, model string, idSort bool) ([]*string, error) {
-	var tags []*string
-	modelsCol := "`models`"
-
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		modelsCol = `"models"`
-	}
-
-	baseURLCol := "`base_url`"
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		baseURLCol = `"base_url"`
-	}
-
-	order := "priority desc"
-	if idSort {
-		order = "id desc"
-	}
-
-	// 构造基础查询
-	baseQuery := DB.Model(&Channel{}).Omit("key")
-
-	// 构造WHERE子句
-	whereClause := "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-	args := []any{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
-	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
-
-	subQuery := baseQuery.
-		Select("tag").
-		Where("tag != ''").
-		Order(order)
-
-	err := DB.Table("(?) as sub", subQuery).
-		Select("DISTINCT tag").
-		Find(&tags).Error
-
-	if err != nil {
-		return nil, err
-	}
-
-	return tags, nil
 }
 
 func (channel *Channel) ValidateSettings() error {

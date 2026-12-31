@@ -362,36 +362,31 @@ func quotaDataStepDone(done <-chan struct{}) bool {
 	}
 }
 
-// saveQuotaDataCacheUpstream is upstream's SaveQuotaDataCache, kept unchanged
-// as the reference for the rows SaveQuotaDataCache writes: under
-// CacheQuotaDataLock, for each cached key a SELECT, then an UPDATE adding the
-// cached values to every row with that key, or an INSERT, each in gorm's
-// default transaction. It does not log.
+// saveQuotaDataCacheUpstream is upstream's saveQuotaDataCache, kept unchanged
+// but for the context and the log lines as the reference for the rows
+// SaveQuotaDataCache writes: for each cached key an UPDATE adding the cached
+// values to every row with that key, or an INSERT when there is none, each in
+// gorm's default transaction.
 func saveQuotaDataCacheUpstream() {
 	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
-	for _, quotaData := range CacheQuotaData {
-		quotaDataDB := &QuotaData{}
-		DB.Table("quota_data").
+	pending := CacheQuotaData
+	CacheQuotaData = make(map[string]*QuotaData)
+	CacheQuotaDataLock.Unlock()
+	for _, quotaData := range pending {
+		result := DB.Table("quota_data").
 			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
 				quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-			First(quotaDataDB)
-		if quotaDataDB.Id > 0 {
-			DB.Table("quota_data").
-				Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-					quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-				Updates(map[string]any{
-					"count":                 gorm.Expr("count + ?", quotaData.Count),
-					"quota":                 gorm.Expr("quota + ?", quotaData.Quota),
-					"token_used":            gorm.Expr("token_used + ?", quotaData.TokenUsed),
-					"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", quotaData.CacheReadTokens),
-					"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", quotaData.CacheCreationTokens),
-				})
-		} else {
+			Updates(map[string]any{
+				"count":                 gorm.Expr("count + ?", quotaData.Count),
+				"quota":                 gorm.Expr("quota + ?", quotaData.Quota),
+				"token_used":            gorm.Expr("token_used + ?", quotaData.TokenUsed),
+				"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", quotaData.CacheReadTokens),
+				"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", quotaData.CacheCreationTokens),
+			})
+		if result.Error == nil && result.RowsAffected == 0 {
 			DB.Table("quota_data").Create(quotaData)
 		}
 	}
-	CacheQuotaData = make(map[string]*QuotaData)
 }
 
 // quotaDataDashboard is what the dashboard reads from quota_data and the rows

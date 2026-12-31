@@ -275,7 +275,7 @@ func TestUpstreamAddressesMaskOnlyConfiguredAddresses(t *testing.T) {
 			channelType: constant.ChannelTypeAdvancedCustom,
 			origin:      "https://route.private.example",
 			message:     "dial tcp: lookup route.private.example: no such host",
-			want:        "dial tcp: lookup ***.***.example: no such host",
+			want:        "Network connection failed or server not responding",
 		},
 		{
 			name:        "environment proxy is masked on a preset channel",
@@ -283,7 +283,7 @@ func TestUpstreamAddressesMaskOnlyConfiguredAddresses(t *testing.T) {
 			baseURL:     "https://api.anthropic.com",
 			proxyEnv:    "http://egress.private.invalid:8080",
 			message:     "proxyconnect tcp: dial tcp: lookup egress.private.invalid: no such host",
-			want:        "proxyconnect tcp: dial tcp: lookup ***.***.invalid: no such host",
+			want:        "Network connection failed or server not responding",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -462,6 +462,7 @@ func TestIsUpstreamQuotaExhaustedError(t *testing.T) {
 		want bool
 	}{
 		{"new-api pre-consume (zh-CN)", upstream(http.StatusForbidden, "pre_consume_token_quota_failed", "new_api_error", "预扣费额度失败, 用户剩余额度: ＄0.120000, 需要预扣费额度: ＄0.280000 (request id: 20261104012629802206256826)"), true},
+		{"error event of a stream", types.NewOpenAIError(errors.New("chat stream error"), types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithClientDetail(types.OpenAIError{Code: "insufficient_quota", Message: "no"})), true},
 		{"new-api pre-consume message alone", upstream(http.StatusForbidden, nil, "", "预扣费额度失败, 用户剩余额度: ＄0.120000"), true},
 		{"new-api pre-consume (en)", upstream(http.StatusForbidden, nil, "", "Not enough quota to pre-consume for this request: $0.12 remaining, $0.28 required"), true},
 		{"new-api pre-consume (zh-TW)", upstream(http.StatusForbidden, nil, "", "預扣費額度失敗，使用者剩餘額度：＄0.12"), true},
@@ -501,7 +502,8 @@ func TestIsUpstreamQuotaExhaustedError(t *testing.T) {
 		{"own pre-consume failure", types.NewErrorWithStatusCode(errors.New("预扣费额度失败, 用户剩余额度: ＄0.120000, 需要预扣费额度: ＄0.280000"), types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog()), false},
 		{"own user quota", types.NewErrorWithStatusCode(errors.New("用户额度不足, 剩余额度: ＄0.000000"), types.ErrorCodeInsufficientUserQuota, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog()), false},
 		{"own error under 402", types.NewErrorWithStatusCode(errors.New("insufficient balance"), types.ErrorCodeInsufficientUserQuota, http.StatusPaymentRequired), false},
-		{"channel error", upstream(http.StatusPaymentRequired, string(types.ErrorCodeChannelInvalidKey), "", "余额不足"), false},
+		{"channel error", types.NewErrorWithStatusCode(errors.New("余额不足"), types.ErrorCodeChannelInvalidKey, http.StatusPaymentRequired), false},
+		{"upstream answer with a channel error code", upstream(http.StatusPaymentRequired, string(types.ErrorCodeChannelInvalidKey), "", "余额不足"), true},
 		{"nil", nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

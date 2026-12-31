@@ -728,13 +728,13 @@ describe('counters and bulk actions', () => {
     )
     const api = serve({ targets })
     let releaseFirst: () => void = () => undefined
-    api.delete.mockImplementation(async (url) => {
-      if (url === `${ADMIN}/audit-targets/1`) {
+    api.post.mockImplementation(async (url) => {
+      if (url === `${ADMIN}/audit-targets/1/delete`) {
         await new Promise<void>((resolve) => {
           releaseFirst = resolve
         })
       }
-      if (url === `${ADMIN}/audit-targets/2`) {
+      if (url === `${ADMIN}/audit-targets/2/delete`) {
         return {
           data: refused('Audit target {{name}} has unfinished runs', {
             name: 'del-2',
@@ -766,7 +766,10 @@ describe('counters and bulk actions', () => {
       'Deleted 1 of 3 site names; the others were not deleted',
       { description: 'Audit target del-2 has unfinished runs' }
     )
-    expect(api.delete).toHaveBeenCalledTimes(2)
+    expect(api.post.mock.calls.map(([url]) => url)).toEqual([
+      `${ADMIN}/audit-targets/1/delete`,
+      `${ADMIN}/audit-targets/2/delete`,
+    ])
   })
 
   it('sends deep comparison changes for all matching names in chunks of 200', async () => {

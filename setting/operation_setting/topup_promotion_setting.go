@@ -32,11 +32,6 @@ const (
 	TopUpPromotionKindDiscount = "discount"
 	TopUpPromotionKindBonus    = "bonus"
 
-	// TopUpPromotionProviderStripe is the provider class that takes bonus
-	// offers only: Stripe charges its configured Price × quantity, so the
-	// server cannot lower what it charges.
-	TopUpPromotionProviderStripe = "stripe"
-
 	TopUpPromotionUserStatusAvailable = "available"
 	TopUpPromotionUserStatusUsed      = "used"
 	TopUpPromotionUserStatusNotNew    = "not_new"
@@ -338,7 +333,7 @@ func (s TopUpPromotionSelection) BonusQuota() int {
 // top-up of amount (as requested, before TOKENS normalization). Ties go to an
 // unrestricted offer, then to an activity offer over the permanent discount,
 // then to the earlier activity and offer. Values are compared exactly.
-func SelectTopUpPromotion(activities []TopUpPromotion, amount int64, provider string, now int64, history TopUpPromotionHistory, amountDiscount map[int]float64) TopUpPromotionSelection {
+func SelectTopUpPromotion(activities []TopUpPromotion, amount int64, now int64, history TopUpPromotionHistory, amountDiscount map[int]float64) TopUpPromotionSelection {
 	legacy := TopUpPromotionSelection{PayRate: 1}
 	ds, hasDiscount := amountDiscount[int(amount)]
 	if hasDiscount && ds > 0 {
@@ -357,9 +352,6 @@ func SelectTopUpPromotion(activities []TopUpPromotion, amount int64, provider st
 		}
 		for _, offer := range activity.Offers {
 			if amount < offer.MinAmount || (offer.MaxAmount > 0 && amount > offer.MaxAmount) {
-				continue
-			}
-			if provider == TopUpPromotionProviderStripe && offer.Kind == TopUpPromotionKindDiscount {
 				continue
 			}
 			if history.OfferStatus(offer) != TopUpPromotionUserStatusAvailable {
@@ -395,7 +387,7 @@ func SelectTopUpPromotion(activities []TopUpPromotion, amount int64, provider st
 		return legacy
 	}
 	// The permanent discount is unrestricted and sorts after activity offers.
-	if provider != TopUpPromotionProviderStripe && hasDiscount && ds > 0 && ds < 1 {
+	if hasDiscount && ds > 0 && ds < 1 {
 		permanentValue := regular.Mul(one.Sub(decimal.NewFromFloat(ds)))
 		if permanentValue.GreaterThan(bestValue) || (permanentValue.Equal(bestValue) && bestRestricted) {
 			return legacy

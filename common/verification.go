@@ -96,10 +96,14 @@ func VerifyCodeWithKey(key string, code string, purpose string) bool {
 }
 
 // ConsumeCodeWithKey atomically verifies and removes a single-use code so
-// concurrent requests cannot replay the same token. A wrong code leaves the
-// stored one in place (guesses at reset tokens are not counted, see
-// VerifyCodeWithKey); an expired code is removed.
+// concurrent requests cannot replay the same token. It accepts what
+// VerifyCodeWithKey accepts. A wrong code leaves the stored one in place
+// (guesses at reset tokens are not counted, see VerifyCodeWithKey); an expired
+// code is removed.
 func ConsumeCodeWithKey(key string, code string, purpose string) bool {
+	if purpose == EmailVerificationPurpose {
+		code = strings.ToLower(strings.TrimSpace(code))
+	}
 	verificationMutex.Lock()
 	defer verificationMutex.Unlock()
 	mapKey := purpose + key

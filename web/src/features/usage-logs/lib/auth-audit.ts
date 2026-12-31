@@ -112,6 +112,10 @@ export function authAuditValueLabel(
     switch (value) {
       case 'smtp_error':
         return t('SMTP error')
+      case 'busy':
+        return t('too many emails were being sent')
+      case 'password_login_off':
+        return t('password login was turned off')
       case 'email_ambiguous':
         return t('email matches several accounts')
       case 'lookup_error':

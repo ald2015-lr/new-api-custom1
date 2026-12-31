@@ -97,6 +97,8 @@ func TestClassifyRelayOutcome(t *testing.T) {
 		{name: "moderation flag", err: types.NewErrorWithStatusCode(errors.New("flagged"), types.ErrorCodeContentModerationFlagged, 400), rejection: true, want: OutcomeIgnored},
 		{name: "moderation unavailable", err: types.NewErrorWithStatusCode(errors.New("unavailable"), types.ErrorCodeContentModerationUnavailable, 503), want: OutcomeIgnored},
 		{name: "moderation unsupported", err: types.NewErrorWithStatusCode(errors.New("unsupported"), types.ErrorCodeContentModerationUnsupported, 400), want: OutcomeIgnored},
+		{name: "local client count token failure", err: types.NewError(errors.New("bad base64"), types.ErrorCodeCountTokenFailed, types.ErrOptionWithStatusCode(400)), want: OutcomeIgnored},
+		{name: "local internal count token failure", err: types.NewError(errors.New("internal"), types.ErrorCodeCountTokenFailed), want: OutcomeFailure},
 		// R2: client cancellations.
 		{name: "client cancellation", ctx: canceled, err: types.NewOpenAIError(errors.New("context canceled"), types.ErrorCodeDoRequestFailed, 500), want: OutcomeIgnored},
 		{name: "client cancellation while reading a stream", ctx: canceled, stream: cutShort(relaycommon.StreamEndReasonScannerErr), answered: true, want: OutcomeIgnored},

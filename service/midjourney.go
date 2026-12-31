@@ -98,12 +98,19 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 		return false, errors.New("Midjourney task must be persisted before billing")
 	}
 
-	result, billingErr := postConsumeQuotaWithResult(relayInfo, task.Quota, 0, true)
+	// Legacy Midjourney persists a separate refund marker for each applied
+	// stage, including the case where only the wallet was charged.
+	billingErr := model.DecreaseUserQuota(relayInfo.UserId, task.Quota, false)
+	charged, tokenCharged := billingErr == nil, false
+	if charged && !relayInfo.IsPlayground {
+		billingErr = model.DecreaseTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, task.Quota)
+		tokenCharged = billingErr == nil
+	}
 	if billingErr != nil {
 		billingErr = fmt.Errorf("task %s, user %d, %d quota: charged to the user: %t, to token %d: %t, result unknown: %t: %w",
-			task.MjId, relayInfo.UserId, task.Quota, result.FundingApplied, relayInfo.TokenId, result.TokenApplied, model.IsWriteResultUnknown(billingErr), billingErr)
+			task.MjId, relayInfo.UserId, task.Quota, charged, relayInfo.TokenId, tokenCharged, model.IsWriteResultUnknown(billingErr), billingErr)
 	}
-	if !result.FundingApplied {
+	if !charged {
 		task.Quota = 0
 		task.TokenId = 0
 		task.BillingChannelId = 0
@@ -114,8 +121,11 @@ func SettleMidjourneyTaskBilling(relayInfo *relaycommon.RelayInfo, task *model.M
 	}
 
 	task.TokenId = 0
-	if result.TokenApplied {
+	if tokenCharged {
 		task.TokenId = relayInfo.TokenId
+	}
+	if billingErr == nil && task.Quota != 0 {
+		checkAndSendQuotaNotify(relayInfo)
 	}
 	if updateErr := task.UpdateBillingState(); updateErr != nil {
 		return true, errors.Join(billingErr, fmt.Errorf("task %s of user %d was charged %d quota, token %d could not be stored on it and gets nothing back if it fails: %w", task.MjId, task.UserId, task.Quota, task.TokenId, updateErr))

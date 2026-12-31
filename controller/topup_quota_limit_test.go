@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -62,10 +63,10 @@ func TestTopUpQuotaValidation(t *testing.T) {
 			wantQuota:   2_147_500_000,
 		},
 		{
-			name:        "token amount preserves settlement truncation",
+			name:        "token amount preserves fractional price units",
 			displayType: operation_setting.QuotaDisplayTypeTokens,
-			amount:      2_147_500_000,
-			wantQuota:   2_147_500_000,
+			amount:      2_147_500_001,
+			wantQuota:   2_147_500_001,
 		},
 		{
 			name:        "token amount above legacy int32 range",
@@ -73,18 +74,20 @@ func TestTopUpQuotaValidation(t *testing.T) {
 			amount:      4_294_500_000,
 			wantQuota:   4_294_500_000,
 		},
+		{name: "wallet limit in tokens", displayType: operation_setting.QuotaDisplayTypeTokens, amount: common.MaxWalletQuota, wantQuota: common.MaxWalletQuota},
+		{name: "one token over the wallet limit", displayType: operation_setting.QuotaDisplayTypeTokens, amount: common.MaxWalletQuota + 1, wantErr: true},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			operation_setting.GetGeneralSetting().QuotaDisplayType = tc.displayType
-			quota, err := getTopUpQuota(tc.amount)
+			quantity, err := parseTopUpQuantity(0, tc.amount)
 			if tc.wantErr {
 				require.Error(t, err)
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantQuota, quota)
+			assert.Equal(t, tc.wantQuota, quantity.quota)
 		})
 	}
 }
@@ -103,9 +106,9 @@ func TestValidateTopUpQuotaReturnsMaximumAmount(t *testing.T) {
 		Div(decimal.NewFromFloat(common.QuotaPerUnit)).
 		Floor().IntPart()
 
-	_, err := validateTopUpQuota(maxAmount)
+	_, err := parseTopUpQuantity(0, maxAmount)
 	require.NoError(t, err)
-	_, err = validateTopUpQuota(maxAmount + 1)
+	_, err = parseTopUpQuantity(0, maxAmount+1)
 	require.EqualError(t, err, fmt.Sprintf("Top-up amount cannot exceed %d", maxAmount))
 }
 
@@ -136,6 +139,110 @@ func TestRequestAmountRejectsTopUpThatCannotBeSettled(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, recorder.Code)
 	assert.JSONEq(t, fmt.Sprintf(`{"message":"error","data":"Top-up amount cannot exceed %d","message_key":"Top-up amount cannot exceed {{max}}","message_params":{"max":%d}}`, maxAmount, maxAmount), recorder.Body.String())
+}
+
+func TestStripeMinimumInTokenMode(t *testing.T) {
+	confirmPaymentComplianceForTest(t)
+	oldQuota, oldDisplay := common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType
+	oldMethods, oldMin := operation_setting.PayMethods, setting.StripeMinTopUp
+	oldKey, oldSecret, oldPrice := setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId
+	t.Cleanup(func() {
+		common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType = oldQuota, oldDisplay
+		operation_setting.PayMethods, setting.StripeMinTopUp = oldMethods, oldMin
+		setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = oldKey, oldSecret, oldPrice
+	})
+	common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType = 500000, operation_setting.QuotaDisplayTypeTokens
+	setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = "sk_test_fixture", "whsec_fixture", "price_local"
+	setting.StripeMinTopUp = 2
+	for _, tc := range []struct{ configured, want string }{
+		{"", "1000000"}, {"1", "1000000"}, {"2000000", "2000000"},
+	} {
+		operation_setting.PayMethods = nil
+		if tc.configured != "" {
+			operation_setting.PayMethods = []map[string]string{{"type": "stripe", "min_topup": tc.configured}}
+		}
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		GetTopUpInfo(c)
+		var response struct {
+			Data struct {
+				StripeMin int64               `json:"stripe_min_topup"`
+				Methods   []map[string]string `json:"pay_methods"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &response))
+		assert.Equal(t, int64(1000000), response.Data.StripeMin)
+		require.NotEmpty(t, response.Data.Methods)
+		assert.Equal(t, tc.want, response.Data.Methods[0]["min_topup"])
+		if tc.configured != "" {
+			assert.Equal(t, tc.configured, operation_setting.PayMethods[0]["min_topup"])
+		}
+	}
+}
+
+func TestWaffoTopUpQuotes(t *testing.T) {
+	oldDB, oldLog, oldRedis := model.DB, model.LOG_DB, common.RedisEnabled
+	oldType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	oldQuota, oldDisplay := common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType
+	oldPancakePrice, oldPancakeMin, oldPancakeFee := setting.WaffoPancakeUnitPrice, setting.WaffoPancakeMinTopUp, setting.WaffoPancakeFeePassThrough
+	oldUnit, oldMin, oldCurrency := setting.WaffoUnitPrice, setting.WaffoMinTopUp, setting.WaffoCurrency
+	oldDiscounts, oldRatio := operation_setting.GetPaymentSetting().AmountDiscount, common.TopupGroupRatio2JSONString()
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB, common.RedisEnabled = oldDB, oldLog, oldRedis
+		common.SetDatabaseTypes(oldType, oldLogType)
+		common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType = oldQuota, oldDisplay
+		setting.WaffoUnitPrice, setting.WaffoMinTopUp, setting.WaffoCurrency = oldUnit, oldMin, oldCurrency
+		setting.WaffoPancakeUnitPrice, setting.WaffoPancakeMinTopUp, setting.WaffoPancakeFeePassThrough = oldPancakePrice, oldPancakeMin, oldPancakeFee
+		operation_setting.GetPaymentSetting().AmountDiscount = oldDiscounts
+		require.NoError(t, common.UpdateTopupGroupRatioByJSONString(oldRatio))
+	})
+	common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType = 500000, operation_setting.QuotaDisplayTypeTokens
+	setting.WaffoUnitPrice, setting.WaffoMinTopUp = 1, 200000
+	setting.WaffoPancakeUnitPrice, setting.WaffoPancakeMinTopUp, setting.WaffoPancakeFeePassThrough = 1, 500000, false
+	operation_setting.GetPaymentSetting().AmountDiscount = nil
+	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"default":1}`))
+	db := setupModelListControllerTestDB(t)
+	user := model.User{Username: "waffo-currency", Group: "default"}
+	require.NoError(t, db.Create(&user).Error)
+	request := func(handler gin.HandlerFunc, amount int) string {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("id", user.Id)
+		c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(fmt.Sprintf(`{"amount":%d}`, amount)))
+		handler(c)
+		return rec.Body.String()
+	}
+	info := request(GetTopUpInfo, 0)
+	assert.Contains(t, info, `"waffo_min_topup":200000`)
+	assert.Contains(t, info, `"waffo_pancake_min_topup":500000`)
+	assert.Contains(t, request(RequestWaffoPancakeAmount, 499999), "cannot be less than 500000")
+	assert.Contains(t, request(RequestWaffoPancakeAmount, 500000), `"data":"1.00"`)
+	// 1.005 must use the same cent rounding as the checkout request.
+	assert.Contains(t, request(RequestWaffoPancakeAmount, 502500), `"data":"1.01"`)
+	// Stop before the SDK call and inspect the order retained for reconciliation.
+	confirmPaymentComplianceForTest(t)
+	merchant, key := setting.WaffoPancakeMerchantID, setting.WaffoPancakePrivateKey
+	product, store := setting.WaffoPancakeProductID, setting.WaffoPancakeStoreID
+	t.Cleanup(func() {
+		setting.WaffoPancakeMerchantID, setting.WaffoPancakePrivateKey = merchant, key
+		setting.WaffoPancakeProductID, setting.WaffoPancakeStoreID = product, store
+	})
+	setting.WaffoPancakeMerchantID, setting.WaffoPancakePrivateKey = "local", "unused"
+	setting.WaffoPancakeProductID, setting.WaffoPancakeStoreID = "test", ""
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}))
+	request(RequestWaffoPancakePay, 502500)
+	var order model.TopUp
+	require.NoError(t, db.Where("user_id = ?", user.Id).First(&order).Error)
+	assert.Equal(t, 1.01, order.Money)
+	require.NotNil(t, order.CreditQuota)
+	assert.Equal(t, 502500, *order.CreditQuota)
+
+	setting.WaffoCurrency = "USD"
+	assert.Contains(t, request(RequestWaffoAmount, 199999), "cannot be less than 200000")
+	assert.Contains(t, request(RequestWaffoAmount, 750000), `"data":"1.50"`)
+	setting.WaffoCurrency = "JPY"
+	assert.Contains(t, request(RequestWaffoAmount, 750000), `"data":"2"`)
+	assert.Contains(t, request(RequestWaffoAmount, 200000), "Payment amount is too low")
 }
 
 func TestRequestAmountRejectsTopUpThatWouldOverflowWallet(t *testing.T) {
@@ -197,24 +304,355 @@ func TestValidateCreditedQuotaRejectsOverflow(t *testing.T) {
 }
 
 func TestStripeCreditedQuotaIncludesGroupRatio(t *testing.T) {
-	oldQuotaPerUnit := common.QuotaPerUnit
-	oldTopupGroupRatio := common.TopupGroupRatio2JSONString()
-	common.QuotaPerUnit = 500000
-	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"vip":2}`))
+	oldQuota, oldDisplay := common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType
+	oldRatio := common.TopupGroupRatio2JSONString()
+	oldPrice, oldMin := setting.StripeUnitPrice, setting.StripeMinTopUp
+	oldDiscounts := operation_setting.GetPaymentSetting().AmountDiscount
 	t.Cleanup(func() {
-		common.QuotaPerUnit = oldQuotaPerUnit
-		require.NoError(t, common.UpdateTopupGroupRatioByJSONString(oldTopupGroupRatio))
+		common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType = oldQuota, oldDisplay
+		setting.StripeUnitPrice, setting.StripeMinTopUp = oldPrice, oldMin
+		operation_setting.GetPaymentSetting().AmountDiscount = oldDiscounts
+		require.NoError(t, common.UpdateTopupGroupRatioByJSONString(oldRatio))
 	})
-
-	_, err := validateCreditedQuota(getStripeCreditedQuota(2147, "vip"))
+	common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType = 500000, operation_setting.QuotaDisplayTypeUSD
+	setting.StripeUnitPrice, setting.StripeMinTopUp = 1, 1
+	operation_setting.GetPaymentSetting().AmountDiscount = nil
+	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"vip":2,"free":0,"bonus":4}`))
+	for _, amount := range []int64{2147, 2148} {
+		q, err := quoteStripeTopUp(0, amount, "vip")
+		require.NoError(t, err)
+		assert.Equal(t, int(amount)*1000000, q.creditQuota)
+	}
+	q, err := quoteStripeTopUp(0, 1, "free")
 	require.NoError(t, err)
-	_, err = validateCreditedQuota(getStripeCreditedQuota(2148, "vip"))
+	assert.Equal(t, 500000, q.creditQuota)
+	common.QuotaPerUnit = 1.5
+	q, err = quoteStripeTopUp(0, 1, "vip")
 	require.NoError(t, err)
-	_, err = validateCreditedQuota(getStripeCreditedQuota(int64(common.MaxWalletQuota), "vip"))
+	assert.Equal(t, 3, q.creditQuota)
+	common.QuotaPerUnit = 0.25
+	q, err = quoteStripeTopUp(0, 1, "bonus")
+	require.NoError(t, err)
+	assert.Equal(t, 1, q.creditQuota)
+	_, err = quoteStripeTopUp(0, 1, "free")
 	require.Error(t, err)
+	common.QuotaPerUnit = common.MaxWalletQuota
+	_, err = quoteStripeTopUp(0, 1, "vip")
+	require.Error(t, err)
+}
 
-	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"free":0}`))
-	assert.True(t, decimal.NewFromInt(500000).Equal(getStripeCreditedQuota(1, "free")))
+func TestTokenTopUpSettlement(t *testing.T) {
+	oldDB, oldLog, oldRedis := model.DB, model.LOG_DB, common.RedisEnabled
+	oldType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	oldQuota, oldDisplay := common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType
+	oldPrice, oldMin := operation_setting.Price, operation_setting.MinTopUp
+	oldDiscounts := operation_setting.GetPaymentSetting().AmountDiscount
+	oldRatio := common.TopupGroupRatio2JSONString()
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB, common.RedisEnabled = oldDB, oldLog, oldRedis
+		common.SetDatabaseTypes(oldType, oldLogType)
+		common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType = oldQuota, oldDisplay
+		operation_setting.Price, operation_setting.MinTopUp = oldPrice, oldMin
+		operation_setting.GetPaymentSetting().AmountDiscount = oldDiscounts
+		require.NoError(t, common.UpdateTopupGroupRatioByJSONString(oldRatio))
+	})
+	setupEpayCallbackTest(t)
+	operation_setting.GetPaymentSetting().AmountDiscount = nil
+	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"default":1}`))
+	operation_setting.EpayKey = "test-key"
+	operation_setting.GetPaymentSetting().EpaySignType = operation_setting.EpaySignTypeMD5
+	operation_setting.Price, operation_setting.MinTopUp = 1, 1
+	common.QuotaPerUnit = 500000
+	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeTokens
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}))
+	user := model.User{Username: "token-topup", Group: "default", Quota: 7}
+	require.NoError(t, db.Create(&user).Error)
+	submit := func(amount int64) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("id", user.Id)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/user/pay", strings.NewReader(fmt.Sprintf(`{"amount":%d,"payment_method":"alipay"}`, amount)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		RequestEpay(c)
+		return rec
+	}
+	for _, manual := range []bool{false, true} {
+		before := user.Quota
+		rec := submit(750000)
+		require.Contains(t, rec.Body.String(), `"money":"1.50"`)
+		var order model.TopUp
+		require.NoError(t, db.Last(&order).Error)
+		assert.Equal(t, 1.5, order.Money)
+		if manual {
+			// The credit must not depend on a later change of the display type or rate.
+			common.QuotaPerUnit = 1000000
+			operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
+			require.NoError(t, model.ManualCompleteTopUp(order.TradeNo, "127.0.0.1"))
+		} else {
+			done, err := model.RechargeEpay(order.TradeNo, "alipay", "127.0.0.1")
+			require.NoError(t, err)
+			assert.False(t, done)
+		}
+		done, err := model.RechargeEpay(order.TradeNo, "alipay", "127.0.0.1")
+		require.NoError(t, err)
+		assert.True(t, done)
+		require.NoError(t, db.First(&user, user.Id).Error)
+		assert.Equal(t, before+750000, user.Quota)
+		require.NoError(t, db.First(&order, order.Id).Error)
+		history, err := common.Marshal(topUpHistory([]*model.TopUp{&order}))
+		require.NoError(t, err)
+		var items []struct {
+			Amount      float64 `json:"amount"`
+			CreditQuota int     `json:"credit_quota"`
+			TradeNo     string  `json:"trade_no"`
+		}
+		require.NoError(t, common.Unmarshal(history, &items))
+		require.Len(t, items, 1)
+		assert.Equal(t, 1.5, items[0].Amount)
+		assert.Equal(t, 750000, items[0].CreditQuota)
+		assert.Equal(t, order.TradeNo, items[0].TradeNo)
+	}
+	common.QuotaPerUnit = 500000
+	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeTokens
+	require.NoError(t, db.Model(&user).Update("quota", common.MaxWalletQuota-600000).Error)
+	assert.Contains(t, submit(750000).Body.String(), "Top-up quota limit exceeded")
+	var count int64
+	require.NoError(t, db.Model(&model.TopUp{}).Count(&count).Error)
+	assert.Equal(t, int64(2), count)
+}
+
+func TestStripeCheckoutQuote(t *testing.T) {
+	oldAdaptor := stripeAdaptor
+	stripeAdaptor = &StripeAdaptor{}
+	t.Cleanup(func() { stripeAdaptor = oldAdaptor })
+	oldDB, oldLog, oldRedis := model.DB, model.LOG_DB, common.RedisEnabled
+	oldType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	oldQuota, oldDisplay := common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType
+	oldKey, oldSecret, oldPrice := setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId
+	oldUnit, oldMin := setting.StripeUnitPrice, setting.StripeMinTopUp
+	oldDiscounts := operation_setting.GetPaymentSetting().AmountDiscount
+	oldRatio, oldBackend := common.TopupGroupRatio2JSONString(), stripe.GetBackend(stripe.APIBackend)
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB, common.RedisEnabled = oldDB, oldLog, oldRedis
+		common.SetDatabaseTypes(oldType, oldLogType)
+		common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType = oldQuota, oldDisplay
+		setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = oldKey, oldSecret, oldPrice
+		setting.StripeUnitPrice, setting.StripeMinTopUp = oldUnit, oldMin
+		operation_setting.GetPaymentSetting().AmountDiscount = oldDiscounts
+		stripe.SetBackend(stripe.APIBackend, oldBackend)
+		require.NoError(t, common.UpdateTopupGroupRatioByJSONString(oldRatio))
+	})
+	confirmPaymentComplianceForTest(t)
+	setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = "sk_test_fixture", "whsec_fixture", "price_local"
+	common.QuotaPerUnit, setting.StripeUnitPrice, setting.StripeMinTopUp = 500000, 1, 1
+	operation_setting.GetPaymentSetting().AmountDiscount = map[int]float64{100: 0.9, 200: 0.9, 1500000: 0.8}
+	require.NoError(t, common.UpdateTopupGroupRatioByJSONString(`{"default":1,"vip":1.5}`))
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}))
+	user := model.User{Username: "stripe-checkout", Group: "default", Quota: 7, AffCode: "new"}
+	require.NoError(t, db.Create(&user).Error)
+
+	// Capture the SDK's actual form and calculate the subtotal as Stripe would.
+	forms := make(chan url.Values, 8)
+	var sessions, yenReads atomic.Int64
+	expired := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.Path {
+		case "GET /v1/prices/price_local":
+			_, _ = io.WriteString(w, `{"id":"price_local","active":true,"type":"one_time","billing_scheme":"per_unit","currency":"usd","unit_amount":100,"product":"prod_test","tax_behavior":"exclusive"}`)
+		case "GET /v1/prices/price_dinar":
+			_, _ = io.WriteString(w, `{"id":"price_dinar","active":true,"type":"one_time","billing_scheme":"per_unit","currency":"kwd","unit_amount":1000,"product":"prod_test"}`)
+		case "GET /v1/prices/price_restricted":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `{"error":{"type":"invalid_request_error","message":"No read permission"}}`)
+		case "GET /v1/prices/price_yen":
+			yenReads.Add(1)
+			_, _ = io.WriteString(w, `{"id":"price_yen","active":true,"type":"one_time","billing_scheme":"per_unit","currency":"jpy","unit_amount":85,"product":"prod_test"}`)
+		case "GET /v1/prices/price_fraction":
+			_, _ = io.WriteString(w, `{"id":"price_fraction","active":true,"type":"one_time","billing_scheme":"per_unit","currency":"usd","unit_amount":null,"unit_amount_decimal":"0.5","product":"prod_test","tax_behavior":"exclusive"}`)
+		case "POST /v1/checkout/sessions":
+			if r.ParseForm() != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			forms <- r.PostForm
+			quantity, _ := strconv.ParseInt(r.PostForm.Get("line_items[0][quantity]"), 10, 64)
+			unit, _ := strconv.ParseInt(r.PostForm.Get("line_items[0][price_data][unit_amount]"), 10, 64)
+			if r.PostForm.Get("line_items[0][price]") == "price_local" {
+				unit = 100
+			}
+			_, _ = fmt.Fprintf(w, `{"id":"cs_test_%d","status":"open","currency":"usd","amount_subtotal":%d,"url":"https://example.invalid/pay"}`, sessions.Add(1), unit*quantity)
+		default:
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/expire") {
+				expired <- r.URL.Path
+				_, _ = io.WriteString(w, `{"status":"expired"}`)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	stripe.SetBackend(stripe.APIBackend, stripe.GetBackendWithConfig(stripe.APIBackend, &stripe.BackendConfig{
+		URL: stripe.String(server.URL), HTTPClient: server.Client(), MaxNetworkRetries: stripe.Int64(0),
+	}))
+
+	request := func(handler gin.HandlerFunc, amount int64) string {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("id", user.Id)
+		c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader(fmt.Sprintf(`{"amount":%d,"payment_method":"stripe"}`, amount)))
+		c.Request.Header.Set("Content-Type", "application/json")
+		handler(c)
+		return rec.Body.String()
+	}
+	for _, tc := range []struct {
+		name, display, group string
+		price                float64
+		amount               int64
+		quote, inlineCents   string
+		credit               int
+	}{
+		{"discount", operation_setting.QuotaDisplayTypeUSD, "default", 1, 100, "90.00", "9000", 50000000},
+		{"group and discount", operation_setting.QuotaDisplayTypeUSD, "vip", 1, 100, "135.00", "13500", 75000000},
+		{"token minimum", operation_setting.QuotaDisplayTypeTokens, "default", 1, 500000, "1.00", "", 500000},
+		{"fractional unit", operation_setting.QuotaDisplayTypeTokens, "default", 1, 750000, "1.50", "150", 750000},
+		{"token discount", operation_setting.QuotaDisplayTypeTokens, "default", 1, 1500000, "2.40", "240", 1500000},
+		{"fractional price", operation_setting.QuotaDisplayTypeUSD, "default", 0.005, 200, "0.90", "90", 100000000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			operation_setting.GetGeneralSetting().QuotaDisplayType = tc.display
+			if tc.price != 1 {
+				setting.StripeUnitPrice, setting.StripePriceId = tc.price, "price_fraction"
+				t.Cleanup(func() { setting.StripeUnitPrice, setting.StripePriceId = 1, "price_local" })
+			}
+			require.NoError(t, db.Model(&user).Update("group", tc.group).Error)
+			require.JSONEq(t, fmt.Sprintf(`{"message":"success","data":%q}`, tc.quote), request(RequestStripeAmount, tc.amount))
+			require.Contains(t, request(RequestStripePay, tc.amount), "https://example.invalid/pay")
+			require.Len(t, forms, 1)
+			form := <-forms
+			assert.Equal(t, "1", form.Get("line_items[0][quantity]"))
+			if tc.inlineCents == "" {
+				assert.Equal(t, "price_local", form.Get("line_items[0][price]"))
+			} else {
+				assert.Empty(t, form.Get("line_items[0][price]"))
+				assert.Equal(t, "prod_test", form.Get("line_items[0][price_data][product]"))
+				assert.Equal(t, "usd", form.Get("line_items[0][price_data][currency]"))
+				assert.Equal(t, "exclusive", form.Get("line_items[0][price_data][tax_behavior]"))
+				assert.Equal(t, tc.inlineCents, form.Get("line_items[0][price_data][unit_amount]"))
+			}
+			var order model.TopUp
+			require.NoError(t, db.Where("user_id = ?", user.Id).Last(&order).Error)
+			assert.Equal(t, stripeTradeNo(fmt.Sprintf("cs_test_%d", sessions.Load())), order.TradeNo)
+			// History and fulfillment must both honor the original quote.
+			common.QuotaPerUnit = 1000000
+			t.Cleanup(func() { common.QuotaPerUnit = 500000 })
+			history := topUpHistory([]*model.TopUp{&order})
+			require.NotNil(t, history[0].CreditQuota)
+			assert.Equal(t, tc.credit, *history[0].CreditQuota)
+			assert.Equal(t, tc.quote, fmt.Sprintf("%.2f", history[0].Money))
+			assert.Equal(t, float64(tc.credit)/500000, history[0].Amount)
+			before := user.Quota
+			require.NoError(t, model.Recharge(order.TradeNo, "cus_fixture", "127.0.0.1"))
+			require.NoError(t, db.First(&user, user.Id).Error)
+			assert.Equal(t, before+tc.credit, user.Quota)
+		})
+	}
+
+	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeTokens
+	assert.Contains(t, request(RequestStripeAmount, 5000000000), `"10000.00"`)
+	for _, handler := range []gin.HandlerFunc{RequestStripeAmount, RequestStripePay} {
+		assert.Contains(t, request(handler, 499999), "cannot be less than 500000")
+		assert.Contains(t, request(handler, 5000000001), "cannot exceed 5000000000")
+	}
+	// A missing webhook secret or unconfirmed terms would prevent fulfillment.
+	for _, disabled := range []string{"webhook", "terms"} {
+		t.Run(disabled, func(t *testing.T) {
+			if disabled == "webhook" {
+				setting.StripeWebhookSecret = ""
+				t.Cleanup(func() { setting.StripeWebhookSecret = "whsec_fixture" })
+			} else {
+				operation_setting.GetPaymentSetting().ComplianceConfirmed = false
+				t.Cleanup(func() { operation_setting.GetPaymentSetting().ComplianceConfirmed = true })
+			}
+			before := sessions.Load()
+			for _, handler := range []gin.HandlerFunc{RequestStripeAmount, RequestStripePay} {
+				assert.Contains(t, request(handler, 750000), "Unsupported payment channel")
+			}
+			assert.Equal(t, before, sessions.Load())
+		})
+	}
+	// The configured Price and the adjusted subtotal use thousandths of a dinar.
+	setting.StripePriceId = "price_dinar"
+	q, err := quoteStripeTopUp(0, 750000, "default")
+	require.NoError(t, err)
+	item, err := q.lineItem(t.Context())
+	require.NoError(t, err)
+	require.NotNil(t, item.PriceData)
+	assert.Equal(t, stripe.Int64(1500), item.PriceData.UnitAmount)
+	// Without Prices read permission the direct Price still works, while
+	// adjusted charges cannot be quoted or paid.
+	setting.StripeUnitPrice, setting.StripePriceId = 1.50, "price_restricted"
+	require.JSONEq(t, `{"message":"success","data":"1.50"}`, request(RequestStripeAmount, 500000))
+	assert.Contains(t, request(RequestStripeAmount, 750000), "Failed to start payment")
+	setting.StripeUnitPrice = 2
+	assert.Contains(t, request(RequestStripeAmount, 750000), "Failed to start payment")
+	// With whole-yen prices, 1.5 units at 85 JPY cannot be charged as 127.50.
+	setting.StripeUnitPrice, setting.StripePriceId = 85, "price_yen"
+	for _, tokens := range []int64{750000, 1250000} {
+		assert.Contains(t, request(RequestStripeAmount, tokens), "Invalid top-up amount")
+	}
+	assert.Equal(t, int64(1), yenReads.Load())
+	assert.Contains(t, request(RequestStripePay, 750000), "Failed to start payment")
+	require.JSONEq(t, `{"message":"success","data":"85.00"}`, request(RequestStripeAmount, 500000))
+	setting.StripeUnitPrice, setting.StripePriceId = 1, "price_local"
+	require.JSONEq(t, `{"message":"success","data":"1.50"}`, request(RequestStripeAmount, 750000))
+
+	setting.StripeUnitPrice = 2
+	assert.Contains(t, request(RequestStripePay, 750000), "Failed to start payment")
+	assert.Contains(t, request(RequestStripePay, 500000), "Failed to start payment")
+	require.Len(t, expired, 1)
+	assert.Equal(t, fmt.Sprintf("/v1/checkout/sessions/cs_test_%d/expire", sessions.Load()), <-expired)
+	// The wallet can fit the raw token amount but not the group-adjusted credit.
+	setting.StripeUnitPrice = 1
+	require.NoError(t, db.Model(&user).Updates(map[string]any{"group": "vip", "quota": common.MaxWalletQuota - 600000}).Error)
+	for _, handler := range []gin.HandlerFunc{RequestStripeAmount, RequestStripePay} {
+		assert.Contains(t, request(handler, 500000), "Top-up quota limit exceeded")
+	}
+	var count int64
+	require.NoError(t, db.Model(&model.TopUp{}).Where("user_id = ?", user.Id).Count(&count).Error)
+	assert.Equal(t, int64(6), count)
+}
+
+func TestStripeMinorAmount(t *testing.T) {
+	for _, tc := range []struct {
+		currency stripe.Currency
+		amount   string
+		want     int64
+	}{
+		{"usd", "1.50", 150},
+		{"kwd", "1.00", 1000},
+		{"bhd", "1.23", 1230},
+		{"jod", "1.23", 1230},
+		{"omr", "1.23", 1230},
+		{"tnd", "1.23", 1230},
+		{"jpy", "150", 150},
+		{"jpy", "1.50", 0},
+		{"ugx", "150", 15000},
+		{"isk", "1.50", 0},
+		{"usd", "92233720368547758.08", 0},
+	} {
+		amount, err := decimal.NewFromString(tc.amount)
+		require.NoError(t, err)
+		minor, err := stripeMinorAmount(amount, tc.currency)
+		if tc.want == 0 {
+			require.Error(t, err)
+			continue
+		}
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, minor)
+	}
 }
 
 const (
@@ -237,7 +675,7 @@ func setupTopUpPromotionTest(t *testing.T, promotions string) *gorm.DB {
 		displayType                                               string
 		price                                                     float64
 		payAddress, epayId, epayKey                               string
-		stripeSecret, stripePrice                                 string
+		stripeSecret, stripeWebhookSecret, stripePrice            string
 		stripeUnitPrice, waffoUnitPrice, pancakeUnitPrice         float64
 		waffoEnabled, pancakeFeePassThrough                       bool
 		waffoMinTopUp, pancakeMinTopUp                            int
@@ -250,7 +688,7 @@ func setupTopUpPromotionTest(t *testing.T, promotions string) *gorm.DB {
 	}{
 		common.QuotaPerUnit, operation_setting.GetGeneralSetting().QuotaDisplayType, operation_setting.Price,
 		operation_setting.PayAddress, operation_setting.EpayId, operation_setting.EpayKey,
-		setting.StripeApiSecret, setting.StripePriceId,
+		setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId,
 		setting.StripeUnitPrice, setting.WaffoUnitPrice, setting.WaffoPancakeUnitPrice,
 		setting.WaffoEnabled, setting.WaffoPancakeFeePassThrough,
 		setting.WaffoMinTopUp, setting.WaffoPancakeMinTopUp,
@@ -263,7 +701,7 @@ func setupTopUpPromotionTest(t *testing.T, promotions string) *gorm.DB {
 		operation_setting.GetGeneralSetting().QuotaDisplayType = previous.displayType
 		operation_setting.Price = previous.price
 		operation_setting.PayAddress, operation_setting.EpayId, operation_setting.EpayKey = previous.payAddress, previous.epayId, previous.epayKey
-		setting.StripeApiSecret, setting.StripePriceId = previous.stripeSecret, previous.stripePrice
+		setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = previous.stripeSecret, previous.stripeWebhookSecret, previous.stripePrice
 		setting.StripeUnitPrice, setting.WaffoUnitPrice, setting.WaffoPancakeUnitPrice = previous.stripeUnitPrice, previous.waffoUnitPrice, previous.pancakeUnitPrice
 		setting.WaffoEnabled, setting.WaffoPancakeFeePassThrough = previous.waffoEnabled, previous.pancakeFeePassThrough
 		setting.WaffoMinTopUp, setting.WaffoPancakeMinTopUp = previous.waffoMinTopUp, previous.pancakeMinTopUp
@@ -280,7 +718,7 @@ func setupTopUpPromotionTest(t *testing.T, promotions string) *gorm.DB {
 	operation_setting.GetGeneralSetting().QuotaDisplayType = operation_setting.QuotaDisplayTypeUSD
 	operation_setting.Price = 7
 	operation_setting.PayAddress, operation_setting.EpayId, operation_setting.EpayKey = "https://pay.example.invalid", "1000", "synthetic-epay-key"
-	setting.StripeApiSecret, setting.StripePriceId = "sk_test_synthetic", "price_synthetic"
+	setting.StripeApiSecret, setting.StripeWebhookSecret, setting.StripePriceId = "sk_test_synthetic", "whsec_synthetic", "price_synthetic"
 	setting.StripeUnitPrice, setting.WaffoUnitPrice, setting.WaffoPancakeUnitPrice = 8, 1, 1
 	// Waffo has no API key, so its SDK refuses before any request; Pancake has
 	// no store, so the checkout session fails before any request. Both store
@@ -340,41 +778,52 @@ func useStripeStandIn(t *testing.T, handler http.HandlerFunc) {
 	t.Cleanup(func() { stripe.SetBackend(stripe.APIBackend, nil) })
 }
 
-// A quote and the order created from the same request agree: on Epay, Waffo
-// and Waffo Pancake the order stores the quoted pay money and the applied
-// offer; Stripe takes bonus offers only and stores money = amount × ratio.
+// A quote and the order created from the same request agree on every gateway:
+// the order stores the quoted pay money and the applied offer, and Stripe is
+// asked to charge that money.
 func TestTopUpPromotionQuoteMatchesOrder(t *testing.T) {
+	var charged string
 	useStripeStandIn(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"cs_test_synthetic","object":"checkout.session","url":"https://checkout.example.invalid/cs_test_synthetic"}`))
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"id":"price_synthetic","object":"price","active":true,"type":"one_time","billing_scheme":"per_unit","currency":"usd","unit_amount":800,"product":"prod_synthetic"}`))
+			return
+		}
+		assert.NoError(t, r.ParseForm())
+		cents, err := strconv.Atoi(r.PostForm.Get("line_items[0][price_data][unit_amount]"))
+		if err != nil { // the configured Price
+			quantity, err := strconv.Atoi(r.PostForm.Get("line_items[0][quantity]"))
+			assert.NoError(t, err)
+			cents = 800 * quantity
+		}
+		charged = decimal.New(int64(cents), -2).StringFixed(2)
+		_, _ = fmt.Fprintf(w, `{"id":"cs_test_synthetic","object":"checkout.session","currency":"usd","amount_subtotal":%d,"url":"https://checkout.example.invalid/cs_test_synthetic"}`, cents)
 	})
 
+	const discount, bonus = "bbbbbbbbbbbbbbb1", "bbbbbbbbbbbbbbb2"
 	cases := []struct {
-		name           string
-		quote, pay     gin.HandlerFunc
-		payBody        string
-		wantData       string
-		wantRegular    string
-		wantOffer      string
-		wantRate       float64
-		wantRateBp     int
-		wantBonusQuota int
-		wantMoney      float64
+		name        string
+		quote, pay  gin.HandlerFunc
+		method      string
+		newUser     bool // or one who gets the bonus only
+		wantOffer   string
+		wantData    string
+		wantRegular string
 	}{
-		{name: "epay", quote: RequestAmount, pay: RequestEpay, payBody: `{"amount":100,"payment_method":"alipay"}`,
-			wantData: "560.00", wantRegular: "700.00", wantOffer: "bbbbbbbbbbbbbbb1", wantRate: 0.8, wantRateBp: 8000, wantMoney: 560},
-		{name: "waffo", quote: RequestWaffoAmount, pay: RequestWaffoPay, payBody: `{"amount":100}`,
-			wantData: "80.00", wantRegular: "100.00", wantOffer: "bbbbbbbbbbbbbbb1", wantRate: 0.8, wantRateBp: 8000, wantMoney: 80},
-		{name: "waffo pancake", quote: RequestWaffoPancakeAmount, pay: RequestWaffoPancakePay, payBody: `{"amount":100}`,
-			wantData: "80.00", wantRegular: "100.00", wantOffer: "bbbbbbbbbbbbbbb1", wantRate: 0.8, wantRateBp: 8000, wantMoney: 80},
-		{name: "stripe takes the bonus, not the bigger discount", quote: RequestStripeAmount, pay: RequestStripePay, payBody: `{"amount":100,"payment_method":"stripe"}`,
-			wantData: "800.00", wantRegular: "800.00", wantOffer: "bbbbbbbbbbbbbbb2", wantBonusQuota: 2_500_000, wantMoney: 100},
+		{name: "epay", quote: RequestAmount, pay: RequestEpay, method: "alipay", newUser: true, wantOffer: discount, wantData: "336.00", wantRegular: "420.00"},
+		{name: "waffo", quote: RequestWaffoAmount, pay: RequestWaffoPay, newUser: true, wantOffer: discount, wantData: "48.00", wantRegular: "60.00"},
+		{name: "waffo pancake", quote: RequestWaffoPancakeAmount, pay: RequestWaffoPancakePay, newUser: true, wantOffer: discount, wantData: "48.00", wantRegular: "60.00"},
+		{name: "stripe", quote: RequestStripeAmount, pay: RequestStripePay, method: "stripe", newUser: true, wantOffer: discount, wantData: "384.00", wantRegular: "480.00"},
+		{name: "epay with a bonus", quote: RequestAmount, pay: RequestEpay, method: "alipay", wantOffer: bonus, wantData: "420.00", wantRegular: "420.00"},
+		{name: "stripe with a bonus", quote: RequestStripeAmount, pay: RequestStripePay, method: "stripe", wantOffer: bonus, wantData: "480.00", wantRegular: "480.00"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			db := setupTopUpPromotionTest(t, topUpPromotionTestActivities)
+			if !tc.newUser {
+				require.NoError(t, db.Create(&model.TopUp{UserId: topUpPromotionTestUser, Amount: 10, Money: 70, TradeNo: "earlier", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusSuccess}).Error)
+			}
 
-			recorder := topUpPromotionRequest(tc.quote, http.MethodPost, `{"amount":100}`)
+			recorder := topUpPromotionRequest(tc.quote, http.MethodPost, `{"amount":60}`)
 			var quote struct {
 				Message   string              `json:"message"`
 				Data      string              `json:"data"`
@@ -383,33 +832,36 @@ func TestTopUpPromotionQuoteMatchesOrder(t *testing.T) {
 			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &quote), recorder.Body.String())
 			require.Equal(t, "success", quote.Message, recorder.Body.String())
 			assert.Equal(t, tc.wantData, quote.Data)
-			wantKind, wantBonus := operation_setting.TopUpPromotionKindDiscount, 0.0
-			if tc.wantBonusQuota > 0 {
-				wantKind, wantBonus = operation_setting.TopUpPromotionKindBonus, 5
+			want := topUpPromotionQuote{
+				ActivityId: "aaaaaaaaaaaaaaa1", ActivityName: "Double 12", OfferId: tc.wantOffer, Kind: operation_setting.TopUpPromotionKindDiscount,
+				Rate: 0.8, NewUsersOnly: true, EndsAt: 4102444800, RegularMoney: tc.wantRegular,
 			}
-			assert.Equal(t, topUpPromotionQuote{
-				ActivityId: "aaaaaaaaaaaaaaa1", ActivityName: "Double 12", OfferId: tc.wantOffer, Kind: wantKind,
-				Rate: tc.wantRate, Bonus: wantBonus, BonusQuota: tc.wantBonusQuota, NewUsersOnly: wantKind == operation_setting.TopUpPromotionKindDiscount,
-				EndsAt: 4102444800, RegularMoney: tc.wantRegular,
-			}, quote.Promotion)
+			wantRateBp := 8000
+			if tc.wantOffer == bonus {
+				want.Kind, want.Rate, want.NewUsersOnly = operation_setting.TopUpPromotionKindBonus, 0, false
+				want.Bonus, want.BonusQuota, wantRateBp = 5, 2_500_000, 0
+			}
+			assert.Equal(t, want, quote.Promotion)
 
-			recorder = topUpPromotionRequest(tc.pay, http.MethodPost, tc.payBody)
+			recorder = topUpPromotionRequest(tc.pay, http.MethodPost, fmt.Sprintf(`{"amount":60,"payment_method":%q}`, tc.method))
 			// Waffo and Waffo Pancake fail after storing the order (no API key, no store).
-			if tc.name == "epay" || tc.wantBonusQuota > 0 {
+			if tc.method != "" {
 				assert.Contains(t, recorder.Body.String(), `"message":"success"`)
 			}
-			var order model.TopUp
-			require.NoError(t, db.Where("user_id = ?", topUpPromotionTestUser).Take(&order).Error)
-			assert.Equal(t, tc.wantMoney, order.Money)
-			if tc.wantBonusQuota == 0 {
-				assert.Equal(t, quote.Data, strconv.FormatFloat(order.Money, 'f', 2, 64), "the order charges what the quote showed")
+			if tc.method == "stripe" {
+				assert.Equal(t, quote.Data, charged)
 			}
+			var order model.TopUp
+			require.NoError(t, db.Where("user_id = ?", topUpPromotionTestUser).Last(&order).Error)
+			assert.Equal(t, quote.Data, strconv.FormatFloat(order.PaymentAmount(), 'f', 2, 64), "the order charges what the quote showed")
+			require.NotNil(t, order.CreditQuota)
+			assert.Equal(t, 60*500000, *order.CreditQuota, "the regular credit, without the bonus")
 			assert.Equal(t, "aaaaaaaaaaaaaaa1", order.PromotionActivityId)
 			assert.Equal(t, tc.wantOffer, order.PromotionOfferId)
 			assert.Equal(t, "Double 12", order.PromotionName)
-			assert.Equal(t, wantKind, order.PromotionKind)
-			assert.Equal(t, tc.wantRateBp, order.PromotionRateBp)
-			assert.Equal(t, int64(tc.wantBonusQuota), order.PromotionBonusQuota)
+			assert.Equal(t, want.Kind, order.PromotionKind)
+			assert.Equal(t, wantRateBp, order.PromotionRateBp)
+			assert.Equal(t, int64(want.BonusQuota), order.PromotionBonusQuota)
 			assert.Equal(t, model.TopUpPromotionStatusPending, order.PromotionStatus)
 		})
 	}
@@ -552,11 +1004,10 @@ func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&model.User{}, &model.TopUp{}, &model.Log{}, &model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.UserSubscription{}, &model.InviteCommission{}, &model.InviteReward{}, &model.BonusGrant{}))
 	require.NoError(t, db.Create(&model.User{Id: topUpPromotionTestUser, Username: "payer", Group: "default", Status: common.UserStatusEnabled}).Error)
 	model.DB, model.LOG_DB = db, db // the setup restores them
-	previousStripe, previousCreemKey, previousCreemProducts, previousCreemSecret := setting.StripeWebhookSecret, setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret
+	previousCreemKey, previousCreemProducts, previousCreemSecret := setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret
 	t.Cleanup(func() {
-		setting.StripeWebhookSecret, setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret = previousStripe, previousCreemKey, previousCreemProducts, previousCreemSecret
+		setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret = previousCreemKey, previousCreemProducts, previousCreemSecret
 	})
-	setting.StripeWebhookSecret = "whsec_synthetic"
 	setting.CreemApiKey, setting.CreemProducts, setting.CreemWebhookSecret = "synthetic", `[{"productId":"p"}]`, "creem-secret"
 
 	databaseDown, lostReads := false, 0
@@ -579,9 +1030,16 @@ func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
 		engine.ServeHTTP(recorder, request)
 		return recorder
 	}
-	stripeEvent := func(eventType string, object string) func(tradeNo string) bool {
-		return func(tradeNo string) bool {
-			body := fmt.Sprintf(`{"id":"evt_1","type":%q,"data":{"object":{"client_reference_id":%q,"customer":"cus_1",%s}}}`, eventType, tradeNo, object)
+	// Stripe names the Checkout Session, the others the order.
+	tradeNoAt := func(gateway string, id string) string {
+		if gateway == model.PaymentProviderStripe {
+			return stripeTradeNo(id)
+		}
+		return id
+	}
+	stripeEvent := func(eventType string, object string) func(session string) bool {
+		return func(session string) bool {
+			body := fmt.Sprintf(`{"id":"evt_1","type":%q,"data":{"object":{"id":%q,"customer":"cus_1",%s}}}`, eventType, session, object)
 			signed := webhook.GenerateTestSignedPayload(&webhook.UnsignedPayload{Payload: []byte(body), Secret: setting.StripeWebhookSecret})
 			return call(StripeWebhook, body, map[string]string{"Stripe-Signature": signed.Header}).Code == http.StatusOK
 		}
@@ -608,7 +1066,7 @@ func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
 			event := &service.WaffoPancakeWebhookEvent{}
 			event.Data.OrderMerchantExternalID = tradeNo
 			event.Data.MerchantProvidedBuyerIdentity = service.WaffoPancakeBuyerIdentityFromUserID(topUpPromotionTestUser)
-			return call(func(c *gin.Context) { completeWaffoPancakeOrder(c, event, []byte("{}")) }, "", nil).Code == http.StatusOK
+			return call(func(c *gin.Context) { handleWaffoPancakeOrderCompleted(c, event, []byte("{}")) }, "", nil).Code == http.StatusOK
 		},
 	}
 	balance := func() int {
@@ -616,16 +1074,18 @@ func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
 		require.NoError(t, err)
 		return quota
 	}
-	addTopUp := func(t *testing.T, provider string, status string) string {
-		tradeNo := "callback-" + common.GetRandomString(12)
-		require.NoError(t, db.Create(&model.TopUp{UserId: topUpPromotionTestUser, Amount: 1, Money: 1, TradeNo: tradeNo, PaymentMethod: provider, PaymentProvider: provider, Status: status}).Error)
-		return tradeNo
+	// addTopUp stores an order of provider and returns how a callback of gateway
+	// names it.
+	addTopUp := func(t *testing.T, gateway string, provider string, status string) string {
+		id := "callback-" + common.GetRandomString(12)
+		require.NoError(t, db.Create(&model.TopUp{UserId: topUpPromotionTestUser, Amount: 1, Money: 1, TradeNo: tradeNoAt(gateway, id), PaymentMethod: provider, PaymentProvider: provider, Status: status}).Error)
+		return id
 	}
 
 	for provider, callback := range paid {
 		t.Run("top-up by "+provider, func(t *testing.T) {
 			before := balance()
-			tradeNo := addTopUp(t, provider, common.TopUpStatusPending)
+			tradeNo := addTopUp(t, provider, provider, common.TopUpStatusPending)
 			databaseDown = true
 			assert.False(t, callback(tradeNo), "the gateway has to call again")
 			databaseDown = false
@@ -637,8 +1097,8 @@ func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
 			assert.Equal(t, credited, balance())
 
 			assert.True(t, callback("callback-of-another-site"))
-			assert.True(t, callback(addTopUp(t, model.PaymentProviderEpay, common.TopUpStatusPending)), "an order of another gateway")
-			assert.True(t, callback(addTopUp(t, provider, common.TopUpStatusExpired)))
+			assert.True(t, callback(addTopUp(t, provider, model.PaymentProviderEpay, common.TopUpStatusPending)), "an order of another gateway")
+			assert.True(t, callback(addTopUp(t, provider, provider, common.TopUpStatusExpired)))
 			assert.Equal(t, credited, balance())
 		})
 		if provider == model.PaymentProviderWaffo {
@@ -649,7 +1109,7 @@ func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
 			require.NoError(t, db.Create(plan).Error)
 			model.InvalidateSubscriptionPlanCache(plan.Id)
 			tradeNo := "WAFFO_PANCAKE_SUB-" + common.GetRandomString(12)
-			require.NoError(t, (&model.SubscriptionOrder{UserId: topUpPromotionTestUser, PlanId: plan.Id, Money: 1, TradeNo: tradeNo, PaymentMethod: provider, PaymentProvider: provider, Status: common.TopUpStatusPending}).Insert())
+			require.NoError(t, (&model.SubscriptionOrder{UserId: topUpPromotionTestUser, PlanId: plan.Id, Money: 1, TradeNo: tradeNoAt(provider, tradeNo), PaymentMethod: provider, PaymentProvider: provider, Status: common.TopUpStatusPending}).Insert())
 			subscriptions := func() (count int64) {
 				require.NoError(t, db.Model(&model.UserSubscription{}).Where("plan_id = ?", plan.Id).Count(&count).Error)
 				return count
@@ -676,19 +1136,19 @@ func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
 		"waffo closed":   {model.PaymentProviderWaffo, common.TopUpStatusFailed, waffoEvent(core.OrderStatusOrderClose)},
 	} {
 		t.Run(name, func(t *testing.T) {
-			tradeNo := addTopUp(t, closed.provider, common.TopUpStatusPending)
+			tradeNo := addTopUp(t, closed.provider, closed.provider, common.TopUpStatusPending)
 			databaseDown = true
 			assert.False(t, closed.callback(tradeNo))
 			databaseDown = false
 			assert.True(t, closed.callback(tradeNo))
 			assert.True(t, closed.callback(tradeNo))
-			order, err := model.GetTopUpByTradeNo(tradeNo)
+			order, err := model.GetTopUpByTradeNo(tradeNoAt(closed.provider, tradeNo))
 			require.NoError(t, err)
 			assert.Equal(t, closed.status, order.Status)
 
-			finished := addTopUp(t, closed.provider, common.TopUpStatusSuccess)
+			finished := addTopUp(t, closed.provider, closed.provider, common.TopUpStatusSuccess)
 			assert.True(t, closed.callback(finished))
-			order, err = model.GetTopUpByTradeNo(finished)
+			order, err = model.GetTopUpByTradeNo(tradeNoAt(closed.provider, finished))
 			require.NoError(t, err)
 			assert.Equal(t, common.TopUpStatusSuccess, order.Status)
 		})
@@ -696,7 +1156,7 @@ func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
 
 	t.Run("waffo payment still in progress", func(t *testing.T) {
 		before := balance()
-		tradeNo := addTopUp(t, model.PaymentProviderWaffo, common.TopUpStatusPending)
+		tradeNo := addTopUp(t, model.PaymentProviderWaffo, model.PaymentProviderWaffo, common.TopUpStatusPending)
 		assert.True(t, waffoEvent(core.OrderStatusPayInProgress)(tradeNo))
 		assert.True(t, waffoEvent(core.OrderStatusPaySuccess)(tradeNo))
 		assert.Greater(t, balance(), before, "it stayed pending, so the payment is credited")
@@ -709,9 +1169,6 @@ func TestStripeCheckoutAsksForACustomerOnlyInPaymentMode(t *testing.T) {
 	db := setupTopUpPromotionTest(t, "[]")
 	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.SubscriptionOrder{}))
 	require.NoError(t, db.Model(&model.User{}).Where("id = ?", topUpPromotionTestUser).Update("email", "buyer@example.com").Error)
-	previousSecret := setting.StripeWebhookSecret
-	t.Cleanup(func() { setting.StripeWebhookSecret = previousSecret })
-	setting.StripeWebhookSecret = "whsec_synthetic"
 	plan := &model.SubscriptionPlan{Title: "Plan", PriceAmount: 20, DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1, Enabled: true, StripePriceId: "price_monthly"}
 	require.NoError(t, db.Create(plan).Error)
 	model.InvalidateSubscriptionPlanCache(plan.Id)
@@ -719,7 +1176,7 @@ func TestStripeCheckoutAsksForACustomerOnlyInPaymentMode(t *testing.T) {
 	useStripeStandIn(t, func(w http.ResponseWriter, r *http.Request) {
 		assert.NoError(t, r.ParseForm())
 		form = r.PostForm
-		_, _ = w.Write([]byte(`{"id":"cs_1","object":"checkout.session","url":"https://checkout.example.invalid/cs_1"}`))
+		_, _ = w.Write([]byte(`{"id":"cs_1","object":"checkout.session","currency":"usd","amount_subtotal":8000,"url":"https://checkout.example.invalid/cs_1"}`))
 	})
 
 	for _, checkout := range []struct {
@@ -752,17 +1209,14 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 			setupTopUpPromotionTest(t, "[]")
 			db := modelManagementDB(t, dialect.kind, dsn)
 			require.NoError(t, db.AutoMigrate(&model.TopUp{}, &model.Log{}, &model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}, &model.InviteCommission{}, &model.InviteReward{}, &model.BonusGrant{}))
-			previousSecret, previousCommission := setting.StripeWebhookSecret, operation_setting.GetInviteCommissionSettings()
-			t.Cleanup(func() {
-				setting.StripeWebhookSecret = previousSecret
-				operation_setting.SetInviteCommissionSettings(previousCommission)
-			})
+			previousCommission := operation_setting.GetInviteCommissionSettings()
+			t.Cleanup(func() { operation_setting.SetInviteCommissionSettings(previousCommission) })
 			// The site has stopped selling top-ups through Stripe.
-			setting.StripeWebhookSecret, setting.StripePriceId = "whsec_synthetic", ""
+			setting.StripePriceId = ""
 			operation_setting.SetInviteCommissionSettings(operation_setting.InviteCommissionSettings{RateBp: 500, CapScope: operation_setting.InviteCommissionCapPerRecharge})
 
 			// Stripe knows the Checkout Session of every subscription it started.
-			stripeDown, references := false, map[string]string{}
+			stripeDown, created, sessions := false, 0, map[string]string{}
 			useStripeStandIn(t, func(w http.ResponseWriter, r *http.Request) {
 				if stripeDown {
 					w.WriteHeader(http.StatusServiceUnavailable)
@@ -770,17 +1224,15 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 					return
 				}
 				if r.Method == http.MethodPost {
-					_, _ = w.Write([]byte(`{"id":"cs_new","object":"checkout.session","url":"https://checkout.example.invalid/cs_new"}`))
+					created++
+					_, _ = fmt.Fprintf(w, `{"id":"cs_%d","object":"checkout.session","url":"https://checkout.example.invalid/cs_%d"}`, created, created)
 					return
 				}
 				assert.Equal(t, "/v1/checkout/sessions", r.URL.Path)
 				assert.Equal(t, "Bearer sk_test_synthetic", r.Header.Get("Authorization"))
-				subscription, sessions := r.URL.Query().Get("subscription"), ""
+				subscription := r.URL.Query().Get("subscription")
 				assert.NotEmpty(t, subscription, "Stripe would list the sessions of all buyers")
-				if reference, found := references[subscription]; found {
-					sessions = fmt.Sprintf(`{"id":"cs_%s","object":"checkout.session","client_reference_id":%s}`, subscription, reference)
-				}
-				_, _ = w.Write([]byte(`{"object":"list","has_more":false,"url":"/v1/checkout/sessions","data":[` + sessions + `]}`))
+				_, _ = w.Write([]byte(`{"object":"list","has_more":false,"url":"/v1/checkout/sessions","data":[` + sessions[subscription] + `]}`))
 			})
 			send := func(eventType string, object string) int {
 				body := fmt.Sprintf(`{"id":"evt_1","type":%q,"data":{"object":%s}}`, eventType, object)
@@ -847,8 +1299,10 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 				require.Contains(t, recorder.Body.String(), `"message":"success"`)
 				bought := buyer{id: user.Id, inviter: inviter.Id, plan: plan, subscription: "sub_" + common.GetRandomString(12)}
 				require.NoError(t, db.Where("user_id = ?", user.Id).Take(&bought.order).Error)
-				references[bought.subscription] = strconv.Quote(bought.order.TradeNo)
-				require.Equal(t, http.StatusOK, send("checkout.session.completed", fmt.Sprintf(`{"client_reference_id":%q,"customer":"cus_1","mode":"subscription","status":"complete","payment_status":"paid","subscription":%q}`, bought.order.TradeNo, bought.subscription)))
+				session := fmt.Sprintf("cs_%d", created)
+				require.Equal(t, stripeTradeNo(session), bought.order.TradeNo)
+				sessions[bought.subscription] = fmt.Sprintf(`{"id":%q,"object":"checkout.session","client_reference_id":null,"payment_link":null}`, session)
+				require.Equal(t, http.StatusOK, send("checkout.session.completed", fmt.Sprintf(`{"id":%q,"client_reference_id":null,"customer":"cus_1","mode":"subscription","status":"complete","payment_status":"paid","subscription":%q}`, session, bought.subscription)))
 				return bought
 			}
 			buy := func(t *testing.T) buyer { return buyPlan(t, newPlan(t, nil)) }
@@ -1075,13 +1529,63 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 				assert.Len(t, subscriptions(t, bought.id), 2)
 			})
 
+			// Before v1.0.0 the session carried the number of its order. A payer can
+			// give a Payment Link such a number too, of an order that costs more.
+			t.Run("orders from before they were bound to their session", func(t *testing.T) {
+				plan := newPlan(t, func(plan *model.SubscriptionPlan) { plan.MaxPurchasePerUser = 0 })
+				user := &model.User{Username: "l" + common.GetRandomString(10), AffCode: common.GetRandomString(12), Group: "default", Status: common.UserStatusEnabled}
+				require.NoError(t, db.Create(user).Error)
+				planOrder := model.SubscriptionOrder{UserId: user.Id, PlanId: plan.Id, Money: 20, TradeNo: "sub_ref_" + common.GetRandomString(40), PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending}
+				require.NoError(t, planOrder.Insert())
+				topUp := model.TopUp{UserId: user.Id, Amount: 2, Money: 2, TradeNo: "ref_" + common.GetRandomString(40), PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, CreateTime: common.GetTimestamp(), Status: common.TopUpStatusPending}
+				require.NoError(t, topUp.Insert())
+				session := func(id string, reference string, created int64, link string, more string) string {
+					return fmt.Sprintf(`{"id":%q,"object":"checkout.session","client_reference_id":%q,"created":%d,"payment_link":%s%s}`, id, reference, created, link, more)
+				}
+				credited := func() (plans int, quota int) {
+					require.NoError(t, db.Take(user, user.Id).Error)
+					return len(subscriptions(t, user.Id)), user.Quota
+				}
+				const paid = `,"customer":"cus_1","status":"complete","payment_status":"paid"`
+				now, period := common.GetTimestamp(), common.GetTimestamp()+30*86400
+				for name, foreign := range map[string]struct {
+					created int64
+					link    string
+				}{"a Payment Link": {now, `"plink_1"`}, "a session of another day": {now + 86400, "null"}} {
+					id := "cs_foreign_" + common.GetRandomString(12)
+					for _, reference := range []string{planOrder.TradeNo, topUp.TradeNo} {
+						assert.Equal(t, http.StatusOK, send("checkout.session.completed", session(id, reference, foreign.created, foreign.link, paid)), name)
+						assert.Equal(t, http.StatusOK, send("checkout.session.expired", session(id, reference, foreign.created, foreign.link, `,"status":"expired"`)), name)
+					}
+					sessions["sub_"+id] = session(id, planOrder.TradeNo, foreign.created, foreign.link, "")
+					assert.Equal(t, http.StatusOK, send("invoice.paid", renewal("in_"+id, "sub_"+id, 100, "usd", "price_cheap", period)[0]), name)
+					plans, quota := credited()
+					assert.Zero(t, plans, name)
+					assert.Zero(t, quota, name)
+				}
+
+				id := "cs_old_" + common.GetRandomString(12)
+				for range 2 {
+					assert.Equal(t, http.StatusOK, send("checkout.session.completed", session(id, planOrder.TradeNo, now-3, "null", paid)))
+					assert.Equal(t, http.StatusOK, send("checkout.session.completed", session(id+"_wallet", topUp.TradeNo, now+3, "null", paid)))
+				}
+				plans, quota := credited()
+				assert.Equal(t, 1, plans)
+				assert.Equal(t, 2*500000, quota)
+				sessions["sub_"+id] = session(id, planOrder.TradeNo, now-3, "null", "")
+				for _, object := range renewal("in_"+id, "sub_"+id, 2000, "usd", plan.StripePriceId, period) {
+					assert.Equal(t, http.StatusOK, send("invoice.paid", object))
+				}
+				plans, _ = credited()
+				assert.Equal(t, 3, plans)
+			})
+
 			t.Run("other invoices renew nothing", func(t *testing.T) {
 				bought := buy(t)
-				epayOrder := "epay_" + bought.subscription
-				require.NoError(t, (&model.SubscriptionOrder{UserId: bought.id, PlanId: bought.plan.Id, Money: 20, TradeNo: epayOrder, PaymentMethod: "alipay", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusSuccess}).Insert())
-				references["sub_of_an_epay_order"] = strconv.Quote(epayOrder)
-				references["sub_of_another_shop"] = `"order-1"`
-				references["sub_without_a_reference"] = "null"
+				require.NoError(t, (&model.SubscriptionOrder{UserId: bought.id, PlanId: bought.plan.Id, Money: 20, TradeNo: stripeTradeNo("cs_epay"), PaymentMethod: "alipay", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusSuccess}).Insert())
+				sessions["sub_of_an_epay_order"] = `{"id":"cs_epay","object":"checkout.session"}`
+				sessions["sub_of_another_shop"] = `{"id":"cs_shop","object":"checkout.session","client_reference_id":"order-1"}`
+				sessions["sub_with_the_number_of_another_order"] = fmt.Sprintf(`{"id":"cs_link","object":"checkout.session","client_reference_id":%q}`, bought.order.TradeNo)
 				count := func(table any) (rows int64) {
 					require.NoError(t, db.Model(table).Count(&rows).Error)
 					return rows
@@ -1094,7 +1598,7 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 					"one written by hand, new shape":   invoice("in_manual", "manual", `"parent":null`),
 					"a subscription without a session": invoice("in_unknown", "subscription_cycle", topLevel("sub_unknown")),
 					"a session of another shop":        invoice("in_shop", "subscription_cycle", topLevel("sub_of_another_shop")),
-					"a session without a reference":    invoice("in_plain", "subscription_cycle", topLevel("sub_without_a_reference")),
+					"a session naming another order":   invoice("in_link", "subscription_cycle", topLevel("sub_with_the_number_of_another_order")),
 					"an order of another gateway":      invoice("in_epay", "subscription_cycle", topLevel("sub_of_an_epay_order")),
 					"no subscription named":            invoice("in_nameless", "subscription_cycle", `"parent":null`),
 				} {
@@ -1155,7 +1659,7 @@ func TestStripeRenewalsAreCredited(t *testing.T) {
 				} {
 					renewal := invoice(fmt.Sprintf("in_%d_%s", i, bought.subscription), "subscription_cycle", topLevel(bought.subscription))
 					failure.fail()
-					assert.Equal(t, http.StatusInternalServerError, send("invoice.paid", renewal), failure.name)
+					assert.Equal(t, http.StatusServiceUnavailable, send("invoice.paid", renewal), failure.name)
 					failure.stop()
 					assert.Zero(t, lostReads, failure.name)
 					assert.False(t, pool.LoseCommit, failure.name)

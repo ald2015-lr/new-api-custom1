@@ -210,6 +210,9 @@ export const STATIC_I18N_KEYS = [
   'Full-price image ×{{count}}',
   'Extra vibe reference ×{{count}}',
   'HD ×{{count}}',
+  'OpenCode',
+  'OpenCode API Key',
+  'Connect to OpenCode model inference services',
 
   'Price per image',
   'Per image',

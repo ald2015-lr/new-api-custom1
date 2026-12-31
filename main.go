@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -83,6 +85,10 @@ func main() {
 		common.FatalLog(common.LogText("failed to initialize resources: %s", err.Error()))
 		return
 	}
+
+	// Only here: a maintenance command writes at once, because nothing would
+	// write what it queues.
+	common.BatchUpdateEnabled = os.Getenv("BATCH_UPDATE_ENABLED") == "true"
 
 	common.SysLog(common.LogText("New API %s started", common.Version))
 	if os.Getenv("GIN_MODE") != "debug" {
@@ -183,7 +189,7 @@ func main() {
 	go authz.StartPolicySync(common.SyncFrequency)
 
 	// 数据看板
-	go model.UpdateQuotaData()
+	model.StartQuotaDataUpdater()
 	service.WarmModelSquareOrder()
 
 	// The addresses from which users call the API, added up in memory
@@ -237,8 +243,7 @@ func main() {
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
 
-	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
-		common.BatchUpdateEnabled = true
+	if common.BatchUpdateEnabled {
 		common.SysLog(common.LogText("batch update enabled with interval %ss", strconv.Itoa(common.BatchUpdateInterval)))
 		model.InitBatchUpdater()
 	}
@@ -288,10 +293,13 @@ func main() {
 		port = strconv.Itoa(*common.Port)
 	}
 
+	handlers := &httpAccountingDrain{handler: server}
 	srv := &http.Server{
-		Addr:        net.JoinHostPort(host, port),
-		Handler:     server,
-		ConnContext: service.KeepClientConn,
+		Addr:    net.JoinHostPort(host, port),
+		Handler: handlers,
+		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
+			return service.KeepClientConn(context.WithValue(ctx, httpConnectionContextKey{}, conn), conn)
+		},
 	}
 	// Requests waiting for a NovelAI key are answered at once and never sent,
 	// while the generations already running finish.
@@ -315,22 +323,136 @@ func main() {
 	// 内存里攒着的用量（用户、令牌、渠道的额度，看板数据，用户的调用 IP）马上写一次，等请求结束时
 	// 每 2 秒再写，最后再写一次：容器被强制结束时，最多丢最后几秒的，而不是全部
 	finishSaving := model.SaveUsageDuringShutdown()
-	waitForSystemTasks := service.StopSystemTasks()
+	// The background tasks end now and give back their leases, so that another
+	// node, or this one after its restart, goes on with them at once.
+	go service.StopSystemTaskRunner(context.Background())
+	shutdown := accountingShutdown{
+		drainHandlers: handlers.Drain,
+		stopTasks:     service.StopSystemTaskRunner,
+		waitEmails:    controller.WaitForAccountEmails,
+		waitRefunds: func(ctx context.Context) error {
+			deadline, _ := ctx.Deadline()
+			return service.WaitForBilling(time.Until(deadline))
+		},
+		flush: func(ctx context.Context) error {
+			common.SysLog(common.LogText("flushing batched quota updates before exit"))
+			deadline, _ := ctx.Deadline()
+			return common.WaitForShutdown(ctx, finishSaving(time.Until(deadline)))
+		},
+	}
 
 	// SSE streams may run for minutes; give them time to finish before forced exit
 	shutdownTimeout := time.Duration(common.GetEnvOrDefault("SHUTDOWN_TIMEOUT_SECONDS", 120)) * time.Second
 	service.DrainServer(srv, shutdownTimeout)
 	// What was cut off settles, and failed requests get their charge back. That
-	// and the last save share 25 seconds: the container is given 30 more than
-	// SHUTDOWN_TIMEOUT_SECONDS (deploy/docker-compose.yml).
-	deadline := time.Now().Add(25 * time.Second)
-	waitForSystemTasks(3 * time.Second)
-	service.WaitForBilling(15 * time.Second)
-	common.SysLog(common.LogText("flushing batched quota updates before exit"))
-	finishSaving(time.Until(deadline))
+	// takes 15 seconds at most, and the last save has 10 more: the container is
+	// given 30 more than SHUTDOWN_TIMEOUT_SECONDS (deploy/docker-compose.yml).
+	err = shutdownAccounting(shutdown, 9*time.Second, 6*time.Second, 10*time.Second)
 	// Within the 5 seconds that are left of those 30
 	service.WaitForRequestDetails(3 * time.Second)
-	common.SysLog(common.LogText("server exited"))
+	if err != nil {
+		common.SysError(common.LogText("server exited with incomplete accounting drain: %v", err))
+	} else {
+		common.SysLog(common.LogText("server exited"))
+	}
+}
+
+type httpConnectionContextKey struct{}
+
+// Server.Close can return before disconnected handlers finish settlement.
+// Only upgraded connections need to be closed here.
+type httpAccountingDrain struct {
+	handler  http.Handler
+	mu       sync.RWMutex
+	active   sync.WaitGroup
+	upgraded sync.Map
+	done     chan struct{}
+}
+
+func (d *httpAccountingDrain) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Stop admission before Wait, even on the forced-close path.
+	d.mu.RLock()
+	if d.done != nil {
+		d.mu.RUnlock()
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+	d.active.Add(1)
+	defer d.active.Done()
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		if conn, ok := r.Context().Value(httpConnectionContextKey{}).(net.Conn); ok {
+			d.upgraded.Store(conn, struct{}{})
+			defer d.upgraded.Delete(conn)
+		}
+	}
+	d.mu.RUnlock()
+	d.handler.ServeHTTP(w, r)
+}
+
+func (d *httpAccountingDrain) Drain(ctx context.Context) error {
+	d.mu.Lock()
+	if d.done == nil {
+		d.done = make(chan struct{})
+		go func() {
+			d.upgraded.Range(func(key, _ any) bool {
+				_ = key.(net.Conn).Close()
+				return true
+			})
+			d.active.Wait()
+			close(d.done)
+		}()
+	}
+	done := d.done
+	d.mu.Unlock()
+	return common.WaitForShutdown(ctx, done)
+}
+
+type accountingShutdown struct {
+	drainHandlers, stopTasks func(context.Context) error
+	waitEmails, waitRefunds  func(context.Context) error
+	flush                    func(context.Context) error
+}
+
+// A stuck WebSocket must not delay cancellation of the task runner or consume
+// the deadline for already submitted work. Always reserve a fresh SQL window.
+// What a stage does not use of its time is left to the ones after it.
+func shutdownAccounting(s accountingShutdown, producerTimeout, workerTimeout, persistTimeout time.Duration) error {
+	deadline := time.Now().Add(producerTimeout)
+	producers, cancelProducers := context.WithDeadline(context.Background(), deadline)
+	var wg sync.WaitGroup
+	var tasksErr, emailsErr, refundsErr, flushErr error
+	wg.Go(func() { tasksErr = s.stopTasks(producers) })
+	handlersErr := s.drainHandlers(producers)
+	wg.Wait()
+	cancelProducers()
+
+	deadline = deadline.Add(workerTimeout)
+	workers, cancelWorkers := context.WithDeadline(context.Background(), deadline)
+	wg.Go(func() { emailsErr = s.waitEmails(workers) })
+	wg.Go(func() { refundsErr = s.waitRefunds(workers) })
+	wg.Wait()
+	cancelWorkers()
+
+	if s.flush != nil {
+		persist, cancel := context.WithDeadline(context.Background(), deadline.Add(persistTimeout))
+		flushErr = s.flush(persist)
+		cancel()
+	}
+
+	var errs []error
+	for _, stage := range []struct {
+		name string
+		err  error
+	}{
+		{"HTTP handlers", handlersErr}, {"system tasks", tasksErr},
+		{"account emails", emailsErr}, {"billing refunds", refundsErr},
+		{"batch flush", flushErr},
+	} {
+		if stage.err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", stage.name, stage.err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func InjectUmamiAnalytics() {
@@ -392,6 +514,23 @@ func InitResources() error {
 	common.InitEnv()
 
 	logger.SetupLogger()
+
+	// Report legacy names only. Never log values or copy a node's environment
+	// into the settings shared by the cluster.
+	for _, legacy := range []struct{ env, option string }{
+		{"CHANNEL_TEST_FREQUENCY", "monitor_setting.auto_test_channel_minutes"},
+		{"CHANNEL_TEST_ENABLED", "monitor_setting.auto_test_channel_enabled"},
+		{"SMTP_STARTTLS_ENABLE", "SMTPStartTLSEnabled"},
+		{"SMTP_STARTTLS_ENABLED", "SMTPStartTLSEnabled"},
+		{"SMTP_INSECURE_SKIP_VERIFY", "SMTPInsecureSkipVerify"},
+		{"SMTP_TLS_INSECURE_SKIP_VERIFY", "SMTPInsecureSkipVerify"},
+		{"TASK_PLUGIN_ENABLED", "TaskPluginEnabled"},
+		{"GEMINI_SAFETY_SETTING", "gemini.safety_settings"},
+	} {
+		if os.Getenv(legacy.env) != "" {
+			logger.LogWarn(context.Background(), common.LogText("Environment variable %s is deprecated. Configure %s in the admin console.", legacy.env, legacy.option))
+		}
+	}
 
 	// Initialize model settings
 	ratio_setting.InitRatioSettings()

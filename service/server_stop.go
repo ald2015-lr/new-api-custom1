@@ -87,19 +87,19 @@ func DrainServer(srv *http.Server, timeout time.Duration) {
 }
 
 // WaitForBilling returns when every request has ended and every refund is made.
-// It waits for limit at most and logs what is open then.
-func WaitForBilling(limit time.Duration) {
+// It waits for limit at most, logs what is open then and returns an error.
+func WaitForBilling(limit time.Duration) error {
 	openBillingWork.Lock()
 	if len(openBillingWork.work) == 0 {
 		openBillingWork.Unlock()
-		return
+		return nil
 	}
 	none := make(chan struct{})
 	openBillingWork.none = none
 	openBillingWork.Unlock()
 	select {
 	case <-none:
-		return
+		return nil
 	case <-time.After(limit):
 	}
 	openBillingWork.Lock()
@@ -109,4 +109,5 @@ func WaitForBilling(limit time.Duration) {
 			common.SysError(common.LogText("usage at exit: it is not known whether it was written, please check: %s", open))
 		}
 	}
+	return context.DeadlineExceeded
 }

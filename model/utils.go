@@ -18,102 +18,97 @@ const (
 	BatchUpdateTypeUsedQuota
 	BatchUpdateTypeChannelUsedQuota
 	BatchUpdateTypeRequestCount
-	// BatchUpdateTypeWalletSpent holds the wallet usage debits (W) per user and
-	// BatchUpdateTypeWalletUse their number; BatchUpdateTypeWalletRefund holds
-	// the usage refunds with a known charge time and BatchUpdateTypeWalletRefundAt
-	// the earliest of those charge times (a minimum, not a sum). They are only
-	// written together with the matching quota delta, by addWalletUsageDebitRecord
-	// and addWalletRefundRecord.
-	BatchUpdateTypeWalletSpent
-	BatchUpdateTypeWalletUse
-	BatchUpdateTypeWalletRefund
-	BatchUpdateTypeWalletRefundAt
-	BatchUpdateTypeCount // if you add a new type, you need to add a new map and a new lock
+	BatchUpdateTypeCount
 )
 
-var batchUpdateStores []map[int]int
-var batchUpdateLocks []sync.Mutex
+// Aggregate all counters for one database row, including usage and requests.
+type batchRow struct{ kind, id int }
 
-func init() {
-	for range BatchUpdateTypeCount {
-		batchUpdateStores = append(batchUpdateStores, make(map[int]int))
-		batchUpdateLocks = append(batchUpdateLocks, sync.Mutex{})
-	}
-}
+// batchDelta is what is queued for a row. That of a token or a channel is a
+// quota only.
+type batchDelta = batchedUserDeltas
 
+var (
+	batchUpdateMu     sync.Mutex
+	batchUpdateStores = make(map[batchRow]batchDelta)
+	// writingBatch holds the rows taken out of the queue and not yet written, put
+	// back or logged. An exit in the middle of a flush logs them.
+	writingBatch = make(map[*batchWrite]struct{})
+	// batchGeneration counts the flushes that have begun.
+	batchGeneration uint64
+)
+
+// InitBatchUpdater writes the queued deltas every BatchUpdateInterval. When the
+// server stops, SaveUsageDuringShutdown writes them beside it.
 func InitBatchUpdater() {
 	gopool.Go(func() {
-		for {
-			time.Sleep(time.Duration(common.BatchUpdateInterval) * time.Second)
-			batchUpdate()
+		for range time.Tick(time.Duration(max(1, common.BatchUpdateInterval)) * time.Second) {
+			_ = FlushBatchUpdates()
 		}
 	})
 }
 
-func addNewRecord(type_ int, id int, value int) {
-	batchUpdateLocks[type_].Lock()
-	defer batchUpdateLocks[type_].Unlock()
-	addLocked(type_, id, value)
+func addNewRecord(kind, id, value int) {
+	if value == 0 {
+		return
+	}
+	switch kind {
+	case BatchUpdateTypeUsedQuota:
+		queueBatchDelta(batchRow{BatchUpdateTypeUserQuota, id}, batchDelta{usedQuota: value})
+	case BatchUpdateTypeRequestCount:
+		queueBatchDelta(batchRow{BatchUpdateTypeUserQuota, id}, batchDelta{requestCount: value})
+	default:
+		queueBatchDelta(batchRow{kind, id}, batchDelta{quota: value})
+	}
 }
 
-// addWalletUsageDebitRecord queues a wallet usage debit so that the quota
-// delta and its usage delta always land in the same flush. Locks are taken in
-// ascending store order, the same order batchUpdate uses.
+// addWalletUsageDebitRecord queues a wallet usage debit: the change of the
+// balance and the wallet usage (W) that it counts as, which one statement writes.
 func addWalletUsageDebitRecord(id int, quota int) {
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Lock()
-	batchUpdateLocks[BatchUpdateTypeWalletSpent].Lock()
-	batchUpdateLocks[BatchUpdateTypeWalletUse].Lock()
-	defer batchUpdateLocks[BatchUpdateTypeUserQuota].Unlock()
-	defer batchUpdateLocks[BatchUpdateTypeWalletSpent].Unlock()
-	defer batchUpdateLocks[BatchUpdateTypeWalletUse].Unlock()
-	addLocked(BatchUpdateTypeUserQuota, id, -quota)
-	addLocked(BatchUpdateTypeWalletSpent, id, quota)
-	addLocked(BatchUpdateTypeWalletUse, id, 1)
+	queueBatchDelta(batchRow{BatchUpdateTypeUserQuota, id}, batchDelta{quota: -quota, walletSpent: quota, walletUses: 1})
 }
 
 // addWalletRefundRecord queues a usage refund of a charge applied at or after
-// chargedAt (> 0). The flush books all of a user's refunds by the earliest
-// charge time, which can only make more of them paid balance.
+// chargedAt (> 0).
 func addWalletRefundRecord(id int, quota int, chargedAt int64) {
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Lock()
-	batchUpdateLocks[BatchUpdateTypeWalletRefund].Lock()
-	batchUpdateLocks[BatchUpdateTypeWalletRefundAt].Lock()
-	defer batchUpdateLocks[BatchUpdateTypeUserQuota].Unlock()
-	defer batchUpdateLocks[BatchUpdateTypeWalletRefund].Unlock()
-	defer batchUpdateLocks[BatchUpdateTypeWalletRefundAt].Unlock()
-	addLocked(BatchUpdateTypeUserQuota, id, quota)
-	addLocked(BatchUpdateTypeWalletRefund, id, quota)
-	keepEarliestRefundLocked(id, int(chargedAt))
+	queueBatchDelta(batchRow{BatchUpdateTypeUserQuota, id}, batchDelta{quota: quota, refund: quota, refundAt: int(chargedAt)})
 }
 
-// keepEarliestRefundLocked lowers the charge time of a user's queued refunds
-// to chargedAt. The caller holds the store's lock.
-func keepEarliestRefundLocked(id int, chargedAt int) {
-	earliest := batchUpdateStores[BatchUpdateTypeWalletRefundAt]
-	if at, ok := earliest[id]; !ok || chargedAt < at {
-		earliest[id] = chargedAt
-	}
+func queueBatchDelta(row batchRow, delta batchDelta) {
+	batchUpdateMu.Lock()
+	defer batchUpdateMu.Unlock()
+	mergeBatchDelta(row, delta)
 }
 
-// addLocked adds value to a store entry with overflow saturation. The caller
-// holds the store's lock.
-func addLocked(type_ int, id int, value int) {
-	old, ok := batchUpdateStores[type_][id]
-	if !ok {
-		batchUpdateStores[type_][id] = value
-		return
+// Caller holds batchUpdateMu, including when a failed write rejoins newer usage.
+func mergeBatchDelta(row batchRow, delta batchDelta) {
+	v := batchUpdateStores[row]
+	v.quota = sumBatchDelta(row.kind, row.id, v.quota, delta.quota)
+	v.usedQuota = sumBatchDelta(BatchUpdateTypeUsedQuota, row.id, v.usedQuota, delta.usedQuota)
+	v.requestCount = sumBatchDelta(BatchUpdateTypeRequestCount, row.id, v.requestCount, delta.requestCount)
+	v.walletSpent = sumBatchDelta(row.kind, row.id, v.walletSpent, delta.walletSpent)
+	v.walletUses = sumBatchDelta(row.kind, row.id, v.walletUses, delta.walletUses)
+	if delta.refund != 0 {
+		// A flush books all of a user's refunds by the earliest charge time,
+		// which can only make more of them paid balance.
+		if v.refund == 0 || delta.refundAt < v.refundAt {
+			v.refundAt = delta.refundAt
+		}
+		v.refund = sumBatchDelta(row.kind, row.id, v.refund, delta.refund)
 	}
+	batchUpdateStores[row] = v
+}
 
+func sumBatchDelta(kind, id, old, value int) int {
 	sum := old + value
 	if (value > 0 && sum < old) || (value < 0 && sum > old) {
-		common.SysError(common.LogText("batch update overflow: type=%d id=%d old=%d value=%d", type_, id, old, value))
+		common.SysError(common.LogText("batch update overflow: type=%d id=%d old=%d value=%d", kind, id, old, value))
 		if value > 0 {
-			sum = math.MaxInt
-		} else {
-			sum = math.MinInt
+			return math.MaxInt
 		}
+		return math.MinInt
 	}
-	batchUpdateStores[type_][id] = sum
+	return sum
 }
 
 func RecordExist(err error) (bool, error) {

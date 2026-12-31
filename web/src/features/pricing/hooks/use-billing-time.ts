@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useSyncExternalStore } from 'react'
 
 import { compileBillingExpression } from '../lib/billing-expression/parser'
-import { TIME_FUNCTIONS } from '../lib/billing-expression/types'
+import { CLOCK_FUNCTIONS } from '../lib/billing-expression/types'
 
 const listeners = new Set<() => void>()
 let timestamp = Date.now()
@@ -67,7 +67,7 @@ export function usesBillingTime(
   const compiled = expression ? compileBillingExpression(expression) : null
   return (
     compiled?.status === 'ready' &&
-    TIME_FUNCTIONS.some((name) => compiled.functions.has(name))
+    CLOCK_FUNCTIONS.some((name) => compiled.functions.has(name))
   )
 }
 

@@ -21,6 +21,7 @@ import { useState, useCallback, useRef } from 'react'
 import { toast } from 'sonner'
 
 import { handleServerError } from '@/lib/handle-server-error'
+import { createServerError } from '@/lib/server-error-message'
 
 import {
   calculateAmount,
@@ -90,40 +91,49 @@ export async function requestPaymentQuote(
   }
 
   const response = await calculator({ amount: topupAmount })
-  if (!isApiSuccess(response) || !response.data) {
-    return EMPTY_QUOTE
+  const amount = Number(response.data)
+  if (!isApiSuccess(response) || !Number.isFinite(amount) || amount <= 0) {
+    throw createServerError(response, i18next.t('Payment request failed'))
   }
-
-  return {
-    amount: Number.parseFloat(response.data),
-    promotion: parsePromotionQuote(response.promotion),
-  }
+  return { amount, promotion: parsePromotionQuote(response.promotion) }
 }
 
 export function usePayment() {
   const [quote, setQuote] = useState<PaymentQuote>(EMPTY_QUOTE)
   const [calculating, setCalculating] = useState(false)
   const [processing, setProcessing] = useState(false)
-  // Typing an amount asks for a quote per keystroke; only the newest answer
-  // may set the price and offer shown for the amount in the field.
-  const latestQuoteRequest = useRef(0)
 
-  // Calculate payment amount
+  // Typing a new quantity or choosing another method supersedes an in-flight quote.
+  const latestQuote = useRef(0)
   const calculatePaymentAmount = useCallback(
-    async (topupAmount: number, paymentType: string) => {
-      const request = ++latestQuoteRequest.current
-      let next = EMPTY_QUOTE
-      try {
-        setCalculating(true)
-        next = await requestPaymentQuote(topupAmount, paymentType)
-      } catch {
-        next = EMPTY_QUOTE
-      }
-      if (request === latestQuoteRequest.current) {
-        setQuote(next)
+    async (
+      topupAmount: number,
+      paymentType: string | undefined,
+      confirm = false
+    ) => {
+      const id = ++latestQuote.current
+      if (!paymentType || topupAmount <= 0) {
+        setQuote(EMPTY_QUOTE)
         setCalculating(false)
+        return 0
       }
-      return next.amount
+      setCalculating(true)
+      try {
+        const next = await requestPaymentQuote(topupAmount, paymentType)
+        if (id !== latestQuote.current) return 0
+        setQuote(next)
+        return next.amount
+      } catch (error) {
+        if (id === latestQuote.current) {
+          setQuote(EMPTY_QUOTE)
+          if (confirm) {
+            handleServerError(error, i18next.t('Payment request failed'))
+          }
+        }
+        return 0
+      } finally {
+        if (id === latestQuote.current) setCalculating(false)
+      }
     },
     []
   )
@@ -163,7 +173,10 @@ export function usePayment() {
         if (!isStripe && response.data) {
           const url = (response as unknown as { url?: string }).url
           if (url) {
-            submitPaymentForm(url, response.data)
+            if (!submitPaymentForm(url, response.data)) {
+              toast.error(i18next.t('Payment request failed'))
+              return false
+            }
             toast.success(i18next.t('Redirecting to payment page...'))
             return true
           }
