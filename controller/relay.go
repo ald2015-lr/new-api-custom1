@@ -1161,6 +1161,13 @@ func presentTaskSubmission(c *gin.Context, outcome *taskSubmissionOutcome) {
 			return
 		}
 	}
+	if info := outcome.RelayInfo.TaskRelayInfo; info != nil && info.OriginTaskID != "" {
+		diagnostics.present(outcome.Task, "openai_video_remix")
+		video := outcome.Task.ToOpenAIVideo()
+		video.RemixedFromVideoID = c.Param("video_id")
+		c.JSON(http.StatusOK, video)
+		return
+	}
 	createdAt := outcome.Task.CreatedAt
 	if createdAt == 0 {
 		createdAt = outcome.Task.SubmitTime

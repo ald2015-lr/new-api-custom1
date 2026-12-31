@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -407,7 +409,7 @@ func TestMidjourneyTasksOfADeletedChannelAreRefunded(t *testing.T) {
 	require.NoError(t, db.Create(added).Error)
 	tasks := []model.Midjourney{
 		{UserId: user.Id, MjId: "gone", ChannelId: 4711, Status: "IN_PROGRESS", Progress: "10%", Quota: 700},
-		{UserId: user.Id, MjId: "running", ChannelId: added.Id, Status: "IN_PROGRESS", Progress: "10%", Quota: 50},
+		{UserId: user.Id, MjId: "running", ChannelId: added.Id, Status: "IN_PROGRESS", Progress: "10%", Quota: 50, SubmitTime: time.Now().Add(-30 * time.Minute).UnixMilli()},
 		// Its request may still be charging for it.
 		{UserId: user.Id, MjId: "submitted just now", ChannelId: 4711, Progress: "0%", Quota: 90, SubmitTime: time.Now().UnixMilli()},
 	}
@@ -459,6 +461,95 @@ func TestMidjourneyTasksOfADeletedChannelAreRefunded(t *testing.T) {
 	runMidjourneyTaskUpdateOnce(context.Background(), nil)
 	balance, _ = state()
 	assert.Equal(t, 1740, balance)
+}
+
+// The upstream answers each key of a multi-key channel only for the tasks that
+// this key submitted. All keys in one header are not even a valid request.
+func TestMidjourneyTasksArePolledWithTheKeyThatSubmittedThem(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	service.InitHttpClient()
+	require.NoError(t, db.AutoMigrate(&model.Midjourney{}, &model.Token{}, &model.Log{}))
+	user := model.User{Username: "painter", Status: common.UserStatusEnabled, Group: "default", Quota: 1000}
+	require.NoError(t, db.Create(&user).Error)
+	knownTo := map[string][]string{"key-a": {"of a"}, "key-b": {"of b", "before the update"}, "key-c": {"of a removed key"}}
+	var queries []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var query struct {
+			IDs []string `json:"ids"`
+		}
+		assert.NoError(t, common.DecodeJson(r.Body, &query))
+		key := r.Header.Get("mj-api-secret")
+		queries = append(queries, key+": "+strings.Join(query.IDs, ", "))
+		if key == "key-blocked" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		answer := []taskdto.MidjourneyDto{}
+		for _, id := range query.IDs {
+			if slices.Contains(knownTo[key], id) {
+				answer = append(answer, taskdto.MidjourneyDto{MjId: id, Status: "SUCCESS", Progress: "100%", SubmitTime: time.Now().UnixMilli()})
+			}
+		}
+		body, err := common.Marshal(answer)
+		assert.NoError(t, err)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(upstream.Close)
+	channel := &model.Channel{
+		Type: constant.ChannelTypeMidjourney, Name: "multi", Key: "key-a\nkey-blocked\nkey-b\nkey-c", Status: common.ChannelStatusEnabled, BaseURL: &upstream.URL,
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 4},
+	}
+	require.NoError(t, db.Create(channel).Error)
+	recently, longAgo := time.Now().Add(-30*time.Minute).UnixMilli(), time.Now().Add(-2*time.Hour).UnixMilli()
+	for i, task := range []model.Midjourney{
+		{MjId: "of a", ChannelKey: "key-a", SubmitTime: recently},
+		{MjId: "of b", ChannelKey: "key-b", SubmitTime: recently},
+		{MjId: "before the update", SubmitTime: recently},
+		{MjId: "of a removed key", ChannelKey: "key-removed", SubmitTime: recently},
+		{MjId: "lost", ChannelKey: "key-a", SubmitTime: longAgo},
+		{MjId: "lost before the update", SubmitTime: longAgo},
+		{MjId: "not known yet", ChannelKey: "key-a", SubmitTime: recently},
+		{MjId: "of the blocked key", ChannelKey: "key-blocked", SubmitTime: longAgo},
+	} {
+		task.UserId, task.ChannelId, task.Status, task.Progress, task.Quota = user.Id, channel.Id, "IN_PROGRESS", "10%", 1<<i
+		require.NoError(t, db.Create(&task).Error)
+	}
+
+	runMidjourneyTaskUpdateOnce(context.Background(), nil)
+
+	// A task without a key of the channel is looked for until one finds it.
+	assert.Equal(t, []string{
+		"key-a: of a, lost, not known yet, before the update, of a removed key, lost before the update",
+		"key-blocked: of the blocked key, before the update, of a removed key, lost before the update",
+		"key-b: of b, before the update, of a removed key, lost before the update",
+		"key-c: of a removed key, lost before the update",
+	}, queries)
+	var stored []model.Midjourney
+	require.NoError(t, db.Order("id").Find(&stored).Error)
+	states := make(map[string]string)
+	for _, task := range stored {
+		states[task.MjId] = strings.TrimSpace(task.Status + " " + task.FailReason)
+	}
+	const timedOut = "FAILURE Upstream task timed out (over 1 hour)"
+	assert.Equal(t, map[string]string{
+		"of a": "SUCCESS", "of b": "SUCCESS", "before the update": "SUCCESS", "of a removed key": "SUCCESS",
+		"lost": timedOut, "lost before the update": timedOut,
+		"not known yet": "IN_PROGRESS", "of the blocked key": "IN_PROGRESS",
+	}, states)
+	var balance int
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", user.Id).Pluck("quota", &balance).Error)
+	assert.Equal(t, 1000+1<<4+1<<5, balance, "the two lost tasks are refunded")
+	assert.Equal(t, "key-a", stored[0].ChannelKey, "the poll keeps the key")
+
+	for name, list := range map[string]gin.HandlerFunc{"all": GetAllMidjourney, "own": GetUserMidjourney} {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", user.Id)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/mj/?p=1&page_size=20", nil)
+		list(ctx)
+		assert.Contains(t, recorder.Body.String(), "lost before the update", name)
+		assert.NotContains(t, recorder.Body.String(), "key-", name)
+	}
 }
 
 func TestSettleTestQuotaUsesTieredBilling(t *testing.T) {

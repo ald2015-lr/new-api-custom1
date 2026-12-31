@@ -158,7 +158,11 @@ func (a *TaskAdaptor) ValidateRequestAndSetAction(c *gin.Context, info *relaycom
 		}
 	}
 	if request, exists := c.Get("task_request"); !exists || refreshed && isBasicTaskRequest(request) {
-		if taskErr := relaycommon.ValidateBasicTaskRequest(c, info, "image_to_video"); taskErr != nil {
+		action := "image_to_video"
+		if info.Action == constant.TaskActionRemix {
+			action = info.Action
+		}
+		if taskErr := relaycommon.ValidateBasicTaskRequest(c, info, action); taskErr != nil {
 			return taskErr
 		}
 	}

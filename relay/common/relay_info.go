@@ -1248,8 +1248,17 @@ type OriginTaskRef struct {
 }
 
 type TaskRelayInfo struct {
-	Action       string
+	Action string
+	// OriginTaskID is the upstream's id of the task that a remix changes.
 	OriginTaskID string
+	// OriginTaskKey is the key that submitted the task which this submission
+	// continues, when the task keeps it: its upstream may know the task under no
+	// other.
+	OriginTaskKey string
+	// RemixUsage and RemixRatios are what the remixed video is priced by, as usage
+	// facts of a task expression and as multipliers of a price per request.
+	RemixUsage  map[string]any
+	RemixRatios map[string]float64
 	// PublicTaskID 是提交时预生成的 task_xxxx 格式公开 ID，
 	// 供 DoResponse 在返回给客户端时使用（避免暴露上游真实 ID）。
 	PublicTaskID string

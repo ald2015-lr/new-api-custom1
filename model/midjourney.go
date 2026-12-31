@@ -33,6 +33,9 @@ type Midjourney struct {
 
 	TokenId          int `json:"-" gorm:"default:0"`
 	BillingChannelId int `json:"-" gorm:"default:0"`
+	// ChannelKey is the key of a multi-key channel that submitted the task: the
+	// upstream may know it under no other. It is a secret, never answer it.
+	ChannelKey string `json:"-" gorm:"type:text"`
 }
 
 // TaskQueryParams 用于包含所有搜索条件的结构体，可以根据需求添加更多字段

@@ -261,6 +261,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		Progress:    "0%",
 		FailReason:  "",
 		ChannelId:   c.GetInt("channel_id"),
+		ChannelKey:  midjourneyTaskKey(c),
 	}
 	if masked != nil {
 		logger.LogInfo(c, common.LogText("upstream balance error hidden behind the message of channel #%d", midjourneyTask.ChannelId))
@@ -326,6 +327,31 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	return nil
 }
 
+// midjourneyTaskKey is the key to store on a task that was just submitted, see
+// model.Midjourney.
+func midjourneyTaskKey(c *gin.Context) string {
+	if common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey) {
+		return common.GetContextKeyString(c, constant.ContextKeyChannelKey)
+	}
+	return ""
+}
+
+// useMidjourneyTaskChannel sends the request to the channel of an earlier task.
+// Address and key change together: the key of another channel must not reach
+// this one's upstream.
+func useMidjourneyTaskChannel(c *gin.Context, channel *model.Channel, task *model.Midjourney) error {
+	key, index, apiErr := channel.KeyForTask(task.ChannelKey)
+	if apiErr != nil {
+		return apiErr
+	}
+	common.SetContextKey(c, constant.ContextKeyChannelId, channel.Id)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, channel.GetBaseURL())
+	common.SetContextKey(c, constant.ContextKeyChannelKey, key)
+	common.SetContextKey(c, constant.ContextKeyChannelIsMultiKey, channel.ChannelInfo.IsMultiKey)
+	common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, index)
+	return nil
+}
+
 func RelayMidjourneyTaskImageSeed(c *gin.Context) *dto.MidjourneyResponse {
 	taskId := c.Param("id")
 	userId := c.GetInt("id")
@@ -343,8 +369,9 @@ func RelayMidjourneyTaskImageSeed(c *gin.Context) *dto.MidjourneyResponse {
 	if message := service.PinnedChannelAccessMessage(c, channel); message != "" {
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, message)
 	}
-	c.Set("channel_id", originTask.ChannelId)
-	c.Request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", channel.Key))
+	if err := useMidjourneyTaskChannel(c, channel, originTask); err != nil {
+		return service.MidjourneyErrorWrapper(constant.MjRequestError, "get_channel_key_failed")
+	}
 
 	requestURL := getMjRequestPath(common.RequestRelativeURL(c.Request.URL))
 	fullRequestURL := common.JoinBaseURLAndRequestPath(channel.GetBaseURL(), requestURL)
@@ -520,12 +547,12 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			if message := service.PinnedChannelAccessMessage(c, channel); message != "" {
 				return service.MidjourneyErrorWrapper(constant.MjRequestError, message)
 			}
-			c.Set("base_url", channel.GetBaseURL())
-			c.Set("channel_id", originTask.ChannelId)
+			if err := useMidjourneyTaskChannel(c, channel, originTask); err != nil {
+				return service.MidjourneyErrorWrapper(constant.MjRequestError, "get_channel_key_failed")
+			}
 			// The task's channel answers, so its settings decide whether its
 			// upstream's balance errors are hidden.
 			common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, channel.GetOtherSettings())
-			c.Request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", channel.Key))
 			logger.LogDebug(c, "Midjourney action uses origin channel: id=%s, base_url=%s", strconv.Itoa(originTask.ChannelId), channel.GetBaseURL())
 		}
 		midjRequest.Prompt = originTask.Prompt
@@ -608,6 +635,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		Progress:    "0%",
 		FailReason:  "",
 		ChannelId:   c.GetInt("channel_id"),
+		ChannelKey:  midjourneyTaskKey(c),
 	}
 	if midjResponse.Code == 3 {
 		//无实例账号自动禁用渠道（No available account instance）

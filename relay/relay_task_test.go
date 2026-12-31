@@ -138,13 +138,73 @@ func TestRealtimeFetchRefundsTaskItFindsFailed(t *testing.T) {
 	assert.Equal(t, 1100, user.Quota)
 }
 
+// A query after the end must not touch the stored result, whatever the upstream
+// says by then, and an error of the upstream says nothing about a running task.
+func TestRealtimeFetchKeepsTheStoredState(t *testing.T) {
+	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(&model.Task{}))
+	service.InitHttpClient()
+	var queries, answerStatus int
+	var answer string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries++
+		w.WriteHeader(answerStatus)
+		_, _ = w.Write([]byte(answer))
+	}))
+	t.Cleanup(server.Close)
+	channel := &model.Channel{Name: "realtime-late", Type: constant.ChannelTypeGemini, Key: "channel-key", BaseURL: &server.URL}
+	require.NoError(t, database.Create(channel).Error)
+	quotaError := `{"error":{"code":429,"message":"quota exceeded"}}`
+
+	for _, tc := range []struct {
+		name         string
+		status       model.TaskStatus
+		answerStatus int
+		answer       string
+		wantStatus   string
+	}{
+		{name: "finished, the upstream reports an error", status: model.TaskStatusSuccess, answerStatus: http.StatusTooManyRequests, answer: quotaError, wantStatus: "succeeded"},
+		{name: "finished, the upstream sends an error page", status: model.TaskStatusSuccess, answerStatus: http.StatusBadGateway, answer: `<html>bad gateway</html>`, wantStatus: "succeeded"},
+		{name: "failed and refunded, the upstream reports success", status: model.TaskStatusFailure, answerStatus: http.StatusOK, answer: `{"name":"operations/task-1","done":true}`, wantStatus: "failed"},
+		{name: "running, the upstream sends an error page", status: model.TaskStatusInProgress, answerStatus: http.StatusBadGateway, answer: `<html>bad gateway</html>`, wantStatus: "processing"},
+		{name: "running, the upstream reports an error", status: model.TaskStatusInProgress, answerStatus: http.StatusTooManyRequests, answer: quotaError, wantStatus: "processing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answerStatus, answer, queries = tc.answerStatus, tc.answer, 0
+			task := &model.Task{
+				TaskID: model.GenerateTaskID(), Platform: constant.TaskPlatform(strconv.Itoa(constant.ChannelTypeGemini)),
+				UserId: 7, ChannelId: channel.Id, Quota: 1000, Status: tc.status, Progress: "50%",
+				Data: []byte(`{"response":{"videos":[{"mimeType":"video/webm"}]}}`),
+				PrivateData: model.TaskPrivateData{
+					ResultURL: "https://gateway.example/v1/videos/task/content", UpstreamTaskID: base64.RawURLEncoding.EncodeToString([]byte("operations/task-1")),
+				},
+			}
+			require.NoError(t, database.Create(task).Error)
+
+			response := tryRealtimeFetch(task, false)
+
+			var stored model.Task
+			require.NoError(t, database.First(&stored, task.ID).Error)
+			assert.Equal(t, tc.status, stored.Status)
+			assert.Equal(t, "50%", stored.Progress)
+			assert.Equal(t, 1000, stored.Quota)
+			// The client keeps getting the format it got while the task ran.
+			assert.JSONEq(t, `{"code":"success","message":"","data":{"error":null,"format":"video/webm","metadata":null,"status":"`+tc.wantStatus+
+				`","task_id":"`+task.TaskID+`","url":"https://gateway.example/v1/videos/task/content"}}`, string(response))
+			if tc.status != model.TaskStatusInProgress {
+				assert.Zero(t, queries, "a finished task is not asked for again")
+			}
+		})
+	}
+}
+
 func TestApplyChannelPinPreservesOriginTasksAndRetryMode(t *testing.T) {
 	database := setupRelayChannelDB(t)
 	channel := &model.Channel{Name: "origin-channel", Key: "sk-test", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeDoubaoVideo}
 	require.NoError(t, database.Create(channel).Error)
 	originTask := &model.Task{
 		TaskID: "task-lock", ChannelId: channel.Id, Action: "text_to_video", Status: model.TaskStatusSuccess,
-		PrivateData: model.TaskPrivateData{UpstreamTaskID: "upstream-task-lock"},
+		PrivateData: model.TaskPrivateData{UpstreamTaskID: "upstream-task-lock", Key: "sk-of-the-task"},
 		Data:        []byte(`{"id":"upstream-task-lock"}`),
 	}
 
@@ -175,6 +235,7 @@ func TestApplyChannelPinPreservesOriginTasksAndRetryMode(t *testing.T) {
 				require.NotNil(t, locked)
 				assert.Equal(t, channel.Id, locked.Id)
 			}
+			assert.Equal(t, "sk-of-the-task", info.OriginTaskKey, "a multi-key channel continues the task with its key")
 			require.Len(t, info.OriginTasks, 1)
 			assert.Equal(t, "task-lock", info.OriginTasks[0].TaskID)
 			assert.Equal(t, "upstream-task-lock", info.OriginTasks[0].UpstreamTaskID)
@@ -1061,6 +1122,52 @@ export function extractUsage() { return {seconds:2}; }
 	}
 }
 
+// A model in TASK_PRICE_PATCH costs its price once, however many images the
+// request asks for or the upstream delivers.
+func TestRelayTaskSubmitKeepsTheFlatPriceOfPatchedModels(t *testing.T) {
+	service.InitHttpClient()
+	saveBillingConfig(t)
+	savedPrices, savedPatches := ratio_setting.ModelPrice2JSONString(), constant.TaskPricePatches
+	t.Cleanup(func() {
+		constant.TaskPricePatches = savedPatches
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+	})
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"flat-model":0.04,"counted-model":0.04}`))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"group_ratio_setting.group_ratio": `{"default":1}`}))
+	constant.TaskPricePatches = []string{"flat-model"}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{"id":"job","images":2}`)) }))
+	t.Cleanup(server.Close)
+	registry := pluginruntime.NewRegistry()
+	plugin, err := registry.Register(`
+export const meta = {apiVersion:1,key:"flat",name:"Flat",version:"1.0.0",author:{name:"Test"},models:["flat-model","counted-model"],fetchMode:"per_task",usageSchema:{image_count:{type:"number",unit:"count",description:"Image generation unit price"}}};
+export function buildSubmitRequest(ctx) { return {url: ctx.baseUrl+"/submit", method:"POST", body:{model: ctx.model}, action:"text_to_image"}; }
+export function parseSubmitResponse(ctx, response) { return {taskId: response.body.id, taskData: response.body}; }
+export function buildQueryRequest(ctx) { return {url: ctx.baseUrl+"/query"}; }
+export function parseTaskResult() { return {status:"SUCCESS"}; }
+export function extractUsage() { return {image_count:4}; }
+export function extractUsageOnSubmit(ctx, body) { return {image_count: body.images}; }
+`, pluginruntime.Options{})
+	require.NoError(t, err)
+
+	for modelName, wantQuota := range map[string]int{"flat-model": 20000, "counted-model": 40000} {
+		t.Run(modelName, func(t *testing.T) {
+			c, info := newTaskSubmitContext(t, modelName, "")
+			c.Set("group", "default")
+			info.UserGroup, info.UsingGroup, info.OriginModelName = "default", "default", modelName
+			info.Billing = &imageReservation{limit: 1 << 30}
+			c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{Generation: registry.Generation(), Plugin: plugin})
+			c.Set("task_plugin_key", plugin.Meta.Key)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, server.URL)
+
+			result, taskErr := RelayTaskSubmit(c, info)
+
+			require.Nil(t, taskErr, "submission error: %+v", taskErr)
+			assert.Equal(t, wantQuota, result.Quota)
+			assert.Equal(t, wantQuota, info.PriceData.Quota)
+		})
+	}
+}
+
 func TestGetMjRequestPathPreservesQueryAndBaseHost(t *testing.T) {
 	tests := []struct {
 		target  string
@@ -1081,6 +1188,105 @@ func TestGetMjRequestPathPreservesQueryAndBaseHost(t *testing.T) {
 			parsed, err := url.Parse(got)
 			require.NoError(t, err)
 			assert.Equal(t, "mj.example.com", parsed.Host)
+		})
+	}
+}
+
+// An action and the seed of a drawing go to the channel of the drawing, with the
+// key that submitted it. They used to go to its address with the key of whichever
+// channel the request had been given, or with none.
+func TestMidjourneyFollowUpsUseTheChannelAndKeyOfTheirTask(t *testing.T) {
+	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(&model.Midjourney{}, &model.User{}, &model.Token{}, &model.Log{}))
+	previousLogDB, previousRedis, previousPrices := model.LOG_DB, common.RedisEnabled, ratio_setting.ModelPrice2JSONString()
+	model.LOG_DB, common.RedisEnabled = database, false
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"mj_imagine":0,"mj_upscale":0}`))
+	t.Cleanup(func() {
+		model.LOG_DB, common.RedisEnabled = previousLogDB, previousRedis
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices))
+	})
+	service.InitHttpClient()
+	require.NoError(t, database.Create(&model.User{Id: 7, Username: "painter", Group: "default", Quota: 1000}).Error)
+	var received []string
+	upstream := func(name string) *string {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			received = append(received, name+" "+r.URL.Path+" "+r.Header.Get("mj-api-secret")+r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"code":1,"description":"ok","result":"` + r.URL.Path + `"}`))
+		}))
+		t.Cleanup(server.Close)
+		return &server.URL
+	}
+	channels := []*model.Channel{
+		{Name: "selected", Key: "other-key", BaseURL: upstream("other")},
+		{Name: "single", Key: "single-key", BaseURL: upstream("single")},
+		{Name: "multi", Key: "key-a\nkey-b\nkey-c", BaseURL: upstream("multi"), ChannelInfo: model.ChannelInfo{
+			IsMultiKey: true, MultiKeySize: 3, MultiKeyStatusList: map[int]int{0: common.ChannelStatusAutoDisabled},
+		}},
+	}
+	for _, channel := range channels {
+		channel.Type, channel.Group, channel.Models, channel.Status = constant.ChannelTypeMidjourneyPlus, "default", "mj_imagine,mj_upscale", common.ChannelStatusEnabled
+		require.NoError(t, database.Create(channel).Error)
+	}
+	request := func(method, path, body string, selected *model.Channel, key string) *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(method, path, strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set("id", 7)
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		common.SetContextKey(c, constant.ContextKeyOriginalModel, "mj_upscale")
+		if selected != nil {
+			common.SetContextKey(c, constant.ContextKeyChannelId, selected.Id)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, selected.GetBaseURL())
+			common.SetContextKey(c, constant.ContextKeyChannelIsMultiKey, selected.ChannelInfo.IsMultiKey)
+			common.SetContextKey(c, constant.ContextKeyChannelKey, key)
+		}
+		return c
+	}
+	submit := func(c *gin.Context) {
+		t.Helper()
+		info, err := relaycommon.GenRelayInfo(c, kittypes.RelayFormatMjProxy, nil, nil)
+		require.NoError(t, err)
+		require.Nil(t, RelayMidjourneySubmit(c, info))
+	}
+
+	submit(request(http.MethodPost, "/mj/submit/imagine", `{"prompt":"a cat"}`, channels[2], "key-b"))
+	assert.Equal(t, []string{"multi /mj/submit/imagine key-b"}, received)
+	var drawing model.Midjourney
+	require.NoError(t, database.Last(&drawing).Error)
+	assert.Equal(t, "key-b", drawing.ChannelKey)
+
+	for _, tc := range []struct {
+		name    string
+		channel *model.Channel
+		taskKey string
+		wantKey string
+		// wantStored is the key on the task that the action creates.
+		wantStored string
+	}{
+		{name: "single", channel: channels[1], wantKey: "single-key"},
+		{name: "multi", channel: channels[2], taskKey: "key-c", wantKey: "key-c", wantStored: "key-c"},
+		{name: "multi", channel: channels[2], taskKey: "key-a", wantKey: "key-b", wantStored: "key-b"}, // disabled
+		{name: "multi", channel: channels[2], wantKey: "key-b", wantStored: "key-b"},                   // submitted before the key was stored
+	} {
+		t.Run(tc.name+" "+tc.taskKey, func(t *testing.T) {
+			task := &model.Midjourney{UserId: 7, MjId: model.GenerateTaskID(), Status: "SUCCESS", Progress: "100%", ChannelId: tc.channel.Id, ChannelKey: tc.taskKey}
+			require.NoError(t, database.Create(task).Error)
+			received = nil
+
+			submit(request(http.MethodPost, "/mj/submit/change", `{"taskId":"`+task.MjId+`","action":"UPSCALE","index":1}`, channels[0], "other-key"))
+			seed := request(http.MethodGet, "/mj/task/"+task.MjId+"/image-seed", "", nil, "")
+			seed.Params = gin.Params{{Key: "id", Value: task.MjId}}
+			require.Nil(t, RelayMidjourneyTaskImageSeed(seed))
+
+			assert.Equal(t, []string{
+				tc.name + " /mj/submit/change " + tc.wantKey,
+				tc.name + " /mj/task/" + task.MjId + "/image-seed " + tc.wantKey,
+			}, received)
+			var action model.Midjourney
+			require.NoError(t, database.Last(&action).Error)
+			assert.Equal(t, tc.channel.Id, action.ChannelId)
+			assert.Equal(t, tc.wantStored, action.ChannelKey)
 		})
 	}
 }

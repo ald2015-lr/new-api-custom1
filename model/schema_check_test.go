@@ -284,6 +284,54 @@ func TestChangedModelIsChecked(t *testing.T) {
 	}
 }
 
+// The key of the submitting account is a new column of an existing table. What
+// ends a task writes the whole row and must keep it.
+func TestMidjourneyKeyIsAddedToAnExistingTable(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			recorder := useSchemaTestDB(t, dialect)
+			require.NoError(t, migrateDB())
+			require.NoError(t, DB.Migrator().DropColumn(&Midjourney{}, "channel_key"))
+			user := User{Username: "painter", Quota: 100}
+			require.NoError(t, DB.Create(&user).Error)
+			before := Midjourney{UserId: user.Id, MjId: "before", Prompt: "a cat", Status: "IN_PROGRESS", Progress: "10%", ChannelId: 3, Quota: 50, SubmitTime: 1700000000000}
+			require.NoError(t, DB.Omit("ChannelKey").Create(&before).Error)
+
+			for _, common.Version = range []string{"test-2", "test-3"} {
+				recorder.reset()
+				require.NoError(t, migrateDB())
+				changed := slices.ContainsFunc(recorder.schemaMutations(), func(statement string) bool { return strings.Contains(statement, "midjourneys") })
+				assert.Equal(t, common.Version == "test-2", changed, "%v", recorder.schemaMutations())
+			}
+
+			tasks := GetAllUnFinishTasks()
+			require.Len(t, tasks, 1)
+			assert.Equal(t, before, *tasks[0])
+			after := Midjourney{UserId: user.Id, MjId: "after", Status: "", Progress: "0%", ChannelId: 3, Quota: 20, ChannelKey: strings.Repeat("k", 5000)}
+			require.NoError(t, after.Insert())
+			started := after
+			started.Status = "IN_PROGRESS"
+			won, err := started.UpdateWithStatus("")
+			require.NoError(t, err)
+			assert.True(t, won)
+			for _, task := range []Midjourney{before, started} {
+				task.Status, task.Progress = "FAILURE", "100%"
+				ended, _, err := task.FailWithRefund("IN_PROGRESS")
+				require.NoError(t, err)
+				assert.True(t, ended)
+			}
+			var stored []Midjourney
+			require.NoError(t, DB.Order("id").Find(&stored).Error)
+			require.Len(t, stored, 2)
+			assert.Empty(t, stored[0].ChannelKey)
+			assert.Equal(t, "a cat", stored[0].Prompt)
+			assert.Equal(t, after.ChannelKey, stored[1].ChannelKey)
+			require.NoError(t, DB.First(&user, user.Id).Error)
+			assert.Equal(t, 170, user.Quota)
+		})
+	}
+}
+
 func TestSchemaCheckIsRememberedOnlyWhenItProvedTheTables(t *testing.T) {
 	useSchemaTestDB(t, "sqlite")
 	withoutSchemaMigrationPause(t)

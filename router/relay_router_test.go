@@ -8228,19 +8228,38 @@ func TestRequestDetailsLeaveMediaOut(t *testing.T) {
 	require.Contains(t, standard, "+")
 	ordinary := strings.Repeat("0123456789abcdef", 300) + ` ` + strings.Repeat("-", 5000) + strings.Repeat("=", 2000) + strings.Repeat("a", 3000) +
 		` 你好，` + strings.Repeat("世界", 2000) + ` func main() { fmt.Println(\"a\\/b\", '\u4f60\u002b\n\t') } sha512-` + standard[:86] + `== ` + standard[:1023] + " https:\\/\\/example.com\\/" + `🎉`
+	lines := func(text string, length int, lineBreak string) string {
+		var broken strings.Builder
+		for ; len(text) > length; text = text[length:] {
+			broken.WriteString(text[:length] + lineBreak)
+		}
+		return broken.String() + text
+	}
+	padded := base64.StdEncoding.EncodeToString(append(picture[:57*20:57*20], 1))
+	// None of it is long enough, or in lines long enough, to be media.
+	shortLines := lines(standard[:1023], 76, `\r\n`) + `\n\n` + lines(standard[:1023], 60, "\n") + ` ` + lines(standard[:20_000], 59, `\n`) + `\n` +
+		lines(standard[:20_000], 8, "\r\n") + strings.Repeat(`\n`+standard[:76]+`\n`, 50) + strings.Repeat("\n"+standard[:76]+"\r\r\n", 50)
 	for name, tc := range map[string]struct{ body, want string }{
-		"ordinary text":   {`{"content":"` + ordinary + `"}`, `{"content":"` + ordinary + `"}`},
-		"base64":          {`{"data":"` + standard + `","type":"input_audio"}`, `{"data":"[293.0 KB omitted]","type":"input_audio"}`},
-		"URL alphabet":    {`{"a":"` + urlSafe + `","b":1}`, `{"a":"[293.0 KB omitted]","b":1}`},
-		"data URL":        {`{"url":"data:image/png;base64,` + standard + `"} ` + ordinary, `{"url":"data:image/png;base64,[293.0 KB omitted]"} ` + ordinary},
-		"escaped slashes": {`{"url":"data:image\/png;base64,` + strings.ReplaceAll(standard, "/", `\/`) + `"}`, `{"url":"data:image\/png;base64,[293.0 KB omitted]"}`},
-		"escaped signs":   {`["` + strings.NewReplacer("+", `\u002B`, "/", `\u002f`, "=", `\u003d`).Replace(urlSafe+standard) + `"]`, `["[585.9 KB omitted]"]`},
-		"silence first":   {`"` + strings.Repeat("A", 3000) + standard + `"`, `"` + strings.Repeat("A", 2048) + `[293.7 KB omitted]"`},
-		"unfinished":      {`{"a":"` + standard, `{"a":"[293.0 KB omitted]`},
-		"half an escape":  {`{"a":"b\u00`, `{"a":"b\u00`},
+		"lines":                   {`{"data":"` + lines(standard, 76, `\n`) + `\n","type":"input_audio"}`, `{"data":"[293.0 KB omitted]\n","type":"input_audio"}`},
+		"lines of a data URL":     {`{"url":"data:image/png;base64,` + lines(standard, 76, `\r\n`) + `"}`, `{"url":"data:image/png;base64,[293.0 KB omitted]"}`},
+		"lines, all escaped":      {`["` + strings.NewReplacer("/", `\/`, "\n", `\u000D\u000a`).Replace(lines(standard, 76, "\n")) + `"]`, `["[293.0 KB omitted]"]`},
+		"lines without escapes":   {"key:\n" + lines(standard, 60, "\n") + "\nand more", "key:\n[293.0 KB omitted]\nand more"},
+		"lines with CRLF":         {lines(standard, 76, "\r\n") + "\r\nand more", "[293.0 KB omitted]\r\nand more"},
+		"the padding ends it":     {lines(padded, 76, "\n") + "\nand more", "[1.1 KB omitted]\nand more"},
+		"short lines":             {`{"a":"` + shortLines + `"}`, `{"a":"` + shortLines + `"}`},
+		"short lines without end": {shortLines, shortLines},
+		"ordinary text":           {`{"content":"` + ordinary + `"}`, `{"content":"` + ordinary + `"}`},
+		"base64":                  {`{"data":"` + standard + `","type":"input_audio"}`, `{"data":"[293.0 KB omitted]","type":"input_audio"}`},
+		"URL alphabet":            {`{"a":"` + urlSafe + `","b":1}`, `{"a":"[293.0 KB omitted]","b":1}`},
+		"data URL":                {`{"url":"data:image/png;base64,` + standard + `"} ` + ordinary, `{"url":"data:image/png;base64,[293.0 KB omitted]"} ` + ordinary},
+		"escaped slashes":         {`{"url":"data:image\/png;base64,` + strings.ReplaceAll(standard, "/", `\/`) + `"}`, `{"url":"data:image\/png;base64,[293.0 KB omitted]"}`},
+		"escaped signs":           {`["` + strings.NewReplacer("+", `\u002B`, "/", `\u002f`, "=", `\u003d`).Replace(urlSafe+standard) + `"]`, `["[585.9 KB omitted]"]`},
+		"silence first":           {`"` + strings.Repeat("A", 3000) + standard + `"`, `"` + strings.Repeat("A", 2048) + `[293.7 KB omitted]"`},
+		"unfinished":              {`{"a":"` + standard, `{"a":"[293.0 KB omitted]`},
+		"half an escape":          {`{"a":"b\u00`, `{"a":"b\u00`},
 	} {
 		for _, size := range []int{1, 7, 4096, 1 << 30} {
-			if size == 1 && len(tc.body) > 500_000 {
+			if size == 1 && (len(tc.body) > 500_000 || strings.HasPrefix(name, "lines, ") || strings.HasPrefix(name, "lines w")) {
 				continue
 			}
 			outcome := harness.post(t, fmt.Sprintf("/echo/%d", size), tc.body)

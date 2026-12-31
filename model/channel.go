@@ -342,6 +342,21 @@ func (channel *Channel) EnabledMultiKeys() (keys []string, enabled []int) {
 	return keys, enabled
 }
 
+// KeyForTask returns the key, and its index, to continue a task with that the
+// key taskKey of this channel has submitted: that key as long as the channel has
+// it enabled, else the next enabled one. Older tasks have no taskKey.
+func (channel *Channel) KeyForTask(taskKey string) (string, int, *types.NewAPIError) {
+	if channel.ChannelInfo.IsMultiKey && taskKey != "" {
+		keys, enabled := channel.EnabledMultiKeys()
+		for _, index := range enabled {
+			if keys[index] == taskKey {
+				return taskKey, index, nil
+			}
+		}
+	}
+	return channel.GetNextEnabledKey()
+}
+
 func (channel *Channel) SaveChannelInfo() error {
 	return autocommit(DB).Model(channel).Update("channel_info", channel.ChannelInfo).Error
 }

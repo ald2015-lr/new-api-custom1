@@ -321,6 +321,11 @@ func ValidateBasicTaskRequest(c *gin.Context, info *RelayInfo, action string) *d
 		req.Images = []string{req.Image}
 	}
 
+	if action == constant.TaskActionRemix {
+		// The length and size of a remix are those of its original, and so is its
+		// price: nothing else that the client names may go upstream.
+		req = TaskSubmitReq{Prompt: req.Prompt}
+	}
 	storeTaskRequest(c, info, action, req)
 	return nil
 }

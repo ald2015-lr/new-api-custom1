@@ -2475,10 +2475,9 @@ func TestCheckTaskRejectsSoraPromptsThatAreNotText(t *testing.T) {
 	assert.Len(t, moderationRows(t), 6)
 }
 
-// A remix is locked to its origin task's channel by the channel's key and
-// address alone (ResolveOriginTask), not by channel selection, which also
-// puts the channel's settings in the context. Should such an attempt reach
-// the check, the channel itself is asked: a channel whose settings turn
+// Whatever chooses a channel also puts its settings in the context. Should an
+// attempt with only the channel's key and address reach the check, as a remix
+// once did, the channel itself is asked: a channel whose settings turn
 // moderation on is refused as unsupported rather than sent unchecked; a
 // channel without moderation, or one that no longer exists, is left alone.
 func TestCheckTaskAsksTheChannelWhenTheContextLacksItsSettings(t *testing.T) {
@@ -2495,8 +2494,6 @@ func TestCheckTaskAsksTheChannelWhenTheContextLacksItsSettings(t *testing.T) {
 		c, _ := gin.CreateTestContext(rec)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos/task_origin/remix", strings.NewReader(`{"prompt":"MOD-FLAG-SEXUAL video"}`))
 		c.Request.Header.Set("Content-Type", "application/json")
-		// What ResolveOriginTask puts in the context when it locks the
-		// origin task's channel.
 		common.SetContextKey(c, constant.ContextKeyChannelKey, "sk-origin")
 		common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
 		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, fake.server.URL)

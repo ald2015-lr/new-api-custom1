@@ -493,6 +493,14 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		relayMode := relayconstant.RelayModeVideoSubmit
 		c.Set("relay_mode", relayMode)
 		shouldSelectChannel = false
+		// The model of the original task is the model of the remix, which the
+		// key's model limit and the rate limits of the models apply to.
+		if task, exist, err := model.GetByTaskId(c.GetInt("id"), c.Param("video_id")); err == nil {
+			if !exist {
+				return nil, false, errors.New("task_not_exist")
+			}
+			modelRequest.Model = task.OriginModelName()
+		}
 	} else if strings.Contains(c.Request.URL.Path, "/v1/videos") {
 		//curl https://api.openai.com/v1/videos \
 		//  -H "Authorization: Bearer $OPENAI_API_KEY" \

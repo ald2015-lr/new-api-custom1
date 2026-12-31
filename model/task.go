@@ -2,6 +2,7 @@ package model
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql/driver"
 	"encoding/json"
@@ -219,6 +220,19 @@ type TaskBillingContext struct {
 // protocol retrieve endpoints, artifact projection) may serve this task.
 func (t *Task) ResultRetrievable() bool {
 	return !t.PrivateData.ResultDiscarded
+}
+
+// OriginModelName is the model that the client asked for. Older tasks have only
+// the upstream's name for it.
+func (t *Task) OriginModelName() string {
+	if name := cmp.Or(t.Properties.OriginModelName, t.Properties.UpstreamModelName); name != "" {
+		return name
+	}
+	var data struct {
+		Model string `json:"model"`
+	}
+	_ = common.Unmarshal(t.Data, &data)
+	return data.Model
 }
 
 // GetUpstreamTaskID 获取上游真实 task ID（用于与 provider 通信）
