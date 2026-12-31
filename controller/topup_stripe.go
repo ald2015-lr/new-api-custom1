@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -212,6 +213,8 @@ func StripeWebhook(c *gin.Context) {
 		err = sessionAsyncPaymentSucceeded(ctx, event, callerIp)
 	case stripe.EventTypeCheckoutSessionAsyncPaymentFailed:
 		err = sessionAsyncPaymentFailed(ctx, event, callerIp)
+	case stripe.EventTypeInvoicePaid, stripe.EventTypeInvoicePaymentSucceeded:
+		err = invoicePaid(ctx, event, callerIp)
 	default:
 		logger.LogInfo(ctx, common.LogText("Stripe webhook ignored event event_type=%s client_ip=%s", string(event.Type), callerIp))
 	}
@@ -326,6 +329,86 @@ func fulfillOrder(ctx context.Context, event stripe.Event, referenceId string, c
 	total, _ := strconv.ParseFloat(event.GetObjectValue("amount_total"), 64)
 	currency := strings.ToUpper(event.GetObjectValue("currency"))
 	logger.LogInfo(ctx, common.LogText("Stripe top-up succeeded trade_no=%s amount_total=%.2f currency=%s event_type=%s client_ip=%s", referenceId, total/100, currency, string(event.Type), callerIp))
+	return nil
+}
+
+// invoicePaid credits the invoice with which Stripe charged a plan for another
+// period. The first period is credited by the checkout, and Stripe reports
+// every other invoice of the account here too. An endpoint may subscribe to
+// both events of a paid invoice.
+func invoicePaid(ctx context.Context, event stripe.Event, callerIp string) error {
+	// The API version of the endpoint decides where the subscription is: it moved
+	// into parent with 2025-03-31.
+	var invoice struct {
+		ID            string                      `json:"id"`
+		BillingReason stripe.InvoiceBillingReason `json:"billing_reason"`
+		Customer      string                      `json:"customer"`
+		AmountPaid    int64                       `json:"amount_paid"`
+		Currency      string                      `json:"currency"`
+		Subscription  string                      `json:"subscription"`
+		Parent        struct {
+			SubscriptionDetails struct {
+				Subscription string `json:"subscription"`
+			} `json:"subscription_details"`
+		} `json:"parent"`
+	}
+	if err := common.Unmarshal(event.Data.Raw, &invoice); err != nil {
+		logger.LogError(ctx, common.LogText("Stripe invoice cannot be read event_type=%s client_ip=%s error=%q", string(event.Type), callerIp, err.Error()))
+		return err
+	}
+	if invoice.BillingReason != stripe.InvoiceBillingReasonSubscriptionCycle {
+		logger.LogInfo(ctx, common.LogText("Stripe invoice is no renewal, ignored invoice=%s billing_reason=%s client_ip=%s", invoice.ID, string(invoice.BillingReason), callerIp))
+		return nil
+	}
+	subscriptionId := cmp.Or(invoice.Subscription, invoice.Parent.SubscriptionDetails.Subscription)
+	if invoice.ID == "" || subscriptionId == "" {
+		// Asked for no subscription, Stripe would list the sessions of all buyers.
+		logger.LogError(ctx, common.LogText("Stripe renewal names no invoice or subscription, ignored invoice=%s subscription=%s client_ip=%s", invoice.ID, subscriptionId, callerIp))
+		return nil
+	}
+
+	LockOrder(invoice.ID)
+	defer UnlockOrder(invoice.ID)
+
+	// Our orders do not store the subscription they started, but its Checkout
+	// Session carries the order number.
+	stripe.Key = setting.StripeApiSecret
+	sessions := session.List(&stripe.CheckoutSessionListParams{
+		ListParams:   stripe.ListParams{Context: ctx},
+		Subscription: stripe.String(subscriptionId),
+	})
+	referenceId := ""
+	if sessions.Next() {
+		referenceId = sessions.CheckoutSession().ClientReferenceID
+	}
+	if err := sessions.Err(); err != nil {
+		logger.LogError(ctx, common.LogText("Stripe did not answer whose renewal it is, waiting for the event again invoice=%s subscription=%s client_ip=%s error=%q", invoice.ID, subscriptionId, callerIp, err.Error()))
+		return err
+	}
+	order, err := model.FindSubscriptionOrder(referenceId)
+	if err != nil && !errors.Is(err, model.ErrSubscriptionOrderNotFound) {
+		logger.LogError(ctx, common.LogText("Stripe renewal processing failed invoice=%s subscription=%s first_trade_no=%s client_ip=%s error=%q", invoice.ID, subscriptionId, referenceId, callerIp, err.Error()))
+		return err
+	}
+	// Old orders may have an empty payment_provider, so payment_method counts then.
+	if err != nil || cmp.Or(order.PaymentProvider, order.PaymentMethod) != model.PaymentProviderStripe {
+		logger.LogWarn(ctx, common.LogText("Stripe renewal is not of a plan sold here, ignored invoice=%s subscription=%s first_trade_no=%s client_ip=%s", invoice.ID, subscriptionId, referenceId, callerIp))
+		return nil
+	}
+
+	payload := map[string]any{
+		"customer":       invoice.Customer,
+		"amount_paid":    invoice.AmountPaid,
+		"currency":       strings.ToUpper(invoice.Currency),
+		"event_type":     string(event.Type),
+		"subscription":   subscriptionId,
+		"first_trade_no": referenceId,
+	}
+	if err := model.RenewStripeSubscription(order, invoice.ID, common.GetJsonString(payload)); err != nil {
+		logger.LogError(ctx, common.LogText("Stripe renewal processing failed invoice=%s subscription=%s first_trade_no=%s client_ip=%s error=%q", invoice.ID, subscriptionId, referenceId, callerIp, err.Error()))
+		return err
+	}
+	logger.LogInfo(ctx, common.LogText("Stripe renewal processed invoice=%s subscription=%s first_trade_no=%s event_type=%s client_ip=%s", invoice.ID, subscriptionId, referenceId, string(event.Type), callerIp))
 	return nil
 }
 

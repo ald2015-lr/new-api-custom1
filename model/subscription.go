@@ -17,6 +17,7 @@ import (
 	"github.com/samber/hot"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Subscription duration units
@@ -40,6 +41,10 @@ const (
 // subscriptionSourceAdmin is the source of a subscription that an
 // administrator assigned.
 const subscriptionSourceAdmin = "admin"
+
+// subscriptionSourceRenewal is the source of a subscription for a period that
+// the payment provider charged without the buyer buying again.
+const subscriptionSourceRenewal = "renewal"
 
 var (
 	ErrSubscriptionOrderNotFound      = errors.New("subscription order not found")
@@ -278,7 +283,7 @@ type UserSubscription struct {
 	EndTime   int64  `json:"end_time" gorm:"bigint;index;index:idx_user_sub_active,priority:3"`
 	Status    string `json:"status" gorm:"type:varchar(32);index;index:idx_user_sub_active,priority:2"` // active/expired/cancelled
 
-	Source string `json:"source" gorm:"type:varchar(32);default:'order'"` // order/admin
+	Source string `json:"source" gorm:"type:varchar(32);default:'order'"` // order/renewal/admin/balance
 
 	LastResetTime int64 `json:"last_reset_time" gorm:"type:bigint;default:0"`
 	NextResetTime int64 `json:"next_reset_time" gorm:"type:bigint;default:0;index"`
@@ -517,8 +522,9 @@ func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *Subscriptio
 	if userId <= 0 {
 		return nil, errors.New("invalid user id")
 	}
-	// The purchase limit is for buyers; an administrator may assign more.
-	if plan.MaxPurchasePerUser > 0 && source != subscriptionSourceAdmin {
+	// The purchase limit is for buyers; an administrator may assign more, and a
+	// renewal has already been charged.
+	if plan.MaxPurchasePerUser > 0 && source != subscriptionSourceAdmin && source != subscriptionSourceRenewal {
 		var count int64
 		if err := tx.Model(&UserSubscription{}).
 			Where("user_id = ? AND plan_id = ?", userId, plan.Id).
@@ -603,6 +609,33 @@ func refreshSubscriptionUserGroupCache(userId int, operation string) {
 // expectedPaymentProvider guards against cross-gateway callback attacks (empty skips the check).
 // actualPaymentMethod updates the order's PaymentMethod to reflect the real payment type used (empty skips update).
 func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedPaymentProvider string, actualPaymentMethod string) error {
+	return completeSubscriptionOrder(tradeNo, providerPayload, expectedPaymentProvider, actualPaymentMethod, "order")
+}
+
+// RenewStripeSubscription credits an invoice with which Stripe charged another
+// period of the plan that order bought. The renewal is an order of its own,
+// completed like the first one; the invoice is its trade_no, so an invoice is
+// credited once however often and to however many nodes it is reported.
+func RenewStripeSubscription(order *SubscriptionOrder, invoiceId string, providerPayload string) error {
+	// Stored before it is completed: a renewal that is cut short in between is
+	// completed when Stripe reports the invoice again.
+	renewal := &SubscriptionOrder{
+		UserId:          order.UserId,
+		PlanId:          order.PlanId,
+		Money:           order.Money,
+		TradeNo:         invoiceId,
+		PaymentMethod:   order.PaymentMethod,
+		PaymentProvider: PaymentProviderStripe,
+		CreateTime:      common.GetTimestamp(),
+		Status:          common.TopUpStatusPending,
+	}
+	if err := DB.Clauses(clause.OnConflict{DoNothing: true}).Create(renewal).Error; err != nil {
+		return err
+	}
+	return completeSubscriptionOrder(invoiceId, providerPayload, PaymentProviderStripe, "", subscriptionSourceRenewal)
+}
+
+func completeSubscriptionOrder(tradeNo string, providerPayload string, expectedPaymentProvider string, actualPaymentMethod string, source string) error {
 	if tradeNo == "" {
 		return errors.New("tradeNo is empty")
 	}
@@ -644,7 +677,7 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 		if err := lockForUpdate(tx).Select("id").Where("id = ?", order.UserId).First(&userRow).Error; err != nil {
 			return err
 		}
-		subscription, err := CreateUserSubscriptionFromPlanTx(tx, order.UserId, plan, "order")
+		subscription, err := CreateUserSubscriptionFromPlanTx(tx, order.UserId, plan, source)
 		if err != nil {
 			return err
 		}

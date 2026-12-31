@@ -203,3 +203,20 @@ describe('Epay signature type', () => {
     expect(request).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('Stripe webhook events', () => {
+  it('names the event that plan renewals need beside those of the checkout', async () => {
+    const user = await openEpayTab()
+
+    await user.click(screen.getByRole('tab', { name: 'Stripe' }))
+
+    expect(
+      screen.getAllByRole('listitem').map((item) => item.textContent)
+    ).toEqual([
+      'Webhook URL: <ServerAddress>/api/stripe/webhook',
+      'Required events: checkout.session.completed and checkout.session.expired',
+      'Also required to credit plan renewals, which Stripe charges automatically: invoice.paid',
+      'Configure at: Stripe Dashboard',
+    ])
+  })
+})

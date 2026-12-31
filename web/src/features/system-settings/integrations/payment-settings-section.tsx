@@ -1481,6 +1481,14 @@ export function PaymentSettingsSection({
                       </code>
                     </li>
                     <li>
+                      {t(
+                        'Also required to credit plan renewals, which Stripe charges automatically:'
+                      )}{' '}
+                      <code className='rounded bg-blue-100 px-1 py-0.5 text-xs dark:bg-blue-900'>
+                        {t('invoice.paid')}
+                      </code>
+                    </li>
+                    <li>
                       {t('Configure at:')}{' '}
                       <a
                         href='https://dashboard.stripe.com/developers'
