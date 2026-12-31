@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -449,6 +450,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			if statusCode < http.StatusBadRequest {
 				statusCode = http.StatusInternalServerError
 			}
+			info.StreamStatus.MarkFailed(envelope.Get("status").Str, "", statusCode)
 			streamErr = types.WithOpenAIError(upstreamError, statusCode)
 			sr.Stop(streamErr)
 			return
@@ -523,6 +525,18 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 
 	info.Generation.DownstreamStopped = downstreamStopped
 	return usage, nil
+}
+
+// billFailedGeminiStream ends a stream that failed after output had reached the
+// client: the client gets the error and pays for what it got, as on the other
+// channels. It reports false for a failure before that, which the caller returns,
+// so that the attempt is refunded and may move to another channel.
+func billFailedGeminiStream(c *gin.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) bool {
+	if !info.Generation.HasOutput || !c.Writer.Written() {
+		return false
+	}
+	helper.ReportStreamFailure(c, info, cmp.Or(service.DisguiseGeminiFreeKeyError(c, apiErr), apiErr))
+	return true
 }
 
 func isGeminiDownstreamStop(c *gin.Context, info *relaycommon.RelayInfo) bool {
@@ -656,6 +670,9 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 	})
 
 	if err != nil {
+		if billFailedGeminiStream(c, info, err) {
+			return usage, nil
+		}
 		return usage, err
 	}
 	// Every Gemini chunk already reached a Claude client; the final response

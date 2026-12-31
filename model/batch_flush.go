@@ -87,10 +87,17 @@ func takeBatchRowLocked(row batchRow) *batchWrite {
 // flushUserBatchedDeltas writes this process's queued deltas of one user now,
 // exactly as the next batch flush would. A wallet grant calls it before its
 // transaction, so wallet usage this node queued before the grant is settled
-// before the grant exists. The caller must not hold a transaction.
+// before the grant exists. That holds for usage a flush is just writing, too: it
+// waits for that, for as long as a database that answers takes. The caller must
+// not hold a transaction.
 func flushUserBatchedDeltas(userId int) {
 	if !common.BatchUpdateEnabled {
 		return
+	}
+	for deadline := time.Now().Add(connectLimit); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, writing, _ := batchedUserQuota(userId); !writing {
+			break
+		}
 	}
 	batchUpdateMu.Lock()
 	write := takeBatchRowLocked(batchRow{BatchUpdateTypeUserQuota, userId})

@@ -880,6 +880,31 @@ func TestFlushBatchUpdatesWritesEveryQueuedDelta(t *testing.T) {
 	assert.Equal(t, 750, getUserQuotaFromDB(t, user.Id))
 }
 
+// Usage from before a wallet reward is in the database when the reward is
+// granted, also when the periodic flush had already taken it out of the queue.
+// Later it would count as use of the new reward.
+func TestUsageBeingFlushedIsWrittenBeforeAReward(t *testing.T) {
+	faults := useFaultyDB(t)
+	queueUsage(t, 1, 100)
+	started, answer := make(chan struct{}), make(chan struct{})
+	var once atomic.Bool
+	faults.set(func(step string, done bool) error {
+		if !done && strings.Contains(step, "UPDATE `users`") && once.CompareAndSwap(false, true) {
+			close(started)
+			<-answer
+		}
+		return nil
+	})
+	flushed := make(chan error, 1)
+	go func() { flushed <- FlushBatchUpdates() }()
+	<-started
+	time.AfterFunc(50*time.Millisecond, func() { close(answer) })
+	flushUserBatchedDeltas(1)
+	assert.EqualValues(t, 100, usersByID(t)[1].WalletSpentQuota)
+	require.NoError(t, <-flushed)
+	assert.EqualValues(t, 100, usersByID(t)[1].WalletSpentQuota)
+}
+
 // Writes of the periodic updaters that get no answer do not hold up what the
 // last requests cost. The shutdown waits for them in the end, and they count
 // once.

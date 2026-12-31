@@ -97,10 +97,14 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 		info.SendResponseCount++
 		return true
 	})
-	if apiErr == nil {
-		// A Gemini stream has no terminator of its own; a cut one ends with
-		// an error instead of looking complete.
-		helper.ReportStreamInterruption(c, info)
+	if apiErr != nil {
+		if billFailedGeminiStream(c, info, apiErr) {
+			return usage, nil
+		}
+		return usage, apiErr
 	}
-	return usage, apiErr
+	// A Gemini stream has no terminator of its own; a cut one ends with
+	// an error instead of looking complete.
+	helper.ReportStreamInterruption(c, info)
+	return usage, nil
 }

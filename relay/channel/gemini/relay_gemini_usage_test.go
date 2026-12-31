@@ -1231,18 +1231,50 @@ func TestGeminiStreamHandlersReportCutUpstream(t *testing.T) {
 		assert.Equal(t, "data: "+partial+"\n\ndata: "+finished+"\n\n", recorder.Body.String())
 	})
 
-	t.Run("in-band error", func(t *testing.T) {
-		info, _, apiErr, c, recorder := run(t, types.RelayFormatGemini, partial, inBand)
-		require.NotNil(t, apiErr, "the error envelope must not be swallowed")
-		assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
-		assert.Equal(t, "The model is overloaded.", apiErr.Error())
-		assert.Equal(t, http.StatusServiceUnavailable, info.StreamStatus.OutcomeSnapshot().ErrorStatus)
-		assert.Equal(t, "data: "+partial+"\n\n", recorder.Body.String(), "the stream stops at the error without an ending of its own")
+	// A failure the upstream reports inside the stream. Before any output the
+	// attempt fails as a whole: it is refunded, and another channel may answer
+	// while nothing reached the client. After output the client keeps what it
+	// got, gets the error once and pays.
+	const promptOnly = `{"usageMetadata":{"promptTokenCount":4,"totalTokenCount":4},"modelVersion":"gemini-2.5-flash"}`
+	for format, failure := range map[types.RelayFormat]string{
+		types.RelayFormatGemini:          `data: {"error":`,
+		types.RelayFormatOpenAI:          `data: {"error":`,
+		types.RelayFormatClaude:          "event: error\n",
+		types.RelayFormatOpenAIResponses: "event: response.failed\n",
+	} {
+		t.Run("in-band error "+string(format), func(t *testing.T) {
+			_, _, apiErr, _, recorder := run(t, format, inBand)
+			require.NotNil(t, apiErr, "the error envelope must not be swallowed")
+			assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+			assert.Equal(t, "The model is overloaded.", apiErr.Error())
+			assert.False(t, types.IsSkipRetryError(apiErr))
+			assert.Empty(t, recorder.Body.String())
 
-		// What the relay error writer then sends to the client.
-		helper.WriteStreamError(c, info.RelayFormat, apiErr)
-		assert.True(t, strings.HasSuffix(recorder.Body.String(), `data: {"error":{"code":503,"message":"The model is overloaded.","status":"UNAVAILABLE"}}`+"\n\n"), recorder.Body.String())
-	})
+			_, _, apiErr, c, recorder := run(t, format, promptOnly, inBand)
+			require.NotNil(t, apiErr, "a prompt without an answer is not charged")
+			if c.Writer.Written() {
+				sent := recorder.Body.String()
+				helper.StreamErrorData(c, format, apiErr) // what the relay does next
+				if format == types.RelayFormatOpenAIResponses {
+					assert.Equal(t, sent, recorder.Body.String(), "the client already got response.failed")
+				}
+			}
+
+			info, usage, apiErr, _, recorder := run(t, format, partial, inBand)
+			require.Nil(t, apiErr)
+			assert.Equal(t, 4, usage.PromptTokens)
+			assert.Positive(t, usage.CompletionTokens, "the delivered output is billed")
+			assert.True(t, info.StreamStatus.ResponseFailed())
+			assert.Equal(t, http.StatusServiceUnavailable, info.StreamStatus.OutcomeSnapshot().ErrorStatus)
+			got := recorder.Body.String()
+			assert.Contains(t, got, `"hel"`)
+			assert.Equal(t, 1, strings.Count(got, failure), got)
+			assert.NotContains(t, got, "upstream_stream_interrupted")
+			assert.NotContains(t, got, "message_stop")
+			assert.NotContains(t, got, "response.completed")
+			assert.NotContains(t, got, `"finish_reason":"stop"`)
+		})
+	}
 
 	// A blocked prompt is one chunk with promptFeedback and no candidate:
 	// Gemini's complete answer, which every dialect still ends normally.

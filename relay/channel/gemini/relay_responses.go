@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -151,9 +152,26 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 		return sendChunk(geminiResponse)
 	})
 	if streamAPIError != nil {
-		if failResponsesStream(streamAPIError) && streamErr == nil {
+		// While nothing reached the client the attempt fails as a whole.
+		if !c.Writer.Written() {
+			return usage, streamAPIError
+		}
+		shown := cmp.Or(service.MaskUpstreamQuotaError(c, streamAPIError), service.DisguiseGeminiFreeKeyError(c, streamAPIError))
+		if shown != nil {
+			info.StreamStatus.ReplaceErrors(shown.Error())
+		} else {
+			shown = streamAPIError.ForClient()
+		}
+		if !failResponsesStream(shown) || streamErr != nil {
+			return usage, streamAPIError
+		}
+		if info.Generation.HasOutput {
 			return usage, nil
 		}
+		// The client got response.failed and no output: the error is for the
+		// refund only.
+		types.ErrOptionWithSkipRetry()(streamAPIError)
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 		return usage, streamAPIError
 	}
 	if info.StreamStatus != nil && !info.StreamStatus.IsNormalEnd() {
