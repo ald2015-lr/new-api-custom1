@@ -369,15 +369,27 @@ function splitTopLevelAnd(expr: string): string[] {
   return splitExpressionAtTopLevel(expr, '&&')
 }
 
+function parseStringLiteral(text: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(text)
+    return typeof parsed === 'string' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * The value of an "equals" condition as the editor shows it. The string "10"
+ * keeps its quotes: without them it is the number, which other requests match.
+ */
 function parseExprLiteral(raw: string): string | null {
   const text = raw.trim()
   if (text === 'true' || text === 'false') return text
   if (NUMERIC_LITERAL_REGEX.test(text)) return text
-  try {
-    return JSON.parse(text) as string
-  } catch {
-    return null
-  }
+  const value = parseStringLiteral(text)
+  if (value === null) return null
+  const literal = JSON.stringify(value)
+  return buildExprLiteral(MATCH_EQ, value) === literal ? value : literal
 }
 
 // Time function value domains. Values outside these ranges are invalid for
@@ -504,7 +516,7 @@ function tryParseRequestCondition(expr: string): RequestCondition | null {
       source: m[1] as 'param' | 'header',
       path: m[2],
       mode: MATCH_EQ,
-      value: String(parsedValue),
+      value: parsedValue,
     }
   }
 
@@ -778,7 +790,7 @@ function buildExprLiteral(mode: string, value: string): string {
   if (mode === MATCH_CONTAINS) return JSON.stringify(text)
   if (text === 'true' || text === 'false') return text
   if (NUMERIC_LITERAL_REGEX.test(text)) return text
-  return JSON.stringify(text)
+  return JSON.stringify(parseStringLiteral(text) ?? text)
 }
 
 function buildTimeConditionExpr(cond: TimeCondition): string {
@@ -866,6 +878,14 @@ function buildRuleGroupFactor(group: RequestRuleGroup): string {
       ? condExprs[0]
       : condExprs.map((e) => (e.includes(' || ') ? `(${e})` : e)).join(' && ')
   return `(${combined} ? ${multiplier} : 1)`
+}
+
+/** Whether buildRequestRuleExpr writes the whole group, with every condition. */
+export function isCompleteRuleGroup(group: RequestRuleGroup): boolean {
+  return (
+    buildRuleGroupFactor(group) !== '' &&
+    group.conditions.every((cond) => buildRequestConditionExpr(cond) !== '')
+  )
 }
 
 export function buildRequestRuleExpr(groups: RequestRuleGroup[]): string {

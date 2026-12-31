@@ -125,3 +125,14 @@ describe('model details image code sample', () => {
     }
   )
 })
+
+// The gateway does not tell visitors its limits, so the page has none to show.
+it('shows no per-minute or per-day limits for a model', () => {
+  render(<ModelDetailsApi model={imageModel} endpointMap={endpointMap} />)
+
+  expect(screen.getByText('Supported parameters')).toBeInTheDocument()
+  expect(screen.queryByText('Rate limits')).not.toBeInTheDocument()
+  for (const name of ['RPM', 'TPM', 'RPD']) {
+    expect(screen.queryByRole('columnheader', { name })).not.toBeInTheDocument()
+  }
+})

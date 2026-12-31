@@ -36,7 +36,7 @@ import { createInstance } from 'i18next'
 import { useEffect } from 'react'
 import { I18nextProvider } from 'react-i18next'
 import { toast } from 'sonner'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
@@ -300,11 +300,7 @@ function OpenOnTag(props: { dialog: typeof EditTagDialog }) {
   return <props.dialog open onOpenChange={() => {}} />
 }
 
-it.each([
-  ['Edit Tag', EditTagDialog],
-  ['Batch Edit', TagBatchEditDialog],
-])('%s takes the tag off when its name is left empty', async (_, TagDialog) => {
-  const user = userEvent.setup()
+async function openTagDialog(dialog: typeof EditTagDialog) {
   const put = vi
     .spyOn(api, 'put')
     .mockResolvedValue({ data: { success: true } })
@@ -314,16 +310,60 @@ it.each([
     <I18nextProvider i18n={i18n}>
       <QueryClientProvider client={client}>
         <ChannelsProvider>
-          <OpenOnTag dialog={TagDialog} />
+          <OpenOnTag dialog={dialog} />
         </ChannelsProvider>
       </QueryClientProvider>
     </I18nextProvider>
   )
-  const name = await screen.findByDisplayValue('team')
+  return { name: await screen.findByDisplayValue('team'), put }
+}
 
-  await user.clear(name)
-  await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+describe.each([
+  ['Edit Tag', EditTagDialog],
+  ['Batch Edit', TagBatchEditDialog],
+])('%s', (_, TagDialog) => {
+  it('takes the tag off when its name is left empty', async () => {
+    const user = userEvent.setup()
+    const { name, put } = await openTagDialog(TagDialog)
 
-  await waitFor(() => expect(put).toHaveBeenCalledOnce())
-  expect(put.mock.calls[0][1]).toMatchObject({ tag: 'team', new_tag: '' })
+    await user.clear(name)
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => expect(put).toHaveBeenCalledOnce())
+    expect(put.mock.calls[0][1]).toMatchObject({ tag: 'team', new_tag: '' })
+  })
+
+  it('leaves the models of the channels alone when only the name is changed', async () => {
+    const user = userEvent.setup()
+    const { name, put } = await openTagDialog(TagDialog)
+    await screen.findByText(/^gpt-4o/)
+
+    await user.type(name, '-2')
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => expect(put).toHaveBeenCalledOnce())
+    expect(put.mock.calls[0][1]).toEqual({ tag: 'team', new_tag: 'team-2' })
+  })
 })
+
+it.each([
+  ['Edit Tag', EditTagDialog, 'Custom model (comma-separated)', 'o3{Enter}'],
+  [
+    'Batch Edit',
+    TagBatchEditDialog,
+    'Comma-separated model names (leave empty to keep current)',
+    ',o3',
+  ],
+])(
+  '%s gives every channel the models that were changed in it',
+  async (_, TagDialog, field, text) => {
+    const user = userEvent.setup()
+    const { put } = await openTagDialog(TagDialog)
+
+    await user.type(await screen.findByPlaceholderText(field), text)
+    await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+
+    await waitFor(() => expect(put).toHaveBeenCalledOnce())
+    expect(put.mock.calls[0][1]).toEqual({ tag: 'team', models: 'gpt-4o,o3' })
+  }
+)

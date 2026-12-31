@@ -194,6 +194,29 @@ describe('time range expression parsing', () => {
   })
 })
 
+describe('compared values', () => {
+  test.each(['fast', '10', '1e3', 'true', ' padded ', '"quoted"', ''])(
+    'keeps the string %j a string',
+    (value) => {
+      const expr = `(param("x") == ${JSON.stringify(value)} ? 2 : 1)`
+      expect(buildRequestRuleExpr(tryParseRequestRuleExpr(expr) ?? [])).toBe(
+        expr
+      )
+    }
+  )
+
+  test.each(['10', '1.5', 'true'])('keeps %s without quotes', (literal) => {
+    const expr = `(param("x") == ${literal} ? 2 : 1)`
+    const groups = tryParseRequestRuleExpr(expr) ?? []
+    expect(groups[0].conditions[0].value).toBe(literal)
+    expect(buildRequestRuleExpr(groups)).toBe(expr)
+  })
+
+  test('rejects a list, which the visual editor cannot show', () => {
+    expect(tryParseRequestRuleExpr('(param("x") == [10] ? 2 : 1)')).toBeNull()
+  })
+})
+
 describe('time range round-trip stability', () => {
   test('build → parse → build yields the identical mixed-group expression', () => {
     const groups: RequestRuleGroup[] = [

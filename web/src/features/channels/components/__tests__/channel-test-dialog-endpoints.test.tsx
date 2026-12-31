@@ -249,3 +249,35 @@ test.each([
     expect(screen.getAllByText('Test Model')).toHaveLength(1)
   }
 )
+
+test('models that all failed are not deleted, as the channel would have none left', async () => {
+  vi.mocked(api.get).mockResolvedValue({
+    data: { success: false, message: 'invalid api key' },
+  })
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const error = vi.spyOn(toast, 'error')
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channel(1)} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  await user.click(
+    await screen.findByRole('button', { name: /Test all 1 models/ })
+  )
+
+  await user.click(
+    await screen.findByRole('button', { name: /Delete failed models/ })
+  )
+
+  expect(error).toHaveBeenLastCalledWith(
+    'A channel needs at least one model. Disable or delete the channel instead.'
+  )
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  expect(put).not.toHaveBeenCalled()
+  expect(screen.getByText('model-a')).toBeVisible()
+})

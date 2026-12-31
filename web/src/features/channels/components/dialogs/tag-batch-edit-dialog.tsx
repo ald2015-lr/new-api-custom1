@@ -68,6 +68,8 @@ export function TagBatchEditDialog({
   // Form fields
   const [newTag, setNewTag] = useState('')
   const [models, setModels] = useState('')
+  // The list of the channel with the most models, not of every channel.
+  const [loadedModels, setLoadedModels] = useState('')
   const [modelMapping, setModelMapping] = useState('')
   const [groups, setGroups] = useState<string[]>([])
 
@@ -105,6 +107,7 @@ export function TagBatchEditDialog({
       requireServerSuccess(tagModelsResponse)
       if (tagModelsResponse.success && tagModelsResponse.data) {
         setModels(tagModelsResponse.data)
+        setLoadedModels(tagModelsResponse.data)
       }
 
       // Fetch all available models (for future use if needed)
@@ -150,7 +153,7 @@ export function TagBatchEditDialog({
         params.new_tag = newTag
       }
 
-      if (models.trim()) {
+      if (models.trim() && models !== loadedModels) {
         params.models = models
       }
 
@@ -186,6 +189,7 @@ export function TagBatchEditDialog({
   const handleClose = () => {
     setNewTag('')
     setModels('')
+    setLoadedModels('')
     setModelMapping('')
     setGroups([])
     onOpenChange(false)

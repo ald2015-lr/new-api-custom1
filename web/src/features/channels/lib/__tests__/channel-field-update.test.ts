@@ -481,9 +481,23 @@ describe('a channel edit', () => {
       name: 'renamed',
       tag: '',
     })
-    for (const field of ['priority', 'weight', 'models', 'group', 'remark']) {
+    for (const field of [
+      'priority',
+      'weight',
+      'models',
+      'group',
+      'remark',
+      'settings',
+    ]) {
       expect(sent).not.toHaveProperty(field)
     }
+
+    await act(() =>
+      result.current.mutateAsync({ ...loaded, allow_service_tier: true })
+    )
+    expect(
+      JSON.parse((put.mock.calls[1][1] as { settings: string }).settings)
+    ).toMatchObject({ allow_service_tier: true })
     vi.restoreAllMocks()
   })
 })

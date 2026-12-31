@@ -74,6 +74,7 @@ import {
   createEmptyRuleGroup,
   createEmptyTimeCondition,
   getRequestRuleMatchOptions,
+  isCompleteRuleGroup,
   splitBillingExprAndRequestRules,
   tryParseRequestRuleExpr,
   type ParamHeaderCondition,
@@ -454,6 +455,7 @@ function RuleConditionRow({
           onValueChange={(value) =>
             onChange({ ...timeCond, value: String(value) })
           }
+          onClear={() => onChange({ ...timeCond, value: '' })}
           placeholder={t('Value')}
           className='w-24'
         />
@@ -648,6 +650,7 @@ function RuleGroupCard({
           onValueChange={(value) =>
             onChange({ ...group, multiplier: String(value) })
           }
+          onClear={() => onChange({ ...group, multiplier: '' })}
           className='w-32'
           placeholder='1.0'
         />
@@ -655,6 +658,13 @@ function RuleGroupCard({
           {t('Final cost = base × multiplier when conditions match')}
         </span>
       </div>
+      {!isCompleteRuleGroup(group) && (
+        <p role='alert' className='text-destructive text-sm'>
+          {t(
+            'Fill in every condition and the multiplier with valid values, or remove this rule group.'
+          )}
+        </p>
+      )}
     </div>
   )
 }
@@ -1176,9 +1186,14 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
       visualDocument ? serializeVisualBillingDocument(visualDocument) : null,
     [visualDocument]
   )
-  const invalidDraft = editorMode === 'visual' && serialized?.ok === false
+  const invalidDocument = editorMode === 'visual' && serialized?.ok === false
   const canUseVisualRules =
     !ruleExpr || tryParseRequestRuleExpr(ruleExpr) !== null
+  const invalidDraft =
+    invalidDocument ||
+    (editorMode === 'visual' &&
+      canUseVisualRules &&
+      !requestRuleGroups.every(isCompleteRuleGroup))
   const effectiveExpr = baseExpr
   const imagePricing =
     supportsImages && serialized?.ok
@@ -1253,6 +1268,9 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
   const handleRuleGroupsChange = useCallback(
     (next: RequestRuleGroup[]) => {
       setRequestRuleGroups(next)
+      // An unfinished condition would be left out, and the multiplier of its
+      // group would apply to more requests. The last finished rules stay.
+      if (!next.every(isCompleteRuleGroup)) return
       const rules = buildRequestRuleExpr(next)
       setRuleExpr(rules)
       onRequestRuleExprChange(rules)
@@ -1322,7 +1340,7 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
         {editorMode === 'raw' && (
           <RawExprEditor exprString={rawExpr} onChange={handleRawChange} />
         )}
-        {invalidDraft && (
+        {invalidDocument && (
           <p role='alert' className='text-destructive text-sm'>
             {t(
               'Complete the invalid fields before saving or switching modes. The last valid expression is preserved.'

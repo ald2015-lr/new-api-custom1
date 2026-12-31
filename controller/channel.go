@@ -1122,15 +1122,23 @@ func UpdateChannel(c *gin.Context) {
 
 	baseURLFromPluginDefault := channel.Type == constant.ChannelTypeTaskPlugin &&
 		(channel.BaseURL == nil || strings.TrimSpace(*channel.BaseURL) == "")
-	// 使用统一的校验函数
-	if err := validateChannel(&channel.Channel, false); err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
 	originChannel, err := model.GetChannelById(channel.Id, true)
 	if err != nil {
 		common.ApiError(c, channelError(err))
+		return
+	}
+	// Some types need their settings. A request that leaves them out keeps the
+	// stored ones, so it is checked with those; they are not written below. An
+	// older stored value that would be refused today does not stop other edits.
+	settingsKept := channel.OtherSettings == ""
+	if settingsKept && channel.Type != 0 &&
+		(&model.Channel{OtherSettings: originChannel.OtherSettings}).ValidateSettings() == nil {
+		channel.OtherSettings = originChannel.OtherSettings
+	}
+	// 使用统一的校验函数
+	if err := validateChannel(&channel.Channel, false); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 	originProxy := originChannel.GetSetting().Proxy
@@ -1299,6 +1307,9 @@ func UpdateChannel(c *gin.Context) {
 	var keyBefore, keyAfter string
 	submitted := channel.Channel
 	submitted.ChannelInfo = model.ChannelInfo{}
+	if settingsKept {
+		submitted.OtherSettings = ""
+	}
 	_, err = model.SaveChannelEdit(&submitted, requestSaveID(c), func(before, edited *model.Channel) error {
 		if channel.MultiKeyMode != nil && *channel.MultiKeyMode != "" {
 			edited.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
@@ -1306,6 +1317,9 @@ func UpdateChannel(c *gin.Context) {
 		if channel.OtherInfo != "" {
 			// Only the server writes a NovelAI channel's account readings.
 			edited.OtherInfo = model.KeepNovelAIAccount(channel.OtherInfo, before.OtherInfo)
+		}
+		if !settingsKept {
+			edited.OtherSettings = keepUpstreamCheckResults(channel.OtherSettings, before.OtherSettings)
 		}
 		if keyChanged {
 			next, err := nextKey(before.Key)

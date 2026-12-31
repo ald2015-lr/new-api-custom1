@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -616,6 +617,37 @@ func saveChannelUpstreamModels(channel *model.Channel, edit func(settings *dto.C
 	}
 	channel.Models, channel.OtherSettings = saved.Models, saved.OtherSettings
 	return nil
+}
+
+// keepUpstreamCheckResults returns the settings an administrator submitted with
+// the upstream check results that are stored: only the server finds those, and
+// they may be newer than the form. With the check turned off they are as
+// submitted.
+func keepUpstreamCheckResults(submitted, stored string) string {
+	var settings struct {
+		CheckEnabled bool `json:"upstream_model_update_check_enabled"`
+	}
+	var next, before map[string]json.RawMessage
+	if common.UnmarshalJsonStr(submitted, &settings) != nil || !settings.CheckEnabled ||
+		common.UnmarshalJsonStr(submitted, &next) != nil || common.UnmarshalJsonStr(stored, &before) != nil {
+		return submitted
+	}
+	for _, name := range []string{
+		"upstream_model_update_last_check_time",
+		"upstream_model_update_last_detected_models",
+		"upstream_model_update_last_removed_models",
+	} {
+		if value, ok := before[name]; ok {
+			next[name] = value
+		} else {
+			delete(next, name)
+		}
+	}
+	encoded, err := common.Marshal(next)
+	if err != nil {
+		return submitted
+	}
+	return string(encoded)
 }
 
 func checkAndPersistChannelUpstreamModelUpdates(

@@ -51,12 +51,15 @@ type DraftNumberInputProps = Omit<
 > & {
   value: number | string
   onValueChange: (next: number) => void
+  /** Called instead when the field is empty, which otherwise means 0. */
+  onClear?: () => void
   selectZeroOnFocus?: boolean
 }
 
 export function DraftNumberInput({
   value,
   onValueChange,
+  onClear,
   selectZeroOnFocus = true,
   onBlur,
   onFocus,
@@ -75,7 +78,8 @@ export function DraftNumberInput({
   const handleChange = (event: ChangeEvent<HTMLInputElement>) => {
     const nextDraft = event.target.value
     setDraft(nextDraft)
-    onValueChange(parseNumberDraft(nextDraft))
+    if (onClear && nextDraft.trim() === '') onClear()
+    else onValueChange(parseNumberDraft(nextDraft))
   }
 
   const handleFocus = (event: FocusEvent<HTMLInputElement>) => {
@@ -95,6 +99,12 @@ export function DraftNumberInput({
   }
 
   const handleBlur = (event: FocusEvent<HTMLInputElement>) => {
+    if (onClear && event.currentTarget.value.trim() === '') {
+      setFocused(false)
+      onClear()
+      onBlur?.(event)
+      return
+    }
     const normalized = parseNumberDraft(event.currentTarget.value)
     setFocused(false)
     setDraft(String(normalized))

@@ -1409,19 +1409,13 @@ test('quick options and detailed settings share changes across tabs and save the
   ).not.toBeChecked()
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  const payload = put.mock.calls[0]?.[1] as {
-    setting: string
-    settings: string
-  }
+  const payload = put.mock.calls[0]?.[1] as { setting: string }
   // Switched on and off again: nothing to change.
   expect(payload).not.toHaveProperty('auto_ban')
+  expect(payload).not.toHaveProperty('settings')
   expect(JSON.parse(payload.setting)).toMatchObject({
     pass_through_body_enabled: true,
     responses_websocket_enabled: false,
-  })
-  expect(JSON.parse(payload.settings)).toMatchObject({
-    upstream_model_update_check_enabled: true,
-    upstream_model_update_auto_sync_enabled: true,
   })
 })
 
@@ -2040,6 +2034,10 @@ test('an OpenAI channel saved with the NovelAI settings saves its other settings
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  await user.click(
+    screen.getByRole('switch', { name: HIDE_UPSTREAM_BALANCE_ERRORS })
+  )
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
   const payload = put.mock.calls[0]?.[1] as { settings: string }
@@ -2496,10 +2494,7 @@ test('a NovelAI channel with an out-of-Anlas error of only spaces saves without 
   expect(requestTab).not.toHaveAccessibleName(/Configured/)
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  const payload = put.mock.calls[0]?.[1] as { settings: string }
-  expect(JSON.parse(payload.settings)).not.toHaveProperty(
-    'novelai_no_anlas_message'
-  )
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('settings')
 })
 
 test('a NovelAI channel with an out-of-Anlas error over 500 characters is not saved and shows the limit', async () => {
@@ -2909,6 +2904,9 @@ test('an OpenAI channel saved with a MiniMax voice mapping shows no voice mappin
   expect(
     screen.queryByRole('group', { name: MINIMAX_VOICE_MAPPING })
   ).not.toBeInTheDocument()
+  await user.click(
+    screen.getByRole('switch', { name: HIDE_UPSTREAM_BALANCE_ERRORS })
+  )
   const settings = await saveAndReadSettings(user)
   expect(settings).not.toHaveProperty('minimax_voice_mapping')
   expect(settings).toMatchObject({ future_option: { level: 2 } })
@@ -4428,7 +4426,7 @@ test.each([1, 14, 24, CHANNEL_TYPE_NOVELAI])(
   }
 )
 
-test('saving a channel without touching the switch writes no upstream balance error setting', async () => {
+test('saving a channel without changing its settings leaves the stored ones alone', async () => {
   editingChannel = {
     ...editingChannel,
     settings: '{"future_option":{"level":2}}',
@@ -4441,12 +4439,7 @@ test('saving a channel without touching the switch writes no upstream balance er
   await screen.findByDisplayValue('Existing channel')
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  const payload = put.mock.calls[0]?.[1] as { settings: string }
-  const settings = JSON.parse(payload.settings)
-  expect(settings).not.toHaveProperty('upstream_quota_error_mask_enabled')
-  expect(settings).not.toHaveProperty('upstream_quota_error_message')
-  expect(settings).not.toHaveProperty('upstream_quota_error_status_code')
-  expect(settings).toMatchObject({ future_option: { level: 2 } })
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('settings')
 })
 
 test('turning the switch on marks Request & Response and saves it with a trimmed Chinese message, a custom status and the other settings intact', async () => {
@@ -4678,7 +4671,10 @@ test('a channel saved with status 0 shows the default status and saves without o
   const status = screen.getByRole('spinbutton', { name: 'Status Code' })
   expect(status).toHaveValue(null)
   expect(status).toHaveAttribute('placeholder', '403')
-
+  await user.type(
+    screen.getByRole('textbox', { name: 'Error returned to users' }),
+    'busy'
+  )
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
 
   await waitFor(() => expect(put).toHaveBeenCalled())
@@ -4778,8 +4774,9 @@ async function saveAndReadSettings(
     .mockResolvedValue({ data: { success: true } })
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  const payload = put.mock.calls[0]?.[1] as { settings: string }
-  return JSON.parse(payload.settings)
+  const payload = put.mock.calls[0]?.[1] as { settings?: string }
+  // Settings that the form did not change are not sent and stay as stored.
+  return JSON.parse(payload.settings ?? editingChannel.settings ?? '{}')
 }
 
 test.each([1, 41, CHANNEL_TYPE_NOVELAI])(
@@ -5244,6 +5241,7 @@ test('a saved table with the default rows in another order and letter case count
   expect(within(limits).getByLabelText('Model #1')).toHaveValue(
     'DEEP-RESEARCH-PRO-PREVIEW-12-2025'
   )
+  await user.click(screen.getByRole('switch', { name: HIDE_FREE_TIER_ERRORS }))
   const settings = await saveAndReadSettings(user)
   expect(settings).not.toHaveProperty('gemini_free_key_model_limits')
 })
@@ -5370,6 +5368,10 @@ test('an OpenAI channel saved with free key settings, even ones a Gemini channel
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  await user.click(
+    screen.getByRole('switch', { name: HIDE_UPSTREAM_BALANCE_ERRORS })
+  )
   const settings = await saveAndReadSettings(user)
   expect(freeKeySettingsOf(settings)).toEqual({})
   expect(settings).toMatchObject({ future_option: { level: 2 } })
@@ -6708,6 +6710,9 @@ test('settings this console does not accept are dropped on load and not saved ba
     settings:
       '{"moderation_rule_presets":["gone","en-reveal-cot"],"moderation_categories":["x"],"moderation_max_chars":"x","moderation_rules":{}}',
   })
+  await user.click(
+    screen.getByRole('switch', { name: HIDE_UPSTREAM_BALANCE_ERRORS })
+  )
   const settings = await saveAndReadSettings(user)
   expect(moderationSettingsOf(settings)).toEqual({
     moderation_rule_presets: ['en-reveal-cot'],

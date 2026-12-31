@@ -842,6 +842,19 @@ function ChannelTestDialogContent({
     })
   }, [successModels])
 
+  const askToDeleteFailedModels = useCallback(() => {
+    // The server ignores an empty model list and keeps every model.
+    if (failedModels.length === models.length) {
+      toast.error(
+        t(
+          'A channel needs at least one model. Disable or delete the channel instead.'
+        )
+      )
+      return
+    }
+    setIsDeleteFailedDialogOpen(true)
+  }, [failedModels, models, t])
+
   const handleDeleteFailedModels = useCallback(async () => {
     const failed = failedModels
     if (!failed.length) {
@@ -1151,7 +1164,7 @@ function ChannelTestDialogContent({
                         <Button
                           variant='outline'
                           size='sm'
-                          onClick={() => setIsDeleteFailedDialogOpen(true)}
+                          onClick={askToDeleteFailedModels}
                         >
                           <Trash2 data-icon='inline-start' />
                           {t('Delete failed models ({{count}})', {

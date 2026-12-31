@@ -444,6 +444,70 @@ func TestUpdateChannelAuditsContentModerationChanges(t *testing.T) {
 	assert.JSONEq(t, `{"moderation_enabled":true}`, stored.OtherSettings)
 }
 
+// An edit form that was open while the upstream was checked for new models does
+// not put the old results back, and settings it leaves out stay as stored.
+func TestUpdateChannelKeepsUpstreamCheckResults(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	const routes = `"advanced_custom":{"advanced_routes":[{"incoming_path":"/v1/models","upstream_path":"/v1/models","converter":"none"}]}`
+	const results = `"upstream_model_update_last_check_time":200,"upstream_model_update_last_detected_models":["m-new"],"upstream_model_update_last_removed_models":["m-1"]`
+	const checked = `{"upstream_model_update_check_enabled":true,` + results + `,` + routes + `}`
+	for _, tc := range []struct {
+		name, settings, want string
+	}{
+		{name: "settings left out", want: checked},
+		{
+			name: "an older form changed another setting",
+			settings: `{"upstream_model_update_check_enabled":true,"upstream_model_update_ignored_models":["m-x"],` +
+				`"upstream_model_update_last_check_time":100,"upstream_model_update_last_detected_models":["m-old"],` + routes + `}`,
+			want: `{"upstream_model_update_check_enabled":true,"upstream_model_update_ignored_models":["m-x"],` + results + `,` + routes + `}`,
+		},
+		{
+			name:     "the check is turned off",
+			settings: `{"upstream_model_update_check_enabled":false,"upstream_model_update_last_detected_models":[],` + routes + `}`,
+			want:     `{"upstream_model_update_check_enabled":false,"upstream_model_update_last_detected_models":[],` + routes + `}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channel := &model.Channel{Name: "check-results", Type: constant.ChannelTypeAdvancedCustom, Key: "sk-1", Status: common.ChannelStatusEnabled,
+				Models: "m-1", Group: "default", BaseURL: common.GetPointer("https://upstream.example"), OtherSettings: checked}
+			require.NoError(t, model.DB.Create(channel).Error)
+			t.Cleanup(func() {
+				_, err := model.BatchDeleteChannels([]int{channel.Id})
+				require.NoError(t, err)
+			})
+			body := gin.H{"id": channel.Id, "type": channel.Type, "base_url": channel.BaseURL, "remark": "edited"}
+			if tc.settings != "" {
+				body["settings"] = tc.settings
+			}
+			answer := channelRequest(t, rootID, UpdateChannel, body, nil)
+			require.Equal(t, true, answer["success"], answer)
+
+			var stored model.Channel
+			require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+			assert.Equal(t, "edited", *stored.Remark)
+			assert.JSONEq(t, tc.want, stored.OtherSettings)
+		})
+	}
+
+	t.Run("a stored value that is refused today does not stop another edit", func(t *testing.T) {
+		const refused = `{"moderation_max_chars":-1}`
+		require.Error(t, (&model.Channel{OtherSettings: refused}).ValidateSettings())
+		channel := &model.Channel{Name: "check-results-old", Type: constant.ChannelTypeOpenAI, Key: "sk-1", Status: common.ChannelStatusEnabled,
+			Models: "m-1", Group: "default", OtherSettings: refused}
+		require.NoError(t, model.DB.Create(channel).Error)
+		t.Cleanup(func() {
+			_, err := model.BatchDeleteChannels([]int{channel.Id})
+			require.NoError(t, err)
+		})
+		answer := channelRequest(t, rootID, UpdateChannel, gin.H{"id": channel.Id, "type": channel.Type, "remark": "edited"}, nil)
+		require.Equal(t, true, answer["success"], answer)
+		var stored model.Channel
+		require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+		assert.Equal(t, "edited", *stored.Remark)
+		assert.JSONEq(t, refused, stored.OtherSettings)
+	})
+}
+
 // channelRequest sends one console request to handler and returns its answer.
 func channelRequest(t *testing.T, rootID int, handler gin.HandlerFunc, body any, header http.Header, params ...gin.Param) map[string]any {
 	t.Helper()

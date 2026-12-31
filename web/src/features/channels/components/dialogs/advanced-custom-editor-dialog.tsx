@@ -1337,6 +1337,9 @@ function RouteEditor({
       (option) => option.value === converter
     )?.triggerLabel || converter
   const authLabel = getOptionLabel(ADVANCED_CUSTOM_AUTH_MODE_OPTIONS, authMode)
+  // The text while it is being typed: the list has no place for the comma that
+  // the next model follows.
+  const [modelsDraft, setModelsDraft] = useState<string | null>(null)
   const modelsInputValue = route.models?.join(', ') || ''
   const parsedRouteModels = parseAdvancedCustomRouteModels(modelsInputValue)
   const isFallback = !isModelListRoute && parsedRouteModels.length === 0
@@ -1372,12 +1375,7 @@ function RouteEditor({
   }
 
   const setModelsInput = (value: string) => {
-    onChange({
-      models: value === '' ? [] : value.split(','),
-    })
-  }
-
-  const normalizeModelsInput = (value: string) => {
+    setModelsDraft(value)
     onChange({ models: parseAdvancedCustomRouteModels(value) })
   }
 
@@ -1474,9 +1472,9 @@ function RouteEditor({
           ) : (
             <>
               <Input
-                value={modelsInputValue}
+                value={modelsDraft ?? modelsInputValue}
                 onChange={(event) => setModelsInput(event.target.value)}
-                onBlur={(event) => normalizeModelsInput(event.target.value)}
+                onBlur={() => setModelsDraft(null)}
                 placeholder={
                   isFallback
                     ? t('Leave empty for fallback')
