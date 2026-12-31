@@ -34,6 +34,7 @@ import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import {
+  ENTRIES_AT_ONCE,
   findMatches,
   isJsonContainer,
   searchPattern,
@@ -42,7 +43,6 @@ import {
 import type { JsonValue } from '../types'
 
 /** Only this much is put on the page at once; the rest is a click away. */
-const ENTRIES_AT_ONCE = 50
 const CHARACTERS_AT_ONCE = 4000
 const LINES_AT_ONCE = 100
 /** Characters before a match that is far inside a long text */

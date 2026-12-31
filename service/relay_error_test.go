@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,44 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+// A record that waits for the database does not keep the request with its body,
+// which nothing counts.
+func TestWaitingRequestDetailsLetTheRequestGo(t *testing.T) {
+	const userId = 4712
+	require.NoError(t, model.DB.AutoMigrate(&model.RequestDetailUser{}, &model.RequestDetail{}))
+	require.NoError(t, model.DB.Create(&model.RequestDetailUser{UserId: userId, EnabledAt: 1}).Error)
+	require.NoError(t, model.LoadRequestDetailUsers())
+	t.Cleanup(func() {
+		assert.NoError(t, model.DB.Where("user_id = ?", userId).Delete(&model.RequestDetailUser{}).Error)
+		assert.NoError(t, model.LoadRequestDetailUsers())
+	})
+	for range requestDetailSavesAtOnce {
+		savingRequestDetails <- struct{}{}
+	}
+	gone := make(chan struct{})
+	func() {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"content":"what?"}`))
+		c.Set("id", userId)
+		runtime.AddCleanup(c.Request, func(done chan struct{}) { close(done) }, gone)
+		BeginRequestDetail(c).End(c, "", false)
+	}()
+	assert.Eventually(t, func() bool {
+		runtime.GC()
+		select {
+		case <-gone:
+			return true
+		default:
+			return false
+		}
+	}, 5*time.Second, 10*time.Millisecond)
+	assert.Len(t, pendingRequestDetails, 1, "it still waits")
+	for range requestDetailSavesAtOnce {
+		<-savingRequestDetails
+	}
+	WaitForRequestDetails(5 * time.Second)
+}
 
 // The detailed logs of many requests at once stay below a limit together. What does
 // not fit is cut off or left out, and the client gets all of his answer.

@@ -244,11 +244,15 @@ func (filter SystemTaskFilter) query() *gorm.DB {
 	return query
 }
 
-func ListSystemTasks(filter SystemTaskFilter, offset, limit int) ([]*SystemTask, int64, error) {
+// ListSystemTasks leaves out the tasks of the hidden types.
+func ListSystemTasks(filter SystemTaskFilter, offset, limit int, hidden ...string) ([]*SystemTask, int64, error) {
 	if limit <= 0 {
 		limit = 20
 	}
 	query := filter.query()
+	if len(hidden) > 0 {
+		query = query.Where("type NOT IN ?", hidden)
+	}
 	var total int64
 	if err := query.Count(&total).Error; err != nil {
 		return nil, 0, err

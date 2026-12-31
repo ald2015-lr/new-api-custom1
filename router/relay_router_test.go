@@ -8228,10 +8228,13 @@ func TestRequestDetailsLeaveMediaOut(t *testing.T) {
 // them.
 func TestRequestDetailAndLogTotalAccess(t *testing.T) {
 	db := setupRouterAuthzTest(t)
+	// Sets the quoted column names that the performance summary needs.
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
 	require.NoError(t, db.AutoMigrate(&model.SystemTaskLock{}, &model.RequestDetailUser{}, &model.RequestDetail{}, &model.Log{}, &model.LogHour{}, &model.LogHourUsage{}, &model.Channel{}, &model.QuotaData{}, &model.PerfMetric{},
 		&model.ExternalIdentityClaim{}, &model.Token{}, &model.TwoFA{}, &model.TwoFABackupCode{}, &model.AuthFlow{}, &model.PasskeyCredential{}, &model.UserOAuthBinding{}))
 	engine := newAccessTokenScopeTestEngine(t)
-	scopes := []string{"log:read", "usage:read", "user:write", "request_detail:read"}
+	scopes := []string{"log:read", "usage:read", "user:write", "request_detail:read", "ops:read"}
 	root, rootToken := createRouterTokenUser(t, db, "det-root", common.RoleRootUser, scopes...)
 	admin, adminToken := createRouterTokenUser(t, db, "det-admin", common.RoleAdminUser, scopes...)
 	deputy, deputyToken := createRouterTokenUser(t, db, "det-deputy", common.RoleAdminUser, scopes...)
@@ -8276,6 +8279,10 @@ func TestRequestDetailAndLogTotalAccess(t *testing.T) {
 	data(send(rootToken, http.MethodPut, ofUser(admin), `{"enabled":true}`), nil)
 	for body, message := range map[string]string{`{"enabled":true}`: "User does not exist", `{}`: "Invalid parameters", `{"enabled":1}`: "Invalid parameters"} {
 		assert.Contains(t, send(rootToken, http.MethodPut, ofUser(999), body).Body.String(), `"message_key":"`+message+`"`)
+	}
+	// The task that tells the other servers names nobody, but says when.
+	for credential, seen := range map[string]bool{adminToken: true, refusedToken: false} {
+		assert.Equal(t, seen, strings.Contains(send(credential, http.MethodGet, "/api/system-task/list?limit=100", "").Body.String(), "sync_request_details"))
 	}
 	save := func(userId int, requestId, modelName string, status int) int64 {
 		detail := model.RequestDetail{UserId: userId, RequestId: requestId, ModelName: modelName, StatusCode: status, CreatedAt: 1_798_000_000 + int64(status), Method: "POST"}

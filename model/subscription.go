@@ -470,8 +470,9 @@ func CountUserSubscriptionsByPlan(userId int, planId int) (int64, error) {
 		return 0, errors.New("invalid userId or planId")
 	}
 	var count int64
+	// A renewal is not another purchase.
 	if err := DB.Model(&UserSubscription{}).
-		Where("user_id = ? AND plan_id = ?", userId, planId).
+		Where("user_id = ? AND plan_id = ? AND source <> ?", userId, planId, subscriptionSourceRenewal).
 		Count(&count).Error; err != nil {
 		return 0, err
 	}
@@ -510,11 +511,11 @@ func downgradeUserGroupForSubscriptionTx(tx *gorm.DB, sub *UserSubscription, now
 	var activeSub UserSubscription
 	activeQuery := tx.Where("user_id = ? AND status = ? AND end_time > ? AND id <> ? AND upgrade_group <> ''",
 		sub.UserId, "active", now, sub.Id).
-		Order("end_time desc, id desc").
+		Order("id desc").
 		Limit(1).
 		Find(&activeSub)
 	if activeQuery.Error == nil && activeQuery.RowsAffected > 0 {
-		return "", nil
+		return passGroupOnTx(tx, sub.UserId, currentGroup, []string{upgradeGroup}, now, sub.Id)
 	}
 	// Determine the downgrade target: an explicit downgrade group takes precedence,
 	// otherwise revert to the group held before purchase (legacy behavior).
@@ -534,6 +535,24 @@ func downgradeUserGroupForSubscriptionTx(tx *gorm.DB, sub *UserSubscription, now
 		return "", err
 	}
 	return target, nil
+}
+
+// passGroupOnTx gives a user whose group came from a subscription that ended,
+// one of ended, the group of the newest one that still runs. "" when the group
+// stays.
+func passGroupOnTx(tx *gorm.DB, userId int, currentGroup string, ended []string, now int64, endedId int) (string, error) {
+	if !slices.Contains(ended, currentGroup) {
+		return "", nil
+	}
+	var groups []string
+	if err := tx.Model(&UserSubscription{}).Where("user_id = ? AND status = ? AND end_time > ? AND id <> ? AND upgrade_group <> ''", userId, "active", now, endedId).
+		Order("id desc").Pluck("upgrade_group", &groups).Error; err != nil {
+		return "", err
+	}
+	if len(groups) == 0 || slices.Contains(groups, currentGroup) {
+		return "", nil
+	}
+	return groups[0], tx.Model(&User{}).Where("id = ?", userId).Update("group", groups[0]).Error
 }
 
 func CreateUserSubscriptionFromPlanTx(tx *gorm.DB, userId int, plan *SubscriptionPlan, source string) (*UserSubscription, error) {
@@ -558,7 +577,7 @@ func createUserSubscriptionTx(tx *gorm.DB, userId int, plan *SubscriptionPlan, s
 	if plan.MaxPurchasePerUser > 0 && source != subscriptionSourceAdmin && source != subscriptionSourceRenewal {
 		var count int64
 		if err := tx.Model(&UserSubscription{}).
-			Where("user_id = ? AND plan_id = ?", userId, plan.Id).
+			Where("user_id = ? AND plan_id = ? AND source <> ?", userId, plan.Id, subscriptionSourceRenewal).
 			Count(&count).Error; err != nil {
 			return nil, err
 		}
@@ -594,7 +613,19 @@ func createUserSubscriptionTx(tx *gorm.DB, userId int, plan *SubscriptionPlan, s
 			return nil, err
 		}
 		prevGroup = earlier.PrevUserGroup
-		if currentGroup != upgradeGroup {
+		// A renewal goes on with the period before it, which still runs in its
+		// grace: a group that another plan or an administrator has given the user
+		// since stays.
+		var before UserSubscription
+		if source == subscriptionSourceRenewal && currentGroup != upgradeGroup {
+			if err := tx.Where("user_id = ? AND status = ? AND upgrade_group = ?", userId, "active", upgradeGroup).
+				Order("id desc").Limit(1).Find(&before).Error; err != nil {
+				return nil, err
+			}
+		}
+		if before.Id != 0 {
+			prevGroup = before.PrevUserGroup
+		} else if currentGroup != upgradeGroup {
 			if prevGroup == "" {
 				prevGroup = currentGroup
 			}
@@ -1386,6 +1417,12 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 	for userId := range userIds {
 		cacheGroup := ""
 		err := DB.Transaction(func(tx *gorm.DB) error {
+			var ended []string
+			if err := tx.Model(&UserSubscription{}).
+				Where("user_id = ? AND status = ? AND end_time > 0 AND end_time <= ? AND upgrade_group <> ''", userId, "active", now).
+				Pluck("upgrade_group", &ended).Error; err != nil {
+				return err
+			}
 			res := tx.Model(&UserSubscription{}).
 				Where("user_id = ? AND status = ? AND end_time > 0 AND end_time <= ?", userId, "active", now).
 				Updates(map[string]any{
@@ -1405,7 +1442,12 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 				Limit(1).
 				Find(&activeSub)
 			if activeQuery.Error == nil && activeQuery.RowsAffected > 0 {
-				return nil
+				currentGroup, err := getUserGroupByIdTx(tx, userId)
+				if err != nil {
+					return err
+				}
+				cacheGroup, err = passGroupOnTx(tx, userId, currentGroup, ended, now, 0)
+				return err
 			}
 
 			// Find the most recently expired subscription that defines a group transition
@@ -1433,7 +1475,8 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 				if upgradeGroup == "" || prevGroup == "" {
 					return nil
 				}
-				if currentGroup != upgradeGroup {
+				// The group may also be that of another plan that ended just now.
+				if currentGroup != upgradeGroup && !slices.Contains(ended, currentGroup) {
 					return nil
 				}
 				target = prevGroup

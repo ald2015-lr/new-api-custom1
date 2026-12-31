@@ -3549,7 +3549,7 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 - 用户在 Stripe 换了套餐时，按新价格对应的套餐续；找不到对应的套餐就续原来的，日志里写「Stripe 续费的价格不属于任何套餐」。涨过价、老用户还在用旧价格的，看到这条不用处理；
 - 续费的订单金额按美元实付金额记（用了优惠券就是优惠后的），其他币种按套餐价格记；
 - 在本站作废或删除用户的订阅，不会停掉 Stripe 的扣款，要到 Stripe 后台取消；
-- 用户同时有几个会改分组的套餐时，最后一个结束后回到最初的分组；
+- 用户同时有几个会改分组的套餐时，结束一个就换成还在用的那个的分组，全部结束后回到最初的分组（以前可能永远留在高级分组）。续费不会改掉另一个套餐或管理员给他的分组，也不计入「每人限购」；
 - 充值金额选项里以前存过小数的（例如 9.9），不再提供给用户，其他金额不变，日志会写出是哪几个；
 - 即梦的图片编辑接口把上游的原始回答转给用户，一张图都没有时仍按要的张数收；
 - 多密钥渠道的任务会把用到的那把密钥存进 `tasks` 表的 `private_data`（Gemini、Vertex 等渠道以前就这样）。备份这张表要和 `channels` 表一样保密。
@@ -3560,7 +3560,7 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 |---|---|
 | `model/task.go`（`InitTask`）、`service/task_polling.go`（`updateBatchTasks`） | 多密钥渠道存下提交用的密钥（会定期刷新的插件凭证除外）；成批查询按密钥或凭证账号分批，断点只记密钥的 HMAC，不要改回直接传 `ch.Key` |
 | `controller/topup_stripe.go`（`invoicePaid`）、`controller/subscription_payment_stripe.go`、`controller/payment_webhook_availability.go` | 续费处理；订阅模式不传 `CustomerCreation`；`isStripeWebhookEnabled` 不看价格 ID。上游如果自己加了续费处理，只保留一套，否则同一次扣款会续两次 |
-| `model/subscription.go` | `completeSubscriptionOrder`、`createUserSubscriptionTx`、`RenewStripeSubscription`、`FindStripePricePlan`、`quotaResetEnd`（额度重置都要用它，不能改回 `EndTime`）、限购跳过来源 `admin` 和 `renewal`。`stripeChargeGrace` 已经算进存好的到期时间，不要改数值 |
+| `model/subscription.go` | `completeSubscriptionOrder`、`createUserSubscriptionTx`、`RenewStripeSubscription`、`FindStripePricePlan`、`quotaResetEnd`（额度重置都要用它，不能改回 `EndTime`）、`passGroupOnTx`、限购跳过来源 `admin` 和 `renewal`。`stripeChargeGrace` 已经算进存好的到期时间，不要改数值 |
 | 11 个渠道的 `ConvertClaudeRequest`、`controller/relay.go` 里会 `recover()` 的 defer | 返回错误而不是 `panic`；崩溃时先退预扣再继续 |
 | `relay/channel/{gemini,jimeng,zhipu_4v,minimax,replicate,vertex}`、`relay/channel/openai/relay_image.go`、`relay/common/relay_info.go`（`DeliveredImageCount`）、`relay/compatible_handler.go`（`reserveImagenChat`，必须在参数覆盖和插件之后）、`service/billing_session.go`（`buysImages`） | 按实际张数预扣和结算 |
 | `service/quota.go`（`BoundRealtimeUsage`、`realtimeSessionQuota`）、`relay/channel/openai/relay_realtime.go` | 边用边扣和最后结算走同一个函数，不要只改一处 |
@@ -3586,7 +3586,7 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 
 - 聊天、消息、Responses、Gemini、向量、图片、音频、任务、操练场都记，包括被限流、模型不存在、没有渠道的失败请求。实时语音和 GET 请求不记；在认出是哪个用户之前就被拒绝的也不记（密钥无效、过期或额度用完，服务器过载保护）；
 - 请求是客户端发来的原文（请求插件改动之前），回答是客户端实际收到的内容；
-- 图片、音频、文件不保存，只写一句大小，例如 `[1.2 MB omitted]`。请求头和网址参数不保存，所以里面没有 API 密钥；
+- 图片、音频、文件不保存，只写一句大小，例如 `[1.2 MB omitted]`（少数客户端把 base64 按每行 76 个字符换行，这种认不出来，会当成文字保存）。请求头和网址参数不保存，所以里面没有 API 密钥；
 - 请求和回答各最多留 8 MB 文字，超出的截断并标明。
 
 **保存多久、占多少：** 7 天，每个用户只留最新的 2000 条，主节点每分钟清理一次。关掉以后已有的记录还能看到过期为止，也可以点「删除已保存的日志」马上删；删除用户时一起删。实测一次约 3 万 token 的聊天约占 56 KB，2000 条约 110 MB。

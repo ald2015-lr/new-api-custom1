@@ -77,3 +77,28 @@ export function findMatches(
   }
   return found
 }
+
+/** So many entries of an object or array are shown at once. */
+export const ENTRIES_AT_ONCE = 50
+
+/** So many entries are open at first, all levels together. */
+const OPENED_ENTRIES = 5000
+
+/**
+ * How many levels can be open at first, up to `most`: a client can nest arrays
+ * so that a few levels already have more entries than a page can hold.
+ */
+export function levelsThatFit(root: JsonValue, most: number): number {
+  let level: JsonValue[] = [root]
+  let count = 0
+  for (let depth = 0; depth < most; depth++) {
+    level = level
+      .filter(isJsonContainer)
+      .flatMap((container) =>
+        Object.values(container).slice(0, ENTRIES_AT_ONCE)
+      )
+    count += level.length
+    if (count > OPENED_ENTRIES) return depth
+  }
+  return most
+}

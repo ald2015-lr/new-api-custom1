@@ -72,6 +72,49 @@ const messages = (count: number) => ({
 
 afterEach(cleanup)
 
+describe('a body made to break the page', () => {
+  it('opens only as many levels as the page can hold', () => {
+    const nest = (depth: number): JsonValue =>
+      depth === 0 ? 1 : Array.from({ length: 20 }, () => nest(depth - 1))
+
+    const { content, view } = renderPanel(nest(4))
+
+    expect(content.querySelectorAll('*').length).toBeLessThan(60_000)
+    expect(view.getAllByRole('button').length).toBeGreaterThan(20)
+  })
+
+  it('shows the events of a stream that is nested too deeply to merge', () => {
+    const depth = 20_000
+    const input = `{"a":${'['.repeat(depth)}${']'.repeat(depth)}}`
+    const events = [
+      {
+        type: 'message_start',
+        message: { id: 'm', type: 'message', role: 'assistant', content: [] },
+      },
+      {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'tool_use', id: 't', name: 'f', input: {} },
+      },
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'input_json_delta', partial_json: input },
+      },
+      { type: 'content_block_stop', index: 0 },
+    ]
+    const text = events
+      .map(
+        (event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
+      )
+      .join('')
+
+    const { content } = renderPanel(text, { isStream: true })
+
+    expect(content).toHaveTextContent('message_start')
+  })
+})
+
 describe('the JSON of a body', () => {
   it('is indented text with the line breaks of its strings', () => {
     const { content } = renderPanel({

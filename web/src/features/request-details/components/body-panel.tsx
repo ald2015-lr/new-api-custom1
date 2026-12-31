@@ -31,6 +31,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatBytes } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
+import { levelsThatFit } from '../lib/json-search'
 import { mergeStream } from '../lib/merge-stream'
 import type { JsonValue } from '../types'
 import { JsonView, TextView } from './json-view'
@@ -60,14 +61,20 @@ export function BodyPanel(props: BodyPanelProps) {
   const [showEvents, setShowEvents] = useState(props.truncated)
   const { text, truncated } = props
   const merge = props.isStream && !showEvents
-  const json = useMemo((): { value: JsonValue; copy: string } | null => {
-    if (merge) {
-      const value = mergeStream(text)
-      return { value, copy: JSON.stringify(value, null, 2) }
-    }
-    if (props.isStream || truncated) return null
+  const json = useMemo((): {
+    value: JsonValue
+    copy: string
+    openLevels: number
+  } | null => {
+    if (!merge && (props.isStream || truncated)) return null
     try {
-      return { value: JSON.parse(text) as JsonValue, copy: text }
+      const value = merge ? mergeStream(text) : (JSON.parse(text) as JsonValue)
+      return {
+        value,
+        // Throws for what is nested too deeply, which is shown as text then.
+        copy: merge ? JSON.stringify(value, null, 2) : text,
+        openLevels: levelsThatFit(value, text.length > LARGE_TEXT ? 5 : 10),
+      }
     } catch {
       return null
     }
@@ -91,7 +98,7 @@ export function BodyPanel(props: BodyPanelProps) {
       <JsonView
         value={json.value}
         filter={shownFilter}
-        openLevels={text.length > LARGE_TEXT ? 5 : 10}
+        openLevels={json.openLevels}
       />
     )
   } else {

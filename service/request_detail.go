@@ -39,6 +39,14 @@ var (
 // the request.
 type RequestDetailRecorder struct {
 	gin.ResponseWriter
+	*requestDetailRecord
+}
+
+// requestDetailRecord is what waits for the database once the request has ended.
+// It is apart from the writer, which leads to the context of the request and so to
+// its whole body: that is not counted in requestDetailMemory and must be free by
+// then.
+type requestDetailRecord struct {
 	startedAt time.Time
 	detail    model.RequestDetail
 	request   chan requestDetailText // gets one, once the body was read
@@ -66,16 +74,15 @@ func BeginRequestDetail(c *gin.Context) *RequestDetailRecorder {
 	}
 	defer recoverRequestDetail()
 	contentType := c.Request.Header.Get("Content-Type")
-	recorder := &RequestDetailRecorder{
-		ResponseWriter: c.Writer,
-		startedAt:      time.Now(),
-		request:        make(chan requestDetailText, 1),
+	recorder := &RequestDetailRecorder{ResponseWriter: c.Writer, requestDetailRecord: &requestDetailRecord{
+		startedAt: time.Now(),
+		request:   make(chan requestDetailText, 1),
 		detail: model.RequestDetail{
 			UserId: c.GetInt("id"), RequestId: c.GetString(common.RequestIdKey),
 			Method: c.Request.Method, Path: c.Request.URL.Path, UserAgent: c.Request.UserAgent(),
 			RequestType: mediaTypeOf(contentType),
 		},
-	}
+	}}
 	recorder.response = mediaFreeText{limit: requestDetailLimit, held: &recorder.held}
 	var body io.ReadCloser
 	storage, err := common.GetBodyStorage(c)
@@ -193,23 +200,24 @@ func (r *RequestDetailRecorder) End(c *gin.Context, modelName string, panicked b
 		dropped = true
 		common.SysError(common.LogText("detailed logs: request %s is not recorded, %d others wait for the database", detail.RequestId, maxPendingRequestDetails))
 	}
+	record := r.requestDetailRecord
 	go func() {
 		defer recoverRequestDetail()
-		request := <-r.request // nothing adds to r.held from here on but save
-		defer func() { requestDetailMemory.Add(-r.held.Load()) }()
+		request := <-record.request // nothing adds to record.held from here on but save
+		defer func() { requestDetailMemory.Add(-record.held.Load()) }()
 		if dropped {
 			return
 		}
 		defer func() { <-pendingRequestDetails }()
 		savingRequestDetails <- struct{}{}
 		defer func() { <-savingRequestDetails }()
-		if err := r.save(request); err != nil {
-			common.SysError(common.LogText("detailed logs: request %s is not recorded: %v", r.detail.RequestId, err))
+		if err := record.save(request); err != nil {
+			common.SysError(common.LogText("detailed logs: request %s is not recorded: %v", record.detail.RequestId, err))
 		}
 	}()
 }
 
-func (r *RequestDetailRecorder) save(request requestDetailText) error {
+func (r *requestDetailRecord) save(request requestDetailText) error {
 	response := r.response.finish()
 	switch {
 	case r.binary:
