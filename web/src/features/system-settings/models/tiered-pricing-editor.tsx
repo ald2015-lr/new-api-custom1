@@ -74,6 +74,7 @@ import {
   createEmptyRuleGroup,
   createEmptyTimeCondition,
   getRequestRuleMatchOptions,
+  isCompleteRuleGroup,
   splitBillingExprAndRequestRules,
   tryParseRequestRuleExpr,
   type ParamHeaderCondition,
@@ -454,6 +455,7 @@ function RuleConditionRow({
           onValueChange={(value) =>
             onChange({ ...timeCond, value: String(value) })
           }
+          onClear={() => onChange({ ...timeCond, value: '' })}
           placeholder={t('Value')}
           className='w-24'
         />
@@ -648,6 +650,7 @@ function RuleGroupCard({
           onValueChange={(value) =>
             onChange({ ...group, multiplier: String(value) })
           }
+          onClear={() => onChange({ ...group, multiplier: '' })}
           className='w-32'
           placeholder='1.0'
         />
@@ -655,6 +658,13 @@ function RuleGroupCard({
           {t('Final cost = base × multiplier when conditions match')}
         </span>
       </div>
+      {!isCompleteRuleGroup(group) && (
+        <p role='alert' className='text-destructive text-sm'>
+          {t(
+            'Fill in every condition and the multiplier with valid values, or remove this rule group.'
+          )}
+        </p>
+      )}
     </div>
   )
 }
@@ -1003,6 +1013,7 @@ Important: len is NOT affected by auto-exclusion. Tier conditions should use len
 - param(path) — reads a request body JSON path (gjson syntax)
 - has(source, substr) — substring check
 - hour(tz), minute(tz), weekday(tz), month(tz), day(tz) — time functions, tz is a timezone like "Asia/Shanghai"
+- holiday("CN") — true on published days off in Beijing time, false on makeup workdays, ordinary weekends and dates outside the bundled calendar. Use a separate weekday check for weekends.
 
 ### Price Coefficients
 
@@ -1117,6 +1128,7 @@ function LlmPromptHelper({ modelName }: LlmPromptHelperProps) {
 export type TieredPricingEditorProps = {
   currency?: PricingCurrency
   modelName?: string
+  supportsImages?: boolean
   billingExpr: string
   requestRuleExpr: string
   onBillingExprChange: (next: string) => void
@@ -1134,6 +1146,7 @@ function parseTierEditorDocument(source: string): VisualBillingDocument | null {
 export const TieredPricingEditor = memo(function TieredPricingEditor({
   currency = USD_PRICING_CURRENCY,
   modelName,
+  supportsImages,
   billingExpr: currentExpr,
   requestRuleExpr: currentRequestRuleExpr,
   onBillingExprChange,
@@ -1173,10 +1186,19 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
       visualDocument ? serializeVisualBillingDocument(visualDocument) : null,
     [visualDocument]
   )
-  const invalidDraft = editorMode === 'visual' && serialized?.ok === false
+  const invalidDocument = editorMode === 'visual' && serialized?.ok === false
   const canUseVisualRules =
     !ruleExpr || tryParseRequestRuleExpr(ruleExpr) !== null
+  const invalidDraft =
+    invalidDocument ||
+    (editorMode === 'visual' &&
+      canUseVisualRules &&
+      !requestRuleGroups.every(isCompleteRuleGroup))
   const effectiveExpr = baseExpr
+  const imagePricing =
+    supportsImages && serialized?.ok
+      ? compileBillingExpression(serialized.source)
+      : null
 
   const handleDocumentChange = useCallback(
     (next: VisualBillingDocument) => {
@@ -1246,6 +1268,9 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
   const handleRuleGroupsChange = useCallback(
     (next: RequestRuleGroup[]) => {
       setRequestRuleGroups(next)
+      // An unfinished condition would be left out, and the multiplier of its
+      // group would apply to more requests. The last finished rules stay.
+      if (!next.every(isCompleteRuleGroup)) return
       const rules = buildRequestRuleExpr(next)
       setRuleExpr(rules)
       onRequestRuleExprChange(rules)
@@ -1303,6 +1328,10 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
             key={`${modelName ?? ''}:${visualDocument.source}`}
             modelName={modelName}
             document={visualDocument}
+            showImageRequestHint={
+              imagePricing?.status === 'ready' &&
+              !imagePricing.variables.has('image_count')
+            }
             currency={currency}
             issues={serialized && !serialized.ok ? serialized.issues : []}
             onChange={handleDocumentChange}
@@ -1311,7 +1340,7 @@ export const TieredPricingEditor = memo(function TieredPricingEditor({
         {editorMode === 'raw' && (
           <RawExprEditor exprString={rawExpr} onChange={handleRawChange} />
         )}
-        {invalidDraft && (
+        {invalidDocument && (
           <p role='alert' className='text-destructive text-sm'>
             {t(
               'Complete the invalid fields before saving or switching modes. The last valid expression is preserved.'

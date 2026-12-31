@@ -69,6 +69,7 @@ export interface ApiResponse<T = unknown> {
 export interface GetApiKeysParams {
   p?: number
   size?: number
+  status?: string
 }
 
 export interface GetApiKeysResponse {
@@ -87,6 +88,7 @@ export interface SearchApiKeysParams {
   token?: string
   p?: number
   size?: number
+  status?: string
 }
 
 export interface ApiKeyFormData {

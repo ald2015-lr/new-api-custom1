@@ -18,6 +18,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -82,7 +83,7 @@ func RequestPluginFetcher(plugin *jsplugin.LoadedPlugin, config json.RawMessage)
 		if err := jsplugin.ValidateServiceURL(request.URL, hosts); err != nil {
 			return jsplugin.FetchResponse{}, err
 		}
-		client, err := GetHttpClientWithProxySettings("", dto.ChannelSettings{})
+		client, err := GetVerifiedTLSHTTPClientWithProxy("")
 		if err != nil {
 			return jsplugin.FetchResponse{}, err
 		}
@@ -137,11 +138,24 @@ func sendPluginFetch(ctx context.Context, plugin *jsplugin.LoadedPlugin, client 
 	return jsplugin.FetchResponse{Status: resp.StatusCode, Headers: headers, Body: responseBody}, nil
 }
 
-// PluginCredentialHookContext is the context of a login, refresh or revoke
-// call on a channel: utils.fetch may POST, through the channel proxy, and
-// always verifies TLS whatever the channel's TLS setting is.
+// PluginCredentialHookContext is the context of a login, refresh, revoke,
+// exchangeKey or scheduled call on a channel: utils.fetch may POST through the
+// channel proxy and always verifies TLS (ignoring both channel and global
+// TLS_INSECURE_SKIP_VERIFY settings), and login/refresh may verify OIDC ID
+// tokens against allowed hosts.
 func PluginCredentialHookContext(ctx context.Context, plugin *jsplugin.LoadedPlugin, baseURL, proxy string) context.Context {
-	return jsplugin.WithFetcher(ctx, PluginFetcher(plugin, baseURL, proxy, dto.ChannelSettings{}))
+	fetcher := func(ctx context.Context, request jsplugin.FetchRequest) (jsplugin.FetchResponse, error) {
+		if err := jsplugin.ValidateRequestURL(request.URL, baseURL, plugin.Meta.AllowedHosts); err != nil {
+			return jsplugin.FetchResponse{}, err
+		}
+		client, err := GetVerifiedTLSHTTPClientWithProxy(proxy)
+		if err != nil {
+			return jsplugin.FetchResponse{}, err
+		}
+		return sendPluginFetch(ctx, plugin, client, request)
+	}
+	ctx = jsplugin.WithFetcher(ctx, fetcher)
+	return jsplugin.WithOIDCVerifier(ctx, PluginOIDCVerifier(plugin, baseURL, proxy))
 }
 
 // PluginCredentialRefresher refreshes plugin credentials with one plugin call
@@ -185,7 +199,8 @@ func refreshPluginCredentialLine(channelID, keyIndex int, used string) (string, 
 		return "", errors.New("channel key is not a plugin credential")
 	}
 	var current, storedKey, channelName string
-	multiKey, autoBan := false, false
+	var disabledChannel *model.Channel
+	disabledForLogin := false
 	needsLogin := false
 	storedElsewhere := false
 	// A refresh waits for another one of the channel at most as long as that
@@ -197,7 +212,7 @@ func refreshPluginCredentialLine(channelID, keyIndex int, used string) (string, 
 		if err != nil {
 			return err
 		}
-		channelName, multiKey, autoBan, storedKey = channel.Name, channel.ChannelInfo.IsMultiKey, channel.GetAutoBan(), channel.Key
+		channelName, storedKey = channel.Name, channel.Key
 		plugin, ok := PluginOfChannel(channel)
 		if !ok || plugin.Meta.Key != usedCredential.Plugin {
 			return fmt.Errorf("channel #%d is not bound to plugin %s", channelID, usedCredential.Plugin)
@@ -225,6 +240,13 @@ func refreshPluginCredentialLine(channelID, keyIndex int, used string) (string, 
 		next := *usedCredential
 		if result.Relogin {
 			next.NeedsLogin = true
+			if len(result.Credential) > 0 {
+				next.Data = result.Credential
+				next.Headers = map[string]string{}
+				next.Query = map[string]string{}
+				next.ExpiresAt = 0
+				next.RefreshNotBefore = 0
+			}
 		} else {
 			if result.AccountID != "" && usedCredential.AccountID != "" && result.AccountID != usedCredential.AccountID {
 				return fmt.Errorf("plugin %s refresh returned another account", plugin.Meta.Key)
@@ -236,9 +258,10 @@ func refreshPluginCredentialLine(channelID, keyIndex int, used string) (string, 
 			return err
 		}
 		// The plugin call held no channel lock, so the result replaces the
-		// line only if no login or edit replaced it meanwhile.
+		// line (and atomically applies any auto-disable on relogin) only if
+		// no login or edit replaced it meanwhile.
 		stored, err := model.UpdateChannelLocked(channelID, func(channel *model.Channel) error {
-			storedElsewhere, needsLogin = false, false // it may run again
+			storedElsewhere, needsLogin, disabledForLogin = false, false, false // it may run again
 			lines := pluginCredentialKeyLines(channel)
 			index := locatePluginCredentialLine(lines, keyIndex, used, usedCredential)
 			if index < 0 {
@@ -251,12 +274,27 @@ func refreshPluginCredentialLine(channelID, keyIndex int, used string) (string, 
 			current, needsLogin = refreshed, result.Relogin
 			lines[index] = refreshed
 			channel.Key = strings.Join(lines, "\n")
+			if result.Relogin {
+				disabledForLogin = model.SetScheduledChannelKeyStatus(channel, index, common.ChannelStatusAutoDisabled, model.ChannelStatusReasonPluginNeedsLogin)
+			}
 			return nil
 		})
 		if err != nil {
-			return err
+			// If the channel row commit already persisted the terminal relogin
+			// state and only post-commit ability sync failed, log the sync error
+			// and keep the terminal needs_login outcome so callers do not reuse
+			// the obsolete credential.
+			if stored != nil && needsLogin {
+				common.SysLog(common.LogText("failed to sync abilities after plugin credential relogin: channel_id=%d, error=%v", channelID, err))
+			} else {
+				return err
+			}
 		}
+		channelName = stored.Name
 		storedKey = stored.Key
+		if disabledForLogin {
+			disabledChannel = stored
+		}
 		return nil
 	})
 	if err != nil {
@@ -268,7 +306,18 @@ func refreshPluginCredentialLine(channelID, keyIndex int, used string) (string, 
 		model.CacheUpdateChannelKey(channelID, storedKey)
 	}
 	if needsLogin {
-		DisablePluginCredentialForLogin(channelID, channelName, multiKey, autoBan, current)
+		if disabledForLogin {
+			if disabledChannel != nil && disabledChannel.Status == common.ChannelStatusAutoDisabled {
+				CloseActiveWebSocketsForChannel(channelID, ChannelDisabledCloseReason)
+			}
+			params := map[string]any{"Name": channelName, "Id": channelID, "Reason": model.ChannelStatusReasonPluginNeedsLogin}
+			NotifyChannelWatchers(formatNotifyType(channelID, common.ChannelStatusAutoDisabled), func(lang string) (string, string) {
+				return i18n.Translate(lang, i18n.MsgChannelNotifyDisabledSubject, params), i18n.Translate(lang, i18n.MsgChannelNotifyDisabledContent, params)
+			})
+			if common.IsMasterNode && disabledChannel != nil {
+				scheduledPlugins.disabled(disabledChannel, current, time.Now())
+			}
+		}
 		return "", ErrPluginCredentialNeedsLogin
 	}
 	if credential, ok := jsplugin.ParseCredential(current); ok && credential.NeedsLogin {
@@ -393,12 +442,15 @@ func FreshPluginCredentialLine(ctx context.Context, plugin *jsplugin.LoadedPlugi
 	if !credential.ExpiresWithin(now, PluginCredentialRequestMargin) || !plugin.HasProviderHook("refresh") {
 		return line, nil
 	}
+	if !credential.ExpiresWithin(now, 0) && !credential.ProactiveRefreshAllowed(now) {
+		return line, nil
+	}
 	refreshed, err := RefreshPluginCredential(ctx, channelID, keyIndex, line)
 	if err == nil || errors.Is(err, ErrPluginCredentialNeedsLogin) {
 		return refreshed, err
 	}
 	common.SysLog(common.LogText("plugin credential refresh failed: plugin=%s channel_id=%d key_index=%d category=%s", plugin.Meta.Key, channelID, keyIndex, pluginErrorCategory(err)))
-	if credential.ExpiresWithin(now, 0) {
+	if credential.ExpiresWithin(time.Now(), 0) {
 		return "", ErrPluginCredentialRefreshFailed
 	}
 	return line, nil
@@ -412,6 +464,7 @@ func refreshedPluginCredential(stored jsplugin.Credential, result jsplugin.Crede
 	stored.Headers = result.Headers
 	stored.Query = result.Query
 	stored.ExpiresAt = result.ExpiresAt
+	stored.RefreshNotBefore = result.RefreshNotBefore
 	stored.NeedsLogin = false
 	if result.AccountID != "" {
 		stored.AccountID = result.AccountID
@@ -505,6 +558,9 @@ func RefreshExpiringPluginCredentials(now time.Time) {
 			if !ok || credential.Plugin != plugin.Meta.Key || credential.NeedsLogin || !credential.ExpiresWithin(now, window) {
 				continue
 			}
+			if !credential.ExpiresWithin(now, 0) && !credential.ProactiveRefreshAllowed(now) {
+				continue
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), pluginCredentialHookTimeout+5*time.Second)
 			_, err := RefreshPluginCredential(ctx, channel.Id, index, line)
 			cancel()
@@ -595,6 +651,16 @@ func RemovedPluginCredentialLines(before, after string) []string {
 // request. A channel without keys has an empty one, for a route that needs
 // none.
 func PluginModelListKey(ctx context.Context, channel *model.Channel, plugin *jsplugin.LoadedPlugin) (string, error) {
+	line, index, err := PluginManagementKey(channel, plugin)
+	if err != nil {
+		return "", err
+	}
+	return FreshPluginCredentialLine(ctx, plugin, channel.Id, index, line)
+}
+
+// PluginManagementKey selects the first usable key without refreshing it.
+// Keep its slot so a newly rotated credential can be checked against storage.
+func PluginManagementKey(channel *model.Channel, plugin *jsplugin.LoadedPlugin) (string, int, error) {
 	lines := pluginCredentialKeyLines(channel)
 	for index, line := range lines {
 		if status, ok := channel.ChannelInfo.MultiKeyStatusList[index]; ok && status != common.ChannelStatusEnabled {
@@ -603,18 +669,18 @@ func PluginModelListKey(ctx context.Context, channel *model.Channel, plugin *jsp
 		credential, ok := jsplugin.ParseCredential(line)
 		if !ok {
 			if key := strings.TrimSpace(line); key != "" {
-				return key, nil
+				return key, index, nil
 			}
 			continue
 		}
 		if credential.Plugin == plugin.Meta.Key && !credential.NeedsLogin {
-			return FreshPluginCredentialLine(ctx, plugin, channel.Id, index, line)
+			return line, index, nil
 		}
 	}
 	if len(lines) > 0 {
-		return "", errors.New("channel has no usable key")
+		return "", 0, errors.New("channel has no usable key")
 	}
-	return "", nil
+	return "", 0, nil
 }
 
 // CheckSubmittedPluginCredentials rejects a key an administrator submits for

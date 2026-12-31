@@ -107,22 +107,23 @@ func cachedTopupComponent(key string, compute func() (decimal.Decimal, error)) (
 
 // GetUserTopupTotal returns the user's cumulative successful top-up in top-up
 // units: online/manual top-ups (amount is stored in units, except Creem which
-// stores raw quota), plus used redemption codes when countRedemption is set.
+// stores raw quota, and token purchases that are no whole number of units, whose
+// amount is 0 and credit_quota counts), plus used redemption codes when countRedemption is set.
 // Subscription purchases are mirrored with amount 0 and do not count.
 func GetUserTopupTotal(userId int, countRedemption bool) (decimal.Decimal, error) {
 	if userId <= 0 {
 		return decimal.Zero, nil
 	}
 	total, err := cachedTopupComponent(userTopupCacheKey(userId), func() (decimal.Decimal, error) {
-		var units, creemQuota decimal.Decimal
+		var units, rawQuota decimal.Decimal
 		err := DB.Model(&TopUp{}).
-			Select("COALESCE(SUM(CASE WHEN payment_method = ? THEN 0 ELSE amount END), 0), COALESCE(SUM(CASE WHEN payment_method = ? THEN amount ELSE 0 END), 0)", PaymentMethodCreem, PaymentMethodCreem).
-			Where("user_id = ? AND status = ? AND amount > 0", userId, common.TopUpStatusSuccess).
-			Row().Scan(&units, &creemQuota)
+			Select("COALESCE(SUM(CASE WHEN payment_method = ? THEN 0 ELSE amount END), 0), COALESCE(SUM(CASE WHEN payment_method = ? THEN amount WHEN amount = 0 THEN credit_quota ELSE 0 END), 0)", PaymentMethodCreem, PaymentMethodCreem).
+			Where("user_id = ? AND status = ? AND (amount > 0 OR credit_quota > 0)", userId, common.TopUpStatusSuccess).
+			Row().Scan(&units, &rawQuota)
 		if err != nil {
 			return decimal.Zero, err
 		}
-		return units.Add(quotaToTopupUnits(creemQuota)), nil
+		return units.Add(quotaToTopupUnits(rawQuota)), nil
 	})
 	if err != nil || !countRedemption {
 		return total, err

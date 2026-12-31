@@ -373,8 +373,13 @@ func (r *freeKeyRequest) countTokens(body *freeKeyBody) (tokens int, units int, 
 // alone when it got no answer (the request then uses the local estimate).
 func (r *freeKeyRequest) callCountTokens(key geminifreekey.Key, payload []byte) (int, *freeKeyAnswer) {
 	info := r.info
+	encodedModel, ok := common.EncodeModelPath(info.UpstreamModelName)
+	if !ok {
+		// GetRequestURL refuses the request itself for this name.
+		return -1, nil
+	}
 	version := model_setting.GetGeminiVersionSetting(info.UpstreamModelName)
-	url := fmt.Sprintf("%s/%s/models/%s:countTokens", info.ChannelBaseUrl, version, info.UpstreamModelName)
+	url := fmt.Sprintf("%s/%s/models/%s:countTokens", info.ChannelBaseUrl, version, encodedModel)
 	ctx, cancel := context.WithTimeout(r.c.Request.Context(), countTokensTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))

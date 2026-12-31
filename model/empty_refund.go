@@ -855,10 +855,11 @@ type EmptyRefundTopUser struct {
 	UserId   int    `json:"user_id"`
 	Username string `json:"username"` // "" when the user is gone
 	EmptyRefundSum
-	// UsedBeforeRefunds is all the quota the user ever used. A refund of this
-	// site lowers users.used_quota, so it is added back; one of the old site
-	// never did. nil when the user is gone.
-	UsedBeforeRefunds *int64 `json:"used_before_refunds"`
+	// UsedBeforeRefunds is all the quota the user ever used, an *int64. A refund
+	// of this site lowers users.used_quota, so it is added back; one of the old
+	// site never did. The pointer is nil when the user is gone (null in JSON);
+	// without a pointer the field is left out, for readers who may not see it.
+	UsedBeforeRefunds any `json:"used_before_refunds,omitempty" gorm:"-"`
 }
 
 // EmptyRefundOverview sums the refunds that were not taken back and names the
@@ -950,9 +951,11 @@ func GetEmptyRefundOverview(now int64) (*EmptyRefundOverview, error) {
 		}
 	}
 	for _, row := range top {
+		var used *int64
 		if row.UsedQuota != nil {
-			row.UsedBeforeRefunds = common.GetPointer(*row.UsedQuota + row.SiteQuota)
+			used = common.GetPointer(*row.UsedQuota + row.SiteQuota)
 		}
+		row.UsedBeforeRefunds = used
 		list := parts[row.Part].top
 		*list = append(*list, row.EmptyRefundTopUser)
 	}

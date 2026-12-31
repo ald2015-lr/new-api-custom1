@@ -77,9 +77,12 @@ func lookupResetAccount(email string) *model.User {
 // request; record writes its audit row.
 type passwordResetRequest struct {
 	email        string
+	origin       model.AuditLog // the request, for the row of the worker
+	lang         string         // the language the request states, for a user without one
+	host         string         // the Host header
 	user         *model.User
-	outcome      string // sent, not_registered, send_failed, cooldown, daily_limit, captcha_failed, invalid_email
-	detail       string // send_failed only: smtp_error, store_error, email_ambiguous, lookup_error
+	outcome      string // sent, not_registered, send_failed, cooldown, daily_limit, captcha_failed, invalid_email, privileged_review_required
+	detail       string // send_failed only: smtp_error, store_error, email_ambiguous, lookup_error, busy, password_login_off
 	code         string // refusal code
 	waitSeconds  int64
 	linkID       int64  // the stored link (sent, or send_failed with smtp_error)
@@ -88,6 +91,15 @@ type passwordResetRequest struct {
 	requestHost  string
 }
 
+// auditOrigin are the columns of an audit row that describe its request, for
+// a row that is written after the request was answered. That row is written
+// without the Gin context, which belongs to another request by then.
+func auditOrigin(c *gin.Context) model.AuditLog {
+	return model.AuditLog{RequestId: c.GetString(common.RequestIdKey), AuthMethod: "session", Ip: c.ClientIP(),
+		UserAgent: c.Request.UserAgent(), Method: c.Request.Method, Route: c.FullPath()}
+}
+
+// record writes the row; c is nil once the request has been answered.
 func (request *passwordResetRequest) record(c *gin.Context) {
 	if request.outcome == "" {
 		return
@@ -98,7 +110,6 @@ func (request *passwordResetRequest) record(c *gin.Context) {
 		user = lookupResetAccount(request.email)
 	}
 	params := map[string]any{"outcome": request.outcome}
-	other := model.AuditOther{UserAgent: c.Request.UserAgent()}
 	newAuditTypedValue(request.email, auditEmailMaxRunes, isAddress).apply("email", params)
 	if request.detail != "" {
 		params["detail"] = request.detail
@@ -115,7 +126,15 @@ func (request *passwordResetRequest) record(c *gin.Context) {
 	if request.linkHost != "" {
 		params["link_host"], params["request_host"] = request.linkHost, request.requestHost
 	}
-	recordAuthGuardAudit(c, user, "user.password_reset_request", params, other, request.outcome == "sent")
+	action := "user.password_reset_request"
+	row := request.origin
+	row.Category, row.Action, row.Content = model.AuditCategoryLogin, action, auditContentEN(action, params)
+	row.Other = model.AuditOther{UserAgent: row.UserAgent, Op: &model.AuditOperation{Action: action, Params: params}}
+	row.ActorRole, row.Success = common.RoleCommonUser, request.outcome == "sent"
+	if user != nil && user.Id > 0 {
+		row.UserId, row.Username, row.ActorRole = user.Id, user.Username, user.Role
+	}
+	model.RecordAuditLog(c, row)
 }
 
 // recordPasswordResetAudit writes the row of one POST /api/user/reset

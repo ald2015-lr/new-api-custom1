@@ -58,7 +58,8 @@ func TestObserveStreamChoicesDedupesFunctionCallNames(t *testing.T) {
 // Every handler of a chat or Responses answer counts the calls the client has
 // to run for the usage log: once each, although a stream brings them in pieces
 // and names them again in its final response, without the tools the upstream
-// ran itself, and without billing a call it did not bill before.
+// ran itself. A call is billed once by its price, whatever format the answer is
+// converted to.
 func TestHandlersCountClientToolCallsOnce(t *testing.T) {
 	oldMode, oldTimeout := gin.Mode(), constant.StreamingTimeout
 	gin.SetMode(gin.TestMode)
@@ -127,14 +128,14 @@ func TestHandlersCountClientToolCallsOnce(t *testing.T) {
 		{"chat stream", chatStream, true, OaiStreamHandler, 3, map[string]int{"lookup_order": 1}},
 		{"legacy chat", legacy, false, OpenaiHandler, 1, map[string]int{}},
 		{"legacy chat stream", legacyStream, true, OaiStreamHandler, 1, map[string]int{}},
-		{"chat to responses", chat, false, OaiChatToResponsesHandler, 3, map[string]int{}},
-		{"chat to responses stream", chatStream, true, OaiChatToResponsesStreamHandler, 3, map[string]int{}},
+		{"chat to responses", chat, false, OaiChatToResponsesHandler, 3, map[string]int{"lookup_order": 1}},
+		{"chat to responses stream", chatStream, true, OaiChatToResponsesStreamHandler, 3, map[string]int{"lookup_order": 1}},
 		{"responses", responses, false, OaiResponsesHandler, 3, searched},
 		{"responses stream", responsesStream, true, OaiResponsesStreamHandler, 3, searched},
-		{"responses stream with the items in its final event only", finalOnly, true, OaiResponsesStreamHandler, 3, map[string]int{}},
-		{"responses to chat", responses, false, OaiResponsesToChatHandler, 3, map[string]int{}},
-		{"responses to chat buffered", responsesStream, false, OaiResponsesToChatBufferedStreamHandler, 3, map[string]int{}},
-		{"responses to chat stream", responsesStream, true, OaiResponsesToChatStreamHandler, 3, map[string]int{}},
+		{"responses stream with the items in its final event only", finalOnly, true, OaiResponsesStreamHandler, 3, searched},
+		{"responses to chat", responses, false, OaiResponsesToChatHandler, 3, searched},
+		{"responses to chat buffered", responsesStream, false, OaiResponsesToChatBufferedStreamHandler, 3, searched},
+		{"responses to chat stream", responsesStream, true, OaiResponsesToChatStreamHandler, 3, searched},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _, resp, info := newResponsesChatTestContext(t, tc.body, tc.stream)

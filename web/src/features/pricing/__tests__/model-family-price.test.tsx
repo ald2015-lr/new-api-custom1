@@ -42,7 +42,12 @@ import {
   VariantPrice,
 } from '../components/model-family-price'
 import { ModelVariantList } from '../components/model-variant-list'
-import { getSplitPriceGroups, hasCachedPrice } from '../lib/model-family'
+import { SORT_OPTIONS } from '../constants'
+import {
+  getSplitPriceGroups,
+  hasCachedPrice,
+  sortModelFamilies,
+} from '../lib/model-family'
 import type { ModelFamily } from '../lib/model-variants'
 import type { BillingUsageSchema, PricingModel } from '../types'
 import { familiesOf, LEGACY } from './model-square-test-utils'
@@ -576,5 +581,102 @@ describe('models that ordinary requests pay at the model-level price', () => {
       'default$0.04 / request',
       'vip$0.08 / request',
     ])
+  })
+})
+
+describe('providers that serve different groups', () => {
+  const seconds = { seconds: { type: 'number', unit: 'second' } } as const
+
+  /** `default` pays Cheap, `vip` pays Dear, and nobody quotes `trial`. */
+  function perGroup(name: string) {
+    return model(name, {
+      enable_groups: ['default', 'trial', 'vip'],
+      group_ratio: { default: 1, trial: 1.5, vip: 2 },
+      billing_usage_schema: seconds,
+      billing_plugin_variants: [
+        { key: 'cheap', group: 'default', price: 0.1 },
+        { key: 'dear', group: 'vip', price: 0.2 },
+      ].map(({ key, group, price }) => ({
+        plugin_key: key,
+        plugin_name: key,
+        enable_groups: [group],
+        billing_expr: `tier("base", u("seconds") * ${price})`,
+        billing_usage_schema: seconds,
+      })),
+    })
+  }
+  const chips = () =>
+    screen.getAllByRole('listitem').map((chip) => chip.textContent)
+
+  it('prices each group of a line by its own provider and says where there is no price', () => {
+    renderWithI18n(
+      <FamilyLinePrices
+        family={familyOf(perGroup('vid'), perGroup('vid-thinking'))}
+        layout='chips'
+      />
+    )
+    expect(chips()).toEqual([
+      'defaultfrom $0.1 / s',
+      'trialNo available price',
+      'vipfrom $0.4 / s',
+    ])
+  })
+
+  it('compares variants after applying the ratio of a provider once', () => {
+    const cheaper = {
+      ...perGroup('vid'),
+      enable_groups: ['default', 'vip'],
+      group_ratio: { default: 3, vip: 1.5 },
+    }
+    const dearer = {
+      ...perGroup('vid-thinking'),
+      enable_groups: ['default', 'vip'],
+      group_ratio: { default: 1, vip: 1 },
+      billing_mode: 'tiered_expr',
+      billing_expr: 'tier("base", u("seconds") * 0.35)',
+      billing_plugin_variants: undefined,
+    }
+    renderWithI18n(
+      <FamilyLinePrices family={familyOf(cheaper, dearer)} layout='chips' />
+    )
+    expect(screen.getByRole('listitem')).toHaveTextContent('from $0.3 / s')
+  })
+
+  it('shows a variant the price of the selected group', () => {
+    const listed = perGroup('vid')
+    const { rerender } = renderWithI18n(
+      <VariantPrice model={listed} options={{ selectedGroup: 'vip' }} />
+    )
+    expect(screen.getByText(/\$0\.4/)).toBeVisible()
+    rerender(
+      <I18nextProvider i18n={i18n}>
+        <VariantPrice model={listed} options={{ selectedGroup: 'trial' }} />
+      </I18nextProvider>
+    )
+    expect(screen.getByText('No available price')).toBeVisible()
+  })
+
+  it('sorts families from high to low by the provider of the selected group', () => {
+    const vid = familyOf(perGroup('vid'), perGroup('vid-thinking'))
+    const other = familyOf(
+      model('img', { quota_type: 1, model_price: 0.15 }),
+      model('img-thinking', { quota_type: 1, model_price: 0.15 })
+    )
+    for (const { model: listed } of vid.variants) {
+      for (const variant of listed.billing_plugin_variants ?? []) {
+        variant.billing_usage_examples = [
+          { label: '1s', facts: { seconds: 1 } },
+        ]
+      }
+    }
+    const order = (group: string) =>
+      sortModelFamilies(
+        [vid, other],
+        SORT_OPTIONS.REQUEST_PRICE_HIGH,
+        undefined,
+        group
+      ).map((family) => family.title)
+    expect(order('default')).toEqual([other.title, vid.title])
+    expect(order('vip')).toEqual([vid.title, other.title])
   })
 })

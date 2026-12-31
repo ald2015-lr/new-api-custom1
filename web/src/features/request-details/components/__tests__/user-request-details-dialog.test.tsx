@@ -359,7 +359,7 @@ it('deletes the saved requests once that is confirmed', async () => {
   const page = await openDialog(ROLE.SUPER_ADMIN)
   await entries()
   const done = vi.spyOn(toast, 'success').mockReturnValue('toast')
-  const remove = vi.spyOn(api, 'delete').mockImplementation(async () => {
+  const remove = vi.spyOn(api, 'post').mockImplementation(async () => {
     page.server.users = [{ ...recorded, records: 0, latest_at: 0 }]
     page.server.list = () => ({ items: [], next: 0 })
     return { data: { success: true, data: { deleted: 2 } } }
@@ -379,7 +379,9 @@ it('deletes the saved requests once that is confirmed', async () => {
   await waitFor(() =>
     expect(done).toHaveBeenCalledWith('Deleted detailed logs: 2')
   )
-  expect(remove).toHaveBeenCalledWith('/api/request_details/users/7/records')
+  expect(remove).toHaveBeenCalledWith(
+    '/api/request_details/users/7/records/delete'
+  )
   expect(
     await page.dialog.findByText('Waiting for the first request')
   ).toBeVisible()

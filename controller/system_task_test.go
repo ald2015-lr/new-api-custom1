@@ -877,7 +877,7 @@ func TestFingerprintAuditHandlers(t *testing.T) {
 				require.NoError(t, db.Create(live).Error)
 				require.NoError(t, db.Model(&model.FpAuditAccount{}).Where("id = ?", firstID).Update("token_id", live.Id).Error)
 				firstAccount.TokenId = live.Id
-				view, err := fingerprintAuditAccountView(firstAccount)
+				view, err := fingerprintAuditAccountView(firstAccount, true)
 				require.NoError(t, err)
 				assert.True(t, view.OldTokenLive)
 				r = call(CheckFingerprintAuditAccount, http.MethodPost, `{}`, firstID)

@@ -11,14 +11,18 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaymode "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/tokenkit"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -216,7 +220,6 @@ func TestGeminiChatStreamHandlerClaudeEndsTheMessageAfterTheLastFrame(t *testing
 func TestGeminiChatHandlerCompletionTokensExcludeToolUsePromptTokens(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
@@ -324,7 +327,6 @@ func TestGeminiStreamHandlerCompletionTokensExcludeToolUsePromptTokens(t *testin
 func TestGeminiTextGenerationHandlerPromptTokensIncludeToolUsePromptTokens(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3-flash-preview:generateContent", nil)
 
@@ -374,7 +376,6 @@ func TestGeminiTextGenerationHandlerPromptTokensIncludeToolUsePromptTokens(t *te
 func TestGeminiChatHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
@@ -482,7 +483,6 @@ func TestGeminiStreamHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *t
 func TestGeminiTextGenerationHandlerUsesEstimatedPromptTokensWhenUsagePromptMissing(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-3-flash-preview:generateContent", nil)
 
@@ -532,7 +532,6 @@ func TestGeminiTextGenerationHandlerUsesEstimatedPromptTokensWhenUsagePromptMiss
 func TestGeminiChatHandlerMissingUsageMetadataBuildsEstimatedBillingUsage(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
@@ -639,7 +638,6 @@ func TestGeminiStreamHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *
 func TestGeminiChatHandlerPromptOnlyUsageMetadataEstimatesCompletionTokens(t *testing.T) {
 	t.Parallel()
 
-	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 
@@ -1185,6 +1183,31 @@ func TestGeminiStreamHandlersReportCutUpstream(t *testing.T) {
 		assert.Equal(t, string(relaycommon.ResponseOutcomeCompleted), info.StreamStatus.ResponseOutcome())
 	})
 
+	// Some upstreams put a finish reason on every frame: the text after the
+	// first one still reaches the client, and the stream ends once.
+	for _, format := range []types.RelayFormat{types.RelayFormatOpenAI, types.RelayFormatClaude, types.RelayFormatOpenAIResponses} {
+		t.Run("finish on every frame "+string(format), func(t *testing.T) {
+			early := strings.Replace(partial, `"index":0`, `"finishReason":"STOP","index":0`, 1)
+			_, usage, apiErr, _, recorder := run(t, format, early, finished)
+			require.Nil(t, apiErr)
+			assert.Equal(t, 2, usage.CompletionTokens)
+			got := recorder.Body.String()
+			first, last := strings.Index(got, `"hel"`), strings.Index(got, `"lo"`)
+			require.NotEqual(t, -1, first, got)
+			assert.Less(t, first, last, got)
+			switch format {
+			case types.RelayFormatOpenAI:
+				assert.Less(t, last, strings.LastIndex(got, `"finish_reason":"stop"`), got)
+				assert.True(t, strings.HasSuffix(got, "data: [DONE]\n\n"), got)
+			case types.RelayFormatClaude:
+				assert.Equal(t, 1, strings.Count(got, "event: message_stop\n"), got)
+				assert.Less(t, last, strings.Index(got, "event: message_delta\n"), got)
+			default:
+				assert.Equal(t, 1, strings.Count(got, "event: response.completed\n"), got)
+			}
+		})
+	}
+
 	t.Run("claude cut", func(t *testing.T) {
 		info, _, apiErr, _, recorder := run(t, types.RelayFormatClaude, partial)
 		require.Nil(t, apiErr)
@@ -1209,18 +1232,50 @@ func TestGeminiStreamHandlersReportCutUpstream(t *testing.T) {
 		assert.Equal(t, "data: "+partial+"\n\ndata: "+finished+"\n\n", recorder.Body.String())
 	})
 
-	t.Run("in-band error", func(t *testing.T) {
-		info, _, apiErr, c, recorder := run(t, types.RelayFormatGemini, partial, inBand)
-		require.NotNil(t, apiErr, "the error envelope must not be swallowed")
-		assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
-		assert.Equal(t, "The model is overloaded.", apiErr.Error())
-		assert.Equal(t, http.StatusServiceUnavailable, info.StreamStatus.OutcomeSnapshot().ErrorStatus)
-		assert.Equal(t, "data: "+partial+"\n\n", recorder.Body.String(), "the stream stops at the error without an ending of its own")
+	// A failure the upstream reports inside the stream. Before any output the
+	// attempt fails as a whole: it is refunded, and another channel may answer
+	// while nothing reached the client. After output the client keeps what it
+	// got, gets the error once and pays.
+	const promptOnly = `{"usageMetadata":{"promptTokenCount":4,"totalTokenCount":4},"modelVersion":"gemini-2.5-flash"}`
+	for format, failure := range map[types.RelayFormat]string{
+		types.RelayFormatGemini:          `data: {"error":`,
+		types.RelayFormatOpenAI:          `data: {"error":`,
+		types.RelayFormatClaude:          "event: error\n",
+		types.RelayFormatOpenAIResponses: "event: response.failed\n",
+	} {
+		t.Run("in-band error "+string(format), func(t *testing.T) {
+			_, _, apiErr, _, recorder := run(t, format, inBand)
+			require.NotNil(t, apiErr, "the error envelope must not be swallowed")
+			assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+			assert.Equal(t, "The model is overloaded.", apiErr.Error())
+			assert.False(t, types.IsSkipRetryError(apiErr))
+			assert.Empty(t, recorder.Body.String())
 
-		// What the relay error writer then sends to the client.
-		helper.WriteStreamError(c, info.RelayFormat, apiErr)
-		assert.True(t, strings.HasSuffix(recorder.Body.String(), `data: {"error":{"code":503,"message":"The model is overloaded.","status":"UNAVAILABLE"}}`+"\n\n"), recorder.Body.String())
-	})
+			_, _, apiErr, c, recorder := run(t, format, promptOnly, inBand)
+			require.NotNil(t, apiErr, "a prompt without an answer is not charged")
+			if c.Writer.Written() {
+				sent := recorder.Body.String()
+				helper.StreamErrorData(c, format, apiErr) // what the relay does next
+				if format == types.RelayFormatOpenAIResponses {
+					assert.Equal(t, sent, recorder.Body.String(), "the client already got response.failed")
+				}
+			}
+
+			info, usage, apiErr, _, recorder := run(t, format, partial, inBand)
+			require.Nil(t, apiErr)
+			assert.Equal(t, 4, usage.PromptTokens)
+			assert.Positive(t, usage.CompletionTokens, "the delivered output is billed")
+			assert.True(t, info.StreamStatus.ResponseFailed())
+			assert.Equal(t, http.StatusServiceUnavailable, info.StreamStatus.OutcomeSnapshot().ErrorStatus)
+			got := recorder.Body.String()
+			assert.Contains(t, got, `"hel"`)
+			assert.Equal(t, 1, strings.Count(got, failure), got)
+			assert.NotContains(t, got, "upstream_stream_interrupted")
+			assert.NotContains(t, got, "message_stop")
+			assert.NotContains(t, got, "response.completed")
+			assert.NotContains(t, got, `"finish_reason":"stop"`)
+		})
+	}
 
 	// A blocked prompt is one chunk with promptFeedback and no candidate:
 	// Gemini's complete answer, which every dialect still ends normally.
@@ -1382,6 +1437,44 @@ func TestGeminiChatHandlerReturnsAnswersWithoutCandidatesAsErrors(t *testing.T) 
 	}
 }
 
+// Gemini ends an answer for reasons of its own, which counts as a failure, but
+// the client has the answer: a Claude client gets the usual ending.
+func TestGeminiAnswerWithAMalformedCallEndsForClaudeClients(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatClaude, IsStream: true, DisablePing: true, StartTime: time.Now(), OriginModelName: "gemini-2.5-flash", ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"}}
+	body := `data: {"candidates":[{"index":0,"content":{"role":"model","parts":[{"text":"Hello"}]}}]}` + "\n\n" +
+		`data: {"candidates":[{"index":0,"finishReason":"MALFORMED_FUNCTION_CALL"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4}}` + "\n\n"
+
+	_, apiErr := GeminiChatStreamHandler(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))})
+
+	require.Nil(t, apiErr)
+	assert.Equal(t, 1, strings.Count(recorder.Body.String(), "event: message_stop\n"), recorder.Body.String())
+	assert.NotContains(t, recorder.Body.String(), "event: error\n")
+}
+
+// A native client gets such an error as an error too: it is refunded and another
+// channel may answer.
+func TestGeminiNativeHandlerReturnsAnErrorBodyAsAnError(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-flash:generateContent", nil)
+	info := &relaycommon.RelayInfo{RelayFormat: types.RelayFormatGemini, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-2.5-flash"}}
+
+	usage, apiErr := GeminiTextGenerationHandler(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"error":{"code":503,"message":"The model is overloaded.","status":"UNAVAILABLE"}}`))})
+
+	require.NotNil(t, apiErr)
+	assert.Nil(t, usage)
+	assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+	assert.Equal(t, "The model is overloaded.", apiErr.Error())
+	assert.Empty(t, recorder.Body.String())
+}
+
 // A 200 without candidates counts for the model status as a call Gemini
 // answered only when its body is a Gemini answer (usageMetadata, no error
 // member); an error object or an empty object that a proxy answered with 200
@@ -1481,14 +1574,16 @@ func TestGeminiFilteredAnswersRecordTheReason(t *testing.T) {
 			for _, finishReason := range []string{"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION"} {
 				reason, info := run(t, tc.handle, tc.format, tc.stream, answer(finishReason))
 				assert.Equal(t, "gemini_finish_reason="+finishReason, reason)
-				assert.Equal(t, tc.stream, info.PerformanceBusinessRejection)
+				assert.True(t, info.PerformanceBusinessRejection, finishReason)
 				assert.Equal(t, perfmetrics.OutcomeSuccess, perfmetrics.ClassifyRelayOutcome(context.Background(), info, nil))
 			}
-			for _, finishReason := range []string{"STOP", "MAX_TOKENS"} {
+			// Any finish reason is an answer of the model, also one of a
+			// generation that failed (MALFORMED_FUNCTION_CALL and the like).
+			for _, finishReason := range []string{"STOP", "MAX_TOKENS", "MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL", "NO_IMAGE", "IMAGE_OTHER"} {
 				reason, info := run(t, tc.handle, tc.format, tc.stream, answer(finishReason))
 				assert.Empty(t, reason, finishReason)
 				assert.False(t, info.PerformanceBusinessRejection, finishReason)
-				assert.Equal(t, perfmetrics.OutcomeSuccess, perfmetrics.ClassifyRelayOutcome(context.Background(), info, nil))
+				assert.Equal(t, perfmetrics.OutcomeSuccess, perfmetrics.ClassifyRelayOutcome(context.Background(), info, nil), finishReason)
 			}
 			if !tc.stream {
 				return
@@ -1685,4 +1780,122 @@ func TestGeminiStreamHandlersAssembleStreamedFunctionCallArguments(t *testing.T)
 			})
 		}
 	}
+}
+
+type geminiStreamCancelOnClose struct {
+	io.Reader
+	cancel context.CancelFunc
+}
+
+func (s geminiStreamCancelOnClose) Close() error {
+	s.cancel()
+	return nil
+}
+
+func TestNativeImageQuotaAtSettlement(t *testing.T) {
+	previous := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previous })
+
+	const image = `{"inlineData":{"mimeType":"image/png","data":"aQ=="}}`
+	const draft = `{"thought":true,"inlineData":{"mimeType":"image/jpeg","data":"YQ=="}}`
+	const empty = `{"inlineData":{"mimeType":"image/png","data":" "}}`
+	const pattern = `{"candidates":[{"content":{"parts":[%s]}}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":8,"totalTokenCount":10}}`
+	const expr = `tier("render", fixed(0.01)) * image_count`
+	frame := fmt.Sprintf(pattern, image)
+	mixed := fmt.Sprintf(pattern, strings.Join([]string{image, draft, empty, image, image}, ","))
+	const end = "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n"
+	single := "data: " + frame + "\n\n"
+	for _, tc := range []struct {
+		name     string
+		body     string
+		reserved int
+		want     int
+	}{
+		{"metadata does not hide rendered images", mixed, 1, 15000},
+		{"only drafts and placeholders", fmt.Sprintf(pattern, draft+","+empty), 2, 10000},
+		{"untrusted excess", fmt.Sprintf(pattern, strings.Repeat(image+",", dto.MaxImageN)+image), 2, 10000},
+		{"no token metadata", geminiInlineFrame("image/jpeg", "Zg=="), 3, 5000},
+		{"complete stream", single + single + end, 3, 10000},
+		{"done marker", single + "data: [DONE]\n\n", 2, 5000},
+		{"cut short", single, 2, 10000},
+		{"cut after additional output", single + single, 1, 10000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/test:generateContent", nil)
+			info := &relaycommon.RelayInfo{
+				RelayMode: relaymode.RelayModeGemini, IsStream: strings.HasPrefix(tc.body, "data:"),
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"},
+				TieredBillingSnapshot: &billingexpr.BillingSnapshot{
+					BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
+					QuotaPerUnit: 500000, GroupRatio: 1, EstimatedImageCount: new(tc.reserved),
+				},
+			}
+			_, apiErr := new(Adaptor).DoResponse(c, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(tc.body))}, info)
+			require.Nil(t, apiErr)
+			ok, cost, result := service.TryTieredSettle(info, billingexpr.TokenParams{})
+			require.True(t, ok)
+			require.NotNil(t, result)
+			assert.Equal(t, tc.want, cost)
+			assert.Equal(t, tc.reserved, info.RequestedImageCount())
+			assert.Contains(t, w.Body.String(), "inlineData")
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		first    string
+		reserved int
+		want     int
+	}{
+		{"disconnect keeps reservation after buffered DONE", frame, 3, 15000},
+		{"disconnect charges additional images already seen", mixed, 1, 15000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1beta/models/test:streamGenerateContent", nil)
+			info := &relaycommon.RelayInfo{
+				RelayMode: relaymode.RelayModeGemini, IsStream: true,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"},
+				TieredBillingSnapshot: &billingexpr.BillingSnapshot{
+					BillingMode: "tiered_expr", ExprString: expr, ExprHash: billingexpr.ExprHashString(expr),
+					QuotaPerUnit: 500000, GroupRatio: 1, EstimatedImageCount: new(tc.reserved),
+				},
+			}
+			body := "data: " + tc.first + "\n\n" + single + single + "data: [DONE]\n\n"
+			resp := &http.Response{Body: geminiStreamCancelOnClose{strings.NewReader(body), cancel}}
+			_, apiErr := geminiStreamHandler(c, info, resp, func(string, *dto.GeminiChatResponse) bool {
+				// Stall the first write until the scanner has buffered the rest and closed the upstream.
+				<-ctx.Done()
+				return false
+			})
+			require.Nil(t, apiErr)
+			ok, cost, _ := service.TryTieredSettle(info, billingexpr.TokenParams{})
+			require.True(t, ok)
+			assert.Equal(t, tc.want, cost)
+		})
+	}
+
+	t.Run("flat price stays per request", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/test:generateContent", nil)
+		info := &relaycommon.RelayInfo{RelayMode: relaymode.RelayModeGemini, ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"}}
+		info.PriceData.UsePrice = true
+		_, err := GeminiTextGenerationHandler(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(mixed))})
+		require.Nil(t, err)
+		assert.NotContains(t, info.PriceData.OtherRatios(), "n")
+	})
+	t.Run("conversion can discard image candidates", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := newGeminiResponsesRelayInfo(false)
+		info.TieredBillingSnapshot = &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", EstimatedImageCount: new(1)}
+		_, err := GeminiResponsesHandler(c, info, &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(mixed))})
+		require.Nil(t, err)
+		assert.Nil(t, info.BillingImageCount)
+	})
 }

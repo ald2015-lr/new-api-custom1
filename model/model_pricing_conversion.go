@@ -531,7 +531,11 @@ func ConvertAllModelPricing(dryRun bool, expected map[string]string) (*ModelPric
 	if err != nil {
 		return nil, err
 	}
-	snapshot, err := stored.snapshot(nil)
+	g, scopes, err := currentPricingScopes()
+	if err != nil {
+		return nil, err
+	}
+	snapshot, err := stored.snapshot(nil, g, scopes)
 	if err != nil {
 		return nil, err
 	}

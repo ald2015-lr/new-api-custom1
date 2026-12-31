@@ -236,6 +236,7 @@ export function Footer(props: FooterProps) {
             {/* The footer is a site setting administrators edit; it is
                 sanitized like the notice so it cannot run script for root. */}
             <HtmlContent
+              variant='embedded'
               content={footerHtml}
               className='custom-footer text-muted-foreground min-w-0 text-center text-sm sm:text-left'
             />

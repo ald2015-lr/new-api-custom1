@@ -35,6 +35,8 @@ import type {
 import { toIntlLocale } from '@/i18n/languages'
 import { canSeeSiteTotals } from '@/lib/admin-permissions'
 import { formatCompactNumber, formatNumber, formatQuota } from '@/lib/format'
+import { handleServerError } from '@/lib/handle-server-error'
+import { requireServerSuccess } from '@/lib/server-error-message'
 import { computeTimeRange } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
@@ -93,12 +95,13 @@ export function LogStatCards(props: LogStatCardsProps) {
     void getUserQuotaDates(buildQueryParams(timeRange, filters), allUsers)
       .then((res) => {
         if (abortController.signal.aborted) return
-        const data = res?.data || []
+        const data = requireServerSuccess(res).data || []
         setStats(calculateDashboardStats(data))
         onDataUpdate?.(data, false)
       })
-      .catch(() => {
+      .catch((loadError: unknown) => {
         if (abortController.signal.aborted) return
+        handleServerError(loadError)
         setStats(null)
         setError(true)
         onDataUpdate?.([], false)

@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -28,18 +29,9 @@ func OaiChatToResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 	}
 
 	var chatResp dto.OpenAITextResponse
-	if err := common.Unmarshal(body, &chatResp); err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	if apiErr := decodeChatResponse(c, info, resp.StatusCode, body, &chatResp); apiErr != nil {
+		return nil, apiErr
 	}
-	if oaiError := chatResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
-	}
-
-	info.ObserveResponseModel(chatResp.Model)
-	for _, choice := range chatResp.Choices {
-		noteRejectedFinish(c, choice.FinishReason)
-	}
-	CountClientTools(info, chatResp.Choices)
 	if responseID := helper.GetResponseID(c); responseID != "" {
 		chatResp.Id = responseID
 	}
@@ -86,7 +78,6 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	// upstreamFailure is the upstream or conversion failure the client was
 	// told about with response.failed.
 	var upstreamFailure *types.NewAPIError
-	seenToolCalls := make(map[string]struct{})
 
 	sendEvent := func(event relayconvert.ChatToResponsesStreamEvent) bool {
 		data, err := common.Marshal(event.Payload)
@@ -107,78 +98,67 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		}
 		return true
 	}
-	failResponsesStream := func(err error) bool {
-		failureResults, handled := state.FailResponsesStream("server_error", err.Error(), "")
-		if !handled {
-			return false
+	// failResponsesStream ends the stream with the upstream or conversion
+	// failure apiErr. The client of a started stream gets response.failed, so
+	// the request is never retried. While nothing reached the client, the
+	// attempt fails as a whole and another channel may answer.
+	failResponsesStream := func(apiErr *types.NewAPIError) {
+		if !c.Writer.Written() {
+			streamErr = apiErr
+			return
 		}
+		shown := service.MaskUpstreamQuotaError(c, apiErr)
+		if shown == nil {
+			shown = apiErr.ForClient()
+		}
+		failureResults, handled := service.FailResponsesStream(c, state, shown)
+		if !handled {
+			streamErr = apiErr
+			return
+		}
+		types.ErrOptionWithSkipRetry()(apiErr)
+		upstreamFailure = apiErr
+		info.StreamStatus.MarkFailed("", "", 0)
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 		for _, result := range failureResults {
 			event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)
 			if !ok {
 				streamErr = types.NewOpenAIError(fmt.Errorf("expected OAI responses stream event, got %T", result.Value), types.ErrorCodeBadResponse, http.StatusInternalServerError)
-				return true
+				return
 			}
 			if !sendEvent(event) {
-				return true
+				return
 			}
 		}
-		return true
 	}
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	scanChatStream(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if streamErr != nil {
 			stopStream(sr, streamErr)
 			return
 		}
 
-		var errorResp dto.OpenAITextResponse
-		if err := common.UnmarshalJsonStr(data, &errorResp); err == nil {
-			if oaiError := errorResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-				if failResponsesStream(fmt.Errorf("%s", oaiError.Message)) {
-					// The client got response.failed, so the request is never
-					// retried; the recorded error keeps the stream failed.
-					upstreamFailure = types.WithOpenAIError(*oaiError, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
-					sr.Stop(upstreamFailure)
-					return
-				}
-				streamErr = types.WithOpenAIError(*oaiError, resp.StatusCode)
-				stopStream(sr, streamErr)
-				return
-			}
+		if apiErr := chatStreamError(data); apiErr != nil {
+			failResponsesStream(apiErr)
+			sr.Stop(apiErr)
+			return
 		}
 
 		var chunk dto.ChatCompletionsStreamResponse
 		if err := common.UnmarshalJsonStr(data, &chunk); err != nil {
 			logger.LogError(c, common.LogText("failed to unmarshal chat stream response: %s", err.Error()))
-			if failResponsesStream(err) {
-				upstreamFailure = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
-				sr.Stop(upstreamFailure)
-				return
-			}
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
-			stopStream(sr, streamErr)
+			apiErr := types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+			failResponsesStream(apiErr)
+			sr.Stop(apiErr)
 			return
 		}
 
 		info.ObserveResponseModel(chunk.Model)
-		for _, choice := range chunk.Choices {
-			// A finish_reason ends the answer, with or without [DONE], as on
-			// the chat completions path.
-			if choice.FinishReason != nil && *choice.FinishReason != "" {
-				noteRejectedFinish(c, *choice.FinishReason)
-				info.StreamStatus.MarkCompleted()
-			}
-		}
-		CountStreamClientTools(info, chunk.Choices, seenToolCalls)
 		results, err := service.ConvertStreamResponseChunk(c, info, state, &chunk)
 		if err != nil {
-			if failResponsesStream(err) {
-				upstreamFailure = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError, types.ErrOptionWithSkipRetry())
-				sr.Stop(upstreamFailure)
-				return
-			}
-			streamErr = types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
-			stopStream(sr, streamErr)
+			apiErr := types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			failResponsesStream(apiErr)
+			sr.Stop(apiErr)
 			return
 		}
 		for _, result := range results {
@@ -194,7 +174,11 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 			}
 		}
 	})
-	info.StreamStatus.RequireTerminal()
+	if upstreamFailure != nil {
+		if masked := service.MaskUpstreamQuotaError(c, upstreamFailure); masked != nil {
+			info.StreamStatus.ReplaceErrors(masked.Error())
+		}
+	}
 
 	if streamErr != nil {
 		return nil, streamErr
@@ -210,6 +194,8 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if noUpstreamUsage {
 		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		state.SetUsage(usage)
+	} else {
+		service.EstimateForwardedOutput(info, info.Generation.Usage, state.UsageText)
 	}
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
 		return usage, nil
@@ -219,13 +205,16 @@ func OaiChatToResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 	if helper.ReportStreamInterruption(c, info) {
 		return usage, nil
 	}
+	if info.StreamStatus.ResponseFailed() && upstreamFailure == nil {
+		// An answer that ends with finish_reason error is not a completed one.
+		failResponsesStream(types.NewOpenAIError(fmt.Errorf("upstream chat stream failed"), types.ErrorCodeBadResponse, http.StatusInternalServerError))
+		return usage, streamErr
+	}
 
 	finalResults, err := service.FinalizeStreamResponse(c, info, state)
 	if err != nil {
-		if failResponsesStream(err) {
-			return usage, streamErr
-		}
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+		failResponsesStream(types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError))
+		return usage, streamErr
 	}
 	for _, result := range finalResults {
 		event, ok := result.Value.(relayconvert.ChatToResponsesStreamEvent)

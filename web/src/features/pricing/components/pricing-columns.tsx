@@ -32,6 +32,7 @@ import { getLobeIcon } from '@/lib/lobe-icon'
 import { cn } from '@/lib/utils'
 
 import { parseTags } from '../lib/filters'
+import { withBasePricing } from '../lib/plugin-pricing'
 import type { GroupAccessRequirement } from '../types'
 import { ModelGroupCachedPriceCell } from './cached-price-cell'
 import { FreeGroupBadge } from './free-group-badge'
@@ -143,9 +144,15 @@ function buildPricingColumns(
       header: t('Type'),
       cell: ({ row }) =>
         row.original.family ? (
-          <FamilyBillingModes family={row.original.family} />
+          <FamilyBillingModes
+            family={row.original.family}
+            selectedGroup={options.selectedGroup}
+          />
         ) : (
-          <ModelBillingModeBadge model={row.original} className='-ml-1.5' />
+          <ModelBillingModeBadge
+            model={withBasePricing(row.original, options.selectedGroup)}
+            className='-ml-1.5'
+          />
         ),
       size: 110,
       enableSorting: false,

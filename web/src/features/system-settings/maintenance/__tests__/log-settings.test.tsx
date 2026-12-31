@@ -471,3 +471,38 @@ test('texts over 20 and 500 characters show a field error, an emoji counting as 
 
   await waitFor(() => expect(api.put).toHaveBeenCalledTimes(1))
 })
+
+test('cleans up server log files only after confirmation, closes the dialog and refreshes the file count', async () => {
+  const user = userEvent.setup()
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: { deleted_count: 2, freed_bytes: 256 } },
+  })
+  await renderSettings()
+  const server = screen.getByRole('group', { name: 'Server Log Management' })
+  await user.click(
+    await within(server).findByRole('button', { name: 'Clean Up Log Files' })
+  )
+  expect(post).not.toHaveBeenCalled()
+  vi.mocked(api.get).mockResolvedValueOnce({
+    data: {
+      success: true,
+      data: { enabled: true, log_dir: '/var/log/new-api', file_count: 1 },
+    },
+  })
+  await user.click(
+    within(await screen.findByRole('alertdialog')).getByRole('button', {
+      name: 'Confirm Cleanup',
+    })
+  )
+  expect(post).toHaveBeenCalledExactlyOnceWith(
+    '/api/performance/logs/clear',
+    undefined,
+    {
+      params: { mode: 'by_count', value: 10 },
+    }
+  )
+  await waitFor(() =>
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+  )
+  expect(await within(server).findByText('1')).toBeVisible()
+})

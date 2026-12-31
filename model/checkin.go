@@ -166,6 +166,7 @@ func UserCheckin(userId int) (*CheckinResult, error) {
 	if err := cacheIncrUserQuota(userId, int64(quotaAwarded)); err != nil {
 		common.SysLog(common.LogText("failed to sync check-in quota to user quota cache: %s", err.Error()))
 	}
+	rearmWalletQuotaReminderIfRecovered(userId)
 	// 被邀请人签到时顺带检查邀请奖励门槛（例如管理员降低了门槛）
 	if err := GrantInviteRewardIfQualified(userId); err != nil {
 		common.SysError(common.LogText("failed to grant the invite reward of user %d: %s", userId, err.Error()))

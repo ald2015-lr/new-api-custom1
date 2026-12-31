@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"slices"
@@ -9,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
@@ -29,29 +31,47 @@ type Ability struct {
 
 type AbilityWithChannel struct {
 	Ability
-	ChannelType int `json:"channel_type"`
+	ChannelType    int     `json:"channel_type"`
+	TaskSetting    *string `json:"-"`
+	PluginSettings *string `json:"-"`
 }
 
 func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
+	return enabledPricingAbilities(nil, nil)
+}
+
+func enabledPricingAbilities(models, groups []string) ([]AbilityWithChannel, error) {
 	var abilities []AbilityWithChannel
-	err := DB.Table("abilities").
-		Select("abilities.*, channels.type as channel_type").
+	query := DB.Table("abilities")
+	if len(models) > 0 && len(models) <= 1000 {
+		query = query.Where("abilities.model IN ?", models)
+	}
+	if len(groups) > 0 {
+		query = query.Where("abilities."+commonGroupCol+" IN ?", groups)
+	}
+	err := query.
+		// Read bindings in the same snapshot as enabled groups. A later
+		// channel-cache lookup can miss a just-enabled provider.
+		Select("abilities.*, channels.type as channel_type, CASE WHEN channels.type IN (?, ?) THEN channels.setting END as task_setting, "+
+			"CASE WHEN channels.type = ? THEN channels.settings END as plugin_settings",
+			constant.ChannelTypeTaskPlugin, constant.ChannelTypeNewAPI, constant.ChannelTypeTaskPlugin).
 		Joins("left join channels on abilities.channel_id = channels.id").
 		Where("abilities.enabled = ?", true).
 		Scan(&abilities).Error
 	return abilities, err
 }
 
-// enabledAbilitiesWithChannels is GetAllEnableAbilityWithChannels made from the
-// memory channel cache while it is on and loaded, in the same order.
-func enabledAbilitiesWithChannels() ([]AbilityWithChannel, error) {
-	if abilities, ok := cachedEnabledAbilities(); ok {
+// enabledAbilitiesWithChannels is GetAllEnableAbilityWithChannels, or its part
+// for the named models, made from the memory channel cache while it is on and
+// loaded, in the same order.
+func enabledAbilitiesWithChannels(models ...string) ([]AbilityWithChannel, error) {
+	if abilities, ok := cachedEnabledAbilities(models); ok {
 		return abilities, nil
 	}
-	return GetAllEnableAbilityWithChannels()
+	return enabledPricingAbilities(models, nil)
 }
 
-func cachedEnabledAbilities() ([]AbilityWithChannel, bool) {
+func cachedEnabledAbilities(models []string) ([]AbilityWithChannel, bool) {
 	if !common.MemoryCacheEnabled {
 		return nil, false
 	}
@@ -61,16 +81,30 @@ func cachedEnabledAbilities() ([]AbilityWithChannel, bool) {
 	if channelsIDM == nil || snapshot == nil {
 		return nil, false
 	}
+	named := make(map[string]bool, len(models))
+	for _, model := range models {
+		named[model] = true
+	}
 	var abilities []AbilityWithChannel
 	for _, group := range slices.SortedFunc(maps.Keys(snapshot.byGroup), compareModelNames) {
 		for _, model := range snapshot.byGroup[group] {
+			if len(named) > 0 && !named[model] {
+				continue
+			}
 			for _, id := range slices.Sorted(slices.Values(group2model2channels[group][model])) {
 				channel := channelsIDM[id]
-				abilities = append(abilities, AbilityWithChannel{
+				ability := AbilityWithChannel{
 					Ability: Ability{Group: group, Model: model, ChannelId: id, Enabled: true,
 						Priority: channel.Priority, Weight: uint(channel.GetWeight()), Tag: channel.Tag},
 					ChannelType: channel.Type,
-				})
+				}
+				if channel.Type == constant.ChannelTypeTaskPlugin || channel.Type == constant.ChannelTypeNewAPI {
+					ability.TaskSetting = channel.Setting
+				}
+				if channel.Type == constant.ChannelTypeTaskPlugin {
+					ability.PluginSettings = &channel.OtherSettings
+				}
+				abilities = append(abilities, ability)
 			}
 		}
 	}
@@ -82,6 +116,46 @@ func GetGroupEnabledModels(group string) []string {
 	// Find distinct models
 	DB.Table("abilities").Where(commonGroupCol+" = ? and enabled = ?", group, true).Distinct("model").Pluck("model", &models)
 	return models
+}
+
+// PluginReadChannels retains the channel and group behind each visible
+// model. A model name alone cannot establish which plugin or project owns it.
+func PluginReadChannels(ctx context.Context, groups []string, pinnedID int) ([]Channel, map[int][]Ability, error) {
+	if len(groups) == 0 {
+		return nil, nil, nil
+	}
+	db := DB.WithContext(ctx)
+	channels := db.Model(&Channel{}).Where("type = ? AND status = ?", constant.ChannelTypeTaskPlugin, common.ChannelStatusEnabled)
+	if pinnedID != 0 {
+		channels = channels.Where("id = ?", pinnedID)
+	}
+	var abilities []Ability
+	err := db.Select("group", "model", "channel_id").
+		Where(map[string]any{"group": groups, "enabled": true}).
+		Where("channel_id IN (?)", channels.Select("id")).Find(&abilities).Error
+	if err != nil {
+		return nil, nil, err
+	}
+	byChannel := make(map[int][]Ability)
+	var ids []int
+	for _, ability := range abilities {
+		// Some database collations compare group names case-insensitively.
+		if !slices.Contains(groups, ability.Group) {
+			continue
+		}
+		if _, seen := byChannel[ability.ChannelId]; !seen {
+			ids = append(ids, ability.ChannelId)
+		}
+		byChannel[ability.ChannelId] = append(byChannel[ability.ChannelId], ability)
+	}
+	if len(ids) == 0 {
+		return nil, nil, nil
+	}
+	// Load credentials only for a selected upstream, never for discovery.
+	var result []Channel
+	err = channels.Select("id", "type", "base_url", "setting", "settings", "group", "models", "priority", "weight").
+		Where("id IN ?", ids).Find(&result).Error
+	return result, byChannel, err
 }
 
 // IsModelConfiguredForGroups checks enabled and disabled channel abilities for
@@ -167,18 +241,22 @@ func GetChannel(
 	if err != nil {
 		return nil, err
 	}
-	abilities = filterAbilitiesByConstraints(abilities, model, filters)
+	abilities, quotaExhausted := dropQuotaExhaustedAbilities(filterAbilitiesByConstraints(abilities, model, filters))
 	// Like the memory cache, retry with the routing name (for example without
-	// @ modifiers) when no channel serves the exact name.
+	// @ modifiers) when no channel serves the exact name, or all that do have
+	// reached their quota limit.
 	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
 		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&abilities).Error
 		if err != nil {
 			return nil, err
 		}
-		abilities = filterAbilitiesByConstraints(abilities, model, filters)
+		var normalizedExhausted *ChannelQuotaExhaustedError
+		abilities, normalizedExhausted = dropQuotaExhaustedAbilities(filterAbilitiesByConstraints(abilities, model, filters))
+		if quotaExhausted == nil {
+			quotaExhausted = normalizedExhausted
+		}
 	}
-	abilities, quotaExhausted := dropQuotaExhaustedAbilities(abilities)
-	if quotaExhausted != nil {
+	if len(abilities) == 0 && quotaExhausted != nil {
 		return nil, quotaExhausted
 	}
 	abilities, freeKeyExhausted := dropGeminiFreeKeyExhaustedAbilities(abilities, model, tried)

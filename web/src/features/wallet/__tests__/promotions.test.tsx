@@ -275,31 +275,23 @@ describe('promotion banner', () => {
     expect(within(firstTopUp).queryByText(/^Ends /)).not.toBeInTheDocument()
   })
 
-  it('on a site where Stripe is the only top-up lists bonus offers only', () => {
-    const mixed: TopupPromotionActivity = {
-      ...DOUBLE_12,
-      id: '5c6d7e8f9a0b1c2d',
-      name: 'Mixed',
-      offers: [
-        DOUBLE_12.offers[0],
-        { ...FIRST_TOP_UP.offers[0], id: 'o5b', user_status: 'available' },
-      ],
+  it('on a site where Stripe is the only top-up lists discounts too', () => {
+    const forNewUser: TopupPromotionActivity = {
+      ...FIRST_TOP_UP,
+      offers: [{ ...FIRST_TOP_UP.offers[0], user_status: 'available' }],
     }
     renderCard({
       info: {
-        ...topupInfo([mixed, FIRST_TOP_UP]),
+        ...topupInfo([DOUBLE_12, forNewUser]),
         enable_online_topup: false,
         enable_stripe_topup: true,
         pay_methods: [{ name: 'Stripe', type: 'stripe', min_topup: 0 }],
       },
     })
 
-    const banner = screen.getByRole('note', { name: 'Mixed' })
-    expect(within(banner).getByText('Promo +1')).toBeVisible()
-    expect(within(banner).queryByText(/% off/)).not.toBeInTheDocument()
-    expect(
-      screen.queryByRole('note', { name: 'First top-up' })
-    ).not.toBeInTheDocument()
+    const firstTopUp = screen.getByRole('note', { name: 'First top-up' })
+    expect(within(firstTopUp).getByText('Promo 20% off')).toBeVisible()
+    expect(within(presetButton('200')).getByText('Promo 20% off')).toBeVisible()
   })
 
   it('does not list a promotion that has been switched off', () => {

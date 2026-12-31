@@ -369,6 +369,51 @@ function novelAITableRow(label: string) {
   return term.parentElement as HTMLElement
 }
 
+describe('a group whose ratio is 0', () => {
+  function renderPrices(pricing: Partial<PricingModel>) {
+    render(
+      withClient(
+        <ModelDetailsContent
+          model={{ ...model, ...pricing, enable_groups: ['default', 'free'] }}
+          groupRatio={{ default: 1, free: 0 }}
+          usableGroup={{
+            default: { desc: 'Default', ratio: 1 },
+            free: { desc: 'Free', ratio: 0 },
+          }}
+          endpointMap={{
+            openai: { path: '/v1/chat/completions', method: 'POST' },
+          }}
+          autoGroups={[]}
+          priceRate={1}
+          usdExchangeRate={1}
+          tokenUnit='M'
+        />
+      )
+    )
+  }
+
+  test('is listed at 0x where the model has a ratio price', async () => {
+    renderPrices({})
+
+    expect(await screen.findByRole('row', { name: /free/ })).toHaveTextContent(
+      /0x.*\$0(?![.\d])/
+    )
+  })
+
+  test('is listed at 0x and $0 where an expression prices the model', async () => {
+    renderPrices({
+      billing_mode: 'tiered_expr',
+      billing_expr: 'tier("base", p * 3 + c * 15)',
+    })
+
+    const ratio = await screen.findByText('0x')
+    const table = ratio.closest('div.border')
+    expect(table).toHaveTextContent('free')
+    expect(table).toHaveTextContent(/\$0(?![.\d])/)
+    expect(table).not.toHaveTextContent(/\$3|\$15/)
+  })
+})
+
 describe('NovelAI price table note', () => {
   test('a nai-diffusion model lists the NovelAI price table under its price', async () => {
     renderModelContent(naiModel, novelAIPricing)

@@ -62,7 +62,9 @@ const (
 	ChannelTypeVLLM           = 62
 	ChannelTypeSGLang         = 63
 	ChannelTypeNovelAI        = 64
-	ChannelTypeDummy          // this one is only for count, do not add any channel after this
+	// Upstream numbers OpenCode 64, which the stored NovelAI channels have here.
+	ChannelTypeOpenCode = 65
+	ChannelTypeDummy    // this one is only for count, do not add any channel after this
 
 )
 
@@ -134,6 +136,7 @@ var ChannelBaseURLs = []string{
 	"",                                          //62
 	"",                                          //63
 	"https://image.novelai.net",                 //64
+	"https://opencode.ai/inference/openai",      //65
 }
 
 func GetChannelBaseURL(channelType int) string {
@@ -205,6 +208,7 @@ var ChannelTypeNames = map[int]string{
 	ChannelTypeVLLM:           "vLLM",
 	ChannelTypeSGLang:         "SGLang",
 	ChannelTypeNovelAI:        "NovelAI",
+	ChannelTypeOpenCode:       "OpenCode",
 }
 
 func GetChannelTypeName(channelType int) string {

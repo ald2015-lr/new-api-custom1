@@ -19,6 +19,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"golang.org/x/sync/singleflight"
+	"gorm.io/gorm"
 )
 
 // The NovelAI account reads of the web console: a balance update of a
@@ -356,55 +357,36 @@ func respondNovelAIAttention(c *gin.Context, filter string, search bool) {
 	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
 	sortOptions := model.NewChannelSortOptions(c.Query("sort_by"), c.Query("sort_order"), idSort)
 	statusFilter := parseStatusFilter(c.Query("status"))
-	var channels []*model.Channel
-	typeCounts := map[int64]int64{}
+	query := model.ApplyChannelGroupFilter(model.DB.Model(&model.Channel{}), c.Query("group"))
 	if search {
-		found, err := model.SearchChannels(c.Query("keyword"), c.Query("group"), c.Query("model"), idSort, sortOptions)
-		if err != nil {
-			common.ApiError(c, err)
+		query = model.ApplyChannelSearchFilter(query, c.Query("keyword"), c.Query("model"), false)
+	}
+	query = applyChannelStatusFilter(query, statusFilter)
+	var counts []struct {
+		Type  int64
+		Count int64
+	}
+	if err := query.Session(&gorm.Session{}).Select("type, count(*) as count").Group("type").Find(&counts).Error; err != nil {
+		common.SysError(common.LogText("failed to count channel types: %s", err.Error()))
+		common.ApiErrorT(c, "Failed to count channel types. Please try again later")
+		return
+	}
+	typeCounts := make(map[int64]int64, len(counts))
+	for _, count := range counts {
+		typeCounts[count.Type] = count.Count
+	}
+	var channels []*model.Channel
+	if statusFilter != 0 {
+		query = query.Where("type = ? AND status = ?", constant.ChannelTypeNovelAI, common.ChannelStatusEnabled)
+		if err := sortOptions.Apply(query).Omit("key").Find(&channels).Error; err != nil {
+			common.SysError(common.LogText("failed to get channels: %s", err.Error()))
+			common.ApiErrorT(c, "Failed to fetch channels. Please try again later")
 			return
 		}
-		for _, channel := range found {
-			if statusFilter == common.ChannelStatusEnabled && channel.Status != common.ChannelStatusEnabled || statusFilter == 0 && channel.Status == common.ChannelStatusEnabled {
-				continue
-			}
-			typeCounts[int64(channel.Type)]++
-			if channel.Type == constant.ChannelTypeNovelAI && channel.Status == common.ChannelStatusEnabled {
-				channels = append(channels, channel)
-			}
-		}
-	} else {
-		group := model.NormalizeChannelGroupFilter(c.Query("group"))
-		var counts []struct {
-			Type  int64
-			Count int64
-		}
-		if err := buildChannelListQuery(group, statusFilter, -1).Select("type, count(*) as count").Group("type").Find(&counts).Error; err != nil {
-			common.SysError(common.LogText("failed to count channel types: %s", err.Error()))
-			common.ApiErrorT(c, "Failed to count channel types. Please try again later")
-			return
-		}
-		for _, count := range counts {
-			typeCounts[count.Type] = count.Count
-		}
-		if statusFilter != 0 {
-			query := buildChannelListQuery(group, common.ChannelStatusEnabled, constant.ChannelTypeNovelAI)
-			if err := sortOptions.Apply(query).Omit("key").Find(&channels).Error; err != nil {
-				common.SysError(common.LogText("failed to get channels: %s", err.Error()))
-				common.ApiErrorT(c, "Failed to fetch channels. Please try again later")
-				return
-			}
-		}
 	}
-	matched := make([]*model.Channel, 0, len(channels))
-	for _, channel := range channels {
-		clearChannelInfo(channel)
-		if novelAIV5Matches(channel.NovelAIAccount, filter) {
-			matched = append(matched, channel)
-		}
-	}
+	matched := slices.DeleteFunc(channelsForReader(c, channels), func(channel channelResponse) bool { return !novelAIV5Matches(channel.NovelAIAccount, filter) })
 	if c.Query("sort_by") == "" {
-		slices.SortStableFunc(matched, compareNovelAIUrgency)
+		slices.SortStableFunc(matched, func(a, b channelResponse) int { return compareNovelAIUrgency(&a.Channel, &b.Channel) })
 	}
 	// GetPageQuery keeps a negative page or page size; like the plain search,
 	// a page below 1 is the first and a size below 1 the default.

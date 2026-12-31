@@ -23,6 +23,25 @@ import { defineConfig } from 'vitest/config'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
+// These tests need globals provided by the Node process. In jsdom's VM,
+// window and location cannot be replaced, crypto.subtle and TransformStream
+// are unavailable, and process.env.TZ does not change the time zone.
+const forkTests = [
+  'src/components/__tests__/lazy-chunk-boundary.test.tsx',
+  'src/components/__tests__/lazy-dialog.test.tsx',
+  'src/components/__tests__/rich-content.test.tsx',
+  'src/features/channels/components/__tests__/channel-configuration.test.tsx',
+  'src/features/errors/__tests__/general-error.test.tsx',
+  'src/features/home/components/sections/__tests__/hero.test.tsx',
+  'src/features/notice-popup/__tests__/notice-popup-gate.test.tsx',
+  'src/features/task-plugins/__tests__/plugin-icon-file.test.ts',
+  'src/lib/auth-session.test.ts',
+  'src/lib/__tests__/boot-shell.test.ts',
+  'src/lib/__tests__/chunk-load-error.test.ts',
+  'src/lib/__tests__/response-identity.test.ts',
+  'src/lib/__tests__/stale-bundle.test.ts',
+]
+
 export default defineConfig({
   resolve: {
     alias: {
@@ -43,10 +62,28 @@ export default defineConfig({
     testTimeout: 20000,
     clearMocks: true,
     restoreMocks: true,
-    include: [
-      'src/**/*.{test,spec}.{ts,tsx}',
-      'scripts/__tests__/*.test.ts',
-      'scripts/oxlint/__tests__/*.test.ts',
+    // A worker keeps what every file it ran left behind. The default limits add
+    // up to the whole memory, and the run gets killed. Ignored in `projects`.
+    vmMemoryLimit: '1GB',
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'dom',
+          // Reuse jsdom across files, with a fresh window and VM per file.
+          pool: 'vmThreads',
+          include: [
+            'src/**/*.{test,spec}.{ts,tsx}',
+            'scripts/__tests__/*.test.ts',
+            'scripts/oxlint/__tests__/*.test.ts',
+          ],
+          exclude: forkTests,
+        },
+      },
+      {
+        extends: true,
+        test: { name: 'forks', pool: 'forks', include: forkTests },
+      },
     ],
   },
 })

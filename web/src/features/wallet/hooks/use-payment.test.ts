@@ -85,19 +85,21 @@ describe('payment amount routing', () => {
     expect(quote).toEqual({ amount: 50, promotion: BONUS_PROMOTION })
   })
 
-  test('a failed quote pays nothing and applies no offer', async () => {
-    const failed = async (): Promise<AmountResponse> => ({
+  test('a refused quote is an error with the reason of the server', async () => {
+    const refusal = {
       message: 'error',
-      data: 'amount too small',
-    })
-    const quote = await requestPaymentQuote(1, PAYMENT_TYPES.ALIPAY, {
+      data: 'Payment amount is too low',
+      message_key: 'Payment amount is too low',
+    }
+    const failed = async (): Promise<AmountResponse> => refusal
+    const quote = requestPaymentQuote(1, PAYMENT_TYPES.ALIPAY, {
       regular: failed,
       stripe: failed,
       waffo: failed,
       waffoPancake: failed,
     })
 
-    expect(quote).toEqual({ amount: 0, promotion: null })
+    await expect(quote).rejects.toThrow('Payment amount is too low')
   })
 })
 
@@ -138,4 +140,56 @@ describe('payment quote state', () => {
     expect(result.current.promotion).toEqual(BONUS_PROMOTION)
     expect(result.current.calculating).toBe(false)
   })
+})
+
+test.each(['success', 'failure'])(
+  'ignores a late %s after a newer channel quote',
+  async (outcome) => {
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    vi.spyOn(api, 'post')
+      .mockImplementationOnce(async () => {
+        await pending
+        if (outcome === 'failure') throw new Error('earlier request failed')
+        return { data: { success: true, data: '12.00' } }
+      })
+      .mockResolvedValueOnce({ data: { success: true, data: '1.50' } })
+    const { result } = renderHook(usePayment)
+    let first!: Promise<number>
+    await act(async () => {
+      first = result.current.calculatePaymentAmount(
+        2500000,
+        PAYMENT_TYPES.ALIPAY
+      )
+      await result.current.calculatePaymentAmount(
+        750000,
+        PAYMENT_TYPES.WAFFO_PANCAKE
+      )
+    })
+    expect(result.current.amount).toBe(1.5)
+    await act(async () => {
+      release()
+      await first
+    })
+    expect(result.current.amount).toBe(1.5)
+    expect(result.current.calculating).toBe(false)
+  }
+)
+
+test('clears the preview without requesting a quote below all channel minimums', async () => {
+  const post = vi.spyOn(api, 'post').mockResolvedValueOnce({
+    data: { success: true, data: '1.50' },
+  })
+  const { result } = renderHook(usePayment)
+  await act(async () => {
+    await result.current.calculatePaymentAmount(750000, PAYMENT_TYPES.ALIPAY)
+  })
+  expect(result.current.amount).toBe(1.5)
+  await act(async () => {
+    await result.current.calculatePaymentAmount(1, undefined)
+  })
+  expect(result.current.amount).toBe(0)
+  expect(post).toHaveBeenCalledTimes(1)
 })

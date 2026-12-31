@@ -53,6 +53,16 @@ func GetPasswordEncryptionKey(c *gin.Context) {
 	})
 }
 
+func requirePasswordLogin(c *gin.Context) bool {
+	common.OptionMapRWMutex.RLock()
+	enabled := common.PasswordLoginEnabled
+	common.OptionMapRWMutex.RUnlock()
+	if !enabled {
+		common.ApiErrorT(c, "Password login has been disabled by administrator")
+	}
+	return enabled
+}
+
 // Login signs in with a username or email and a password. In order: the
 // captcha (while LoginCaptchaEnabled), the request, the login lockout of the
 // typed name and of the account it names (one failure slot is reserved
@@ -60,8 +70,7 @@ func GetPasswordEncryptionKey(c *gin.Context) {
 // any password of a disabled account, count toward the lockout. Every
 // refused attempt writes one audit row.
 func Login(c *gin.Context) {
-	if !common.PasswordLoginEnabled {
-		common.ApiErrorT(c, "Password login has been disabled by administrator")
+	if !requirePasswordLogin(c) {
 		return
 	}
 	ctx := c.Request.Context()
@@ -289,18 +298,28 @@ func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBu
 	})
 }
 
-func Register(c *gin.Context) {
+// Read the registration and email requirements together so a settings change
+// cannot make a single request skip verification and still bind an email.
+func passwordRegistrationPolicy() (requireEmail bool, err error) {
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
 	if !common.RegisterEnabled {
-		common.ApiErrorT(c, "New user registration has been disabled by administrator")
-		return
+		return false, common.NewMessage("New user registration has been disabled by administrator")
 	}
 	if !common.PasswordRegisterEnabled {
-		common.ApiErrorT(c, "Password registration has been disabled by administrator, please use third-party account verification")
+		return false, common.NewMessage("Password registration has been disabled by administrator, please use third-party account verification")
+	}
+	return common.EmailVerificationEnabled, nil
+}
+
+func Register(c *gin.Context) {
+	requireEmail, err := passwordRegistrationPolicy()
+	if err != nil {
+		common.ApiError(c, err)
 		return
 	}
 	var user model.User
-	err := common.DecodeJson(c.Request.Body, &user)
-	if err != nil {
+	if err := common.DecodeJson(c.Request.Body, &user); err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
@@ -314,7 +333,8 @@ func Register(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid input {{error}}", map[string]any{"error": err.Error()})
 		return
 	}
-	if common.EmailVerificationEnabled {
+	verifiedEmail := ""
+	if requireEmail {
 		if user.Email == "" || user.VerificationCode == "" {
 			common.ApiErrorT(c, "Email verification is enabled, please enter email address and verification code")
 			return
@@ -324,7 +344,13 @@ func Register(c *gin.Context) {
 			writeSecurityOperationError(c, err)
 			return
 		}
-		if !common.VerifyCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose) {
+		right, err := model.CheckRegistrationCode(user.Email, user.VerificationCode)
+		if err != nil {
+			common.ApiErrorT(c, "Database error, please contact the administrator")
+			common.SysLog(common.LogText("registration code check failed: %v", err))
+			return
+		}
+		if !right {
 			common.ApiErrorT(c, "Verification code is incorrect or has expired")
 			return
 		}
@@ -336,12 +362,9 @@ func Register(c *gin.Context) {
 			common.ApiErrorT(c, "Database error, please contact the administrator")
 			return
 		}
+		verifiedEmail = user.Email
 	}
-	emailForExistCheck := ""
-	if common.EmailVerificationEnabled {
-		emailForExistCheck = user.Email
-	}
-	exist, err := model.CheckUserExistOrDeleted(user.Username, emailForExistCheck)
+	exist, err := model.CheckUserExistOrDeleted(user.Username, verifiedEmail)
 	if err != nil {
 		common.ApiErrorT(c, "Database error, please contact the administrator")
 		common.SysLog(common.LogText("CheckUserExistOrDeleted error: %v", err))
@@ -351,17 +374,28 @@ func Register(c *gin.Context) {
 		common.ApiErrorT(c, "Username already exists or has been deleted")
 		return
 	}
+	// Allow correcting a taken username, then claim the code atomically before insertion.
+	if requireEmail {
+		consumed, err := model.ConsumeRegistrationCode(verifiedEmail, user.VerificationCode)
+		if err != nil {
+			common.ApiErrorT(c, "Database error, please contact the administrator")
+			common.SysLog(common.LogText("registration code check failed: %v", err))
+			return
+		}
+		if !consumed {
+			common.ApiErrorT(c, "Verification code is incorrect or has expired")
+			return
+		}
+	}
 	affCode := user.AffCode // this code is the inviter's code, not the user's own code
 	inviterId, _ := model.GetUserIdByAffCode(affCode)
 	cleanUser := model.User{
 		Username:    user.Username,
 		Password:    user.Password,
+		Email:       verifiedEmail,
 		DisplayName: user.Username,
 		InviterId:   inviterId,
 		Role:        common.RoleCommonUser, // 明确设置角色为普通用户
-	}
-	if common.EmailVerificationEnabled {
-		cleanUser.Email = user.Email
 	}
 	if err := cleanUser.Insert(inviterId); err != nil {
 		if errors.Is(err, model.ErrEmailAlreadyTaken) {
@@ -371,10 +405,6 @@ func Register(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if common.EmailVerificationEnabled {
-		// A registration code is single use.
-		common.DeleteKey(cleanUser.Email, common.EmailVerificationPurpose)
-	}
 	recordRegisterAudit(c, &cleanUser, "password")
 
 	// 获取插入后的用户ID
@@ -383,7 +413,7 @@ func Register(c *gin.Context) {
 		common.ApiErrorT(c, "User registration failed or user ID retrieval failed")
 		return
 	}
-	if common.EmailVerificationEnabled {
+	if requireEmail {
 		// The first sign-in follows at once; its code would be the second mail.
 		trustLoginBrowser(c, insertedUser.Id, insertedUser.AuthVersion, insertedUser.Email)
 	}
@@ -424,12 +454,21 @@ func Register(c *gin.Context) {
 	return
 }
 
-// applyAdminUserView prepares users for an administrator's list or detail
+// adminUserView is a user in an administrator's list or detail view. What
+// another user used and how many requests he sent are left out for a viewer who
+// may not see the totals of the site.
+type adminUserView struct {
+	*model.User
+	UsedQuota    *int `json:"used_quota,omitempty"`
+	RequestCount *int `json:"request_count,omitempty"`
+}
+
+// adminUserViews prepares users for an administrator's list or detail
 // view: role-10 users get admin_role (admin or deputy), every user gets the
 // stored access_restrictions, and the Stripe customer id is blanked for a
 // viewer without billing:read. Call it after the users were read, never inside
 // a transaction.
-func applyAdminUserView(c *gin.Context, users ...*model.User) error {
+func adminUserViews(c *gin.Context, users ...*model.User) ([]adminUserView, error) {
 	adminIDs := make([]int, 0, len(users))
 	for _, user := range users {
 		if user.Role == common.RoleAdminUser {
@@ -438,9 +477,11 @@ func applyAdminUserView(c *gin.Context, users ...*model.User) error {
 	}
 	deputies, err := authz.DeputyUserIDs(adminIDs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	hideStripeCustomer := !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.BillingRead)
+	totals := canSeeSiteTotals(c)
+	views := make([]adminUserView, 0, len(users))
 	for _, user := range users {
 		if user.Role == common.RoleAdminUser {
 			user.AdminRole = authz.BuiltInRoleAdmin
@@ -453,8 +494,13 @@ func applyAdminUserView(c *gin.Context, users ...*model.User) error {
 		}
 		restrictions := model.ParseUserAccessRestrictions(user.Id, user.AccessRestrictions)
 		user.AccessRestrictionsView = &restrictions
+		view := adminUserView{User: user}
+		if totals || user.Id == c.GetInt("id") {
+			view.UsedQuota, view.RequestCount = &user.UsedQuota, &user.RequestCount
+		}
+		views = append(views, view)
 	}
-	return nil
+	return views, nil
 }
 
 func GetAllUsers(c *gin.Context) {
@@ -470,13 +516,14 @@ func GetAllUsers(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if err := applyAdminUserView(c, users...); err != nil {
+	views, err := adminUserViews(c, users...)
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(users)
+	pageInfo.SetItems(views)
 
 	common.ApiSuccess(c, pageInfo)
 	return
@@ -532,13 +579,14 @@ func SearchUsers(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if err := applyAdminUserView(c, users...); err != nil {
+	views, err := adminUserViews(c, users...)
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 
 	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(users)
+	pageInfo.SetItems(views)
 	common.ApiSuccess(c, pageInfo)
 	return
 }
@@ -579,14 +627,15 @@ func GetUser(c *gin.Context) {
 		return
 	}
 	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
-	if err := applyAdminUserView(c, user); err != nil {
+	views, err := adminUserViews(c, user)
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    user,
+		"data":    views[0],
 	})
 	return
 }
@@ -1222,12 +1271,13 @@ func UpdateSelf(c *gin.Context) {
 			return
 		}
 		succeeded = true
-		notificationFailed = service.NotifyAccountSecurityChange(service.AccountMailLanguage(c, current.Id), current.Email, i18n.MsgSecurityEventPasswordUpdated) != nil
-		if err := model.PublishUserAuthCache(cleanUser.Id); err != nil {
-			writeSecurityOperationError(c, err)
-			return
+		// The mail can take seconds. Until this session has moved on, a request
+		// of another tab would end it.
+		var bundle *service.AuthBundle
+		if err = model.PublishUserAuthCache(cleanUser.Id); err == nil {
+			bundle, err = service.AdvanceCurrentSessionToUserVersion(identity, "password_changed")
 		}
-		bundle, err := service.AdvanceCurrentSessionToUserVersion(identity, "password_changed")
+		notificationFailed = service.NotifyAccountSecurityChange(service.AccountMailLanguage(c, current.Id), current.Email, i18n.MsgSecurityEventPasswordUpdated) != nil
 		if err != nil {
 			writeSecurityOperationError(c, err)
 			return

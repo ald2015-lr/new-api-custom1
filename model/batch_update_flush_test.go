@@ -444,8 +444,8 @@ func TestFlushBatchUpdatesDatabaseMatrix(t *testing.T) {
 			require.NoError(t, RefundUserQuota(1, 50, now-100))
 			require.NoError(t, RefundUserQuota(2, 50, now))
 
-			FlushBatchUpdates()
-			FlushBatchUpdates()
+			require.NoError(t, FlushBatchUpdates())
+			require.NoError(t, FlushBatchUpdates())
 
 			users := usersByID(t)
 			require.Len(t, users, 30)
@@ -526,14 +526,14 @@ func TestFlushBatchUpdatesFailures(t *testing.T) {
 				return users, tokens
 			}
 			faults.set(tc.fault)
-			logs := captureSystemLog(t, FlushBatchUpdates)
+			logs := captureSystemLog(t, func() { assert.Equal(t, tc.log != "", FlushBatchUpdates() != nil) })
 			faults.set(nil)
 			users, _ := charged()
 			assert.Equal(t, tc.firstUsers, users)
 			assert.Contains(t, logs, tc.log)
 
-			FlushBatchUpdates()
-			FlushBatchUpdates()
+			require.NoError(t, FlushBatchUpdates())
+			require.NoError(t, FlushBatchUpdates())
 			users, tokens := charged()
 			assert.Equal(t, 3-tc.uncharged, users)
 			assert.Equal(t, 3-tc.untouchedTokens, tokens)
@@ -590,16 +590,16 @@ func TestLostAnswersDatabaseMatrix(t *testing.T) {
 			// settlement, which is a transaction.
 			require.NoError(t, DB.Create(&User{Id: 1, Username: "lost-answer", Quota: 1000, AffCode: "lostanswer"}).Error)
 			require.NoError(t, DecreaseUserQuota(1, 100, false))
-			logs = losing("update users", FlushBatchUpdates)
+			logs = losing("update users", func() { assert.True(t, IsWriteResultUnknown(FlushBatchUpdates())) })
 			assert.Contains(t, logs, "it is not written again, please check: user 1: balance -100")
-			FlushBatchUpdates()
+			require.NoError(t, FlushBatchUpdates())
 			assert.Equal(t, 900, usersByID(t)[1].Quota)
 			now := common.GetTimestamp()
 			require.NoError(t, DB.Model(&User{}).Where("id = 1").Updates(map[string]any{"bonus_settled_at": now, "bonus_settled_from": now - 1000, "bonus_settled_paid": 80}).Error)
 			require.NoError(t, RefundUserQuota(1, 50, now-100))
-			logs = losing("commit", FlushBatchUpdates)
+			logs = losing("commit", func() { assert.True(t, IsWriteResultUnknown(FlushBatchUpdates())) })
 			assert.Contains(t, logs, "it is not written again, please check: user 1: balance +50")
-			FlushBatchUpdates()
+			require.NoError(t, FlushBatchUpdates())
 			assert.Equal(t, 950, usersByID(t)[1].Quota)
 
 			// Limited channels.
@@ -765,11 +765,11 @@ func TestFlushedDeltasReturnToTheStores(t *testing.T) {
 	flushUserBatchedDeltas(1)
 	faults.set(nil)
 
-	lockBatchedUserStores()
-	deltas := userDeltasOf(batchUpdateStores, 1)
-	unlockBatchedUserStores()
-	assert.Equal(t, batchedUserDeltas{quota: -265, walletSpent: 310, walletUses: 2, refund: 45, refundAt: 5000}, deltas)
-	FlushBatchUpdates()
+	batchUpdateMu.Lock()
+	delta := batchUpdateStores[batchRow{BatchUpdateTypeUserQuota, 1}]
+	batchUpdateMu.Unlock()
+	assert.Equal(t, batchDelta{quota: -265, walletSpent: 310, walletUses: 2, refund: 45, refundAt: 5000}, delta)
+	require.NoError(t, FlushBatchUpdates())
 	assert.Equal(t, 735, usersByID(t)[1].Quota)
 }
 
@@ -810,7 +810,7 @@ func TestSaveUsageDuringShutdown(t *testing.T) {
 	assert.Contains(t, logs, "not written, please correct it: user 1: balance -70, used quota +0, requests +0, wallet usage +70, wallet refunds 0")
 	assert.Contains(t, logs, "is not written again: user 1, model late, hour 7200, requests 1, quota 30, tokens 5")
 	assert.Contains(t, logs, "limited channel 9: quota +45, requests +3")
-	assert.False(t, usageUnsaved(), "an amount that was logged must not be written after that")
+	assert.False(t, usageUnsaved() || quotaDataUnsaved(), "an amount that was logged must not be written after that")
 	faults.set(nil)
 	select {
 	case <-ended:
@@ -860,7 +860,7 @@ func TestFlushBatchUpdatesWritesEveryQueuedDelta(t *testing.T) {
 	UpdateChannelUsedQuota(channel.Id, 320)
 	require.Equal(t, 1000, getUserQuotaFromDB(t, user.Id), "the deltas wait for the next flush")
 
-	FlushBatchUpdates()
+	require.NoError(t, FlushBatchUpdates())
 
 	var flushedUser User
 	require.NoError(t, DB.First(&flushedUser, user.Id).Error)
@@ -873,37 +873,101 @@ func TestFlushBatchUpdatesWritesEveryQueuedDelta(t *testing.T) {
 	var flushedChannel Channel
 	require.NoError(t, DB.First(&flushedChannel, channel.Id).Error)
 	assert.EqualValues(t, 320, flushedChannel.UsedQuota)
-	for i := range BatchUpdateTypeCount {
-		batchUpdateLocks[i].Lock()
-		assert.Empty(t, batchUpdateStores[i], "store %d", i)
-		batchUpdateLocks[i].Unlock()
-	}
+	assert.False(t, usageUnsaved())
 
 	// Nothing is written twice.
-	FlushBatchUpdates()
+	require.NoError(t, FlushBatchUpdates())
 	assert.Equal(t, 750, getUserQuotaFromDB(t, user.Id))
 }
 
-// A flush the periodic updater is running finishes before FlushBatchUpdates
-// returns, so the exit right after it cannot cut those writes short.
-func TestFlushBatchUpdatesWaitsForARunningFlush(t *testing.T) {
-	resetBatchUpdateTestState(t)
-	batchFlushMu.Lock()
-	done := make(chan struct{})
+// Usage from before a wallet reward is in the database when the reward is
+// granted, also when the periodic flush had already taken it out of the queue.
+// Later it would count as use of the new reward.
+func TestUsageBeingFlushedIsWrittenBeforeAReward(t *testing.T) {
+	faults := useFaultyDB(t)
+	queueUsage(t, 1, 100)
+	started, answer := make(chan struct{}), make(chan struct{})
+	var once atomic.Bool
+	faults.set(func(step string, done bool) error {
+		if !done && strings.Contains(step, "UPDATE `users`") && once.CompareAndSwap(false, true) {
+			close(started)
+			<-answer
+		}
+		return nil
+	})
+	flushed := make(chan error, 1)
+	go func() { flushed <- FlushBatchUpdates() }()
+	<-started
+	time.AfterFunc(50*time.Millisecond, func() { close(answer) })
+	flushUserBatchedDeltas(1)
+	assert.EqualValues(t, 100, usersByID(t)[1].WalletSpentQuota)
+	require.NoError(t, <-flushed)
+	assert.EqualValues(t, 100, usersByID(t)[1].WalletSpentQuota)
+}
+
+// Writes of the periodic updaters that get no answer do not hold up what the
+// last requests cost. The shutdown waits for them in the end, and they count
+// once.
+func TestShutdownSavesBesideHangingWrites(t *testing.T) {
+	for _, tc := range []struct {
+		statement string
+		save      func()
+	}{
+		{"UPDATE `users`", func() { assert.NoError(t, FlushBatchUpdates()) }},
+		{"INSERT INTO `quota_data`", SaveQuotaDataCache},
+	} {
+		t.Run(tc.statement, func(t *testing.T) { testShutdownBesideHangingWrite(t, tc.statement, tc.save) })
+	}
+}
+
+func testShutdownBesideHangingWrite(t *testing.T, statement string, save func()) {
+	faults := useFaultyDB(t)
+	previousInterval := shutdownSaveInterval
+	shutdownSaveInterval = time.Millisecond
+	t.Cleanup(func() { shutdownSaveInterval = previousInterval })
+	queueUsage(t, 1, 100)
+	log := func() {
+		LogQuotaData(QuotaDataLogParams{UserID: 1, Username: "u", ModelName: "m", CreatedAt: common.GetTimestamp(), Quota: 100})
+	}
+	log()
+	hanging, answer := make(chan struct{}), make(chan struct{})
+	var hangs atomic.Bool
+	faults.set(func(step string, done bool) error {
+		if done && strings.Contains(step, statement) && hangs.CompareAndSwap(false, true) {
+			close(hanging)
+			<-answer
+		}
+		return nil
+	})
+	saved := make(chan struct{})
 	go func() {
-		FlushBatchUpdates()
-		close(done)
+		save()
+		close(saved)
+	}()
+	<-hanging
+	log() // belongs to the next save
+
+	require.NoError(t, DB.Create(&User{Id: 2, Username: "last-request", Quota: 1000, AffCode: "lastrequest"}).Error)
+	require.NoError(t, DecreaseUserQuota(2, 70, false))
+	finish := SaveUsageDuringShutdown()
+	require.Eventually(t, func() bool { return usersByID(t)[2].Quota == 930 }, 10*time.Second, time.Millisecond, "the usage waits for the hanging write")
+	ended := make(chan struct{})
+	go func() {
+		<-finish(10 * time.Second)
+		close(ended)
 	}()
 	select {
-	case <-done:
-		batchFlushMu.Unlock()
-		t.Fatal("FlushBatchUpdates returned while another flush was running")
+	case <-ended:
+		t.Fatal("the shutdown does not wait for the write that is still open")
 	case <-time.After(50 * time.Millisecond):
 	}
-	batchFlushMu.Unlock()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("FlushBatchUpdates did not return after the running flush ended")
-	}
+	close(answer)
+	<-ended
+	<-saved
+	assert.Equal(t, 900, usersByID(t)[1].Quota)
+	var dashboard []QuotaData
+	require.NoError(t, DB.Find(&dashboard).Error)
+	require.Len(t, dashboard, 1)
+	assert.Equal(t, [2]int{2, 200}, [2]int{dashboard[0].Count, dashboard[0].Quota})
+	assert.False(t, usageUnsaved() || quotaDataUnsaved())
 }

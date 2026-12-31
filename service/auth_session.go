@@ -265,8 +265,23 @@ func RefreshLoginSession(rawRefreshToken, expectedSID, ip, userAgent string) (*A
 	}
 	if userCache.Status != common.UserStatusEnabled || userCache.AuthVersion != session.UserAuthVersion ||
 		currentUser.Status != common.UserStatusEnabled || currentUser.AuthVersion != session.UserAuthVersion {
-		_, _ = model.RevokeUserSession(session.UserID, session.SID, "user_security_changed")
-		return nil, nil, ErrLoginSessionRevoked
+		// Another server may have kept this session through a security change
+		// that this server's Redis does not know yet: the database decides. The
+		// session is read first: the other way round, a change in between would
+		// put the new session next to the old user.
+		if session, err = model.GetUserSessionBySID(sid); err != nil {
+			return nil, nil, err
+		}
+		if currentUser, err = model.GetSelfUserById(session.UserID); err != nil {
+			return nil, nil, err
+		}
+		if currentUser.Status != common.UserStatusEnabled || currentUser.AuthVersion != session.UserAuthVersion {
+			_, _ = model.RevokeUserSession(session.UserID, session.SID, "user_security_changed")
+			return nil, nil, ErrLoginSessionRevoked
+		}
+		if err := model.PublishUserAuthCache(session.UserID); err != nil {
+			return nil, nil, err
+		}
 	}
 	nextSecret := deriveNextRefreshSecret(sid, secret)
 	presentedHash, nextHash := hashRefreshSecret(secret), hashRefreshSecret(nextSecret)

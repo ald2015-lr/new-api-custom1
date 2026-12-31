@@ -136,11 +136,18 @@ export function ModelSquareOrderDialog(props: ModelSquareOrderDialogProps) {
     const pinned = mode === 'mixed' ? listed : []
     return squareModels
       .filter((model) => !pinned.includes(model.model_name))
-      .map((model) => ({
-        model,
-        name: model.model_name,
-        usage: metric === 'requests' ? model.requests : model.tokens,
-      }))
+      .map((model) => {
+        const [used, rank] =
+          metric === 'requests'
+            ? [model.requests, model.requests_rank]
+            : [model.tokens, model.tokens_rank]
+        return {
+          model,
+          name: model.model_name,
+          used,
+          usage: used ?? (rank ? 1 / rank : 0),
+        }
+      })
       .sort(compareModelUsage)
   }, [metric, mode, listed, squareModels])
   const hasUsage = ranked.some((row) => row.usage > 0)
@@ -390,7 +397,7 @@ export function ModelSquareOrderDialog(props: ModelSquareOrderDialogProps) {
               <div className='text-sm font-medium'>
                 {mode === 'mixed' ? t('Other models') : t('Current order')}
               </div>
-              {hasUsage && (
+              {hasUsage && ranked[0].used !== undefined && (
                 <div className='text-muted-foreground text-xs'>
                   {metricLabel}
                 </div>
@@ -429,9 +436,11 @@ export function ModelSquareOrderDialog(props: ModelSquareOrderDialogProps) {
                         </span>
                       )}
                     </div>
-                    <span className='shrink-0 pe-1 text-sm tabular-nums'>
-                      {formatCompactNumber(row.usage, locale)}
-                    </span>
+                    {row.used !== undefined && (
+                      <span className='shrink-0 pe-1 text-sm tabular-nums'>
+                        {formatCompactNumber(row.used, locale)}
+                      </span>
+                    )}
                   </li>
                 ))}
               </ol>

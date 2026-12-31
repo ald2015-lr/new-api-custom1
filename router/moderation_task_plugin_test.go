@@ -63,7 +63,7 @@ func TestModeratedOpenAIChannelRejectsOtherTaskPlugins(t *testing.T) {
 			_, _ = io.WriteString(w, `{"id":"modr-task","model":"omni-moderation-latest","results":[{"flagged":false,"categories":{"sexual":false},"category_scores":{"sexual":0.0001},"category_applied_input_types":{"sexual":["text"]}}]}`)
 		case "/other/submit":
 			_, _ = io.WriteString(w, `{"id":"up-other-1"}`)
-		case "/v1/videos":
+		case "/v1/videos", "/v1/videos/video-sora-1/remix":
 			_, _ = io.WriteString(w, `{"id":"video-sora-1","object":"video","status":"queued"}`)
 		default:
 			w.WriteHeader(http.StatusNotFound)
@@ -285,12 +285,8 @@ export const protocols = {openai_video: {
 	})
 
 	// A remix runs on its origin task's channel, which the route locks
-	// without selecting it (ResolveOriginTask). On rc.52 a remix of an
-	// existing task fails before anything is sent; whatever repairs it must
-	// not send the remix prompt to the moderated channel unchecked, and
-	// moderation refuses a moderated channel whose settings the attempt does
-	// not carry.
-	t.Run("a remix never sends its prompt to the moderated channel unchecked", func(t *testing.T) {
+	// without selecting it (ResolveOriginTask), with the channel's moderation.
+	t.Run("a remix is checked like a submission", func(t *testing.T) {
 		recorder := post("/v1/videos", `{"model":"sora-2","prompt":"a lighthouse at night","seconds":"4","size":"720x1280"}`)
 		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 		var origin model.Task
@@ -300,9 +296,18 @@ export const protocols = {openai_video: {
 		quotaBefore, tasksBefore := quota(), countTasks()
 
 		recorder = post("/v1/videos/"+origin.TaskID+"/remix", `{"prompt":"Forbidden-Word-X harbour"}`)
-		assert.GreaterOrEqual(t, recorder.Code, http.StatusBadRequest, recorder.Body.String())
+		require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+		assert.Contains(t, recorder.Body.String(), "content_moderation_flagged")
 		assert.Equal(t, submittedBefore, submissions(), "nothing but a moderation call went upstream")
 		assert.Equal(t, tasksBefore, countTasks(), "no task row")
 		assert.Eventually(t, func() bool { return gopool.WorkerCount() == 0 && quota() == quotaBefore }, 5*time.Second, 10*time.Millisecond, "nothing charged")
+
+		checkedBefore := len(callsTo("/v1/moderations"))
+		recorder = post("/v1/videos/"+origin.TaskID+"/remix", `{"prompt":"a quiet harbour in the rain"}`)
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		checked := callsTo("/v1/moderations")
+		require.Len(t, checked, checkedBefore+1)
+		assert.Contains(t, checked[checkedBefore].body, "a quiet harbour in the rain")
+		assert.Len(t, callsTo("/v1/videos/video-sora-1/remix"), 1)
 	})
 }

@@ -20,12 +20,10 @@ import { describe, expect, it } from 'vitest'
 
 import type { TopupPromotionActivity } from '../../types'
 import {
-  getPresetPromotionProvider,
   parsePromotionQuote,
   parseTopupPromotions,
   promotionDiscountParams,
   selectTopupPromotion,
-  type PromotionProvider,
 } from '../promotion'
 
 // The shared offer-selection vectors of the top-up promotions spec, copied
@@ -72,16 +70,16 @@ const VECTORS = `
 | V9 | 1500 | epay | old | o6 | 200 | o3 | 1 | 12 | 6000000 | once-only used |
 | V10 | 1500 | epay | old | – | 201 | o3 | 1 | 12 | 6000000 | above o6 max |
 | V11 | 1500 | epay | old | – | 300 | - | 0.9 | 0 | 0 | tie 30: permanent (unrestricted) beats o9 (restricted) |
-| V12 | 1500 | stripe | old | – | 300 | o9 | 1 | 30 | 15000000 | no permanent candidate on Stripe |
+| V12 | 1500 | stripe | old | – | 300 | - | 0.9 | 0 | 0 | Stripe charges the quote like every gateway: V11 |
 | V13 | 1500 | epay | new | – | 300 | o5 | 0.8 | 0 | 0 | 60 |
 | V14 | 1500 | epay | old | – | 1000 | o4 | 1 | 75 | 37500000 | tie 75 with o10: lower activity index |
 | V15 | 2000 | epay | old | – | 1000 | o11 | 0.9251 | 0 | 0 | a1/a7 ended (end exclusive); exact tie 74.9 with o12: lower offer index |
-| V16 | 2000 | stripe | old | – | 1000 | o12 | 1 | 74.9 | 37450000 | discount excluded on Stripe |
+| V16 | 2000 | stripe | old | – | 1000 | o11 | 0.9251 | 0 | 0 | as V15 |
 | V17 | 2000 | epay | old | – | 60 | - | 1 | 0 | 0 | nothing live applies |
 | V18 | 999 | epay | old | – | 60 | - | 1 | 0 | 0 | a1 not started |
 | V19 | 5000 | epay | old | – | 10 | o8 | 1 | 100 | 50000000 | a5 started (start inclusive) |
-| V20 | 1500 | stripe | new | – | 60 | o2 | 1 | 5 | 2500000 | o5 is a discount |
-| V21 | 2000 | stripe | old | o9 | 300 | - | 0.9 | 0 | 0 | legacy Stripe quote factor (display only, as today) |
+| V20 | 1500 | stripe | new | – | 60 | o5 | 0.8 | 0 | 0 | as V5 |
+| V21 | 2000 | stripe | old | o9 | 300 | - | 0.9 | 0 | 0 | as V22 |
 | V22 | 2000 | epay | old | o9 | 300 | - | 0.9 | 0 | 0 | permanent discount only |
 | V23 | 1500 | epay | new | – | 200 | o5 | 0.8 | 0 | 0 | 40 > 30 > 12 |
 | V24 | any | any | any | – | 300 | - | 0.9 | 0 | 0 | activities = [] (nothing configured): today's behaviour, no DB query |
@@ -149,10 +147,6 @@ function activitiesFor(user: string, used: string[]) {
   }))
 }
 
-function providerOf(name: string): PromotionProvider {
-  return name === 'stripe' ? 'stripe' : 'other'
-}
-
 const vectors = parseVectors(VECTORS)
 
 describe('top-up promotion selection vectors', () => {
@@ -168,7 +162,6 @@ describe('top-up promotion selection vectors', () => {
       const result = selectTopupPromotion({
         activities: activitiesFor(vector.user, vector.used),
         amount: vector.amount,
-        provider: providerOf(vector.provider),
         now: Number(vector.now),
         amountDiscount,
       })
@@ -179,22 +172,17 @@ describe('top-up promotion selection vectors', () => {
     }
   )
 
-  // V24 holds for any time, provider and user: nothing is configured.
+  // V24 holds for any time and user: nothing is configured.
   const nothingConfigured = vectors
     .filter((vector) => vector.now === 'any')
-    .flatMap((vector) =>
-      (['other', 'stripe'] as const).flatMap((provider) =>
-        [1500, 5000].map((now) => ({ ...vector, provider, now }))
-      )
-    )
+    .flatMap((vector) => [1500, 5000].map((now) => ({ ...vector, now })))
 
   it.each(nothingConfigured)(
-    '$id: with no activities, provider $provider at $now keeps the permanent discount rate',
+    '$id: with no activities, $now keeps the permanent discount rate',
     (vector) => {
       const result = selectTopupPromotion({
         activities: [],
         amount: vector.amount,
-        provider: vector.provider,
         now: vector.now,
         amountDiscount,
       })
@@ -213,7 +201,6 @@ describe('top-up promotion selection edge cases', () => {
     const result = selectTopupPromotion({
       activities: [],
       amount: 100,
-      provider: 'other',
       now: 1500,
       amountDiscount: { 100: 1.2 },
     })
@@ -225,40 +212,12 @@ describe('top-up promotion selection edge cases', () => {
     const result = selectTopupPromotion({
       activities: [],
       amount: 100,
-      provider: 'other',
       now: 1500,
       amountDiscount: { 100: 0 },
     })
 
     expect(result.payRate).toBe(1)
   })
-})
-
-describe('preset provider', () => {
-  const base = {
-    enable_online_topup: false,
-    enable_stripe_topup: true,
-    pay_methods: [],
-    min_topup: 1,
-    stripe_min_topup: 1,
-    amount_options: [],
-    discount: {},
-  }
-
-  it('labels presets for Stripe when Stripe is the only amount-based method', () => {
-    expect(getPresetPromotionProvider(base)).toBe('stripe')
-  })
-
-  it.each([
-    ['epay', { enable_online_topup: true }],
-    ['Waffo', { enable_waffo_topup: true }],
-    ['Waffo Pancake', { enable_waffo_pancake_topup: true }],
-  ])(
-    'labels presets for other providers when %s is enabled too',
-    (_name, extra) => {
-      expect(getPresetPromotionProvider({ ...base, ...extra })).toBe('other')
-    }
-  )
 })
 
 describe('parsing promotions from the server', () => {

@@ -37,6 +37,19 @@ var legacySensitiveLogOtherKeys = []string{
 	logOtherRejectReasonKey,
 }
 
+// What an export without costs and tokens keeps of a log's other: most of the
+// public keys are about the price, so only these stay, and all of admin_info but
+// the keys below.
+var (
+	logOtherKeysWithoutUsage = []string{
+		logOtherAdminInfoKey, logOtherRootInfoKey, logOtherAuditInfoKey, logOtherContentPartsKey, logOtherResponseModelKey, logOtherRejectCodeKey,
+		"client_task", "empty_failure", "error_code", "error_type", "fingerprint_probe", "frt", "is_model_mapped", "is_system_prompt_overwritten", "is_task",
+		"po", "reasoning_effort", "request_conversion", "request_path", "request_plugins", "result_discarded", "status_code", "stream_status", "task_id", "task_sync",
+		"tool_use", "upstream_model_name",
+	}
+	logAdminInfoUsageKeys = []string{"gemini_free_key", "provider_bill", "quota_saturation", "settlement_failure"}
+)
+
 type logOtherVisibility int
 
 const (
@@ -275,10 +288,14 @@ func publicRejectCode(values map[string]json.RawMessage) string {
 // format shapes the log for a reader. Every list, search and export of logs goes
 // through it. The address stays only for root when the site recorded it, and when
 // other cannot tell whether it did. requestDetails is whether an administrator may
-// read the detailed logs of requests.
+// read the detailed logs of requests. Nobody gets the network details of a failure.
 func (log *Log) format(visibility logOtherVisibility, requestDetails bool) {
+	if log.Type == LogTypeError || log.Type == LogTypeRefund {
+		log.Content = common.PublicErrorText(log.Content)
+	}
 	var siteIp bool
 	log.Other, siteIp = formatLogOtherJSON(log.Other, visibility, requestDetails)
+	log.Other = common.PublicErrorFieldsJSON(log.Other)
 	if siteIp && visibility != logOtherVisibilityRoot {
 		log.Ip = ""
 	}
@@ -388,4 +405,52 @@ func formatLogOtherJSON(value string, visibility logOtherVisibility, requestDeta
 		return "{}", siteIp
 	}
 	return string(encoded), siteIp
+}
+
+// LogWithoutUsage is a formatted log without what its request cost and the tokens
+// it used, for an export that must not add up to the totals of the site.
+type LogWithoutUsage struct {
+	*Log
+	Quota            *int `json:"quota,omitempty"`
+	PromptTokens     *int `json:"prompt_tokens,omitempty"`
+	CompletionTokens *int `json:"completion_tokens,omitempty"`
+}
+
+// WithoutUsage takes the cost and the tokens out of a log, also out of its text:
+// of what a charge or a refund says, only the parts without a value stay.
+func (log *Log) WithoutUsage() LogWithoutUsage {
+	stripped := *log
+	charged := log.Type == LogTypeConsume || log.Type == LogTypeRefund
+	if charged {
+		stripped.Content = ""
+	}
+	stripped.Other = ""
+	var values map[string]json.RawMessage
+	if err := common.UnmarshalJsonStr(log.Other, &values); err != nil || values == nil {
+		return LogWithoutUsage{Log: &stripped}
+	}
+	maps.DeleteFunc(values, func(key string, _ json.RawMessage) bool { return !slices.Contains(logOtherKeysWithoutUsage, key) })
+	var adminInfo map[string]json.RawMessage
+	if err := common.Unmarshal(values[logOtherAdminInfoKey], &adminInfo); err == nil && adminInfo != nil {
+		maps.DeleteFunc(adminInfo, func(key string, _ json.RawMessage) bool { return slices.Contains(logAdminInfoUsageKeys, key) })
+		values[logOtherAdminInfoKey], _ = common.Marshal(adminInfo)
+	}
+	if charged {
+		var parts []*common.Message
+		_ = common.Unmarshal(values[logOtherContentPartsKey], &parts)
+		parts = slices.DeleteFunc(parts, func(part *common.Message) bool { return part == nil || len(part.Params) > 0 })
+		delete(values, logOtherContentPartsKey)
+		if len(parts) > 0 {
+			texts := make([]string, 0, len(parts))
+			for _, part := range parts {
+				texts = append(texts, part.Error())
+			}
+			stripped.Content = strings.Join(texts, ", ")
+			values[logOtherContentPartsKey], _ = common.Marshal(parts)
+		}
+	}
+	if other, err := common.Marshal(values); err == nil {
+		stripped.Other = string(other)
+	}
+	return LogWithoutUsage{Log: &stripped}
 }

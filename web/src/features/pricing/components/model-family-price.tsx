@@ -25,7 +25,7 @@ import { getCurrencyLabel } from '@/lib/currency'
 import { cn } from '@/lib/utils'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
-import { DEFAULT_TOKEN_UNIT } from '../constants'
+import { DEFAULT_TOKEN_UNIT, FILTER_ALL } from '../constants'
 import { useBillingTime, usesBillingTime } from '../hooks/use-billing-time'
 import {
   getDynamicDisplayGroupRatio,
@@ -106,6 +106,8 @@ function toDate(time: number | undefined): Date | undefined {
 /** Same wording as the variant rows and the table's price cells. */
 function missingPriceText(t: TFunction, reason: MissingPriceReason): string {
   switch (reason) {
+    case 'unavailable':
+      return t('No available price')
     case 'unconfigured':
       return t('Not configured')
     case 'special':
@@ -364,13 +366,18 @@ export function VariantPrice(props: {
   const options = useResolvedPriceOptions(props.options)
   const entryUnitLabel = useDynamicEntryUnitLabel()
   const tokenUnitLabel = options.tokenUnit === 'K' ? '1K' : '1M'
-  const model = useMemo(() => withBasePricing(props.model), [props.model])
+  const model = useMemo(
+    () => withBasePricing(props.model, options.selectedGroup),
+    [props.model, options.selectedGroup]
+  )
   const billingTime = useBillingTime(model.billing_expr)
   const summary = useMemo(
     () =>
       getDynamicPricingSummary(model, {
         ...options,
         now: toDate(billingTime),
+        useProviderGroups:
+          !options.selectedGroup || options.selectedGroup === FILTER_ALL,
         groupRatioMultiplier: getDynamicDisplayGroupRatio(
           model,
           options.selectedGroup
@@ -425,7 +432,9 @@ export function VariantPrice(props: {
       }
     }
   } else if (isUnconfiguredTaskUsageModel(model)) {
-    note = t('Not configured')
+    note = model.price_unavailable
+      ? t('No available price')
+      : t('Not configured')
   } else if (isTokenBasedModel(model)) {
     parts = [tokenPart('input', t('Input')), tokenPart('output', t('Output'))]
     if (model.cache_ratio != null && !props.hideCached) {

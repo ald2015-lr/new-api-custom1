@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { Code, Table, Plus, Trash2 } from 'lucide-react'
 import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import { JsonCodeEditor } from '@/components/json-code-editor'
 import { Button } from '@/components/ui/button'
@@ -51,12 +52,13 @@ type EditorRow = {
   value: string
 }
 
-function parseJsonRows(json: string): EditorRow[] {
+/** Null when the text is not a JSON object, which the table cannot show. */
+function parseJsonRows(json: string): EditorRow[] | null {
   try {
     if (!json.trim()) return []
     const parsed = JSON.parse(json)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return []
+      return null
     }
     return Object.entries(parsed).map(([key, val], index) => ({
       id: `${Date.now()}-${index}`,
@@ -64,7 +66,7 @@ function parseJsonRows(json: string): EditorRow[] {
       value: typeof val === 'object' ? JSON.stringify(val) : String(val),
     }))
   } catch {
-    return []
+    return null
   }
 }
 
@@ -92,11 +94,13 @@ export function JsonEditor({
   const resolvedKeyLabel = keyLabel ?? t('Key')
   const resolvedValueLabel = valueLabel ?? t('Value')
   const [mode, setMode] = useState<'visual' | 'json'>('visual')
-  const [rows, setRows] = useState<EditorRow[]>(() => parseJsonRows(value))
+  const [rows, setRows] = useState<EditorRow[]>(
+    () => parseJsonRows(value) ?? []
+  )
   const [jsonValue, setJsonValue] = useState(value)
 
   const parseJsonToRows = (json: string) => {
-    setRows(parseJsonRows(json))
+    setRows(parseJsonRows(json) ?? [])
   }
 
   // Parse JSON to rows when value changes externally
@@ -184,16 +188,18 @@ export function JsonEditor({
 
   const toggleMode = () => {
     if (mode === 'visual') {
-      // Switching to JSON mode: sync rows to JSON
-      const json = convertRowsToJson(rows)
-      setJsonValue(json)
-      onChange(json)
+      // Every row edit already updated the JSON. Text that the table could not
+      // show stays as it is instead of being replaced by the empty table.
       setMode('json')
-    } else {
-      // Switching to visual mode: sync JSON to rows
-      parseJsonToRows(jsonValue)
-      setMode('visual')
+      return
     }
+    const parsedRows = parseJsonRows(jsonValue)
+    if (!parsedRows) {
+      toast.error(t('Enter a JSON object'))
+      return
+    }
+    setRows(parsedRows)
+    setMode('visual')
   }
 
   return (

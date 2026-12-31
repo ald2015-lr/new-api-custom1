@@ -165,13 +165,13 @@ func GetUsersRechargeQuota(userIds []int) (map[int]int64, error) {
 	}
 	var topUps []TopUp
 	if err := DB.Model(&TopUp{}).
-		Select("user_id", "amount", "money", "payment_method", "payment_provider").
-		Where("user_id IN ? AND status = ? AND amount > 0", userIds, common.TopUpStatusSuccess).
+		Select("user_id", "amount", "money", "credit_quota", "trade_no", "payment_method", "payment_provider").
+		Where("user_id IN ? AND status = ? AND (amount > 0 OR credit_quota > 0)", userIds, common.TopUpStatusSuccess).
 		Find(&topUps).Error; err != nil {
 		return nil, err
 	}
 	for i := range topUps {
-		credited, err := topUpCreditedQuota(&topUps[i])
+		credited, err := topUps[i].creditedQuota()
 		if err != nil {
 			common.SysError(common.LogText("cumulative recharge skips a top-up of user %d: %s", topUps[i].UserId, err.Error()))
 			continue

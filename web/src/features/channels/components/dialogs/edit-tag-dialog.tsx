@@ -76,7 +76,7 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
         await (currentTag ? getTagModels(currentTag) : null)
       ),
     enabled: open && !!currentTag,
-    // Saving writes the list back to every channel, so it must not be an old one.
+    // A changed list goes to every channel, so it must not start from an old one.
     staleTime: 0,
   })
 
@@ -97,6 +97,8 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
   const availableModels =
     allModelsData?.data?.map((m) => m.id).filter(Boolean) || []
   const availableGroups = groupsData?.data || []
+  // The list of the channel with the most models, not of every channel.
+  const loadedModels = tagModelsData?.data?.split(',').filter(Boolean) ?? []
 
   // Initialize form when tag changes
   useEffect(() => {
@@ -170,11 +172,15 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
     if (!currentTag) return
     if (!validateForm()) return
 
+    const modelsChanged =
+      selectedModels.length > 0 &&
+      selectedModels.join(',') !== loadedModels.join(',')
+
     // Check if anything changed
     const hasChanges =
       newTag !== currentTag ||
       modelMapping.trim() ||
-      selectedModels.length > 0 ||
+      modelsChanged ||
       selectedGroups.length > 0
 
     if (!hasChanges) {
@@ -195,7 +201,7 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
         params.model_mapping = modelMapping
       }
 
-      if (selectedModels.length > 0) {
+      if (modelsChanged) {
         params.models = selectedModels.join(',')
       }
 

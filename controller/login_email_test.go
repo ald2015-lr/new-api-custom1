@@ -1065,7 +1065,7 @@ func TestRegistrationWithAnEmailCodeTrustsTheBrowser(t *testing.T) {
 	common.EmailVerificationEnabled, common.RegisterEnabled = true, true
 	register := func(browser *loginBrowser, name string) loginEmailAnswer {
 		email := name + "@example.com"
-		common.RegisterVerificationCodeWithKey(email, "246810", common.EmailVerificationPurpose)
+		require.NoError(t, model.SaveRegistrationCode(email, "246810"))
 		return browser.call(http.MethodPost, "/api/user/register", map[string]string{"username": name, "password": authGuardTestPassword, "email": email, "verification_code": "246810"})
 	}
 	for _, enabled := range []bool{true, false} {

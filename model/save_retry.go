@@ -96,7 +96,7 @@ func repeatSave(ctx context.Context, save func(tx *gorm.DB) error, stored func(d
 			}
 			return fmt.Errorf("%w (%w)", common.NewMessage("The database was busy or did not answer. Nothing was saved, please try again"), err)
 		}
-		common.SysLog(common.LogText("a save is tried again after a database error (attempt %d of %d): %v", attempt, saveAttempts, sanitizeDBError(err)))
+		common.SysLog(common.LogText("a save is tried again after a database error (attempt %d of %d): %v", attempt, saveAttempts, loggedError(err)))
 		saveRetryPause(attempt)
 	}
 }

@@ -30,7 +30,7 @@ import { VendorLink } from './entity-links'
 
 const PERIOD_DESCRIPTIONS: Record<RankingPeriod, string> = {
   today: 'Token share by model author across the last 24 hours',
-  week: 'Token share by model author across the past few weeks',
+  week: 'Token share by model author across the last 7 days',
   month: 'Token share by model author across the past month',
   year: 'Token share by model author across the past year',
 }

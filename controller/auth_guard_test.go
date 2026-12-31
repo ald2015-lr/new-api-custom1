@@ -136,7 +136,10 @@ func (env *authGuardTest) requestReset(email string, captcha string) *httptest.R
 	if captcha != "" {
 		target += "&" + captcha
 	}
-	return env.request(http.MethodGet, target, "")
+	recorder := env.request(http.MethodGet, target, "")
+	// The mail and the audit row of an admitted request follow the answer.
+	_ = WaitForAccountEmails(context.Background())
+	return recorder
 }
 
 func createAuthGuardUser(t *testing.T, db *gorm.DB, username string, email string, role int) *model.User {
@@ -353,6 +356,23 @@ func TestPasswordResetRequestOrderOutcomesAndAudit(t *testing.T) {
 	// The captcha off: no captcha needed.
 	common.PasswordResetCaptchaEnabled = false
 	assert.JSONEq(t, `{"success":true,"message":""}`, env.requestReset("other@example.com", "").Body.String())
+
+	// Too many mails on their way: refused with a row, and the limit of the
+	// address is not used up.
+	require.True(t, accountEmailSlots.TryAcquire(maxAccountEmails))
+	response = env.request(http.MethodGet, "/api/reset_password?email=busy@example.com", "")
+	accountEmailSlots.Release(maxAccountEmails)
+	assert.Equal(t, http.StatusServiceUnavailable, response.Code)
+	assert.Contains(t, response.Body.String(), `"message_key":"Please try again later."`)
+	row = lastAuthGuardAudit(t, "user.password_reset_request")
+	assert.Equal(t, map[string]any{"email": "busy@example.com", "outcome": "send_failed", "detail": "busy"}, row.Params)
+	assert.JSONEq(t, `{"success":true,"message":""}`, env.requestReset("busy@example.com", "").Body.String())
+
+	// Password login off: a new password would be of no use, so no mail.
+	common.PasswordLoginEnabled = false
+	assert.Contains(t, env.requestReset("bob@example.com", "").Body.String(), `"message_key":"Password login has been disabled by administrator"`)
+	assert.Contains(t, env.request(http.MethodPost, "/api/user/reset", `{"token":"x"}`).Body.String(), `"message_key":"Password login has been disabled by administrator"`)
+	assert.Equal(t, 5, mailCount(mailbox, "bob@example.com"))
 }
 
 // lastResetLink is the newest stored reset link of the account.
@@ -1261,7 +1281,9 @@ func TestLoginTwoFactorFailuresCountInPasswordFlows(t *testing.T) {
 		return code
 	}
 	resetFactor := func() {
-		require.NoError(t, env.db.Model(&model.TwoFA{}).Where("id = ?", factor.Id).Updates(map[string]any{"failed_attempts": 0, "locked_until": nil}).Error)
+		// last_used_step: a code signs in once, and all of this test may run
+		// within the 30 seconds of one code.
+		require.NoError(t, env.db.Model(&model.TwoFA{}).Where("id = ?", factor.Id).Updates(map[string]any{"failed_attempts": 0, "locked_until": nil, "last_used_step": 0}).Error)
 		middleware.ClearLoginLockout(context.Background(), jane.Id, jane.Username, jane.Email)
 	}
 
@@ -1331,6 +1353,16 @@ func TestLoginTwoFactorFailuresCountInPasswordFlows(t *testing.T) {
 	for range 2 {
 		assert.JSONEq(t, loginGenericJSON, env.login("twofa-jane", "wrong", "").Body.String())
 	}
+
+	// A right code that was used before is refused, but it is no bad guess:
+	// three of them do not reach the maximum of 3.
+	resetFactor()
+	token = env.loginChallenge(t, "twofa-jane")
+	require.NoError(t, env.db.Model(&model.TwoFA{}).Where("id = ?", factor.Id).Update("last_used_step", time.Now().Unix()/30+10).Error)
+	for range 3 {
+		assert.Equal(t, "SECURITY_VERIFICATION_FAILED", gjsonCode(t, env.verifyCode("/api/user/login/verify", token, rightCode())))
+	}
+	assert.Equal(t, map[string]any{"method": "password", "reason": "invalid_code"}, lastAuthGuardAudit(t, "user.login_2fa_failed").Params)
 }
 
 // Passkey and third-party logins do not check the password lock. Like any

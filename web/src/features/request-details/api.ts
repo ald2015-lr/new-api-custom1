@@ -63,7 +63,7 @@ export async function deleteRequestDetails(
   userId: number
 ): Promise<{ deleted: number }> {
   return answerData(
-    await api.delete(`/api/request_details/users/${userId}/records`)
+    await api.post(`/api/request_details/users/${userId}/records/delete`)
   )
 }
 

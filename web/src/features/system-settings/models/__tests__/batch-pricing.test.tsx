@@ -62,7 +62,7 @@ import { SettingsPageProvider } from '../../components/settings-page-context'
 import type { BillingSettings } from '../../types'
 
 // The pricing endpoints of the server, reduced to what the page relies on:
-// one version per model, a PATCH that replaces the price of each model and
+// one version per model, a save that replaces the price of each model and
 // answers with the saved prices, and a check that compares without saving.
 class PricingServer {
   prices: Record<string, PricingValues> = {
@@ -159,10 +159,10 @@ class PricingServer {
     return changes.map((change) => this.entry(change.model_name))
   }
 
-  patch = async (url: string, body: { changes: ModelPricingChange[] }) => {
+  save = async (url: string, body: { changes: ModelPricingChange[] }) => {
     if (this.isNextSaveDelayed) {
       this.isNextSaveDelayed = false
-      this.arrive = () => void this.patch(url, body).catch(() => undefined)
+      this.arrive = () => void this.save(url, body).catch(() => undefined)
       throw new Error('Network Error')
     }
     this.saves.push(body.changes)
@@ -230,7 +230,7 @@ class PricingServer {
       suspicious: [],
     }
     if (!body.dry_run) {
-      await this.patch('', {
+      await this.save('', {
         changes: names.map((name) => ({
           model_name: name,
           expected_version:
@@ -338,13 +338,14 @@ async function openPage() {
     }
     return { data: { success: true, data: await server.get(url, config) } }
   })
-  vi.spyOn(api, 'patch').mockImplementation(async (url, body) => ({
-    data: {
-      success: true,
-      data: await server.patch(url, body as { changes: ModelPricingChange[] }),
-    },
-  }))
   vi.spyOn(api, 'post').mockImplementation(async (url, body) => {
+    if (url === '/api/option/model_pricing') {
+      const data = await server.save(
+        url,
+        body as { changes: ModelPricingChange[] }
+      )
+      return { data: { success: true, data } }
+    }
     server.requests.push({ method: 'POST', url })
     if (url.endsWith('/check')) {
       const data = await server.check(body as { changes: ModelPricingChange[] })
@@ -528,7 +529,7 @@ it('raises models ticked in two searches from their saved price with one request
 
   const { fullReads } = server
   await save(user)
-  // One PATCH, and one read of the list for what others have changed.
+  // One save, and one read of the list for what others have changed.
   expect(server.saves).toHaveLength(1)
   expect(server.fullReads).toBe(fullReads + 1)
   expect(screen.getByRole('row', { name: /image-maker/ })).toHaveTextContent(
@@ -1185,7 +1186,7 @@ it('calls a save without an answer lost only when the server cannot be saving it
   const info = vi.spyOn(toast, 'info')
   const user = await openPage()
   await raise(user, ['image-maker'], '100')
-  vi.mocked(api.patch).mockRejectedValueOnce(new Error('Network Error'))
+  vi.spyOn(server, 'save').mockRejectedValueOnce(new Error('Network Error'))
   await saveWithoutAnswer(user)
 
   await user.click(screen.getByRole('button', { name: 'Reload pricing' }))

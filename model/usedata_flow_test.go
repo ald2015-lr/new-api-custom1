@@ -362,36 +362,31 @@ func quotaDataStepDone(done <-chan struct{}) bool {
 	}
 }
 
-// saveQuotaDataCacheUpstream is upstream's SaveQuotaDataCache, kept unchanged
-// as the reference for the rows SaveQuotaDataCache writes: under
-// CacheQuotaDataLock, for each cached key a SELECT, then an UPDATE adding the
-// cached values to every row with that key, or an INSERT, each in gorm's
-// default transaction. It does not log.
+// saveQuotaDataCacheUpstream is upstream's saveQuotaDataCache, kept unchanged
+// but for the context and the log lines as the reference for the rows
+// SaveQuotaDataCache writes: for each cached key an UPDATE adding the cached
+// values to every row with that key, or an INSERT when there is none, each in
+// gorm's default transaction.
 func saveQuotaDataCacheUpstream() {
 	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
-	for _, quotaData := range CacheQuotaData {
-		quotaDataDB := &QuotaData{}
-		DB.Table("quota_data").
+	pending := CacheQuotaData
+	CacheQuotaData = make(map[string]*QuotaData)
+	CacheQuotaDataLock.Unlock()
+	for _, quotaData := range pending {
+		result := DB.Table("quota_data").
 			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
 				quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-			First(quotaDataDB)
-		if quotaDataDB.Id > 0 {
-			DB.Table("quota_data").
-				Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-					quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-				Updates(map[string]any{
-					"count":                 gorm.Expr("count + ?", quotaData.Count),
-					"quota":                 gorm.Expr("quota + ?", quotaData.Quota),
-					"token_used":            gorm.Expr("token_used + ?", quotaData.TokenUsed),
-					"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", quotaData.CacheReadTokens),
-					"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", quotaData.CacheCreationTokens),
-				})
-		} else {
+			Updates(map[string]any{
+				"count":                 gorm.Expr("count + ?", quotaData.Count),
+				"quota":                 gorm.Expr("quota + ?", quotaData.Quota),
+				"token_used":            gorm.Expr("token_used + ?", quotaData.TokenUsed),
+				"cache_read_tokens":     gorm.Expr("cache_read_tokens + ?", quotaData.CacheReadTokens),
+				"cache_creation_tokens": gorm.Expr("cache_creation_tokens + ?", quotaData.CacheCreationTokens),
+			})
+		if result.Error == nil && result.RowsAffected == 0 {
 			DB.Table("quota_data").Create(quotaData)
 		}
 	}
-	CacheQuotaData = make(map[string]*QuotaData)
 }
 
 // quotaDataDashboard is what the dashboard reads from quota_data and the rows
@@ -651,6 +646,91 @@ func TestSaveQuotaDataCacheDatabaseMatrix(t *testing.T) {
 				require.Len(t, rows, 1)
 				assert.Equal(t, [2]int{2, 30}, [2]int{rows[0].Count, rows[0].Quota})
 			})
+		})
+	}
+}
+
+// quota_data.model_name held 64 characters, fewer than a channel may list, so
+// MySQL and PostgreSQL refused the usage of such a model at every save. A start
+// widens the column once and keeps the rows, the default and the indexes, also
+// those of BuildLargeIndexes; a new database has it wide.
+func TestQuotaDataKeepsLongModelNames(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			recorder := useSchemaTestDB(t, dialect)
+			withoutSchemaMigrationPause(t)
+			long := strings.Repeat("m", AbilityModelMaxLength)
+			save := func(user int) {
+				t.Helper()
+				LogQuotaData(QuotaDataLogParams{UserID: user, Username: "alice", ModelName: long, CreatedAt: quotaDataTestHour, Quota: 10, TokenUsed: 1})
+				SaveQuotaDataCache()
+				var rows []QuotaData
+				require.NoError(t, DB.Where("user_id = ?", user).Find(&rows).Error)
+				require.Len(t, rows, 1)
+				assert.Equal(t, long, rows[0].ModelName)
+			}
+			modelNameColumn := func() gorm.ColumnType {
+				t.Helper()
+				columns, err := DB.Migrator().ColumnTypes(&QuotaData{})
+				require.NoError(t, err)
+				return columns[slices.IndexFunc(columns, func(column gorm.ColumnType) bool { return column.Name() == "model_name" })]
+			}
+			require.NoError(t, migrateDB())
+			save(1)
+			if dialect == "sqlite" {
+				return // it keeps no length
+			}
+
+			require.NoError(t, DB.Where("1 = 1").Delete(&QuotaData{}).Error)
+			narrow := "ALTER TABLE quota_data MODIFY COLUMN model_name varchar(64) DEFAULT ''"
+			if dialect == "postgres" {
+				narrow = "ALTER TABLE quota_data ALTER COLUMN model_name TYPE varchar(64)"
+			}
+			require.NoError(t, DB.Exec(narrow).Error)
+			old := QuotaData{UserID: 2, Username: "bob", ModelName: strings.Repeat("模", 64), CreatedAt: quotaDataTestHour, Count: 3, Quota: 30}
+			require.NoError(t, DB.Create(&old).Error)
+			require.NoError(t, BuildLargeIndexes(func(string) {}, func(time.Duration) {}, func(string, time.Duration) {}))
+			indexes, err := tableIndexes(DB, common.MainDatabaseType(), "quota_data")
+			require.NoError(t, err)
+
+			recorder.reset()
+			require.NoError(t, migrateDB())
+			mutations := recorder.schemaMutations()
+			require.Len(t, mutations, 1)
+			assert.Contains(t, mutations[0], "model_name")
+			recorder.reset()
+			t.Setenv("FORCE_SCHEMA_CHECK", "true")
+			require.NoError(t, migrateDB())
+			assert.Empty(t, recorder.schemaMutations())
+
+			var kept QuotaData
+			require.NoError(t, DB.First(&kept, old.Id).Error)
+			assert.Equal(t, old, kept)
+			after, err := tableIndexes(DB, common.MainDatabaseType(), "quota_data")
+			require.NoError(t, err)
+			assert.Equal(t, indexes, after)
+			column := modelNameColumn()
+			length, _ := column.Length()
+			assert.EqualValues(t, AbilityModelMaxLength, length)
+			value, hasDefault := column.DefaultValue()
+			assert.True(t, hasDefault)
+			assert.Empty(t, value)
+			save(3)
+
+			// MySQL would copy a table of this character set. It is left alone,
+			// and so the start neither waits nor fails.
+			if dialect == "mysql" {
+				require.NoError(t, DB.Where("1 = 1").Delete(&QuotaData{}).Error)
+				require.NoError(t, DB.Exec("ALTER TABLE quota_data CONVERT TO CHARACTER SET utf8mb3").Error)
+				require.NoError(t, DB.Exec(narrow).Error)
+				recorder.reset()
+				require.NoError(t, migrateDB())
+				mutations := recorder.schemaMutations()
+				require.Len(t, mutations, 1)
+				assert.Contains(t, mutations[0], "ALGORITHM=INPLACE")
+				length, _ := modelNameColumn().Length()
+				assert.EqualValues(t, 64, length)
+			}
 		})
 	}
 }

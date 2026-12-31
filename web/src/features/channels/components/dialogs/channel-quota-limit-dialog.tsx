@@ -168,7 +168,17 @@ export function ChannelQuotaLimitDialog(props: ChannelQuotaLimitDialogProps) {
                 {t('Current usage')}
               </div>
               <div className='flex flex-wrap items-center gap-2 text-sm font-medium tabular-nums'>
-                {limit.limit_quota > 0 && (
+                {limit.limit_quota > 0 && limit.current_used === undefined && (
+                  <span>
+                    {t('Limit {{limit}}', {
+                      limit: formatQuotaWithCurrency(
+                        limit.limit_quota,
+                        QUOTA_DISPLAY_OPTIONS
+                      ),
+                    })}
+                  </span>
+                )}
+                {limit.limit_quota > 0 && limit.current_used !== undefined && (
                   <span>
                     {formatQuotaWithCurrency(
                       limit.current_used,
@@ -183,10 +193,14 @@ export function ChannelQuotaLimitDialog(props: ChannelQuotaLimitDialogProps) {
                 )}
                 {limit.limit_count > 0 && (
                   <span>
-                    {t('Requests {{used}} / {{limit}}', {
-                      used: formatNumber(limit.current_used_count, locale),
-                      limit: formatNumber(limit.limit_count, locale),
-                    })}
+                    {limit.current_used_count === undefined
+                      ? t('Up to {{limit}} requests', {
+                          limit: formatNumber(limit.limit_count, locale),
+                        })
+                      : t('Requests {{used}} / {{limit}}', {
+                          used: formatNumber(limit.current_used_count, locale),
+                          limit: formatNumber(limit.limit_count, locale),
+                        })}
                   </span>
                 )}
                 {limit.exhausted && (

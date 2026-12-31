@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { DataTableBulkActions } from '@/components/data-table'
+import { Dialog } from '@/components/dialog'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { toIntlLocale } from '@/i18n/languages'
@@ -33,7 +34,8 @@ import { bulkUpdateTargets, deleteTarget } from '../api'
 import { TARGET_CHANGE_KEYS, useAuditMutation } from '../hooks/use-model-audit'
 import { hasPublicAccusation } from '../lib/public-state'
 import { type SetupRequest, setupRequestsOf } from '../lib/registration'
-import type { AuditTarget, BulkUpdateRequest } from '../types'
+import { messageText } from '../lib/server-refusal'
+import type { AuditTarget, BulkUpdateRequest, BulkUpdateResult } from '../types'
 
 /**
  * Lifts the floating bar above the page footer: the console's selection bar
@@ -67,6 +69,8 @@ export function BulkTargetActions(props: BulkTargetActionsProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const [confirm, setConfirm] = useState<PendingConfirm>(null)
+  // The last bulk change, when part of it was refused.
+  const [incomplete, setIncomplete] = useState<BulkUpdateResult | null>(null)
   const table = props.table
   const selected = table
     .getFilteredSelectedRowModel()
@@ -115,9 +119,12 @@ export function BulkTargetActions(props: BulkTargetActionsProps) {
     update.mutate(
       { ids, ...body },
       {
-        onSuccess: () => {
+        onSuccess: ({ data }) => {
           clearSelection()
           setConfirm(null)
+          if (data?.failed.length || data?.annotation_failed.length) {
+            setIncomplete(data)
+          }
         },
       }
     )
@@ -290,6 +297,30 @@ export function BulkTargetActions(props: BulkTargetActionsProps) {
           </p>
         )}
       </ConfirmDialog>
+      {incomplete && (
+        <Dialog
+          open
+          onOpenChange={(open) => !open && setIncomplete(null)}
+          title={t('Some changes were not completed')}
+        >
+          <ul className='text-destructive list-disc space-y-1 ps-4 text-sm'>
+            {incomplete.failed.map((item) => (
+              <li key={item.id}>
+                <span className='font-mono'>{item.public_name}</span>:{' '}
+                {messageText(t, item.error)}
+              </li>
+            ))}
+            {[...new Set(incomplete.annotation_failed)].map((modelKey) => (
+              <li key={modelKey}>
+                <span className='font-mono'>{modelKey}</span>:{' '}
+                {t(
+                  'Audits were stopped, but the transparency log annotation failed; add it on the log page'
+                )}
+              </li>
+            ))}
+          </ul>
+        </Dialog>
+      )}
     </>
   )
 }

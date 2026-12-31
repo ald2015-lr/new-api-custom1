@@ -141,7 +141,7 @@ func IsWriteResultUnknown(err error) bool {
 // it, and not from the data: a missing row or a refused amount stays as it is,
 // a failed database may answer later.
 func IsDatabaseFailure(err error) bool {
-	return databaseUnreachable(err) ||
+	return databaseUnreachable(err) || errors.As(err, new(*databaseError)) ||
 		errors.As(err, new(*mysql.MySQLError)) || errors.As(err, new(*pgconn.PgError)) || errors.As(err, new(*sqlitedriver.Error))
 }
 
@@ -165,6 +165,12 @@ func writeMayBeRepeated(err error) bool {
 		return primary == 5 || primary == 6 // busy, locked
 	}
 	return false
+}
+
+// IsUniqueConflict reports whether err means that a unique value exists already.
+func IsUniqueConflict(err error) bool {
+	_, taken := takenUniqueIndex(err)
+	return taken
 }
 
 // takenUniqueIndex reports whether err means that a unique value exists already,

@@ -20,6 +20,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useEffect } from 'react'
+import { Toaster, toast } from 'sonner'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
@@ -129,4 +130,154 @@ test('a built-in channel offers every endpoint', async () => {
   expect(options).toHaveLength(9)
   expect(options).toContain('OpenAI (/v1/chat/completions)')
   expect(api.get).not.toHaveBeenCalledWith('/api/task_plugin_options')
+})
+
+test('a mixed plugin offers image generation even though it is a task protocol', async () => {
+  vi.mocked(api.get).mockResolvedValue({
+    data: {
+      success: true,
+      data: [
+        {
+          ...pluginOptions[0],
+          task: true,
+          relayPaths: ['/v1/chat/completions'],
+          imageGenerationModels: ['model-a'],
+        },
+      ],
+    },
+  })
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channel(61, '{"task_plugin_key":"relay-x"}')} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('switch', { name: 'Stream Mode' }))
+  expect(await endpointOptions()).toEqual([
+    'Auto detect (default)',
+    'OpenAI (/v1/chat/completions)',
+    'Image Generation (/v1/images/generations)',
+  ])
+  await user.click(screen.getByRole('option', { name: /Image Generation/ }))
+  expect(screen.getByRole('switch', { name: 'Stream Mode' })).not.toBeChecked()
+  expect(screen.getByRole('switch', { name: 'Stream Mode' })).toHaveAttribute(
+    'data-disabled'
+  )
+})
+
+test('an unsupported plugin task is skipped and cannot be deleted as a failed model', async () => {
+  vi.mocked(api.get).mockImplementation(async (url) => {
+    if (url === '/api/task_plugin_options') {
+      return {
+        data: {
+          success: true,
+          data: [{ ...pluginOptions[0], imageGenerationModels: ['model-a'] }],
+        },
+      }
+    }
+    if (url === '/api/channel/test/9') {
+      return {
+        data: {
+          success: false,
+          error_code: 'channel_test_unsupported',
+          message_key:
+            'Channel tests only support synchronous image generation for task endpoints',
+        },
+      }
+    }
+    throw new Error('Unexpected channel request')
+  })
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <Toaster />
+      <ChannelsProvider>
+        <OpenDialog channel={channel(61, '{"task_plugin_key":"relay-x"}')} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  await user.click(
+    await screen.findByRole('button', { name: /Test all 1 models/ })
+  )
+  expect(await screen.findByText('Skipped')).toBeVisible()
+  expect(
+    screen.getByText(
+      'Channel tests only support synchronous image generation for task endpoints'
+    )
+  ).toBeVisible()
+  expect(
+    screen.queryByRole('button', { name: /Delete failed models/ })
+  ).toBeNull()
+  expect(
+    await screen.findByText('0 succeeded, 0 failed, 1 skipped')
+  ).toBeVisible()
+  expect(screen.queryByText('Batch testing models...')).toBeNull()
+  await endpointOptions()
+  await user.click(screen.getByRole('option', { name: /Image Generation/ }))
+  expect(screen.queryByText('Skipped')).toBeNull()
+  expect(screen.getByText('Not tested')).toBeVisible()
+  const notice = vi.spyOn(toast, 'info')
+  await user.click(screen.getByRole('button', { name: 'Test Connection' }))
+  await screen.findByText('Skipped')
+  expect(notice).toHaveBeenCalledWith(
+    'Channel tests only support synchronous image generation for task endpoints'
+  )
+})
+
+test.each([
+  { configured: null, expected: 'first-model' },
+  { configured: 'other-model', expected: 'other-model' },
+])(
+  'marks $expected as the health check model when the configured value is $configured',
+  async ({ configured, expected }) => {
+    const data = {
+      ...channel(1),
+      models: 'first-model,other-model',
+      test_model: configured,
+    }
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ChannelsProvider>
+          <OpenDialog channel={data} />
+        </ChannelsProvider>
+      </QueryClientProvider>
+    )
+    const row = await screen.findByRole('row', { name: new RegExp(expected) })
+    expect(within(row).getByText('Test Model')).toBeVisible()
+    expect(screen.getAllByText('Test Model')).toHaveLength(1)
+  }
+)
+
+test('models that all failed are not deleted, as the channel would have none left', async () => {
+  vi.mocked(api.get).mockResolvedValue({
+    data: { success: false, message: 'invalid api key' },
+  })
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const error = vi.spyOn(toast, 'error')
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channel(1)} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  await user.click(
+    await screen.findByRole('button', { name: /Test all 1 models/ })
+  )
+
+  await user.click(
+    await screen.findByRole('button', { name: /Delete failed models/ })
+  )
+
+  expect(error).toHaveBeenLastCalledWith(
+    'A channel needs at least one model. Disable or delete the channel instead.'
+  )
+  expect(screen.queryByRole('alertdialog')).toBeNull()
+  expect(put).not.toHaveBeenCalled()
+  expect(screen.getByText('model-a')).toBeVisible()
 })

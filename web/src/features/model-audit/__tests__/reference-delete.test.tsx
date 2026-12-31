@@ -56,7 +56,9 @@ afterEach(() => {
 
 describe('deleting a reference', () => {
   it('closes after the server deletes it', async () => {
-    mockApi({ delete: { [`${ADMIN}/references/5`]: () => ok({ id: 5 }) } })
+    mockApi({
+      post: { [`${ADMIN}/references/5/delete`]: () => ok({ id: 5 }) },
+    })
     const onOpenChange = renderDialog()
 
     await confirmDelete()
@@ -66,8 +68,8 @@ describe('deleting a reference', () => {
 
   it('keeps a refusal in the dialog with the reason and offers to disable instead', async () => {
     const api = mockApi({
-      delete: {
-        [`${ADMIN}/references/5`]: () =>
+      post: {
+        [`${ADMIN}/references/5/delete`]: () =>
           refused(IN_USE, { id: 5, baseline: 41 }),
       },
       put: {
@@ -96,8 +98,8 @@ describe('deleting a reference', () => {
 
   it('does not offer to disable a reference that is already disabled', async () => {
     mockApi({
-      delete: {
-        [`${ADMIN}/references/5`]: () =>
+      post: {
+        [`${ADMIN}/references/5/delete`]: () =>
           refused(IN_USE, { id: 5, baseline: 41 }),
       },
     })

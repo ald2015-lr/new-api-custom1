@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { Gift, ExternalLink, Loader2, Receipt, WalletCards } from 'lucide-react'
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -35,11 +35,12 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 
+import { PAYMENT_TYPES } from '../constants'
 import {
   formatCurrency,
   getPaymentIcon,
-  getMinTopupAmount,
-  getPresetPromotionProvider,
+  getLowestTopupAmount,
+  getPaymentMinimum,
   selectTopupPromotion,
 } from '../lib'
 import type {
@@ -82,7 +83,6 @@ interface RechargeFormCardProps {
   onCreemProductSelect?: (product: CreemProduct) => void
   enableWaffoTopup?: boolean
   waffoPayMethods?: WaffoPayMethod[]
-  waffoMinTopup?: number
   onWaffoMethodSelect?: (method: WaffoPayMethod, index: number) => void
   enableWaffoPancakeTopup?: boolean
 }
@@ -113,22 +113,15 @@ export function RechargeFormCard({
   onCreemProductSelect,
   enableWaffoTopup,
   waffoPayMethods,
-  waffoMinTopup,
   onWaffoMethodSelect,
   enableWaffoPancakeTopup,
 }: RechargeFormCardProps) {
   const { t } = useTranslation()
-  const [localAmount, setLocalAmount] = useState(topupAmount.toString())
-
-  useEffect(() => {
-    // Empty string must survive, otherwise the field can never be cleared
-    setLocalAmount((prev) =>
-      prev === '' && topupAmount === 0 ? prev : topupAmount.toString()
-    )
-  }, [topupAmount])
+  const [cleared, setCleared] = useState(false)
+  const localAmount = cleared && topupAmount === 0 ? '' : topupAmount
 
   const handleAmountChange = (value: string) => {
-    setLocalAmount(value)
+    setCleared(value === '')
     const numValue = Number.parseInt(value) || 0
     if (numValue >= 0) {
       onTopupAmountChange(numValue)
@@ -145,10 +138,10 @@ export function RechargeFormCard({
     Array.isArray(topupInfo?.pay_methods) && topupInfo.pay_methods.length > 0
   const hasWaffoPaymentMethods =
     Array.isArray(waffoPayMethods) && waffoPayMethods.length > 0
-  const minTopup = getMinTopupAmount(topupInfo)
+  const minTopup = getLowestTopupAmount(topupInfo)
+  const waffoMin = getPaymentMinimum(topupInfo, { type: PAYMENT_TYPES.WAFFO })
   const redemptionEnabled = topupInfo?.enable_redemption !== false
   const promotions = topupInfo?.promotions ?? []
-  const presetPromotionProvider = getPresetPromotionProvider(topupInfo)
   const now = Date.now() / 1000
 
   if (loading) {
@@ -232,7 +225,6 @@ export function RechargeFormCard({
               {promotions.length > 0 && (
                 <TopupPromotionsBanner
                   activities={promotions}
-                  provider={presetPromotionProvider}
                   usdExchangeRate={usdExchangeRate}
                 />
               )}
@@ -258,7 +250,6 @@ export function RechargeFormCard({
                             ? selectTopupPromotion({
                                 activities: promotions,
                                 amount: preset.value,
-                                provider: presetPromotionProvider,
                                 now,
                                 amountDiscount: topupInfo?.discount ?? {},
                               })
@@ -320,10 +311,7 @@ export function RechargeFormCard({
                 {hasStandardPaymentMethods ? (
                   <div className='grid grid-cols-2 gap-1.5 sm:gap-3 lg:grid-cols-3'>
                     {topupInfo?.pay_methods?.map((method) => {
-                      const minTopup = Math.max(
-                        method.min_topup || 0,
-                        getMinTopupAmount(topupInfo)
-                      )
+                      const minTopup = getPaymentMinimum(topupInfo, method)
                       const disabled = minTopup > topupAmount
                       const disabledReason = disabled
                         ? t('Minimum topup amount: {{amount}}', {
@@ -406,7 +394,6 @@ export function RechargeFormCard({
                       {waffoPayMethods?.map((method, index) => {
                         const loadingKey = `waffo-${index}`
                         const methodKey = `${method.payMethodType ?? 'unknown'}-${method.payMethodName ?? method.name}`
-                        const waffoMin = waffoMinTopup || 0
                         const belowMin = waffoMin > topupAmount
                         const disabledReason = belowMin
                           ? t('Minimum topup amount: {{amount}}', {

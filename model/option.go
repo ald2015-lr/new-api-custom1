@@ -401,6 +401,11 @@ func validateOptionValue(key string, value string) error {
 			return common.NewMessage("The days to keep IP addresses must be a whole number between 1 and {{max}}", map[string]any{"max": common.MaxUserIpRecordDays})
 		}
 	}
+	if key == "DataExportInterval" {
+		if minutes, err := strconv.Atoi(value); err != nil || minutes < 1 || minutes > maxDataExportIntervalMinutes {
+			return common.NewMessage("The refresh interval must be a whole number from 1 to {{max}} minutes", map[string]any{"max": maxDataExportIntervalMinutes})
+		}
+	}
 	if key == KeepLoginAcrossRestartSourceOptionKey {
 		return common.NewMessage("The source of the login signing key is read-only")
 	}
@@ -707,7 +712,10 @@ func updateOptionMap(key string, value string) (err error) {
 		case "DemoSiteEnabled":
 			operation_setting.DemoSiteEnabled = boolValue
 		case "SelfUseModeEnabled":
-			operation_setting.SelfUseModeEnabled = boolValue
+			if operation_setting.SelfUseModeEnabled != boolValue {
+				operation_setting.SelfUseModeEnabled = boolValue
+				InvalidatePricingCache()
+			}
 		case "ModelRequestRateLimitEnabled":
 			setting.ModelRequestRateLimitEnabled = boolValue
 		case "SMTPSSLEnabled":

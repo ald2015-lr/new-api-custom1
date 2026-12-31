@@ -29,7 +29,6 @@ import {
   type DragEvent,
   type KeyboardEvent,
   useCallback,
-  useEffect,
   useMemo,
   useState,
 } from 'react'
@@ -245,6 +244,7 @@ const MODE_DESCRIPTIONS: Record<string, string> = {
   move_header: 'Move a request header',
 }
 
+const CLAUDE_CACHE_CONTEXT_KEY = 'claude_prompt_cache_key'
 const SYNC_TARGET_TYPE_OPTIONS = [
   { label: 'Request Body Field', value: 'json' },
   { label: 'Request Header Field', value: 'header' },
@@ -455,16 +455,6 @@ const TEMPLATE_PRESET_CONFIG: Record<string, TemplatePresetConfig> = {
 let localIdSeed = 0
 const nextLocalId = () => `po_${Date.now()}_${localIdSeed++}`
 
-const toValueText = (value: unknown): string => {
-  if (value === undefined) return ''
-  if (typeof value === 'string') return value
-  try {
-    return JSON.stringify(value)
-  } catch {
-    return String(value)
-  }
-}
-
 const parseLooseValue = (valueText: string): unknown => {
   const raw = String(valueText ?? '').trim()
   if (raw === '') return ''
@@ -472,6 +462,20 @@ const parseLooseValue = (valueText: string): unknown => {
     return JSON.parse(raw)
   } catch {
     return raw
+  }
+}
+
+/** The text that parseLooseValue reads back as the same value. */
+const toValueText = (value: unknown): string => {
+  if (value === undefined) return ''
+  // A string such as "8" needs its quotes to stay a string.
+  if (typeof value === 'string' && parseLooseValue(value) === value) {
+    return value
+  }
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
   }
 }
 
@@ -500,13 +504,53 @@ const normalizeCondition = (
   mode: CONDITION_MODE_VALUES.has(condition.mode as string)
     ? (condition.mode as string)
     : 'full',
-  value_text: toValueText(condition.value),
+  value_text:
+    condition.mode === 'regex' && typeof condition.value === 'string'
+      ? condition.value
+      : toValueText(condition.value),
   invert: condition.invert === true,
   pass_missing_key: condition.pass_missing_key === true,
 })
 
 const createDefaultCondition = (): ParamOverrideCondition =>
   normalizeCondition({})
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+// The relay reads { model: 'gpt-4o' } as "model is exactly gpt-4o".
+const normalizeConditions = (conditions: unknown): ParamOverrideCondition[] => {
+  if (Array.isArray(conditions)) return conditions.map(normalizeCondition)
+  if (!isObject(conditions)) return []
+  return Object.entries(conditions).map(([path, value]) =>
+    normalizeCondition({ path, mode: 'full', value })
+  )
+}
+
+const isVisualCondition = (condition: unknown): boolean =>
+  isObject(condition) &&
+  typeof condition.path === 'string' &&
+  condition.path.trim() !== '' &&
+  CONDITION_MODE_VALUES.has(condition.mode as string)
+
+/**
+ * Whether the visual editor has a field for everything in the rules. The rest
+ * is edited as JSON: saving it from the visual editor would drop it, and a rule
+ * without its conditions applies to every request.
+ */
+const isVisualOverride = (
+  override: Record<string, unknown>,
+  operations: unknown[]
+): boolean =>
+  Object.keys(override).length === 1 &&
+  operations.every((operation) => {
+    if (!isObject(operation)) return false
+    if (!OPERATION_MODE_VALUES.has(operation.mode as string)) return false
+    const { conditions } = operation
+    if (conditions === undefined) return true
+    if (Array.isArray(conditions)) return conditions.every(isVisualCondition)
+    return isObject(conditions) && Object.keys(conditions).some((k) => k.trim())
+  })
 
 const normalizeOperation = (
   operation: Record<string, unknown> = {}
@@ -527,11 +571,7 @@ const normalizeOperation = (
   from: typeof operation.from === 'string' ? operation.from : '',
   to: typeof operation.to === 'string' ? operation.to : '',
   logic: String(operation.logic || 'OR').toUpperCase() === 'AND' ? 'AND' : 'OR',
-  conditions: Array.isArray(operation.conditions)
-    ? (operation.conditions as Record<string, unknown>[]).map(
-        normalizeCondition
-      )
-    : [],
+  conditions: normalizeConditions(operation.conditions),
 })
 
 const createDefaultOperation = (): ParamOverrideOperation =>
@@ -692,6 +732,9 @@ const parseSyncTargetSpec = (spec: string): { type: string; key: string } => {
   if (idx < 0) return { type: 'json', key: raw }
   const prefix = raw.slice(0, idx).trim().toLowerCase()
   const key = raw.slice(idx + 1).trim()
+  if (prefix === 'context' && key === CLAUDE_CACHE_CONTEXT_KEY) {
+    return { type: 'context', key }
+  }
   return prefix === 'header' ? { type: 'header', key } : { type: 'json', key }
 }
 
@@ -722,10 +765,13 @@ const parseReturnErrorDraft = (valueText: string): ReturnErrorDraft => {
     skipRetry: true,
     simpleMode: true,
   }
-  const raw = String(valueText ?? '').trim()
-  if (!raw) return defaults
+  // Every edit is read back from this text, so it keeps the spaces that were
+  // typed; the relay ignores the outer ones.
+  const raw = String(valueText ?? '')
+  if (!raw.trim()) return defaults
   try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>
+    const parsed = JSON.parse(raw) as Record<string, unknown> | string
+    if (typeof parsed === 'string') return { ...defaults, message: parsed }
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const statusRaw =
         parsed.status_code !== undefined ? parsed.status_code : parsed.status
@@ -734,15 +780,15 @@ const parseReturnErrorDraft = (valueText: string): ReturnErrorDraft => {
         ...defaults,
         message: String(
           (parsed.message as string) || (parsed.msg as string) || ''
-        ).trim(),
+        ),
         statusCode:
           Number.isInteger(statusValue) &&
           statusValue >= 100 &&
           statusValue <= 599
             ? statusValue
             : 400,
-        code: String((parsed.code as string) || '').trim(),
-        type: String((parsed.type as string) || '').trim(),
+        code: String((parsed.code as string) || ''),
+        type: String((parsed.type as string) || ''),
         skipRetry: parsed.skip_retry !== false,
         simpleMode: false,
       }
@@ -756,8 +802,8 @@ const parseReturnErrorDraft = (valueText: string): ReturnErrorDraft => {
 const buildReturnErrorValueText = (
   draft: Partial<ReturnErrorDraft>
 ): string => {
-  const message = String(draft.message || '').trim()
-  if (draft.simpleMode) return message
+  const message = String(draft.message || '')
+  if (draft.simpleMode) return toValueText(message)
   const statusCode = Number(draft.statusCode)
   const payload: Record<string, unknown> = {
     message,
@@ -766,8 +812,8 @@ const buildReturnErrorValueText = (
         ? statusCode
         : 400,
   }
-  const code = String(draft.code || '').trim()
-  const type = String(draft.type || '').trim()
+  const code = String(draft.code || '')
+  const type = String(draft.type || '')
   if (code) payload.code = code
   if (type) payload.type = type
   if (draft.skipRetry === false) payload.skip_retry = false
@@ -858,7 +904,7 @@ const parsePruneObjectsDraft = (valueText: string): PruneObjectsDraft => {
 
 const buildPruneObjectsValueText = (draft: PruneObjectsDraft): string => {
   const typeText = String(draft.typeText || '').trim()
-  if (draft.simpleMode) return typeText
+  if (draft.simpleMode) return toValueText(typeText)
   const payload: Record<string, unknown> = {}
   if (typeText) payload.type = typeText
   if (String(draft.logic || 'AND').toUpperCase() === 'OR') payload.logic = 'OR'
@@ -963,6 +1009,9 @@ const validateOperations = (
       if (!raw) return t('Rule {{line}} is missing value', { line })
       try {
         const parsed = JSON.parse(raw)
+        if (typeof parsed === 'string' && !parsed.trim()) {
+          return t('Rule {{line}} is missing value', { line })
+        }
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           if (
             !String((parsed as Record<string, unknown>).message || '').trim()
@@ -1055,12 +1104,13 @@ const parseInitialState = (rawValue: string): EditorState => {
     !Array.isArray(parsed) &&
     Array.isArray(parsed.operations)
   ) {
+    const visual = isVisualOverride(parsed, parsed.operations)
     return {
-      editMode: 'visual',
+      editMode: visual ? 'visual' : 'json',
       visualMode: 'operations',
       legacyValue: '',
       operations:
-        (parsed.operations as Record<string, unknown>[]).length > 0
+        visual && (parsed.operations as Record<string, unknown>[]).length > 0
           ? (parsed.operations as Record<string, unknown>[]).map(
               normalizeOperation
             )
@@ -1159,7 +1209,7 @@ export function ParamOverrideEditorDialog(
   const [jsonText, setJsonText] = useState('')
   const [jsonError, setJsonError] = useState('')
   const [operationSearch, setOperationSearch] = useState('')
-  const [selectedOperationId, setSelectedOperationId] = useState('')
+  const [selection, setSelectedOperationId] = useState('')
   const [expandedConditions, setExpandedConditions] = useState<
     Record<string, boolean>
   >({})
@@ -1171,9 +1221,11 @@ export function ParamOverrideEditorDialog(
   const [templatePresetKey, setTemplatePresetKey] =
     useState('operations_default')
 
-  // Initialize state when dialog opens
-  useEffect(() => {
-    if (!props.open) return
+  // Reset the draft before rendering a reopened dialog or an external edit.
+  const [loadedValue, setLoadedValue] = useState<string | null>(null)
+  if (!props.open && loadedValue !== null) setLoadedValue(null)
+  if (props.open && loadedValue !== props.value) {
+    setLoadedValue(props.value)
     const state = parseInitialState(props.value)
     setEditMode(state.editMode)
     setVisualMode(state.visualMode)
@@ -1192,18 +1244,11 @@ export function ParamOverrideEditorDialog(
     } else {
       setTemplatePresetKey('operations_default')
     }
-  }, [props.open, props.value])
+  }
 
-  // Keep selectedOperationId valid
-  useEffect(() => {
-    if (operations.length === 0) {
-      setSelectedOperationId('')
-      return
-    }
-    if (!operations.some((o) => o.id === selectedOperationId)) {
-      setSelectedOperationId(operations[0].id)
-    }
-  }, [operations, selectedOperationId])
+  const selectedOperationId = operations.some((op) => op.id === selection)
+    ? selection
+    : operations[0]?.id || ''
 
   // Template preset options filtered by group
   const templatePresetOptions = useMemo(
@@ -1589,6 +1634,12 @@ export function ParamOverrideEditorDialog(
       !Array.isArray(parsed) &&
       Array.isArray(parsed.operations)
     ) {
+      if (!isVisualOverride(parsed, parsed.operations)) {
+        toast.error(
+          t('The visual editor cannot show all of these rules. Edit them here.')
+        )
+        return
+      }
       const nextOps =
         (parsed.operations as Record<string, unknown>[]).length > 0
           ? (parsed.operations as Record<string, unknown>[]).map(
@@ -1624,6 +1675,29 @@ export function ParamOverrideEditorDialog(
         TEMPLATE_PRESET_CONFIG[templatePresetKey] ||
         TEMPLATE_PRESET_CONFIG.operations_default
       const payload = preset.payload as Record<string, unknown>
+
+      if (mode === 'append' && editMode === 'json') {
+        const trimmed = jsonText.trim()
+        if (trimmed && !verifyJSON(trimmed)) {
+          toast.error(t('Parameter override must be valid JSON format'))
+          return
+        }
+        const current: unknown = trimmed ? JSON.parse(trimmed) : {}
+        if (!isObject(current)) {
+          toast.error(t('Parameter override must be a valid JSON object'))
+          return
+        }
+        const merged = { ...payload, ...current }
+        if (
+          Array.isArray(payload.operations) &&
+          Array.isArray(current.operations)
+        ) {
+          merged.operations = [...current.operations, ...payload.operations]
+        }
+        setJsonText(JSON.stringify(merged, null, 2))
+        setJsonError('')
+        return
+      }
 
       if (preset.kind === 'legacy') {
         if (mode === 'append' && visualMode === 'legacy') {
@@ -1685,7 +1759,15 @@ export function ParamOverrideEditorDialog(
         setEditMode('visual')
       }
     },
-    [legacyValue, operations, templatePresetKey, visualMode, t]
+    [
+      editMode,
+      jsonText,
+      legacyValue,
+      operations,
+      templatePresetKey,
+      visualMode,
+      t,
+    ]
   )
 
   const resetEditorState = useCallback(() => {
@@ -3188,6 +3270,10 @@ type SyncFieldsEditorProps = {
 
 function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
   const { t } = useTranslation()
+  const isClaudeCache = syncFieldsEditorProps.syncFromTarget.type === 'context'
+  const sourceOptions = isClaudeCache
+    ? [{ label: 'Context', value: 'context' }]
+    : SYNC_TARGET_TYPE_OPTIONS
   return (
     <div className='space-y-3'>
       <label className='text-xs font-medium'>{t('Sync Endpoints')}</label>
@@ -3198,7 +3284,8 @@ function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
           </label>
           <div className='flex gap-2'>
             <Select
-              items={SYNC_TARGET_TYPE_OPTIONS.map((o) => ({
+              disabled={isClaudeCache}
+              items={sourceOptions.map((o) => ({
                 value: o.value,
                 label: t(o.label),
               }))}
@@ -3221,7 +3308,7 @@ function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
               </SelectTrigger>
               <SelectContent alignItemWithTrigger={false}>
                 <SelectGroup>
-                  {SYNC_TARGET_TYPE_OPTIONS.map((o) => (
+                  {sourceOptions.map((o) => (
                     <SelectItem key={o.value} value={o.value}>
                       {t(o.label)}
                     </SelectItem>
@@ -3230,6 +3317,7 @@ function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
               </SelectContent>
             </Select>
             <Input
+              readOnly={isClaudeCache}
               value={syncFieldsEditorProps.syncFromTarget.key}
               onChange={(e) =>
                 syncFieldsEditorProps.updateOperation(
@@ -3257,6 +3345,7 @@ function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
                 value: o.value,
                 label: t(o.label),
               }))}
+              disabled={isClaudeCache}
               value={syncFieldsEditorProps.syncToTarget.type || 'json'}
               onValueChange={(v) =>
                 v !== null &&
@@ -3285,6 +3374,7 @@ function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
               </SelectContent>
             </Select>
             <Input
+              readOnly={isClaudeCache}
               value={syncFieldsEditorProps.syncToTarget.key}
               onChange={(e) =>
                 syncFieldsEditorProps.updateOperation(
@@ -3305,6 +3395,11 @@ function SyncFieldsEditor(syncFieldsEditorProps: SyncFieldsEditorProps) {
       </div>
       <div className='flex flex-wrap gap-1'>
         {[
+          {
+            label: t('Claude prompt cache key'),
+            from: `context:${CLAUDE_CACHE_CONTEXT_KEY}`,
+            to: 'json:prompt_cache_key',
+          },
           {
             label: 'header:session_id -> json:prompt_cache_key',
             from: 'header:session_id',

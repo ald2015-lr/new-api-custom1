@@ -517,6 +517,16 @@ func getHardcodedCompletionModelRatio(name string) (float64, bool) {
 		if strings.HasPrefix(name, "gpt-4-turbo") || strings.HasSuffix(name, "gpt-4-1106") || strings.HasSuffix(name, "gpt-4-1105") {
 			return 3, true
 		}
+		// The prices per million tokens at which OpenAI sold them:
+		// https://openai.com/index/new-embedding-models-and-api-updates/
+		// https://platform.openai.com/docs/models/gpt-3.5-turbo-instruct
+		switch name {
+		case "gpt-3.5-turbo", "gpt-3.5-turbo-0125": // $0.50, $1.50
+			return 3, false
+		case "gpt-3.5-turbo-0613", "gpt-3.5-turbo-instruct", // $1.50, $2.00
+			"gpt-3.5-turbo-16k", "gpt-3.5-turbo-16k-0613": // $3.00, $4.00
+			return 4.0 / 3.0, false
+		}
 		// 没有特殊标记的 gpt-4 模型默认倍率为 2
 		return 2, false
 	}
@@ -533,17 +543,6 @@ func getHardcodedCompletionModelRatio(name string) (float64, bool) {
 		return 5, true
 	}
 
-	if strings.HasPrefix(name, "gpt-3.5") {
-		if name == "gpt-3.5-turbo" || strings.HasSuffix(name, "0125") {
-			// https://openai.com/blog/new-embedding-models-and-api-updates
-			// Updated GPT-3.5 Turbo model and lower pricing
-			return 3, true
-		}
-		if strings.HasSuffix(name, "1106") {
-			return 2, true
-		}
-		return 4.0 / 3.0, true
-	}
 	if strings.HasPrefix(name, "mistral-") {
 		return 3, true
 	}

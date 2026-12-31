@@ -105,12 +105,19 @@ func ModelRequestRateLimitGroup2JSONString() string {
 	return string(jsonBytes)
 }
 
+// UpdateModelRequestRateLimitGroupByJSONString replaces the group limits. An
+// invalid value keeps the current ones.
 func UpdateModelRequestRateLimitGroupByJSONString(jsonStr string) error {
-	ModelRequestRateLimitMutex.RLock()
-	defer ModelRequestRateLimitMutex.RUnlock()
+	groups := make(map[string][2]int)
+	if err := common.UnmarshalJsonStr(jsonStr, &groups); err != nil {
+		return err
+	}
 
-	ModelRequestRateLimitGroup = make(map[string][2]int)
-	return common.Unmarshal([]byte(jsonStr), &ModelRequestRateLimitGroup)
+	ModelRequestRateLimitMutex.Lock()
+	defer ModelRequestRateLimitMutex.Unlock()
+
+	ModelRequestRateLimitGroup = groups
+	return nil
 }
 
 func GetGroupRateLimit(group string) (totalCount, successCount int, found bool) {

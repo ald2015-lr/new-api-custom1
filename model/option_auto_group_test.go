@@ -33,6 +33,19 @@ func TestValidateOptionValueRejectsPingIntervalOutsideRange(t *testing.T) {
 	}
 }
 
+// An interval that is no number of minutes would make the dashboard data
+// updater save without a pause.
+func TestValidateOptionValueRejectsDataExportIntervalOutsideRange(t *testing.T) {
+	for _, value := range []string{"", "0", "-5", "1441", "200000000", "1.5", "ten"} {
+		t.Run(value, func(t *testing.T) {
+			assert.Error(t, validateOptionValue("DataExportInterval", value))
+		})
+	}
+	for _, value := range []string{"1", "5", "1440"} {
+		require.NoError(t, validateOptionValue("DataExportInterval", value))
+	}
+}
+
 func TestValidateOptionValueGroupAccessRules(t *testing.T) {
 	const key = "group_access_setting.rules"
 	for name, value := range map[string]string{

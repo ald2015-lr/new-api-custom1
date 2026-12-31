@@ -1,14 +1,16 @@
 package oaichat
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	sharedopenai "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/openai"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 )
 
@@ -42,7 +44,8 @@ type ChatToResponsesStreamState struct {
 	finalized          bool
 	nextSequenceNumber int
 	nextOutputIndex    int
-	toolsByIndex       map[int]*chatToResponsesStreamTool
+	tools              []*chatToResponsesStreamTool
+	toolsByIndex       map[int]*chatToResponsesStreamTool // the call that a delta with this Chat index continues
 	hostedByID         map[string]*chatToResponsesHostedTool
 	outputOrder        []chatToResponsesOutputRef
 	text               strings.Builder
@@ -62,7 +65,6 @@ type ChatToResponsesStreamState struct {
 }
 
 type chatToResponsesStreamTool struct {
-	ChatIndex   int
 	OutputIndex int
 	ItemID      string
 	CallID      string
@@ -76,10 +78,10 @@ type chatToResponsesStreamTool struct {
 }
 
 type chatToResponsesOutputRef struct {
-	Kind      string
-	Segment   int
-	ToolIndex int
-	HostedID  string
+	Kind     string
+	Segment  int
+	Tool     *chatToResponsesStreamTool
+	HostedID string
 }
 
 // HostedToolStreamStart describes a provider-hosted tool call that is already
@@ -358,7 +360,10 @@ func ChatCompletionsStreamChunkToResponsesEvents(chunk *dto.ChatCompletionsStrea
 			}
 			events = append(events, annotationEvents...)
 		}
-		for _, toolCall := range choice.Delta.ToolCalls {
+		for position, toolCall := range choice.Delta.ToolCalls {
+			if toolCall.Index == nil {
+				toolCall.SetIndex(position)
+			}
 			toolEvents, err := state.appendToolCallDelta(toolCall)
 			if err != nil {
 				return nil, err
@@ -516,38 +521,43 @@ func (s *ChatToResponsesStreamState) appendReasoningDelta(delta string) []ChatTo
 }
 
 func (s *ChatToResponsesStreamState) appendToolCallDelta(toolCall dto.ToolCallResponse) ([]ChatToResponsesStreamEvent, error) {
-	chatIndex := 0
-	if toolCall.Index != nil {
-		chatIndex = *toolCall.Index
-	}
+	chatIndex := *toolCall.Index
 	incomingID := strings.TrimSpace(toolCall.ID)
+	incomingName := strings.TrimSpace(toolCall.Function.Name)
 	tool := s.toolsByIndex[chatIndex]
+	if tool != nil && incomingID != "" && tool.CallID != "" && tool.CallID != incomingID {
+		// Some servers give every parallel call the same index. Another ID
+		// continues the call it names, or starts one after a complete call.
+		if known := slices.IndexFunc(s.tools, func(tool *chatToResponsesStreamTool) bool { return tool.CallID == incomingID }); known >= 0 {
+			tool = s.tools[known]
+		} else if incomingName != "" && sharedopenai.IsToolArgumentObject(tool.Arguments.String()) {
+			tool = nil
+		} else {
+			return nil, fmt.Errorf("tool-call stream index %d changed id from %q to %q", chatIndex, tool.CallID, incomingID)
+		}
+	}
 	events := make([]ChatToResponsesStreamEvent, 0, 2)
 	if tool == nil {
 		tool = &chatToResponsesStreamTool{
-			ChatIndex: chatIndex,
-			CallID:    incomingID,
-			Name:      strings.TrimSpace(toolCall.Function.Name),
+			CallID: incomingID,
+			Name:   incomingName,
 		}
 		tool.ItemID = incomingID
 		if tool.ItemID == "" {
 			tool.ItemID = fmt.Sprintf("%s_call_%d", s.ID, chatIndex)
 		}
-		s.toolsByIndex[chatIndex] = tool
+		s.tools = append(s.tools, tool)
 	}
+	s.toolsByIndex[chatIndex] = tool
 	if tool.Done {
 		return nil, fmt.Errorf("tool-call stream index %d received data after completion", chatIndex)
 	}
 	if incomingID != "" {
-		if tool.CallID != "" && tool.CallID != incomingID {
-			return nil, fmt.Errorf("tool-call stream index %d changed id from %q to %q", chatIndex, tool.CallID, incomingID)
-		}
 		tool.CallID = incomingID
 		if !tool.Announced {
 			tool.ItemID = incomingID
 		}
 	}
-	incomingName := strings.TrimSpace(toolCall.Function.Name)
 	if incomingName != "" {
 		if tool.Name != "" && tool.Name != incomingName {
 			return nil, fmt.Errorf("tool-call stream index %d changed name from %q to %q", chatIndex, tool.Name, incomingName)
@@ -582,7 +592,7 @@ func (s *ChatToResponsesStreamState) appendToolCallDelta(toolCall dto.ToolCallRe
 // behind items that were added to the stream before it.
 func (s *ChatToResponsesStreamState) announceTool(tool *chatToResponsesStreamTool) ChatToResponsesStreamEvent {
 	tool.Announced = true
-	tool.OutputIndex = s.nextIndex(chatToResponsesOutputRef{Kind: "tool", ToolIndex: tool.ChatIndex})
+	tool.OutputIndex = s.nextIndex(chatToResponsesOutputRef{Kind: "tool", Tool: tool})
 	tool.Custom = s.Tools.IsCustomTool(tool.Name)
 	namespace, name := s.Tools.ResponsesToolName(tool.Name)
 	item := &dto.ResponsesOutput{
@@ -783,9 +793,7 @@ func (s *ChatToResponsesStreamState) finalResponse() *dto.OpenAIResponsesRespons
 			}
 			output = append(output, *s.reasoningOutput(status))
 		case "tool":
-			if tool := s.toolsByIndex[ref.ToolIndex]; tool != nil {
-				output = append(output, *s.toolOutput(tool, status))
-			}
+			output = append(output, *s.toolOutput(ref.Tool, status))
 		case "hosted":
 			if tool := s.hostedByID[ref.HostedID]; tool != nil {
 				output = append(output, *cloneHostedOutput(&tool.Output))
@@ -830,15 +838,12 @@ func (s *ChatToResponsesStreamState) nextHostedIndex(id string) int {
 }
 
 func (s *ChatToResponsesStreamState) sortedTools() []*chatToResponsesStreamTool {
-	indexes := make([]int, 0, len(s.toolsByIndex))
-	for index := range s.toolsByIndex {
-		indexes = append(indexes, index)
-	}
-	sort.Ints(indexes)
-	tools := make([]*chatToResponsesStreamTool, 0, len(indexes))
-	for _, index := range indexes {
-		tools = append(tools, s.toolsByIndex[index])
-	}
+	// Chat indexes may arrive out of order. Finish calls in the order in
+	// which their Responses output items were announced.
+	tools := slices.Clone(s.tools)
+	slices.SortFunc(tools, func(a, b *chatToResponsesStreamTool) int {
+		return cmp.Compare(a.OutputIndex, b.OutputIndex)
+	})
 	return tools
 }
 

@@ -163,25 +163,32 @@ export function useUsersColumns(): ColumnDef<User>[] {
             return null
           }
 
-          const statusBadge = (
-            <Tooltip>
-              <TooltipTrigger render={<div className='-ml-1.5 cursor-help' />}>
-                <StatusBadge
-                  label={t(statusConfig.labelKey)}
-                  variant={
-                    isUserDeleted(user) ? 'neutral' : statusConfig.variant
-                  }
-                  copyable={false}
-                  className='font-normal'
-                />
-              </TooltipTrigger>
-              <TooltipContent>
-                <p className='text-xs'>
-                  {t('Requests:')} {requestCount.toLocaleString()}
-                </p>
-              </TooltipContent>
-            </Tooltip>
+          const badge = (
+            <StatusBadge
+              label={t(statusConfig.labelKey)}
+              variant={isUserDeleted(user) ? 'neutral' : statusConfig.variant}
+              copyable={false}
+              className='font-normal'
+            />
           )
+          // A viewer who may not see it gets no request count.
+          const statusBadge =
+            requestCount === undefined ? (
+              <div className='-ml-1.5'>{badge}</div>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger
+                  render={<div className='-ml-1.5 cursor-help' />}
+                >
+                  {badge}
+                </TooltipTrigger>
+                <TooltipContent>
+                  <p className='text-xs'>
+                    {t('Requests:')} {requestCount.toLocaleString()}
+                  </p>
+                </TooltipContent>
+              </Tooltip>
+            )
           const restrictions = isUserRestricted(user.access_restrictions)
             ? user.access_restrictions
             : undefined

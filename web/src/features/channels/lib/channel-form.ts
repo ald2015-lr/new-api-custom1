@@ -257,423 +257,438 @@ function addRequiredIssue(
   })
 }
 
-export const channelFormSchema = z
-  .object({
-    name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
-    type: z.number().min(0, ERROR_MESSAGES.REQUIRED_TYPE),
-    base_url: z.string().optional(),
-    task_plugin_key: z.string().optional(),
-    task_extend_plugin_keys: z.array(z.string()).optional(),
-    request_plugins: z.array(z.string()).optional(),
-    key: z.string(),
-    openai_organization: z.string().optional(),
-    models: z
-      .string()
-      .min(1, ERROR_MESSAGES.REQUIRED_MODELS)
-      .refine(areModelNamesStorable, ERROR_MESSAGES.MODEL_NAME_TOO_LONG),
-    group: z
-      .array(z.string())
-      .min(1, ERROR_MESSAGES.REQUIRED_GROUP)
-      .refine(areGroupsStorable, ERROR_MESSAGES.GROUPS_TOO_LONG),
-    model_mapping: z
-      .string()
-      .optional()
-      .refine(
-        isOptionalModelMapping,
-        'Model mapping must be a JSON object with string values'
-      ),
-    priority: z.number().optional(),
-    weight: z.number().optional(),
-    test_model: z.string().optional(),
-    auto_ban: z.number().optional(),
-    status: z.number(),
-    status_code_mapping: z
-      .string()
-      .optional()
-      .refine(
-        isOptionalStatusCodeMapping,
-        'Status code mapping must use valid HTTP status codes'
-      ),
-    tag: z.string().optional(),
-    remark: z
-      .string()
-      .max(255, 'Remark must be less than 255 characters')
-      .optional(),
-    setting: z
-      .string()
-      .optional()
-      .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
-    param_override: z
-      .string()
-      .optional()
-      .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
-    header_override: z
-      .string()
-      .optional()
-      .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
-    settings: z
-      .string()
-      .optional()
-      .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
-    advanced_custom: z.string().optional(),
-    other: z.string().optional(),
-    // Multi-key options (not sent to backend directly)
-    multi_key_mode: z.enum(['single', 'batch', 'multi_to_single']).optional(),
-    multi_key_type: z.enum(['random', 'polling']).optional(),
-    batch_add_set_key_prefix_2_name: z.boolean().optional(),
-    key_mode: z.enum(['append', 'replace']).optional(), // For editing multi-key channels
-    // Channel extra settings (stored in setting JSON, not sent directly)
-    force_format: z.boolean().optional(),
-    thinking_to_content: z.boolean().optional(),
-    proxy: z
-      .string()
-      .optional()
-      .refine(isOptionalProxyURL, ERROR_MESSAGES.INVALID_PROXY),
-    http_protocol: z.enum(['auto', 'http1']).optional(),
-    http2_connection_shards: z.number().int().optional(),
-    tls_insecure_skip_verify: z.boolean().optional(),
-    pass_through_body_enabled: z.boolean().optional(),
-    responses_websocket_enabled: z.boolean().optional(),
-    system_prompt: z.string().optional(),
-    system_prompt_override: z.boolean().optional(),
-    // Type-specific settings (stored in settings JSON)
-    is_enterprise_account: z.boolean().optional(), // OpenRouter specific
-    vertex_key_type: z.enum(['json', 'api_key']).optional(), // Vertex AI specific
-    vertex_project_id: z.string().optional(), // Vertex AI specific (api_key mode only)
-    vertex_api_version: z.enum(['v1', 'v1beta1']).optional(), // Vertex AI Google model (Gemini, Imagen) path version
-    aws_key_type: z.enum(['ak_sk', 'api_key']).optional(), // AWS specific
-    aws_api_type: z.enum(['invoke_model', 'mantle']).optional(),
-    azure_responses_version: z.string().optional(), // Azure specific
-    // Field passthrough controls (stored in settings JSON)
-    allow_service_tier: z.boolean().optional(), // OpenAI/Anthropic
-    disable_store: z.boolean().optional(), // OpenAI only
-    allow_safety_identifier: z.boolean().optional(), // OpenAI only
-    allow_include_obfuscation: z.boolean().optional(), // OpenAI: include usage obfuscation
-    allow_inference_geo: z.boolean().optional(), // OpenAI/Anthropic: inference geography
-    allow_speed: z.boolean().optional(), // Anthropic: speed mode control
-    claude_beta_query: z.boolean().optional(), // Anthropic: beta query passthrough
-    ollama_openai_chat: z.boolean().optional(), // Ollama: OpenAI-compatible /v1/chat/completions instead of native /api/chat
-    novelai_presets_disabled: z.boolean().optional(), // NovelAI: no quality tags or UC preset on OpenAI-format requests by default
-    novelai_hd_disabled: z.boolean().optional(), // NovelAI: no HD (1.5× Enhance) pass on OpenAI-format text-to-image requests
-    novelai_upscale_enabled: z.boolean().optional(), // NovelAI: 2x upscale after generation (and HD)
-    novelai_free_fallback: z.boolean().optional(), // NovelAI: generate in a form that spends no Anlas once the account is out of them
-    // NovelAI: returned verbatim in place of the built-in error when the
-    // account is out of Anlas; empty is the built-in message.
-    novelai_no_anlas_message: z.string().optional(),
-    // NovelAI: requests that may wait for each busy key; null is a cleared
-    // field, saved as the default (react-hook-form shows the default value
-    // again for undefined).
-    novelai_queue_limit: z.number().nullable().optional(),
-    // MiniMax: the JSON text of the OpenAI voice mapping (stored in settings
-    // JSON as an object); empty is the built-in table alone.
-    minimax_voice_mapping: z.string().optional(),
-    // Any channel type: hide an upstream's out-of-balance error behind the
-    // message and status below (stored in settings JSON). A cleared status
-    // is null, saved as the default.
-    upstream_quota_error_mask_enabled: z.boolean().optional(),
-    upstream_quota_error_message: z.string().optional(),
-    upstream_quota_error_status_code: z.number().nullable().optional(),
-    // Gemini (AI Studio) free key mode (stored in settings JSON). The switch
-    // that hides free-tier errors shows the reveal setting inverted. A
-    // cleared attempt count or limit is null; the attempt count saves as the
-    // default, an empty limit is refused.
-    gemini_free_key_enabled: z.boolean().optional(),
-    gemini_free_key_reveal_tier_errors: z.boolean().optional(),
-    gemini_free_key_token_counter: z
-      .enum(GEMINI_FREE_KEY_TOKEN_COUNTERS)
-      .optional(),
-    gemini_free_key_max_attempts: z.number().nullable().optional(),
-    gemini_free_key_model_limits: z
-      .array(
-        z.object({
-          model: z.string(),
-          aliases: z.string(),
-          rpm: z.number().nullable(),
-          tpm: z.number().nullable(),
-          rpd: z.number().nullable(),
-        })
-      )
-      .optional(),
-    // Gemini (AI Studio): model names may end in thinking suffixes, turned
-    // into thinking settings before the request goes upstream (stored in
-    // settings JSON); off when unset.
-    gemini_thinking_suffix_enabled: z.boolean().optional(),
-    // OpenAI: content moderation before a request goes upstream (stored in
-    // settings JSON); off when unset. A cleared limit is null, saved as the
-    // default. moderation_rule_presets_set is form-only: whether the preset
-    // list was ever saved or selected, so the default presets are selected
-    // only the first time moderation is turned on.
-    moderation_enabled: z.boolean().optional(),
-    moderation_fail_open: z.boolean().optional(),
-    moderation_categories: z.array(z.string()).optional(),
-    moderation_skip_images: z.boolean().optional(),
-    moderation_max_chars: z.number().nullable().optional(),
-    moderation_timeout_seconds: z.number().nullable().optional(),
-    moderation_rule_presets: z.array(z.string()).optional(),
-    moderation_rule_presets_set: z.boolean().optional(),
-    moderation_rules: z
-      .array(
-        z.object({
-          name: z.string(),
-          type: z.enum(['keyword', 'regex']),
-          pattern: z.string(),
-          case_sensitive: z.boolean(),
-        })
-      )
-      .optional(),
-    // OpenAI: send a hashed user ID as safety_identifier (stored in
-    // settings JSON); off when unset, independent of moderation.
-    send_safety_identifier: z.boolean().optional(),
-    disable_task_polling_sleep: z.boolean().optional(),
-    // Upstream model update settings (stored in settings JSON)
-    upstream_model_update_check_enabled: z.boolean().optional(),
-    upstream_model_update_auto_sync_enabled: z.boolean().optional(),
-    upstream_model_update_ignored_models: z.string().optional(),
-    // The bound plugin's channel settings (type 61, stored in settings JSON)
-    plugin_config: z.record(z.string(), z.unknown()).optional(),
-    // Switches of the bound plugin's relay routes that differ from their
-    // defaults (type 61, stored in settings JSON)
-    plugin_routes: z.record(z.string(), z.boolean()).optional(),
-    // Their values as typed, null until edited (not sent to backend)
-    plugin_config_draft: z
-      .record(z.string(), z.unknown())
-      .nullable()
-      .optional(),
-  })
-  .superRefine((data, ctx) => {
+const channelFormShape = {
+  name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
+  type: z.number().min(0, ERROR_MESSAGES.REQUIRED_TYPE),
+  base_url: z.string().optional(),
+  task_plugin_key: z.string().optional(),
+  task_extend_plugin_keys: z.array(z.string()).optional(),
+  request_plugins: z.array(z.string()).optional(),
+  key: z.string(),
+  openai_organization: z.string().optional(),
+  models: z
+    .string()
+    .min(1, ERROR_MESSAGES.REQUIRED_MODELS)
+    .refine(areModelNamesStorable, ERROR_MESSAGES.MODEL_NAME_TOO_LONG),
+  group: z
+    .array(z.string())
+    .min(1, ERROR_MESSAGES.REQUIRED_GROUP)
+    .refine(areGroupsStorable, ERROR_MESSAGES.GROUPS_TOO_LONG),
+  model_mapping: z
+    .string()
+    .optional()
+    .refine(
+      isOptionalModelMapping,
+      'Model mapping must be a JSON object with string values'
+    ),
+  priority: z.number().optional(),
+  weight: z.number().optional(),
+  test_model: z.string().optional(),
+  auto_ban: z.number().optional(),
+  status: z.number(),
+  status_code_mapping: z
+    .string()
+    .optional()
+    .refine(
+      isOptionalStatusCodeMapping,
+      'Status code mapping must use valid HTTP status codes'
+    ),
+  tag: z.string().optional(),
+  remark: z
+    .string()
+    .max(255, 'Remark must be less than 255 characters')
+    .optional(),
+  setting: z
+    .string()
+    .optional()
+    .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
+  param_override: z
+    .string()
+    .optional()
+    .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
+  header_override: z
+    .string()
+    .optional()
+    .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
+  settings: z
+    .string()
+    .optional()
+    .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
+  advanced_custom: z.string().optional(),
+  other: z.string().optional(),
+  // Multi-key options (not sent to backend directly)
+  multi_key_mode: z.enum(['single', 'batch', 'multi_to_single']).optional(),
+  multi_key_type: z.enum(['random', 'polling']).optional(),
+  batch_add_set_key_prefix_2_name: z.boolean().optional(),
+  key_mode: z.enum(['append', 'replace']).optional(), // For editing multi-key channels
+  // Channel extra settings (stored in setting JSON, not sent directly)
+  force_format: z.boolean().optional(),
+  thinking_to_content: z.boolean().optional(),
+  proxy: z
+    .string()
+    .optional()
+    .refine(isOptionalProxyURL, ERROR_MESSAGES.INVALID_PROXY),
+  http_protocol: z.enum(['auto', 'http1']).optional(),
+  http2_connection_shards: z.number().int().optional(),
+  tls_insecure_skip_verify: z.boolean().optional(),
+  no_charge_empty_failure: z.boolean().optional(),
+  pass_through_body_enabled: z.boolean().optional(),
+  responses_websocket_enabled: z.boolean().optional(),
+  system_prompt: z.string().optional(),
+  system_prompt_override: z.boolean().optional(),
+  // Type-specific settings (stored in settings JSON)
+  is_enterprise_account: z.boolean().optional(), // OpenRouter specific
+  vertex_key_type: z.enum(['json', 'api_key']).optional(), // Vertex AI specific
+  vertex_project_id: z.string().optional(), // Vertex AI specific (api_key mode only)
+  vertex_api_version: z.enum(['v1', 'v1beta1']).optional(), // Vertex AI Google model (Gemini, Imagen) path version
+  aws_key_type: z.enum(['ak_sk', 'api_key']).optional(), // AWS specific
+  aws_api_type: z.enum(['invoke_model', 'mantle']).optional(),
+  azure_responses_version: z.string().optional(), // Azure specific
+  // Field passthrough controls (stored in settings JSON)
+  allow_service_tier: z.boolean().optional(), // OpenAI/Anthropic
+  disable_store: z.boolean().optional(), // OpenAI only
+  allow_safety_identifier: z.boolean().optional(), // OpenAI only
+  allow_include_obfuscation: z.boolean().optional(), // OpenAI: include usage obfuscation
+  allow_inference_geo: z.boolean().optional(), // OpenAI/Anthropic: inference geography
+  allow_speed: z.boolean().optional(), // Anthropic: speed mode control
+  claude_beta_query: z.boolean().optional(), // Anthropic: beta query passthrough
+  ollama_openai_chat: z.boolean().optional(), // Ollama: OpenAI-compatible /v1/chat/completions instead of native /api/chat
+  novelai_presets_disabled: z.boolean().optional(), // NovelAI: no quality tags or UC preset on OpenAI-format requests by default
+  novelai_hd_disabled: z.boolean().optional(), // NovelAI: no HD (1.5× Enhance) pass on OpenAI-format text-to-image requests
+  novelai_upscale_enabled: z.boolean().optional(), // NovelAI: 2x upscale after generation (and HD)
+  novelai_free_fallback: z.boolean().optional(), // NovelAI: generate in a form that spends no Anlas once the account is out of them
+  // NovelAI: returned verbatim in place of the built-in error when the
+  // account is out of Anlas; empty is the built-in message.
+  novelai_no_anlas_message: z.string().optional(),
+  // NovelAI: requests that may wait for each busy key; null is a cleared
+  // field, saved as the default (react-hook-form shows the default value
+  // again for undefined).
+  novelai_queue_limit: z.number().nullable().optional(),
+  // MiniMax: the JSON text of the OpenAI voice mapping (stored in settings
+  // JSON as an object); empty is the built-in table alone.
+  minimax_voice_mapping: z.string().optional(),
+  // Any channel type: hide an upstream's out-of-balance error behind the
+  // message and status below (stored in settings JSON). A cleared status
+  // is null, saved as the default.
+  upstream_quota_error_mask_enabled: z.boolean().optional(),
+  upstream_quota_error_message: z.string().optional(),
+  upstream_quota_error_status_code: z.number().nullable().optional(),
+  // Gemini (AI Studio) free key mode (stored in settings JSON). The switch
+  // that hides free-tier errors shows the reveal setting inverted. A
+  // cleared attempt count or limit is null; the attempt count saves as the
+  // default, an empty limit is refused.
+  gemini_free_key_enabled: z.boolean().optional(),
+  gemini_free_key_reveal_tier_errors: z.boolean().optional(),
+  gemini_free_key_token_counter: z
+    .enum(GEMINI_FREE_KEY_TOKEN_COUNTERS)
+    .optional(),
+  gemini_free_key_max_attempts: z.number().nullable().optional(),
+  gemini_free_key_model_limits: z
+    .array(
+      z.object({
+        model: z.string(),
+        aliases: z.string(),
+        rpm: z.number().nullable(),
+        tpm: z.number().nullable(),
+        rpd: z.number().nullable(),
+      })
+    )
+    .optional(),
+  // Gemini (AI Studio): model names may end in thinking suffixes, turned
+  // into thinking settings before the request goes upstream (stored in
+  // settings JSON); off when unset.
+  gemini_thinking_suffix_enabled: z.boolean().optional(),
+  // OpenAI: content moderation before a request goes upstream (stored in
+  // settings JSON); off when unset. A cleared limit is null, saved as the
+  // default. moderation_rule_presets_set is form-only: whether the preset
+  // list was ever saved or selected, so the default presets are selected
+  // only the first time moderation is turned on.
+  moderation_enabled: z.boolean().optional(),
+  moderation_fail_open: z.boolean().optional(),
+  moderation_categories: z.array(z.string()).optional(),
+  moderation_skip_images: z.boolean().optional(),
+  moderation_max_chars: z.number().nullable().optional(),
+  moderation_timeout_seconds: z.number().nullable().optional(),
+  moderation_rule_presets: z.array(z.string()).optional(),
+  moderation_rule_presets_set: z.boolean().optional(),
+  moderation_rules: z
+    .array(
+      z.object({
+        name: z.string(),
+        type: z.enum(['keyword', 'regex']),
+        pattern: z.string(),
+        case_sensitive: z.boolean(),
+      })
+    )
+    .optional(),
+  // OpenAI: send a hashed user ID as safety_identifier (stored in
+  // settings JSON); off when unset, independent of moderation.
+  send_safety_identifier: z.boolean().optional(),
+  disable_task_polling_sleep: z.boolean().optional(),
+  // Upstream model update settings (stored in settings JSON)
+  upstream_model_update_check_enabled: z.boolean().optional(),
+  upstream_model_update_auto_sync_enabled: z.boolean().optional(),
+  upstream_model_update_ignored_models: z.string().optional(),
+  // The bound plugin's channel settings (type 61, stored in settings JSON)
+  plugin_config: z.record(z.string(), z.unknown()).optional(),
+  // Switches of the bound plugin's relay routes that differ from their
+  // defaults (type 61, stored in settings JSON)
+  plugin_routes: z.record(z.string(), z.boolean()).optional(),
+  // Their values as typed, null until edited (not sent to backend)
+  plugin_config_draft: z.record(z.string(), z.unknown()).nullable().optional(),
+}
+
+const channelFormBaseSchema = z.object(channelFormShape)
+
+function validateChannelFormRules(
+  data: z.infer<typeof channelFormBaseSchema>,
+  ctx: z.RefinementCtx
+) {
+  if (
+    [
+      3,
+      8,
+      36,
+      45,
+      CHANNEL_TYPE_NEW_API,
+      CHANNEL_TYPE_TASK_PLUGIN,
+      CHANNEL_TYPE_VLLM,
+      CHANNEL_TYPE_SGLANG,
+    ].includes(data.type) &&
+    !data.base_url?.trim()
+  ) {
+    addRequiredIssue(
+      ctx,
+      'base_url',
+      'Base URL is required for this channel type'
+    )
+  }
+  if (data.type === CHANNEL_TYPE_TASK_PLUGIN && !data.task_plugin_key?.trim()) {
+    addRequiredIssue(ctx, 'task_plugin_key', 'Task plugin is required')
+  }
+
+  if (data.type === CHANNEL_TYPE_ADVANCED_CUSTOM) {
+    const advancedCustomConfig = parseAdvancedCustomConfig(data.advanced_custom)
+    const advancedCustomError =
+      validateAdvancedCustomConfig(advancedCustomConfig)
+    if (advancedCustomError) {
+      addRequiredIssue(ctx, 'advanced_custom', advancedCustomError.message)
+    }
     if (
-      [
-        3,
-        8,
-        36,
-        45,
-        CHANNEL_TYPE_NEW_API,
-        CHANNEL_TYPE_TASK_PLUGIN,
-        CHANNEL_TYPE_VLLM,
-        CHANNEL_TYPE_SGLANG,
-      ].includes(data.type) &&
+      advancedCustomConfigUsesRelativeUpstreamPath(advancedCustomConfig) &&
       !data.base_url?.trim()
     ) {
       addRequiredIssue(
         ctx,
         'base_url',
-        'Base URL is required for this channel type'
+        'Base URL is required when an advanced route uses an upstream path'
       )
     }
     if (
-      data.type === CHANNEL_TYPE_TASK_PLUGIN &&
-      !data.task_plugin_key?.trim()
-    ) {
-      addRequiredIssue(ctx, 'task_plugin_key', 'Task plugin is required')
-    }
-
-    if (data.type === CHANNEL_TYPE_ADVANCED_CUSTOM) {
-      const advancedCustomConfig = parseAdvancedCustomConfig(
-        data.advanced_custom
-      )
-      const advancedCustomError =
-        validateAdvancedCustomConfig(advancedCustomConfig)
-      if (advancedCustomError) {
-        addRequiredIssue(ctx, 'advanced_custom', advancedCustomError.message)
-      }
-      if (
-        advancedCustomConfigUsesRelativeUpstreamPath(advancedCustomConfig) &&
-        !data.base_url?.trim()
-      ) {
-        addRequiredIssue(
-          ctx,
-          'base_url',
-          'Base URL is required when an advanced route uses an upstream path'
-        )
-      }
-      if (
-        data.upstream_model_update_check_enabled === true &&
-        !hasValidAdvancedCustomModelListRoute(advancedCustomConfig)
-      ) {
-        addRequiredIssue(
-          ctx,
-          'upstream_model_update_check_enabled',
-          'OpenAI Models route is required to enable upstream model checks'
-        )
-      }
-    }
-
-    if ([3, 18, 21, 39, 41, 49].includes(data.type) && !data.other?.trim()) {
-      addRequiredIssue(
-        ctx,
-        'other',
-        'This channel type requires additional configuration'
-      )
-    }
-
-    if (data.type === 57) {
-      if (data.multi_key_mode && data.multi_key_mode !== 'single') {
-        addRequiredIssue(
-          ctx,
-          'multi_key_mode',
-          'Codex channels do not support batch creation'
-        )
-      }
-      if (data.key?.trim() && !isCodexCredential(data.key)) {
-        addRequiredIssue(
-          ctx,
-          'key',
-          'Codex credential must be a JSON object with access_token and account_id'
-        )
-      }
-    }
-
-    if (
-      data.type === 41 &&
-      data.vertex_key_type === 'json' &&
-      data.key?.trim() &&
-      !isVertexJsonKey(data.key)
+      data.upstream_model_update_check_enabled === true &&
+      !hasValidAdvancedCustomModelListRoute(advancedCustomConfig)
     ) {
       addRequiredIssue(
         ctx,
-        'key',
-        'Vertex AI service account key must be valid JSON'
+        'upstream_model_update_check_enabled',
+        'OpenAI Models route is required to enable upstream model checks'
       )
     }
+  }
 
-    if (
-      data.type === 41 &&
-      data.vertex_key_type === 'api_key' &&
-      data.multi_key_mode &&
-      data.multi_key_mode !== 'single'
-    ) {
+  if ([3, 18, 21, 39, 41, 49].includes(data.type) && !data.other?.trim()) {
+    addRequiredIssue(
+      ctx,
+      'other',
+      'This channel type requires additional configuration'
+    )
+  }
+
+  if (data.type === 57) {
+    if (data.multi_key_mode && data.multi_key_mode !== 'single') {
       addRequiredIssue(
         ctx,
         'multi_key_mode',
-        'Vertex AI API Key mode does not support batch creation'
+        'Codex channels do not support batch creation'
       )
     }
-
-    const protocol = normalizeHttpProtocol(data.http_protocol)
-    const shards = data.http2_connection_shards ?? 1
-    if (shards < 1 || shards > MAX_HTTP2_CONNECTION_SHARDS) {
+    if (data.key?.trim() && !isCodexCredential(data.key)) {
       addRequiredIssue(
         ctx,
-        'http2_connection_shards',
-        ERROR_MESSAGES.INVALID_HTTP2_CONNECTION_SHARDS
+        'key',
+        'Codex credential must be a JSON object with access_token and account_id'
       )
     }
-    if (protocol === HTTP_PROTOCOL_HTTP1 && shards > 1) {
+  }
+
+  if (
+    data.type === 41 &&
+    data.vertex_key_type === 'json' &&
+    data.key?.trim() &&
+    !isVertexJsonKey(data.key)
+  ) {
+    addRequiredIssue(
+      ctx,
+      'key',
+      'Vertex AI service account key must be valid JSON'
+    )
+  }
+
+  if (
+    data.type === 41 &&
+    data.vertex_key_type === 'api_key' &&
+    data.multi_key_mode &&
+    data.multi_key_mode !== 'single'
+  ) {
+    addRequiredIssue(
+      ctx,
+      'multi_key_mode',
+      'Vertex AI API Key mode does not support batch creation'
+    )
+  }
+
+  const protocol = normalizeHttpProtocol(data.http_protocol)
+  const shards = data.http2_connection_shards ?? 1
+  if (shards < 1 || shards > MAX_HTTP2_CONNECTION_SHARDS) {
+    addRequiredIssue(
+      ctx,
+      'http2_connection_shards',
+      ERROR_MESSAGES.INVALID_HTTP2_CONNECTION_SHARDS
+    )
+  }
+  if (protocol === HTTP_PROTOCOL_HTTP1 && shards > 1) {
+    addRequiredIssue(
+      ctx,
+      'http2_connection_shards',
+      ERROR_MESSAGES.INVALID_HTTP1_WITH_SHARDS
+    )
+  }
+
+  const queueLimit = data.novelai_queue_limit
+  if (
+    data.type === CHANNEL_TYPE_NOVELAI &&
+    queueLimit != null &&
+    (!Number.isInteger(queueLimit) ||
+      queueLimit < 0 ||
+      queueLimit > NOVELAI_QUEUE_LIMIT_MAX)
+  ) {
+    addRequiredIssue(
+      ctx,
+      'novelai_queue_limit',
+      ERROR_MESSAGES.INVALID_NOVELAI_QUEUE_LIMIT
+    )
+  }
+  // The server counts characters (code points) after trimming.
+  if (
+    data.type === CHANNEL_TYPE_NOVELAI &&
+    [...(data.novelai_no_anlas_message?.trim() ?? '')].length >
+      NOVELAI_NO_ANLAS_MESSAGE_MAX
+  ) {
+    addRequiredIssue(
+      ctx,
+      'novelai_no_anlas_message',
+      ERROR_MESSAGES.INVALID_NOVELAI_NO_ANLAS_MESSAGE
+    )
+  }
+
+  const voiceMappingError =
+    data.type === CHANNEL_TYPE_MINIMAX
+      ? getMiniMaxVoiceMappingError(data.minimax_voice_mapping)
+      : undefined
+  if (voiceMappingError) {
+    addRequiredIssue(ctx, 'minimax_voice_mapping', voiceMappingError)
+  }
+
+  if (!isValidUpstreamQuotaErrorMessage(data.upstream_quota_error_message)) {
+    addRequiredIssue(
+      ctx,
+      'upstream_quota_error_message',
+      ERROR_MESSAGES.INVALID_UPSTREAM_QUOTA_ERROR_MESSAGE
+    )
+  }
+  if (
+    !isValidUpstreamQuotaErrorStatusCode(data.upstream_quota_error_status_code)
+  ) {
+    addRequiredIssue(
+      ctx,
+      'upstream_quota_error_status_code',
+      ERROR_MESSAGES.INVALID_UPSTREAM_QUOTA_ERROR_STATUS_CODE
+    )
+  }
+
+  if (data.type === CHANNEL_TYPE_GEMINI) {
+    if (!isValidGeminiFreeKeyMaxAttempts(data.gemini_free_key_max_attempts)) {
       addRequiredIssue(
         ctx,
-        'http2_connection_shards',
-        ERROR_MESSAGES.INVALID_HTTP1_WITH_SHARDS
+        'gemini_free_key_max_attempts',
+        ERROR_MESSAGES.INVALID_GEMINI_FREE_KEY_MAX_ATTEMPTS
       )
     }
+    const limitIssues = data.gemini_free_key_model_limits
+      ? validateGeminiFreeKeyModelLimitRows(data.gemini_free_key_model_limits)
+      : []
+    for (const issue of limitIssues) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path:
+          issue.field === undefined
+            ? ['gemini_free_key_model_limits']
+            : ['gemini_free_key_model_limits', issue.index ?? 0, issue.field],
+        message: issue.message,
+      })
+    }
+  }
 
-    const queueLimit = data.novelai_queue_limit
-    if (
-      data.type === CHANNEL_TYPE_NOVELAI &&
-      queueLimit != null &&
-      (!Number.isInteger(queueLimit) ||
-        queueLimit < 0 ||
-        queueLimit > NOVELAI_QUEUE_LIMIT_MAX)
-    ) {
+  // The server checks the moderation settings even while moderation is
+  // off; regular expression syntax is left to it (RE2, not JavaScript).
+  if (data.type === 1) {
+    if (!isValidModerationMaxChars(data.moderation_max_chars)) {
       addRequiredIssue(
         ctx,
-        'novelai_queue_limit',
-        ERROR_MESSAGES.INVALID_NOVELAI_QUEUE_LIMIT
+        'moderation_max_chars',
+        ERROR_MESSAGES.INVALID_MODERATION_MAX_CHARS
       )
     }
-    // The server counts characters (code points) after trimming.
-    if (
-      data.type === CHANNEL_TYPE_NOVELAI &&
-      [...(data.novelai_no_anlas_message?.trim() ?? '')].length >
-        NOVELAI_NO_ANLAS_MESSAGE_MAX
-    ) {
+    if (!isValidModerationTimeout(data.moderation_timeout_seconds)) {
       addRequiredIssue(
         ctx,
-        'novelai_no_anlas_message',
-        ERROR_MESSAGES.INVALID_NOVELAI_NO_ANLAS_MESSAGE
+        'moderation_timeout_seconds',
+        ERROR_MESSAGES.INVALID_MODERATION_TIMEOUT
       )
     }
+    for (const issue of validateModerationRuleRows(
+      data.moderation_rules ?? []
+    )) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path:
+          issue.field === undefined
+            ? ['moderation_rules']
+            : ['moderation_rules', issue.index ?? 0, issue.field],
+        message: issue.message,
+      })
+    }
+  }
+}
 
-    const voiceMappingError =
-      data.type === CHANNEL_TYPE_MINIMAX
-        ? getMiniMaxVoiceMappingError(data.minimax_voice_mapping)
-        : undefined
-    if (voiceMappingError) {
-      addRequiredIssue(ctx, 'minimax_voice_mapping', voiceMappingError)
-    }
+export const channelFormSchema = channelFormBaseSchema.superRefine(
+  validateChannelFormRules
+)
 
-    if (!isValidUpstreamQuotaErrorMessage(data.upstream_quota_error_message)) {
-      addRequiredIssue(
-        ctx,
-        'upstream_quota_error_message',
-        ERROR_MESSAGES.INVALID_UPSTREAM_QUOTA_ERROR_MESSAGE
-      )
-    }
-    if (
-      !isValidUpstreamQuotaErrorStatusCode(
-        data.upstream_quota_error_status_code
-      )
-    ) {
-      addRequiredIssue(
-        ctx,
-        'upstream_quota_error_status_code',
-        ERROR_MESSAGES.INVALID_UPSTREAM_QUOTA_ERROR_STATUS_CODE
-      )
-    }
-
-    if (data.type === CHANNEL_TYPE_GEMINI) {
-      if (!isValidGeminiFreeKeyMaxAttempts(data.gemini_free_key_max_attempts)) {
-        addRequiredIssue(
-          ctx,
-          'gemini_free_key_max_attempts',
-          ERROR_MESSAGES.INVALID_GEMINI_FREE_KEY_MAX_ATTEMPTS
-        )
-      }
-      const limitIssues = data.gemini_free_key_model_limits
-        ? validateGeminiFreeKeyModelLimitRows(data.gemini_free_key_model_limits)
-        : []
-      for (const issue of limitIssues) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path:
-            issue.field === undefined
-              ? ['gemini_free_key_model_limits']
-              : ['gemini_free_key_model_limits', issue.index ?? 0, issue.field],
-          message: issue.message,
-        })
-      }
-    }
-
-    // The server checks the moderation settings even while moderation is
-    // off; regular expression syntax is left to it (RE2, not JavaScript).
-    if (data.type === 1) {
-      if (!isValidModerationMaxChars(data.moderation_max_chars)) {
-        addRequiredIssue(
-          ctx,
-          'moderation_max_chars',
-          ERROR_MESSAGES.INVALID_MODERATION_MAX_CHARS
-        )
-      }
-      if (!isValidModerationTimeout(data.moderation_timeout_seconds)) {
-        addRequiredIssue(
-          ctx,
-          'moderation_timeout_seconds',
-          ERROR_MESSAGES.INVALID_MODERATION_TIMEOUT
-        )
-      }
-      for (const issue of validateModerationRuleRows(
-        data.moderation_rules ?? []
-      )) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path:
-            issue.field === undefined
-              ? ['moderation_rules']
-              : ['moderation_rules', issue.index ?? 0, issue.field],
-          message: issue.message,
-        })
-      }
-    }
+// Login-plugin channels without static models can be created first (disabled
+// until login) so the operator can sign in and fetch account-specific models.
+export const channelFormOptionalModelsSchema = z
+  .object({
+    ...channelFormShape,
+    models: z
+      .string()
+      .refine(areModelNamesStorable, ERROR_MESSAGES.MODEL_NAME_TOO_LONG),
   })
+  .superRefine(validateChannelFormRules)
+
+// Routing-only edits omit provider configuration. Keep the individual field
+// constraints without validating a set of routes the operator cannot read.
+export const routingFormSchema = z.object(channelFormShape)
 
 /**
  * Whether the server accepts this message for an upstream balance error:
@@ -791,6 +806,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   http_protocol: HTTP_PROTOCOL_AUTO,
   http2_connection_shards: 1,
   tls_insecure_skip_verify: false,
+  no_charge_empty_failure: false,
   pass_through_body_enabled: false,
   responses_websocket_enabled: false,
   system_prompt: '',
@@ -871,6 +887,7 @@ export function transformChannelToFormDefaults(
     http_protocol: HTTP_PROTOCOL_AUTO as 'auto' | 'http1',
     http2_connection_shards: 1,
     tls_insecure_skip_verify: false,
+    no_charge_empty_failure: false,
     pass_through_body_enabled: false,
     responses_websocket_enabled: false,
     system_prompt: '',
@@ -898,6 +915,7 @@ export function transformChannelToFormDefaults(
         http_protocol: protocol,
         http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
         tls_insecure_skip_verify: parsed.tls_insecure_skip_verify === true,
+        no_charge_empty_failure: parsed.no_charge_empty_failure === true,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
@@ -1238,6 +1256,9 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
   }
   if (formData.tls_insecure_skip_verify === true) {
     settingObj.tls_insecure_skip_verify = true
+  }
+  if (formData.no_charge_empty_failure === true) {
+    settingObj.no_charge_empty_failure = true
   }
 
   return JSON.stringify(settingObj)

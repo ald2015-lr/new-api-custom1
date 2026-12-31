@@ -14,6 +14,33 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// registerDashboardWrite keeps existing clients on the same handler chain as
+// consoles behind CDNs that forward POST but reject PATCH or DELETE.
+func registerDashboardWrite(group *gin.RouterGroup, method, path, postPath string, handlers ...gin.HandlerFunc) {
+	middleware.DeclareDashboardPostAlias(method, joinPaths(group.BasePath(), path), joinPaths(group.BasePath(), postPath))
+	group.Handle(method, path, handlers...)
+	group.POST(postPath, handlers...)
+}
+
+// handlePermissionWrite is registerDashboardWrite for a Casbin-guarded route:
+// the POST route takes the permission, the token scope and the audit action of
+// the original.
+func handlePermissionWrite(group *gin.RouterGroup, method, path, postPath string, permission authz.Permission, handlers ...gin.HandlerFunc) {
+	handlePermissionRoute(group, method, path, permission, handlers...)
+	middleware.DeclareDashboardPostAlias(method, joinPaths(group.BasePath(), path), joinPaths(group.BasePath(), postPath))
+	group.POST(postPath, append([]gin.HandlerFunc{middleware.RequirePermission(permission)}, handlers...)...)
+}
+
+func handlePermissionRoutes(group *gin.RouterGroup, routes []permissionRoute) {
+	for _, route := range routes {
+		if route.postPath == "" {
+			handlePermissionRoute(group, route.method, route.path, route.permission, route.handler)
+			continue
+		}
+		handlePermissionWrite(group, route.method, route.path, route.postPath, route.permission, route.handler)
+	}
+}
+
 func SetApiRouter(router *gin.Engine) {
 	apiRouter := router.Group("/api")
 	apiRouter.Use(middleware.RouteTag("api"))
@@ -54,9 +81,9 @@ func SetApiRouter(router *gin.Engine) {
 			http.MethodPost, "/probe", authz.ChannelOperate, controller.ProbePerfMetricsModel)
 		apiRouter.GET("/rankings", middleware.HeaderNavModuleAuth("rankings"), controller.GetRankings)
 		apiRouter.GET("/captcha", middleware.CaptchaRateLimit(), middleware.DisableCache(), controller.GetRegisterCaptcha)
-		apiRouter.GET("/verification", middleware.RegisterCodeRateLimit(), middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), middleware.RegisterCaptchaCheck(false), controller.SendEmailVerification)
-		apiRouter.GET("/reset_password", middleware.CriticalRateLimit(), middleware.TurnstileCheck(), controller.SendPasswordResetEmail)
-		apiRouter.POST("/user/reset", middleware.CriticalRateLimit(), anonymousRequestBodyLimit, controller.ResetPassword)
+		apiRouter.GET("/verification", middleware.DisableCache(), middleware.RegisterCodeRateLimit(), middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), middleware.RegisterCaptchaCheck(false), controller.SendEmailVerification)
+		apiRouter.GET("/reset_password", middleware.DisableCache(), middleware.CriticalRateLimit(), middleware.EmailVerificationRateLimit(), middleware.TurnstileCheck(), controller.SendPasswordResetEmail)
+		apiRouter.POST("/user/reset", middleware.DisableCache(), middleware.CriticalRateLimit(), anonymousRequestBodyLimit, controller.ResetPassword)
 		// OAuth routes - specific routes must come before :provider wildcard
 		apiRouter.POST("/oauth/state", middleware.CriticalRateLimit(), middleware.DisableCache(), middleware.TryUserAuth(), anonymousRequestBodyLimit, controller.GenerateOAuthCode)
 		apiRouter.POST("/oauth/email/bind/start", middleware.UserAuth(), middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("account-security"), middleware.EmailVerificationRateLimit(), middleware.DisableCache(), controller.EmailBindStart)
@@ -110,13 +137,13 @@ func SetApiRouter(router *gin.Engine) {
 			selfRoute.Use(middleware.DisableCache(), middleware.UserAuth())
 			{
 				selfRoute.GET("/sessions", middleware.DisableCache(), controller.GetLoginSessions)
-				selfRoute.DELETE("/sessions/:sid", middleware.DisableCache(), controller.DeleteLoginSession)
+				registerDashboardWrite(selfRoute, http.MethodDelete, "/sessions/:sid", "/sessions/:sid/revoke", middleware.DisableCache(), controller.DeleteLoginSession)
 				selfRoute.POST("/sessions/revoke-others", middleware.DisableCache(), controller.RevokeOtherLoginSessions)
 				selfRoute.GET("/self/groups", controller.GetUserGroups)
 				selfRoute.GET("/self", controller.GetSelf)
 				selfRoute.GET("/models", controller.GetUserModels)
 				selfRoute.PUT("/self", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.UpdateSelf)
-				selfRoute.DELETE("/self", middleware.DisableCache(), controller.DeleteSelf)
+				registerDashboardWrite(selfRoute, http.MethodDelete, "/self", "/self/close", middleware.DisableCache(), controller.DeleteSelf)
 				accessTokenRoute := selfRoute.Group("/access_tokens")
 				accessTokenRoute.Use(middleware.DisableCache())
 				{
@@ -124,16 +151,16 @@ func SetApiRouter(router *gin.Engine) {
 					accessTokenRoute.GET("/catalog", controller.GetAccessTokenCatalog)
 					accessTokenRoute.GET("/scopes", controller.GetAccessTokenScopes)
 					accessTokenRoute.POST("", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.CreateAccessToken)
-					accessTokenRoute.PATCH("/:id", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.UpdateAccessToken)
-					accessTokenRoute.DELETE("/:id", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.DeleteAccessToken)
-					accessTokenRoute.DELETE("/legacy", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.RevokeLegacyAccessToken)
+					registerDashboardWrite(accessTokenRoute, http.MethodPatch, "/:id", "/:id/update", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.UpdateAccessToken)
+					registerDashboardWrite(accessTokenRoute, http.MethodDelete, "/:id", "/:id/delete", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.DeleteAccessToken)
+					registerDashboardWrite(accessTokenRoute, http.MethodDelete, "/legacy", "/legacy/revoke", middleware.CriticalRateLimit(), middleware.UserCriticalRateLimit("access-token"), controller.RevokeLegacyAccessToken)
 				}
 				selfRoute.GET("/passkey", controller.PasskeyStatus)
 				selfRoute.POST("/passkey/register/begin", middleware.UserCriticalRateLimit("security-verification"), middleware.DisableCache(), controller.PasskeyRegisterBegin)
 				selfRoute.POST("/passkey/register/finish", middleware.UserCriticalRateLimit("security-verification"), middleware.DisableCache(), controller.PasskeyRegisterFinish)
 				selfRoute.POST("/passkey/verify/begin", middleware.UserCriticalRateLimit("security-verification"), middleware.DisableCache(), controller.PasskeyVerifyBegin)
 				selfRoute.POST("/passkey/verify/finish", middleware.UserCriticalRateLimit("security-verification"), middleware.DisableCache(), controller.PasskeyVerifyFinish)
-				selfRoute.DELETE("/passkey", middleware.DisableCache(), controller.PasskeyDelete)
+				registerDashboardWrite(selfRoute, http.MethodDelete, "/passkey", "/passkey/remove", middleware.DisableCache(), controller.PasskeyDelete)
 				selfRoute.GET("/aff", controller.GetAffCode)
 				selfRoute.GET("/topup/info", controller.GetTopUpInfo)
 				selfRoute.GET("/topup/self", controller.GetUserTopUps)
@@ -172,7 +199,7 @@ func SetApiRouter(router *gin.Engine) {
 
 				// Custom OAuth bindings
 				selfRoute.GET("/oauth/bindings", controller.GetUserOAuthBindings)
-				selfRoute.DELETE("/oauth/bindings/:provider_id", controller.UnbindCustomOAuth)
+				registerDashboardWrite(selfRoute, http.MethodDelete, "/oauth/bindings/:provider_id", "/oauth/bindings/:provider_id/unbind", controller.UnbindCustomOAuth)
 			}
 
 			adminRoute := userRoute.Group("/")
@@ -183,20 +210,20 @@ func SetApiRouter(router *gin.Engine) {
 				handlePermissionRoute(adminRoute, http.MethodPost, "/topup/complete", authz.BillingWrite, controller.AdminCompleteTopUp)
 				adminRoute.GET("/search", controller.SearchUsers)
 				adminRoute.GET("/:id/oauth/bindings", controller.GetUserOAuthBindingsByAdmin)
-				adminRoute.DELETE("/:id/oauth/bindings/:provider_id", controller.UnbindCustomOAuthByAdmin)
-				adminRoute.DELETE("/:id/bindings/:binding_type", controller.AdminClearUserBinding)
+				registerDashboardWrite(adminRoute, http.MethodDelete, "/:id/oauth/bindings/:provider_id", "/:id/oauth/bindings/:provider_id/unbind", controller.UnbindCustomOAuthByAdmin)
+				registerDashboardWrite(adminRoute, http.MethodDelete, "/:id/bindings/:binding_type", "/:id/bindings/:binding_type/clear", controller.AdminClearUserBinding)
 				adminRoute.PUT("/:id/email", controller.AdminUpdateUserEmail)
 				adminRoute.GET("/:id", controller.GetUser)
 				adminRoute.POST("/", controller.CreateUser)
 				adminRoute.POST("/manage", controller.ManageUser)
 				adminRoute.POST("/manage/batch", controller.ManageUserBatch)
 				adminRoute.PUT("/", controller.UpdateUser)
-				adminRoute.DELETE("/:id", controller.DeleteUser)
-				adminRoute.DELETE("/:id/reset_passkey", controller.AdminResetPasskey)
+				registerDashboardWrite(adminRoute, http.MethodDelete, "/:id", "/:id/delete", controller.DeleteUser)
+				registerDashboardWrite(adminRoute, http.MethodDelete, "/:id/reset_passkey", "/:id/reset_passkey", controller.AdminResetPasskey)
 
 				// Admin 2FA routes
 				adminRoute.GET("/2fa/stats", controller.Admin2FAStats)
-				adminRoute.DELETE("/:id/2fa", controller.AdminDisable2FA)
+				registerDashboardWrite(adminRoute, http.MethodDelete, "/:id/2fa", "/:id/2fa/disable", controller.AdminDisable2FA)
 
 				// Invite abuse rule preview: it reveals who recharged.
 				handlePermissionRoute(adminRoute, http.MethodGet, "/invite_abuse/preview", authz.BillingRead, controller.GetInviteAbusePreview)
@@ -213,12 +240,10 @@ func SetApiRouter(router *gin.Engine) {
 		// answers. Administrators read them with request_detail:read; whose
 		// requests are recorded, and the deletion, are for root alone.
 		requestDetailRoute := apiRouter.Group("/request_details", middleware.DisableCache(), middleware.AdminAuth())
-		for _, route := range requestDetailPermissionRoutes {
-			handlePermissionRoute(requestDetailRoute, route.method, route.path, route.permission, route.handler)
-		}
+		handlePermissionRoutes(requestDetailRoute, requestDetailPermissionRoutes)
 		requestDetailRootRoute := apiRouter.Group("/request_details/users", middleware.DisableCache(), middleware.RootAuth())
 		requestDetailRootRoute.PUT("/:id", controller.UpdateRequestDetailUser)
-		requestDetailRootRoute.DELETE("/:id/records", controller.DeleteRequestDetails)
+		registerDashboardWrite(requestDetailRootRoute, http.MethodDelete, "/:id/records", "/:id/records/delete", controller.DeleteRequestDetails)
 
 		// Subscription billing (plans, purchase, admin management)
 		subscriptionRoute := apiRouter.Group("/subscription")
@@ -235,15 +260,11 @@ func SetApiRouter(router *gin.Engine) {
 		}
 		subscriptionAdminRoute := apiRouter.Group("/subscription/admin")
 		subscriptionAdminRoute.Use(middleware.AdminAuth())
-		for _, route := range subscriptionAdminPermissionRoutes {
-			handlePermissionRoute(subscriptionAdminRoute, route.method, route.path, route.permission, route.handler)
-		}
+		handlePermissionRoutes(subscriptionAdminRoute, subscriptionAdminPermissionRoutes)
 
 		emptyRefundRoute := apiRouter.Group("/empty_refund")
 		emptyRefundRoute.Use(middleware.AdminAuth())
-		for _, route := range emptyRefundPermissionRoutes {
-			handlePermissionRoute(emptyRefundRoute, route.method, route.path, route.permission, route.handler)
-		}
+		handlePermissionRoutes(emptyRefundRoute, emptyRefundPermissionRoutes)
 
 		// Subscription payment callbacks (no auth)
 		apiRouter.POST("/subscription/epay/notify", anonymousRequestBodyLimit, controller.SubscriptionEpayNotify)
@@ -257,9 +278,7 @@ func SetApiRouter(router *gin.Engine) {
 		// scope stays option:write).
 		optionRoute := apiRouter.Group("/option")
 		optionRoute.Use(middleware.AdminAuth())
-		for _, route := range optionPermissionRoutes {
-			handlePermissionRoute(optionRoute, route.method, route.path, route.permission, route.handler)
-		}
+		handlePermissionRoutes(optionRoute, optionPermissionRoutes)
 		// GET and PUT /api/option/ also serve the Plugins and Model audit
 		// pages, whose settings are option keys of their own area: they take
 		// option, plugin or model_audit, and controller/option.go limits the
@@ -270,7 +289,7 @@ func SetApiRouter(router *gin.Engine) {
 		middleware.DeclareAccessTokenPermissionRoute(http.MethodPut, "/api/option/", authz.OptionWrite)
 		optionRoute.PUT("/", middleware.RequireAnyPermission(authz.OptionWrite, authz.PluginWrite, authz.ModelAuditWrite), controller.UpdateOption)
 		handlePermissionRoute(optionRoute, http.MethodGet, "/client_ip", authz.OptionRead, middleware.DisableCache(), controller.GetClientIP)
-		handlePermissionRoute(optionRoute, http.MethodPatch, "/model_pricing", authz.OptionWrite, middleware.RequirePermission(authz.BillingWrite), controller.UpdateModelPricingConfig)
+		handlePermissionWrite(optionRoute, http.MethodPatch, "/model_pricing", "/model_pricing", authz.OptionWrite, middleware.RequirePermission(authz.BillingWrite), controller.UpdateModelPricingConfig)
 		handlePermissionRoute(optionRoute, http.MethodPost, "/model_pricing/convert_all", authz.OptionWrite, middleware.RequirePermission(authz.BillingWrite), controller.ConvertAllModelPricing)
 		handlePermissionRoute(optionRoute, http.MethodPost, "/rest_model_ratio", authz.OptionWrite, middleware.RequirePermission(authz.BillingWrite), controller.ResetModelRatio)
 		// Session only (static access token rule); the handler refuses tokens too.
@@ -279,23 +298,17 @@ func SetApiRouter(router *gin.Engine) {
 		// Custom OAuth provider management (system settings).
 		customOAuthRoute := apiRouter.Group("/custom-oauth-provider")
 		customOAuthRoute.Use(middleware.AdminAuth())
-		for _, route := range customOAuthPermissionRoutes {
-			handlePermissionRoute(customOAuthRoute, route.method, route.path, route.permission, route.handler)
-		}
+		handlePermissionRoutes(customOAuthRoute, customOAuthPermissionRoutes)
 		performanceRoute := apiRouter.Group("/performance")
 		performanceRoute.Use(middleware.AdminAuth())
-		for _, route := range performancePermissionRoutes {
-			handlePermissionRoute(performanceRoute, route.method, route.path, route.permission, route.handler)
-		}
+		handlePermissionRoutes(performanceRoute, performancePermissionRoutes)
 		ratioSyncRoute := apiRouter.Group("/ratio_sync")
 		ratioSyncRoute.Use(middleware.AdminAuth())
 		handlePermissionRoute(ratioSyncRoute, http.MethodGet, "/channels", authz.OptionRead, controller.GetSyncableChannels)
 		handlePermissionRoute(ratioSyncRoute, http.MethodPost, "/fetch", authz.OptionWrite, controller.FetchUpstreamRatios)
 		taskPluginRoute := apiRouter.Group("/plugin/task")
 		taskPluginRoute.Use(middleware.AdminAuth())
-		for _, route := range taskPluginPermissionRoutes {
-			handlePermissionRoute(taskPluginRoute, route.method, route.path, route.permission, route.handler)
-		}
+		handlePermissionRoutes(taskPluginRoute, taskPluginPermissionRoutes)
 		// Channel editors read the plugin options and request processing
 		// instances to bind them (task_plugin:bind), and the Request
 		// processing page reads them to manage the instances (plugin:read):
@@ -324,7 +337,7 @@ func SetApiRouter(router *gin.Engine) {
 			tokenRoute.POST("/:id/key", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetTokenKey)
 			tokenRoute.POST("/", controller.AddToken)
 			tokenRoute.PUT("/", controller.UpdateToken)
-			tokenRoute.DELETE("/:id", controller.DeleteToken)
+			registerDashboardWrite(tokenRoute, http.MethodDelete, "/:id", "/:id/delete", controller.DeleteToken)
 			tokenRoute.POST("/batch", controller.DeleteTokenBatch)
 			tokenRoute.POST("/batch/keys", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.GetTokenKeysBatch)
 		}
@@ -341,9 +354,7 @@ func SetApiRouter(router *gin.Engine) {
 
 		redemptionRoute := apiRouter.Group("/redemption")
 		redemptionRoute.Use(middleware.AdminAuth())
-		for _, route := range redemptionPermissionRoutes {
-			handlePermissionRoute(redemptionRoute, route.method, route.path, route.permission, route.handler)
-		}
+		handlePermissionRoutes(redemptionRoute, redemptionPermissionRoutes)
 		handlePermissionRoute(apiRouter.Group("", middleware.DisableCache(), middleware.AdminAuth()), http.MethodGet, "/audit", authz.AuditRead, controller.GetAuditLogs)
 		apiRouter.GET("/audit/self", middleware.DisableCache(), middleware.UserAuth(), controller.GetAuditLogs)
 		logRoute := apiRouter.Group("/log")
@@ -364,23 +375,17 @@ func SetApiRouter(router *gin.Engine) {
 		systemTaskRoute := apiRouter.Group("/system-task")
 		systemTaskRoute.Use(middleware.AdminAuth())
 		handlePermissionRoute(systemTaskRoute, http.MethodPost, "/log-cleanup", authz.OpsWrite, middleware.RequirePermission(authz.BillingWrite), controller.CreateLogCleanupSystemTask)
-		for _, route := range systemTaskPermissionRoutes {
-			handlePermissionRoute(systemTaskRoute, route.method, route.path, route.permission, route.handler)
-		}
+		handlePermissionRoutes(systemTaskRoute, systemTaskPermissionRoutes)
 		systemInfoRoute := apiRouter.Group("/system-info")
 		systemInfoRoute.Use(middleware.AdminAuth())
-		for _, route := range systemInfoPermissionRoutes {
-			handlePermissionRoute(systemInfoRoute, route.method, route.path, route.permission, route.handler)
-		}
+		handlePermissionRoutes(systemInfoRoute, systemInfoPermissionRoutes)
 		// Model fingerprint audit administration (reference sources, baseline
 		// registration and its results): GET routes need model_audit:read,
 		// writes model_audit:write. The session-only routes keep their static
 		// access token rule and require the permission explicitly.
 		fingerprintAdminRoute := apiRouter.Group("/fingerprints/admin")
 		fingerprintAdminRoute.Use(middleware.AdminAuth(), controller.FingerprintConsoleWrites)
-		for _, route := range fingerprintAdminPermissionRoutes {
-			handlePermissionRoute(fingerprintAdminRoute, route.method, route.path, route.permission, route.handler)
-		}
+		handlePermissionRoutes(fingerprintAdminRoute, fingerprintAdminPermissionRoutes)
 		for _, route := range fingerprintAdminSessionRoutes {
 			fingerprintAdminRoute.Handle(route.method, route.path, middleware.RequirePermission(route.permission), route.handler)
 		}
@@ -428,7 +433,7 @@ func SetApiRouter(router *gin.Engine) {
 			prefillGroupRoute.GET("/", controller.GetPrefillGroups)
 			prefillGroupRoute.POST("/", controller.CreatePrefillGroup)
 			prefillGroupRoute.PUT("/", controller.UpdatePrefillGroup)
-			prefillGroupRoute.DELETE("/:id", controller.DeletePrefillGroup)
+			registerDashboardWrite(prefillGroupRoute, http.MethodDelete, "/:id", "/:id/delete", controller.DeletePrefillGroup)
 		}
 
 		mjRoute := apiRouter.Group("/mj")
@@ -452,7 +457,7 @@ func SetApiRouter(router *gin.Engine) {
 			vendorRoute.GET("/:id", controller.GetVendorMeta)
 			vendorRoute.POST("/", controller.CreateVendorMeta)
 			vendorRoute.PUT("/", controller.UpdateVendorMeta)
-			vendorRoute.DELETE("/:id", controller.DeleteVendorMeta)
+			registerDashboardWrite(vendorRoute, http.MethodDelete, "/:id", "/:id/delete", controller.DeleteVendorMeta)
 		}
 
 		modelsRoute := apiRouter.Group("/models")
@@ -468,7 +473,7 @@ func SetApiRouter(router *gin.Engine) {
 			modelsRoute.GET("/:id", controller.GetModelMeta)
 			modelsRoute.POST("/", controller.CreateModelMeta)
 			modelsRoute.PUT("/", controller.UpdateModelMeta)
-			modelsRoute.DELETE("/:id", controller.DeleteModelMeta)
+			registerDashboardWrite(modelsRoute, http.MethodDelete, "/:id", "/:id/delete", controller.DeleteModelMeta)
 		}
 
 		// Deployments (model deployment management)
@@ -494,7 +499,7 @@ func SetApiRouter(router *gin.Engine) {
 			deploymentsRoute.PUT("/:id", controller.UpdateDeployment)
 			deploymentsRoute.PUT("/:id/name", controller.UpdateDeploymentName)
 			deploymentsRoute.POST("/:id/extend", controller.ExtendDeployment)
-			deploymentsRoute.DELETE("/:id", controller.DeleteDeployment)
+			registerDashboardWrite(deploymentsRoute, http.MethodDelete, "/:id", "/:id/delete", controller.DeleteDeployment)
 		}
 	}
 }
@@ -505,14 +510,14 @@ var subscriptionAdminPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/plans", permission: authz.BillingRead, handler: controller.AdminListSubscriptionPlans},
 	{method: http.MethodPost, path: "/plans", permission: authz.BillingWrite, handler: controller.AdminCreateSubscriptionPlan},
 	{method: http.MethodPut, path: "/plans/:id", permission: authz.BillingWrite, handler: controller.AdminUpdateSubscriptionPlan},
-	{method: http.MethodPatch, path: "/plans/:id", permission: authz.BillingWrite, handler: controller.AdminUpdateSubscriptionPlanStatus},
+	{method: http.MethodPatch, path: "/plans/:id", postPath: "/plans/:id/status", permission: authz.BillingWrite, handler: controller.AdminUpdateSubscriptionPlanStatus},
 	{method: http.MethodPost, path: "/bind", permission: authz.BillingWrite, handler: controller.AdminBindSubscription},
 	{method: http.MethodPost, path: "/plans/:id/subscriptions/reset", permission: authz.BillingWrite, handler: controller.AdminResetPlanSubscriptions},
 	{method: http.MethodGet, path: "/users/:id/subscriptions", permission: authz.BillingRead, handler: controller.AdminListUserSubscriptions},
 	{method: http.MethodPost, path: "/users/:id/subscriptions", permission: authz.BillingWrite, handler: controller.AdminCreateUserSubscription},
 	{method: http.MethodPost, path: "/users/:id/subscriptions/reset", permission: authz.BillingWrite, handler: controller.AdminResetUserSubscriptionsByPlan},
 	{method: http.MethodPost, path: "/user_subscriptions/:id/invalidate", permission: authz.BillingWrite, handler: controller.AdminInvalidateUserSubscription},
-	{method: http.MethodDelete, path: "/user_subscriptions/:id", permission: authz.BillingWrite, handler: controller.AdminDeleteUserSubscription},
+	{method: http.MethodDelete, path: "/user_subscriptions/:id", postPath: "/user_subscriptions/:id/delete", permission: authz.BillingWrite, handler: controller.AdminDeleteUserSubscription},
 }
 
 // redemptionPermissionRoutes manage redemption codes, which are spendable
@@ -524,8 +529,8 @@ var redemptionPermissionRoutes = []permissionRoute{
 	{method: http.MethodPost, path: "/", permission: authz.RedemptionWrite, handler: controller.AddRedemption},
 	{method: http.MethodPost, path: "/batch", permission: authz.RedemptionWrite, handler: controller.DeleteRedemptionBatch},
 	{method: http.MethodPut, path: "/", permission: authz.RedemptionWrite, handler: controller.UpdateRedemption},
-	{method: http.MethodDelete, path: "/invalid", permission: authz.RedemptionWrite, handler: controller.DeleteInvalidRedemption},
-	{method: http.MethodDelete, path: "/:id", permission: authz.RedemptionWrite, handler: controller.DeleteRedemption},
+	{method: http.MethodDelete, path: "/invalid", postPath: "/invalid/clear", permission: authz.RedemptionWrite, handler: controller.DeleteInvalidRedemption},
+	{method: http.MethodDelete, path: "/:id", postPath: "/:id/delete", permission: authz.RedemptionWrite, handler: controller.DeleteRedemption},
 }
 
 // requestDetailPermissionRoutes read the recorded requests of users.
@@ -551,7 +556,7 @@ var emptyRefundPermissionRoutes = []permissionRoute{
 // are registered next to the group.
 var optionPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/request_policy", permission: authz.OptionRead, handler: controller.GetRequestPolicy},
-	{method: http.MethodPatch, path: "/request_policy", permission: authz.OptionWrite, handler: controller.UpdateRequestPolicy},
+	{method: http.MethodPatch, path: "/request_policy", postPath: "/request_policy", permission: authz.OptionWrite, handler: controller.UpdateRequestPolicy},
 	{method: http.MethodPut, path: "/passkey/domains", permission: authz.OptionWrite, handler: controller.UpdatePasskeyDomains},
 	{method: http.MethodPut, path: "/invite_abuse", permission: authz.OptionWrite, handler: controller.UpdateInviteAbuseOptions},
 	{method: http.MethodPut, path: "/invite_commission", permission: authz.OptionWrite, handler: controller.UpdateInviteCommissionOptions},
@@ -565,7 +570,7 @@ var optionPermissionRoutes = []permissionRoute{
 	{method: http.MethodPost, path: "/model_pricing/preview", permission: authz.OptionRead, handler: controller.PreviewModelPricing},
 	{method: http.MethodPost, path: "/model_pricing/check", permission: authz.OptionRead, handler: controller.CheckModelPricingConfig},
 	{method: http.MethodGet, path: "/channel_affinity_cache", permission: authz.OptionRead, handler: controller.GetChannelAffinityCacheStats},
-	{method: http.MethodDelete, path: "/channel_affinity_cache", permission: authz.OptionWrite, handler: controller.ClearChannelAffinityCache},
+	{method: http.MethodDelete, path: "/channel_affinity_cache", postPath: "/channel_affinity_cache/clear", permission: authz.OptionWrite, handler: controller.ClearChannelAffinityCache},
 	{method: http.MethodPost, path: "/waffo-pancake/catalog", permission: authz.PaymentGatewayRead, handler: controller.ListWaffoPancakeCatalog},
 	{method: http.MethodPost, path: "/waffo-pancake/pair", permission: authz.PaymentGatewayWrite, handler: controller.CreateWaffoPancakePair},
 	{method: http.MethodPost, path: "/waffo-pancake/save", permission: authz.PaymentGatewayWrite, handler: controller.SaveWaffoPancake},
@@ -581,16 +586,16 @@ var customOAuthPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/:id", permission: authz.OptionRead, handler: controller.GetCustomOAuthProvider},
 	{method: http.MethodPost, path: "/", permission: authz.OptionWrite, handler: controller.CreateCustomOAuthProvider},
 	{method: http.MethodPut, path: "/:id", permission: authz.OptionWrite, handler: controller.UpdateCustomOAuthProvider},
-	{method: http.MethodDelete, path: "/:id", permission: authz.OptionWrite, handler: controller.DeleteCustomOAuthProvider},
+	{method: http.MethodDelete, path: "/:id", postPath: "/:id/delete", permission: authz.OptionWrite, handler: controller.DeleteCustomOAuthProvider},
 }
 
 var performancePermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/stats", permission: authz.OpsRead, handler: controller.GetPerformanceStats},
-	{method: http.MethodDelete, path: "/disk_cache", permission: authz.OpsWrite, handler: controller.ClearDiskCache},
+	{method: http.MethodDelete, path: "/disk_cache", postPath: "/disk_cache/clear", permission: authz.OpsWrite, handler: controller.ClearDiskCache},
 	{method: http.MethodPost, path: "/reset_stats", permission: authz.OpsWrite, handler: controller.ResetPerformanceStats},
 	{method: http.MethodPost, path: "/gc", permission: authz.OpsWrite, handler: controller.ForceGC},
 	{method: http.MethodGet, path: "/logs", permission: authz.OpsRead, handler: controller.GetLogFiles},
-	{method: http.MethodDelete, path: "/logs", permission: authz.OpsWrite, handler: controller.CleanupLogFiles},
+	{method: http.MethodDelete, path: "/logs", postPath: "/logs/clear", permission: authz.OpsWrite, handler: controller.CleanupLogFiles},
 }
 
 var taskPluginPermissionRoutes = []permissionRoute{
@@ -606,12 +611,12 @@ var taskPluginPermissionRoutes = []permissionRoute{
 	{method: http.MethodPost, path: "/:key/activate", permission: authz.PluginWrite, handler: controller.ActivateTaskPlugin},
 	{method: http.MethodPost, path: "/:key/status", permission: authz.PluginWrite, handler: controller.SetTaskPluginStatus},
 	{method: http.MethodPost, path: "/:key/dryrun", permission: authz.PluginWrite, handler: controller.DryRunTaskPlugin},
-	{method: http.MethodDelete, path: "/:key/versions/:version", permission: authz.PluginWrite, handler: controller.DeleteTaskPluginVersion},
+	{method: http.MethodDelete, path: "/:key/versions/:version", postPath: "/:key/versions/:version/delete", permission: authz.PluginWrite, handler: controller.DeleteTaskPluginVersion},
 }
 
 var systemTaskPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/list", permission: authz.OpsRead, handler: controller.ListSystemTasks},
-	{method: http.MethodDelete, path: "/history", permission: authz.OpsWrite, handler: controller.DeleteSystemTaskHistory},
+	{method: http.MethodDelete, path: "/history", postPath: "/history/clear", permission: authz.OpsWrite, handler: controller.DeleteSystemTaskHistory},
 	{method: http.MethodGet, path: "/current", permission: authz.OpsRead, handler: controller.GetCurrentSystemTask},
 	{method: http.MethodGet, path: "/:task_id", permission: authz.OpsRead, handler: controller.GetSystemTask},
 }
@@ -619,8 +624,8 @@ var systemTaskPermissionRoutes = []permissionRoute{
 var systemInfoPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/instances", permission: authz.OpsRead, handler: controller.ListSystemInstances},
 	{method: http.MethodGet, path: "/sync", permission: authz.OpsRead, handler: controller.GetNodeSync},
-	{method: http.MethodDelete, path: "/stale-instances", permission: authz.OpsWrite, handler: controller.DeleteStaleSystemInstances},
-	{method: http.MethodDelete, path: "/instances/:node_name", permission: authz.OpsWrite, handler: controller.DeleteStaleSystemInstance},
+	{method: http.MethodDelete, path: "/stale-instances", postPath: "/stale-instances/clear", permission: authz.OpsWrite, handler: controller.DeleteStaleSystemInstances},
+	{method: http.MethodDelete, path: "/instances/:node_name", postPath: "/instances/:node_name/delete", permission: authz.OpsWrite, handler: controller.DeleteStaleSystemInstance},
 }
 
 // fingerprintAdminPermissionRoutes are the model audit console routes an
@@ -630,7 +635,7 @@ var fingerprintAdminPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/references", permission: authz.ModelAuditRead, handler: controller.ListFingerprintReferences},
 	{method: http.MethodPost, path: "/references", permission: authz.ModelAuditWrite, handler: controller.CreateFingerprintReference},
 	{method: http.MethodPut, path: "/references/:id", permission: authz.ModelAuditWrite, handler: controller.UpdateFingerprintReference},
-	{method: http.MethodDelete, path: "/references/:id", permission: authz.ModelAuditWrite, handler: controller.DeleteFingerprintReference},
+	{method: http.MethodDelete, path: "/references/:id", postPath: "/references/:id/delete", permission: authz.ModelAuditWrite, handler: controller.DeleteFingerprintReference},
 	{method: http.MethodPost, path: "/references/:id/plan", permission: authz.ModelAuditWrite, handler: controller.PlanFingerprintRegistration},
 	{method: http.MethodPost, path: "/references/:id/register", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintRegistration},
 	{method: http.MethodGet, path: "/runs", permission: authz.ModelAuditRead, handler: controller.ListFingerprintRuns},
@@ -664,7 +669,7 @@ var fingerprintAdminPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/audit-targets", permission: authz.ModelAuditRead, handler: controller.ListFingerprintAuditTargets},
 	{method: http.MethodPost, path: "/audit-targets", permission: authz.ModelAuditWrite, handler: controller.CreateFingerprintAuditTarget},
 	{method: http.MethodPut, path: "/audit-targets/:id", permission: authz.ModelAuditWrite, handler: controller.UpdateFingerprintAuditTarget},
-	{method: http.MethodDelete, path: "/audit-targets/:id", permission: authz.ModelAuditWrite, handler: controller.DeleteFingerprintAuditTarget},
+	{method: http.MethodDelete, path: "/audit-targets/:id", postPath: "/audit-targets/:id/delete", permission: authz.ModelAuditWrite, handler: controller.DeleteFingerprintAuditTarget},
 	{method: http.MethodPost, path: "/audit-targets/:id/audit", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintAudit},
 	{method: http.MethodPost, path: "/audit-targets/:id/confirm", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintConfirm},
 	{method: http.MethodPost, path: "/audit-targets/:id/channel-diagnosis", permission: authz.ModelAuditWrite, handler: controller.StartFingerprintChannelDiagnosis},
@@ -689,7 +694,7 @@ var fingerprintAdminPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/status", permission: authz.ModelAuditRead, handler: controller.GetFingerprintAdminStatus},
 	{method: http.MethodGet, path: "/vendor-keys", permission: authz.ModelAuditRead, handler: controller.ListFingerprintVendorKeys},
 	{method: http.MethodPut, path: "/vendor-keys/:source", permission: authz.ModelAuditWrite, handler: controller.SetFingerprintVendorKey},
-	{method: http.MethodDelete, path: "/vendor-keys/:source", permission: authz.ModelAuditWrite, handler: controller.DeleteFingerprintVendorKey},
+	{method: http.MethodDelete, path: "/vendor-keys/:source", postPath: "/vendor-keys/:source/delete", permission: authz.ModelAuditWrite, handler: controller.DeleteFingerprintVendorKey},
 	{method: http.MethodPost, path: "/vendor-keys/:source/check", permission: authz.ModelAuditWrite, handler: controller.CheckFingerprintVendorKey},
 	{method: http.MethodGet, path: "/site-models", permission: authz.ModelAuditRead, handler: controller.ListFingerprintSiteModels},
 	{method: http.MethodPost, path: "/audit-targets/bulk", permission: authz.ModelAuditWrite, handler: controller.BulkAddFingerprintAuditTargets},
@@ -700,7 +705,7 @@ var fingerprintAdminPermissionRoutes = []permissionRoute{
 	{method: http.MethodPost, path: "/quick-setup/apply", permission: authz.ModelAuditWrite, handler: controller.ApplyFingerprintQuickSetup},
 	{method: http.MethodPost, path: "/quick-setup/register", permission: authz.ModelAuditWrite, handler: controller.RegisterFingerprintQuickSetup},
 	{method: http.MethodGet, path: "/registration-queue", permission: authz.ModelAuditRead, handler: controller.ListFingerprintRegistrationQueue},
-	{method: http.MethodDelete, path: "/registration-queue/:id", permission: authz.ModelAuditWrite, handler: controller.DeleteFingerprintRegistrationQueueItem},
+	{method: http.MethodDelete, path: "/registration-queue/:id", postPath: "/registration-queue/:id/delete", permission: authz.ModelAuditWrite, handler: controller.DeleteFingerprintRegistrationQueueItem},
 	{method: http.MethodGet, path: "/setup", permission: authz.ModelAuditRead, handler: controller.GetFingerprintSetup},
 	{method: http.MethodGet, path: "/quick-checks", permission: authz.ModelAuditRead, handler: controller.ListFingerprintQuickChecks},
 	{method: http.MethodGet, path: "/quick-checks/latest", permission: authz.ModelAuditRead, handler: controller.ListLatestFingerprintQuickChecks},

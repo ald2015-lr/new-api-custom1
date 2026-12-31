@@ -26,9 +26,12 @@ import { render, screen, within, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 
+import { useDataTable } from '@/components/data-table'
+
 import { usageLogSchema, type UsageLog } from '../../data/schema'
-import type { RejectTexts } from '../../types'
+import type { MidjourneyLog, RejectTexts } from '../../types'
 import { useCommonLogsColumns } from '../columns/common-logs-columns'
+import { useDrawingLogsColumns } from '../columns/drawing-logs-columns'
 import { UsageLogsMobileList } from '../usage-logs-mobile-card'
 import { UsageLogsProvider, useUsageLogsContext } from '../usage-logs-provider'
 
@@ -446,3 +449,48 @@ it.each([true, false])(
     ).toHaveClass('bg-amber-50/40')
   }
 )
+
+it('labels a no-output upstream failure apart from other errors', () => {
+  const errorLog = { ...log, type: 5, quota: 0, content: 'status_code=500' }
+  renderLogs({
+    logs: [
+      { ...errorLog, id: 11 },
+      {
+        ...errorLog,
+        id: 12,
+        content: 'status_code=400, Invalid signature',
+        other: JSON.stringify({ empty_failure: true }),
+      },
+    ],
+  })
+  expect(screen.getAllByText('Error')).toHaveLength(1)
+  expect(screen.getAllByText('No-output failure')).toHaveLength(1)
+})
+
+const drawingLogs = [
+  { id: 1, mj_id: 'task-1', action: 'IMAGINE', channel_id: 372 },
+] as MidjourneyLog[]
+
+it.each([
+  { viewer: 'an administrator the channel', admin: true, shown: 1 },
+  { viewer: 'a user no channel', admin: false, shown: 0 },
+])('shows $viewer on a drawing log card', ({ admin, shown }) => {
+  function DrawingFixture() {
+    const { table } = useDataTable({
+      data: drawingLogs,
+      columns: useDrawingLogsColumns(admin),
+    })
+    return <UsageLogsMobileList table={table} logCategory='drawing' />
+  }
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <UsageLogsProvider>
+        <DrawingFixture />
+      </UsageLogsProvider>
+    </QueryClientProvider>
+  )
+
+  expect(screen.getByText('task-1')).toBeVisible()
+  expect(screen.queryAllByText('#372')).toHaveLength(shown)
+  expect(screen.queryAllByText('Channel')).toHaveLength(shown)
+})

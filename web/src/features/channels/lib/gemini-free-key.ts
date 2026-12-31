@@ -268,7 +268,7 @@ export function geminiFreeKeyModelState(
   if (usage.rpm_limit === 0 || usage.tpm_limit === 0 || usage.rpd_limit === 0) {
     return { until: 0, reason: 'not_free' }
   }
-  if (usage.rpd_limit > 0 && usage.rpd_used >= usage.rpd_limit) {
+  if (usage.rpd_limit > 0 && (usage.rpd_used ?? 0) >= usage.rpd_limit) {
     return { until: nextResetAt, reason: 'day' }
   }
   return { until: 0, reason: '' }

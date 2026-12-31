@@ -2,10 +2,13 @@ package relay
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -20,7 +23,6 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel"
-	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -31,6 +33,60 @@ import (
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 )
+
+// structuredTaskUpstreamError projects only fields the native presenter may
+// see. Free-form upstream text must never enter a TaskError or its logs.
+func structuredTaskUpstreamError(resp *http.Response) *dto.TaskUpstreamError {
+	if resp == nil {
+		return nil
+	}
+	upstream := &dto.TaskUpstreamError{Status: resp.StatusCode}
+	if values := resp.Header.Values("Retry-After"); len(values) == 1 {
+		value := strings.Trim(values[0], " \t")
+		if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+			upstream.RetryAfter = strconv.FormatUint(seconds, 10)
+		} else if date, err := http.ParseTime(value); err == nil {
+			upstream.RetryAfter = date.UTC().Format(http.TimeFormat)
+		}
+	}
+	if resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnprocessableEntity {
+		return upstream
+	}
+	if resp.Body == nil {
+		return upstream
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, jsplugin.MaxRejectedBodyBytes+1))
+	if err != nil || len(body) > jsplugin.MaxRejectedBodyBytes {
+		return upstream
+	}
+	var fields map[string]json.RawMessage
+	if common.Unmarshal(body, &fields) != nil {
+		return upstream
+	}
+	raw, present := fields["code"]
+	if !present {
+		var nested map[string]json.RawMessage
+		if common.Unmarshal(fields["error"], &nested) != nil {
+			return upstream
+		}
+		raw = nested["code"]
+	}
+	// An arbitrary identifier can itself be a credential. Only accept
+	// signed 32-bit integers and a fixed vocabulary of public error names.
+	if code, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 32); err == nil {
+		upstream.Code = int32(code)
+	} else {
+		var name string
+		if common.Unmarshal(raw, &name) == nil {
+			switch name {
+			case "invalid_request_error", "invalid_parameter", "invalid_value", "content_policy_violation":
+				upstream.Code = name
+			}
+		}
+	}
+	return upstream
+}
 
 type TaskSubmitResult struct {
 	UpstreamTaskID string
@@ -43,10 +99,13 @@ type TaskSubmitResult struct {
 	//PerCallPrice   types.PriceData
 }
 
-// ResolveOriginTask 处理基于已有任务的提交（remix / continuation）：
-// 查找原始任务、从中提取模型名称、将渠道锁定到原始任务的渠道
-// （通过 info.LockedChannel，重试时复用同一渠道并轮换 key），
-// 以及提取 OtherRatios（时长、分辨率）。
+// remixTaskPlugin is the only task plugin that can remix a video.
+const remixTaskPlugin = "sora"
+
+// ResolveOriginTask 处理基于已有任务的提交（remix）：
+// 查找原始任务、从中提取模型名称、将渠道锁定到原始任务的渠道和插件
+// （通过 info.LockedChannel，重试时仍用同一渠道和提交原任务的 key），
+// 以及提取计价用的时长、分辨率。
 // 该函数在控制器的重试循环之前调用一次，其结果通过 info 字段和上下文持久化。
 func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError {
 	// 检测 remix action
@@ -54,45 +113,39 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	if strings.Contains(path, "/v1/videos/") && strings.HasSuffix(path, "/remix") {
 		info.Action = constant.TaskActionRemix
 	}
-
-	// 提取 remix 任务的 video_id
-	if info.Action == constant.TaskActionRemix {
-		videoID := c.Param("video_id")
-		if strings.TrimSpace(videoID) == "" {
-			return service.TaskErrorWrapperLocal(fmt.Errorf("video_id is required"), "invalid_request", http.StatusBadRequest)
-		}
-		info.OriginTaskID = videoID
-	}
-
-	if info.OriginTaskID == "" {
+	if info.Action != constant.TaskActionRemix {
 		return nil
+	}
+	videoID := c.Param("video_id")
+	if strings.TrimSpace(videoID) == "" {
+		return service.TaskErrorWrapperLocal(fmt.Errorf("video_id is required"), "invalid_request", http.StatusBadRequest)
 	}
 
 	// 查找原始任务
-	originTask, exist, err := model.GetByTaskId(info.UserId, info.OriginTaskID)
+	originTask, exist, err := model.GetByTaskId(info.UserId, videoID)
 	if err != nil {
 		return service.TaskErrorWrapper(err, "get_origin_task_failed", http.StatusInternalServerError, common.UpstreamAddresses(c)...)
 	}
 	if !exist {
 		return service.TaskErrorWrapperLocal(errors.New("task_origin_not_exist"), "task_not_exist", http.StatusBadRequest)
 	}
+	generation := jsplugin.DefaultRegistry.Generation()
+	plugin, ok := ResolveTaskPluginForPlatform(generation, originTask.Platform)
+	if !ok {
+		code, message := TaskPlatformUnavailableError(originTask.Platform)
+		return service.TaskErrorWrapperLocal(errors.New(message), code, http.StatusBadRequest)
+	}
+	if plugin.Meta.Key != remixTaskPlugin {
+		return service.TaskErrorWrapperLocal(errors.New("this video cannot be remixed: its provider has no remix"), "remix_not_supported", http.StatusBadRequest)
+	}
+	info.OriginTaskID = originTask.GetUpstreamTaskID()
 
 	// 从原始任务推导模型名称
 	if info.OriginModelName == "" {
-		if originTask.Properties.OriginModelName != "" {
-			info.OriginModelName = originTask.Properties.OriginModelName
-		} else if originTask.Properties.UpstreamModelName != "" {
-			info.OriginModelName = originTask.Properties.UpstreamModelName
-		} else {
-			var taskData map[string]any
-			_ = common.Unmarshal(originTask.Data, &taskData)
-			if m, ok := taskData["model"].(string); ok && m != "" {
-				info.OriginModelName = m
-			}
-		}
+		info.OriginModelName = originTask.OriginModelName()
 	}
 
-	// 锁定到原始任务的渠道（重试时复用同一渠道，轮换 key）
+	// 锁定到原始任务的渠道（重试时仍用同一渠道）
 	ch, err := model.GetChannelById(originTask.ChannelId, true)
 	if err != nil {
 		return service.TaskErrorWrapperLocal(err, "channel_not_found", http.StatusBadRequest)
@@ -103,54 +156,63 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	if message := service.PinnedChannelAccessMessage(c, ch); message != "" {
 		return service.TaskErrorWrapperLocal(errors.New(message), "group_access_denied", http.StatusForbidden)
 	}
+	// The route chose no channel, so everything that a choice sets is set here:
+	// address and key, but also overrides, model mapping and content moderation.
+	c.Set(jsplugin.ContextKeyPinnedPlugin, jsplugin.PinnedPlugin{Generation: generation, Plugin: plugin})
+	c.Set("expected_task_plugin_key", plugin.Meta.Key)
+	if apiErr := middleware.SetupContextForSelectedChannel(c, ch, info.OriginModelName); apiErr != nil {
+		return service.TaskErrorWrapperLocal(apiErr.Err, "setup_locked_channel_failed", http.StatusBadRequest)
+	}
 	info.LockedChannel = ch
-
-	if originTask.ChannelId != info.ChannelId {
-		key, _, newAPIError := ch.GetNextEnabledKey()
-		if newAPIError != nil {
-			return service.TaskErrorWrapper(newAPIError, "channel_no_available_key", newAPIError.StatusCode, common.UpstreamAddresses(c)...)
-		}
-		common.SetContextKey(c, constant.ContextKeyChannelKey, key)
-		common.SetContextKey(c, constant.ContextKeyChannelType, ch.Type)
-		common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, ch.GetBaseURL())
-		common.SetContextKey(c, constant.ContextKeyChannelId, originTask.ChannelId)
-
-		info.ChannelBaseUrl = ch.GetBaseURL()
-		info.ChannelId = originTask.ChannelId
-		info.ChannelType = ch.Type
-		info.ApiKey = key
+	info.OriginTaskKey = originTask.PrivateData.Key
+	if info.UsingGroup == "auto" && originTask.Group != "" {
+		// A locked channel leaves out the choice of a group, which sets the price.
+		common.SetContextKey(c, constant.ContextKeyAutoGroup, originTask.Group)
 	}
-
-	// 提取 remix 参数（时长、分辨率 → OtherRatios）
-	if info.Action == constant.TaskActionRemix {
-		if originTask.PrivateData.BillingContext != nil {
-			// 新的 remix 逻辑：直接从原始任务的 BillingContext 中提取 OtherRatios（如果存在）
-			for s, f := range originTask.PrivateData.BillingContext.OtherRatios {
-				info.PriceData.AddOtherRatio(s, f)
-			}
-		} else {
-			// 旧的 remix 逻辑：直接从 task data 解析 seconds 和 size（如果存在）
-			var taskData map[string]any
-			_ = common.Unmarshal(originTask.Data, &taskData)
-			secondsStr, _ := taskData["seconds"].(string)
-			seconds, _ := strconv.Atoi(secondsStr)
-			if seconds <= 0 {
-				seconds = 4
-			}
-			// 历史任务数据可能包含未经校验的时长，作为计费乘数前必须钳制
-			if seconds > relaycommon.MaxTaskDurationSeconds {
-				seconds = relaycommon.MaxTaskDurationSeconds
-			}
-			sizeStr, _ := taskData["size"].(string)
-			info.PriceData.AddOtherRatio("seconds", float64(seconds))
-			info.PriceData.AddOtherRatio("size", 1)
-			if sizeStr == "1792x1024" || sizeStr == "1024x1792" {
-				info.PriceData.AddOtherRatio("size", 1.666667)
-			}
-		}
-	}
-
+	info.RemixUsage, info.RemixRatios = remixPricing(originTask)
 	return nil
+}
+
+// remixPricing returns what a remix of a task is priced by. It has the length and
+// size of the original, which the request does not name: those that the original
+// was charged for or, in a task older than its billing context, those in the
+// answer of its upstream.
+func remixPricing(originTask *model.Task) (usage map[string]any, ratios map[string]float64) {
+	var data struct {
+		Seconds any    `json:"seconds"`
+		Size    string `json:"size"`
+	}
+	_ = common.Unmarshal(originTask.Data, &data)
+	seconds, _ := strconv.ParseFloat(fmt.Sprint(data.Seconds), 64)
+	size := cmp.Or(data.Size, "720x1280")
+
+	billing := originTask.PrivateData.BillingContext
+	if billing != nil {
+		ratios = maps.Clone(billing.OtherRatios)
+		if charged := ratios["seconds"]; charged > 0 {
+			seconds = charged
+		}
+		if billing.TieredSnapshot != nil {
+			if charged, ok := billing.TieredSnapshot.UsageFacts["seconds"].(float64); ok && charged > 0 {
+				seconds = charged
+			}
+			if charged, ok := billing.TieredSnapshot.UsageFacts["size"].(string); ok && charged != "" {
+				size = charged
+			}
+		}
+	} else if size == "1792x1024" || size == "1024x1792" {
+		ratios = map[string]float64{"size": 1.666667}
+	}
+	if !(seconds > 0) {
+		seconds = 4
+	}
+	// 历史任务数据可能包含未经校验的时长，作为计费乘数前必须钳制
+	seconds = min(seconds, relaycommon.MaxTaskDurationSeconds)
+	if ratios == nil {
+		ratios = make(map[string]float64)
+	}
+	ratios["seconds"] = seconds
+	return map[string]any{"seconds": seconds, "size": size}, ratios
 }
 
 // ApplyChannelPin copies plugin-declared origin-task facts from the prepare
@@ -178,6 +240,9 @@ func ApplyChannelPin(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskError
 			})
 		}
 		info.OriginTasks = refs
+		if len(tasks) > 0 && tasks[0] != nil {
+			info.OriginTaskKey = tasks[0].PrivateData.Key
+		}
 	}
 	pin, found, _ := service.GetChannelConstraints(c).ResolvedPin()
 	if !found || pin.RetryMode != dto.PinRetrySameChannel {
@@ -205,6 +270,14 @@ func ApplyOriginTaskAffinity(c *gin.Context, info *relaycommon.RelayInfo) *dto.T
 // 构建/发送/解析上游请求 → 提交后计费调整(AdjustBillingOnSubmit)。
 // 共享控制器编排负责未落库退款、最终额度预留、落库和结算。
 func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitResult, *dto.TaskError) {
+	// A follow-up goes out with the key of the task that it continues. Selecting
+	// the channel, for a retry too, has set the next key of the channel.
+	if locked, ok := info.LockedChannel.(*model.Channel); ok && info.OriginTaskKey != "" && locked.ChannelInfo.IsMultiKey {
+		if key, index, apiErr := locked.KeyForTask(info.OriginTaskKey); apiErr == nil {
+			common.SetContextKey(c, constant.ContextKeyChannelKey, key)
+			common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, index)
+		}
+	}
 	info.InitChannelMeta(c)
 
 	// The attempt's late request plugins see the client body before it is
@@ -286,28 +359,30 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	if pinnedPlugin.Plugin != nil {
 		pluginKey = pinnedPlugin.Plugin.Meta.Key
 	}
-	exprStr, overridden, exists := billing_setting.ResolveTaskBillingExpr(pluginKey, modelName, info.UpstreamModelName)
-	useTiered := exists || billing_setting.GetBillingMode(modelName) == billing_setting.BillingModeTieredExpr
-	// A plugin that also relays the model charges its chat requests with the
-	// model-level price. Its tasks share only a per-call price or a usage
-	// expression; any other price would charge them a chat price.
 	relaysModel := pinnedPlugin.Plugin != nil && pinnedPlugin.Plugin.Meta.RelaysModel(modelName)
-	if exists && !billing_setting.TaskPriceExpr(exprStr, overridden, relaysModel) {
-		err = errors.New(i18n.T(c, i18n.MsgRelayTaskPriceNotConfigured, map[string]any{"Model": modelName, "Plugin": pluginKey}))
-		return nil, service.TaskErrorWrapper(err, "model_price_error", http.StatusBadRequest, common.UpstreamAddresses(c)...)
-	}
-	if useTiered {
+	price := billing_setting.ResolveTaskPrice(pluginKey, modelName, info.UpstreamModelName, relaysModel)
+	info.TaskPriceSource, info.TaskPriceModel = price.Source, price.Model
+	exprStr := price.Expression
+	if price.Tiered {
 		provider, supported := adaptor.(channel.TaskUsageFactsProvider)
 		if billingexpr.UsesFixedPricing(exprStr) {
 			return nil, service.TaskErrorWrapper(fmt.Errorf("fixed pricing is not supported for task usage expressions"), "model_price_error", http.StatusBadRequest, common.UpstreamAddresses(c)...)
 		}
-		if !exists || !supported {
+		if !price.HasExpression || !supported {
 			return nil, service.TaskErrorWrapper(fmt.Errorf("task model %s has no usage expression or meter", modelName), "model_price_error", http.StatusBadRequest, common.UpstreamAddresses(c)...)
 		}
-		sharedModel := pinnedPlugin.Generation.SharedModel(modelName) || pinnedPlugin.Generation.SharedModel(info.UpstreamModelName)
-		if sharedModel && pinnedPlugin.Plugin != nil {
-			schema, _ := pinnedPlugin.Plugin.Meta.UsageForModels(info.UpstreamModelName, modelName)
-			if !billing_setting.TaskExprCompatible(exprStr, schema) {
+		var schema map[string]jsplugin.UsageFieldSchema
+		if pinnedPlugin.Plugin != nil {
+			schema, _ = pinnedPlugin.Plugin.Meta.UsageForModels(info.UpstreamModelName, modelName)
+		}
+		// Keep accepting previously saved single-provider expressions when a
+		// plugin narrows its schema. Shared providers require an exact match.
+		switch price.Issue(relaysModel, schema) {
+		case billing_setting.TaskPriceMissing:
+			err = errors.New(i18n.T(c, i18n.MsgRelayTaskPriceNotConfigured, map[string]any{"Model": modelName, "Plugin": pluginKey}))
+			return nil, service.TaskErrorWrapper(err, "model_price_error", http.StatusBadRequest, common.UpstreamAddresses(c)...)
+		case billing_setting.TaskPriceIncompatible:
+			if pinnedPlugin.Plugin != nil && (pinnedPlugin.Generation.SharedModel(modelName) || pinnedPlugin.Generation.SharedModel(info.UpstreamModelName)) {
 				return nil, service.TaskErrorWrapper(fmt.Errorf("task model %s pricing is not configured for plugin %s", modelName, pluginKey), "model_price_error", http.StatusBadRequest, common.UpstreamAddresses(c)...)
 			}
 		}
@@ -319,6 +394,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 			}
 		} else {
 			facts = provider.ExtractUsageFacts(c, info)
+		}
+		if len(facts) == 0 && info.RemixUsage != nil {
+			facts = maps.Clone(info.RemixUsage)
 		}
 		cost, trace, runErr := billingexpr.RunExprWithRequest(exprStr, billingexpr.TokenParams{}, billingexpr.RequestInput{Usage: facts})
 		if runErr != nil || cost < 0 {
@@ -345,7 +423,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 
 	// 5. 计费估算：让适配器根据用户请求提供 OtherRatios（时长、分辨率等）
 	//    必须在 ModelPriceHelperPerCall 之后调用（它会重建 PriceData）。
-	//    ResolveOriginTask 可能已在 remix 路径中预设了 OtherRatios，此处合并。
+	//    remix 的请求里没有时长和分辨率，用原任务的（ResolveOriginTask）。
 	if info.TieredBillingSnapshot == nil {
 		var estimatedRatios map[string]float64
 		if validatedProvider, ok := adaptor.(channel.TaskValidatedBillingProvider); ok {
@@ -355,6 +433,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 			}
 		} else {
 			estimatedRatios = adaptor.EstimateBilling(c, info)
+		}
+		if len(estimatedRatios) == 0 {
+			estimatedRatios = info.RemixRatios
 		}
 		if len(estimatedRatios) > 0 {
 			for k, v := range estimatedRatios {
@@ -373,7 +454,14 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 
 	// 7. 预扣费：首次尝试创建计费会话；重试时会话已存在，换到更贵的渠道要在
 	//    发起上游请求前补足预扣，余额不足就不发请求。
-	if info.Billing != nil || !info.PriceData.FreeModel {
+	// Only the internal channel probe sets IsChannelTest. It evaluates the
+	// same request and completion facts, without opening a billing session.
+	if info.IsChannelTest {
+		endpoint, ok := common.GetContextKeyType[jsplugin.PinnedEndpoint](c, jsplugin.ContextKeyPinnedEndpoint)
+		if !ok || endpoint.Protocol != jsplugin.ProtocolOpenAIImage || endpoint.Plugin == nil || endpoint.Plugin != pinnedPlugin.Plugin || info.Billing != nil {
+			return nil, service.TaskErrorWrapperLocal(errors.New("Channel tests only support synchronous image generation for task endpoints"), "plugin_request_invalid", http.StatusBadRequest)
+		}
+	} else if info.Billing != nil || !info.PriceData.FreeModel {
 		info.ForcePreConsume = true
 		if apiErr := service.PreConsumeBilling(c, info.PriceData.Quota, info); apiErr != nil {
 			return nil, service.TaskErrorFromAPIError(apiErr)
@@ -404,8 +492,16 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	// Any 2xx is a successful submission: task APIs commonly answer 201 Created
 	// or 202 Accepted, and parseSubmitResponse receives the exact status code.
 	if resp.StatusCode/100 != 2 {
+		pinned, _ := common.GetContextKeyType[jsplugin.PinnedRoute](c, jsplugin.ContextKeyPinnedRoute)
+		if pinned.Route.Type == jsplugin.RouteTypeSubmit && pinned.Route.UpstreamError == jsplugin.RouteUpstreamErrorStructured {
+			return nil, &dto.TaskError{
+				Code: "fail_to_fetch_task", StatusCode: resp.StatusCode,
+				Error:    fmt.Errorf("task submission returned HTTP %d", resp.StatusCode),
+				Upstream: structuredTaskUpstreamError(resp),
+			}
+		}
 		responseBody, _ := io.ReadAll(resp.Body)
-		return nil, service.TaskErrorWrapper(fmt.Errorf("%s", string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
+		return nil, service.TaskErrorWrapper(errors.New(string(responseBody)), "fail_to_fetch_task", resp.StatusCode, common.UpstreamAddresses(c)...)
 	}
 
 	// 10. Parse only. The controller presents the response after the durable
@@ -434,7 +530,7 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 				noteTaskQuotaClamp(info, settlement.Clamp)
 			}
 		}
-	} else {
+	} else if !common.StringsContains(constant.TaskPricePatches, modelName) { // step 6 left their price flat
 		if adjustedRatios := adaptor.AdjustBillingOnSubmit(info, parsed.TaskData); len(adjustedRatios) > 0 {
 			if adjustedQuota, ok := recalcQuotaFromRatios(info, adjustedRatios); ok {
 				// 基于调整后的 ratios 重新计算 quota
@@ -530,7 +626,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 		return
 	}
 
-	isOpenAIVideoAPI := strings.HasPrefix(c.Request.RequestURI, "/v1/videos/")
+	isOpenAIVideoAPI := strings.HasPrefix(c.Request.URL.Path, "/v1/videos/")
 
 	// Gemini/Vertex 支持实时查询：用户 fetch 时直接从上游拉取最新状态
 	if realtimeResp := tryRealtimeFetch(originTask, isOpenAIVideoAPI); len(realtimeResp) > 0 {
@@ -572,6 +668,7 @@ func videoFetchByIDRespBodyBuilder(c *gin.Context) (respBody []byte, taskResp *d
 // tryRealtimeFetch 尝试从上游实时拉取 Gemini/Vertex 任务状态。
 // 仅当渠道类型为 Gemini 或 Vertex 时触发；其他渠道或出错时返回 nil。
 // 当非 OpenAI Video API 时，还会构建自定义格式的响应体。
+// 已结束的任务只回答库里的结果：上游之后说什么都不能改动已经结算的任务。
 func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 	channelModel, err := model.GetChannelById(task.ChannelId, true)
 	if err != nil {
@@ -579,6 +676,9 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 	}
 	if channelModel.Type != constant.ChannelTypeVertexAi && channelModel.Type != constant.ChannelTypeGemini {
 		return nil
+	}
+	if task.Status == model.TaskStatusSuccess || task.Status == model.TaskStatusFailure {
+		return realtimeFetchResponse(task, task.Data, isOpenAIVideoAPI)
 	}
 
 	baseURL := constant.GetChannelBaseURL(channelModel.Type)
@@ -604,6 +704,10 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 		return nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		// Not a statement about the task. The poller judges such answers.
+		return realtimeFetchResponse(task, task.Data, isOpenAIVideoAPI)
+	}
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil
@@ -616,8 +720,7 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 
 	snap := task.Snapshot()
 	status := model.TaskStatus(ti.Status)
-	finished := status == model.TaskStatusSuccess || status == model.TaskStatusFailure
-	if finished && snap.Status != model.TaskStatusSuccess && snap.Status != model.TaskStatusFailure {
+	if status == model.TaskStatusSuccess || status == model.TaskStatusFailure {
 		// Finishing a task settles or refunds it. Let the poller record the
 		// final status, as it does for every other task, so that happens once.
 		upstreamID := task.GetUpstreamTaskID()
@@ -635,16 +738,18 @@ func tryRealtimeFetch(task *model.Task, isOpenAIVideoAPI bool) []byte {
 			// data: URI — kept in Data, not ResultURL
 		} else if ti.Url != "" {
 			task.PrivateData.ResultURL = ti.Url
-		} else if task.Status == model.TaskStatusSuccess {
-			// No URL from adaptor — construct proxy URL using public task ID
-			task.PrivateData.ResultURL = taskcommon.BuildProxyURL(task.TaskID)
 		}
 
 		if !snap.Equal(task.Snapshot()) {
 			_, _ = task.UpdateWithStatus(snap.Status)
 		}
 	}
+	return realtimeFetchResponse(task, body, isOpenAIVideoAPI)
+}
 
+// realtimeFetchResponse answers a query of a Gemini/Vertex task from the task
+// and the upstream answer that belongs to it.
+func realtimeFetchResponse(task *model.Task, body []byte, isOpenAIVideoAPI bool) []byte {
 	// OpenAI Video API 由调用者的 ConvertToOpenAIVideo 分支处理
 	if isOpenAIVideoAPI {
 		return nil
@@ -719,7 +824,7 @@ func TaskModel2Dto(task *model.Task) *dto.TaskDto {
 		Quota:      task.Quota,
 		Action:     constant.NormalizeTaskAction(task.Action),
 		Status:     string(task.Status),
-		FailReason: task.FailReason,
+		FailReason: task.PublicFailReason(),
 		ResultURL:  task.GetResultURL(),
 		SubmitTime: task.SubmitTime,
 		StartTime:  task.StartTime,
@@ -727,6 +832,6 @@ func TaskModel2Dto(task *model.Task) *dto.TaskDto {
 		Progress:   task.Progress,
 		Properties: task.Properties,
 		Username:   task.Username,
-		Data:       task.Data,
+		Data:       task.PublicData(),
 	}
 }

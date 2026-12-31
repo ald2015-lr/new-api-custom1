@@ -32,11 +32,13 @@ import { exportLogs } from '../../api'
 import type { UsageLog } from '../../data/schema'
 import {
   downloadCsv,
+  exportsOneUser,
   getLogCsvHeader,
   getLogCsvRow,
   toCsvLine,
 } from '../../lib/export'
 import { buildApiParams, getDefaultTimeRange } from '../../lib/utils'
+import type { RejectTexts } from '../../types'
 import { CompactDateTimeRangePicker } from '../compact-date-time-range-picker'
 import { useLogsViewScope } from '../usage-logs-provider'
 
@@ -52,8 +54,13 @@ const DEFAULT_MAX_RANGE_DAYS = 365
 export function ExportLogsDialog() {
   const { t } = useTranslation()
   const searchParams = route.useSearch()
-  const { canManageScope, isAdminView, hideRechargeTypes, canSeeUserIps } =
-    useLogsViewScope()
+  const {
+    canManageScope,
+    isAdminView,
+    hideRechargeTypes,
+    canSeeUserIps,
+    canSeeTotals,
+  } = useLogsViewScope()
   const { status } = useStatus()
   const [open, setOpen] = useState(false)
   const [range, setRange] = useState<{ start?: Date; end?: Date }>({})
@@ -62,6 +69,15 @@ export function ExportLogsDialog() {
 
   if (!canManageScope && status?.log_export_enabled === false) return null
 
+  const filters = buildApiParams({
+    page: 1,
+    pageSize: 1,
+    searchParams,
+    isAdmin: isAdminView,
+    hideRechargeTypes,
+    canSeeUserIps,
+  })
+  const withUsage = canSeeTotals || exportsOneUser(filters.username)
   const maxDays = status?.log_max_range_days || DEFAULT_MAX_RANGE_DAYS
   const startMs = range.start?.getTime()
   const endMs = range.end?.getTime()
@@ -100,7 +116,9 @@ export function ExportLogsDialog() {
     if (!range.start || !range.end) return
     const controller = new AbortController()
     abortRef.current = controller
-    const lines = [toCsvLine(getLogCsvHeader(isAdminView, t))]
+    const toLine = (log: UsageLog, rejectTexts?: RejectTexts) =>
+      toCsvLine(getLogCsvRow(log, isAdminView, t, rejectTexts, withUsage))
+    const lines = [toCsvLine(getLogCsvHeader(isAdminView, t, withUsage))]
     // The administrator's texts for reject codes come after the last log, so
     // the lines that may need one are written again then.
     const rejectedLogs = new Map<number, UsageLog>()
@@ -108,14 +126,7 @@ export function ExportLogsDialog() {
     try {
       const { count, rejectTexts } = await exportLogs(
         {
-          ...buildApiParams({
-            page: 1,
-            pageSize: 1,
-            searchParams,
-            isAdmin: isAdminView,
-            hideRechargeTypes,
-            canSeeUserIps,
-          }),
+          ...filters,
           p: undefined,
           page_size: undefined,
           start_timestamp: Math.floor(range.start.getTime() / 1000),
@@ -128,16 +139,14 @@ export function ExportLogsDialog() {
             if (log.other?.includes('"reject_code"')) {
               rejectedLogs.set(lines.length, log)
             }
-            lines.push(toCsvLine(getLogCsvRow(log, isAdminView, t)))
+            lines.push(toLine(log))
             if (lines.length % 500 === 0) setExportedCount(lines.length - 1)
           },
         }
       )
       if (rejectTexts) {
         for (const [index, log] of rejectedLogs) {
-          lines[index] = toCsvLine(
-            getLogCsvRow(log, isAdminView, t, rejectTexts)
-          )
+          lines[index] = toLine(log, rejectTexts)
         }
       }
       downloadCsv(
@@ -196,6 +205,13 @@ export function ExportLogsDialog() {
           end={range.end}
           onChange={setRange}
         />
+        {!withUsage && (
+          <p className='text-muted-foreground text-sm'>
+            {t(
+              'Costs and tokens are left out. Filter by one username to include them.'
+            )}
+          </p>
+        )}
         {rangeError && (
           <p role='alert' className='text-destructive text-sm'>
             {rangeError}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -1538,13 +1539,19 @@ func maybeResetUserSubscriptionWithPlanTx(tx *gorm.DB, sub *UserSubscription, pl
 }
 
 // advanceSubscriptionPeriod brings sub to its current quota period and returns
-// the columns that changed: none when no reset is due.
+// the columns that changed: none when no reset is due. A reset time that has
+// passed always changes, also when the plan's period is longer or never now and
+// the usage stays: ResetDueSubscriptions would find sub again at once.
 func advanceSubscriptionPeriod(sub *UserSubscription, plan *SubscriptionPlan, now int64) []string {
 	if sub.NextResetTime > 0 && sub.NextResetTime > now {
 		return nil
 	}
 	if NormalizeResetPeriod(plan.QuotaResetPeriod) == SubscriptionResetNever {
-		return nil
+		if sub.NextResetTime == 0 {
+			return nil
+		}
+		sub.NextResetTime = 0
+		return []string{"next_reset_time"}
 	}
 	baseUnix := sub.LastResetTime
 	if baseUnix <= 0 {
@@ -1559,7 +1566,11 @@ func advanceSubscriptionPeriod(sub *UserSubscription, plan *SubscriptionPlan, no
 		next = calcNextResetTime(base, plan, sub.quotaResetEnd())
 	}
 	if !advanced {
-		if sub.NextResetTime == 0 && next > 0 {
+		if sub.NextResetTime > 0 {
+			sub.NextResetTime = next
+			return []string{"next_reset_time"}
+		}
+		if next > 0 {
 			sub.NextResetTime = next
 			sub.LastResetTime = base.Unix()
 			return []string{"last_reset_time", "next_reset_time"}
@@ -1638,7 +1649,7 @@ func preConsumeUserSubscription(db *gorm.DB, requestId string, userId int, amoun
 		UserSubscription
 		DbNow int64
 	}
-	if err := db.Model(&UserSubscription{}).Select("user_subscriptions.*, "+dbTimestampSQL()+" AS db_now").
+	if err := db.Model(&UserSubscription{}).Select("*, "+dbTimestampSQL()+" AS db_now").
 		Where("user_id = ? AND status = ? AND end_time > "+dbTimestampSQL(), userId, "active").
 		Order("end_time asc, id asc").Find(&subs).Error; err != nil {
 		return nil, err
@@ -1853,12 +1864,15 @@ func RefundSubscriptionPreConsume(requestId string) error {
 		if record.Status == "refunded" {
 			return nil
 		}
-		if record.PreConsumed <= 0 {
-			record.Status = "refunded"
-			return tx.Save(&record).Error
-		}
-		if err := postConsumeUserSubscriptionDeltaTx(tx, record.UserSubscriptionId, -record.PreConsumed); err != nil {
-			return err
+		// The usage change and refund marker must commit together. A second
+		// transaction would also wait on our own SQLite write lock.
+		if record.PreConsumed > 0 {
+			if record.UserSubscriptionId <= 0 {
+				return errors.New("invalid userSubscriptionId")
+			}
+			if err := postConsumeUserSubscriptionDeltaTx(tx, record.UserSubscriptionId, -record.PreConsumed); err != nil {
+				return err
+			}
 		}
 		record.Status = "refunded"
 		return tx.Save(&record).Error
@@ -1949,61 +1963,22 @@ func GetSubscriptionPlanInfoByUserSubscriptionId(userSubscriptionId int) (*Subsc
 
 // addUserSubscriptionUsage adds delta to the usage of a subscription in one
 // statement and reports whether it did: a positive delta only when the total
-// has room for all of it, a negative one down to 0. db may carry further
-// conditions.
+// (or, of an unlimited plan, the column) has room for all of it, a negative one
+// down to 0. db may carry further conditions.
 func addUserSubscriptionUsage(db *gorm.DB, userSubscriptionId int, delta int64) (bool, error) {
 	query := db.Model(&UserSubscription{}).Where("id = ?", userSubscriptionId)
 	used := gorm.Expr("CASE WHEN amount_used + ? < 0 THEN 0 ELSE amount_used + ? END", delta, delta)
 	if delta > 0 {
-		query = query.Where("(amount_total <= 0 OR amount_used + ? <= amount_total)", delta)
+		// Written so that no value of delta overflows.
+		query = query.Where("amount_used <= (CASE WHEN amount_total > 0 THEN amount_total ELSE ? END) - ?", int64(math.MaxInt64), delta)
 		used = gorm.Expr("amount_used + ?", delta)
 	}
 	result := query.Updates(map[string]any{"amount_used": used})
 	return result.RowsAffected == 1, result.Error
 }
 
-// ConsumeUserSubscriptionUpTo adds delta (> 0) to amount_used without going past
-// amount_total and returns the part actually applied (0 when already exhausted).
-// When its result is unknown (IsWriteResultUnknown), that is the part in question.
-// Settlement uses it so a request that costs more than the subscription has left
-// still charges the remainder instead of failing and charging nothing.
-//
-// In the usual case, all of delta fits, it locks the row with the UPDATE directly
-// before COMMIT.
-func ConsumeUserSubscriptionUpTo(userSubscriptionId int, delta int64) (int64, error) {
-	if userSubscriptionId <= 0 {
-		return 0, errors.New("invalid userSubscriptionId")
-	}
-	if delta <= 0 {
-		return 0, errors.New("delta must be > 0")
-	}
-	applied := delta
-	err := transact(func(tx *gorm.DB) error {
-		if charged, err := addUserSubscriptionUsage(tx, userSubscriptionId, delta); err != nil || charged {
-			return err
-		}
-		var sub UserSubscription
-		if err := lockForUpdate(tx).
-			Where("id = ?", userSubscriptionId).
-			First(&sub).Error; err != nil {
-			return err
-		}
-		if sub.AmountTotal > 0 {
-			applied = min(delta, max(sub.AmountTotal-sub.AmountUsed, 0))
-		}
-		if applied == 0 {
-			return errNothingToCommit
-		}
-		sub.AmountUsed += applied
-		return saveUserSubscriptionColumnsTx(tx, &sub, "amount_used")
-	})
-	if err != nil && !IsWriteResultUnknown(err) {
-		return 0, err
-	}
-	return applied, err
-}
-
 // Update subscription used amount by delta (positive consume more, negative refund).
+// It keeps the strict allowance check used for reservations and realtime usage.
 func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error {
 	if userSubscriptionId <= 0 {
 		return errors.New("invalid userSubscriptionId")
@@ -2032,4 +2007,69 @@ func postConsumeUserSubscriptionDeltaTx(tx *gorm.DB, userSubscriptionId int, del
 	}
 	sub.AmountUsed = newUsed
 	return saveUserSubscriptionColumnsTx(tx, &sub, "amount_used")
+}
+
+// ConsumeUserSubscriptionUpTo is SettleUserSubscriptionDelta for a charge.
+func ConsumeUserSubscriptionUpTo(userSubscriptionId int, delta int64) (int64, error) {
+	if delta <= 0 {
+		return 0, errors.New("delta must be > 0")
+	}
+	return SettleUserSubscriptionDelta(userSubscriptionId, delta)
+}
+
+// SettleUserSubscriptionDelta applies a post-request settlement delta and
+// returns the amount actually applied to AmountUsed. Unlike
+// PostConsumeUserSubscriptionDelta, which refuses overruns during reservation,
+// a positive delta that exceeds the remaining allowance fills the subscription
+// to AmountTotal, so subsequent requests do not keep passing small pre-consumes
+// on an unexhausted plan. The caller charges or logs the uncovered part. When
+// the result is unknown (IsWriteResultUnknown), applied is the part in question.
+func SettleUserSubscriptionDelta(userSubscriptionId int, delta int64) (applied int64, err error) {
+	if userSubscriptionId <= 0 {
+		return 0, errors.New("invalid userSubscriptionId")
+	}
+	if delta == 0 {
+		return 0, nil
+	}
+	err = transact(func(tx *gorm.DB) (err error) {
+		applied, err = settleUserSubscriptionTx(tx, userSubscriptionId, delta)
+		if err == nil && applied == 0 {
+			return errNothingToCommit
+		}
+		return err
+	})
+	if err != nil && !IsWriteResultUnknown(err) {
+		return 0, err
+	}
+	return applied, err
+}
+
+// settleUserSubscriptionTx adds delta to amount_used, a charge only as far as
+// there is room for it and a refund down to 0, and returns the part applied. In
+// the usual case, all of a charge fits, it locks the row with the UPDATE
+// directly before COMMIT.
+func settleUserSubscriptionTx(tx *gorm.DB, userSubscriptionId int, delta int64) (int64, error) {
+	if delta > 0 {
+		if charged, err := addUserSubscriptionUsage(tx, userSubscriptionId, delta); err != nil || charged {
+			return delta, err
+		}
+	}
+	var sub UserSubscription
+	if err := lockForUpdate(tx).
+		Where("id = ?", userSubscriptionId).
+		First(&sub).Error; err != nil {
+		return 0, err
+	}
+	limit := sub.AmountTotal
+	if limit <= 0 {
+		limit = math.MaxInt64
+	}
+	room := max(limit-max(sub.AmountUsed, 0), 0)
+	newUsed := max(sub.AmountUsed+min(delta, room), 0)
+	applied := newUsed - sub.AmountUsed
+	if applied == 0 {
+		return 0, nil
+	}
+	sub.AmountUsed = newUsed
+	return applied, saveUserSubscriptionColumnsTx(tx, &sub, "amount_used")
 }

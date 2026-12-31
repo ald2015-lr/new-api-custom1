@@ -2,6 +2,7 @@ package zhipu
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -164,29 +165,30 @@ func zhipuStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 	scanner.Split(bufio.ScanLines)
 	dataChan := make(chan string)
 	metaChan := make(chan string)
-	stopChan := make(chan bool)
+	stopChan := make(chan bool, 1)
+	// Nobody receives after the client left, so the reader stops with the handler.
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
 	go func() {
+		defer func() { stopChan <- true }()
 		for scanner.Scan() {
-			data := scanner.Text()
-			lines := strings.Split(data, "\n")
-			for i, line := range lines {
-				if len(line) < 5 {
-					continue
-				}
-				if line[:5] == "data:" {
-					dataChan <- line[5:]
-					if i != len(lines)-1 {
-						dataChan <- "\n"
-					}
-				} else if line[:5] == "meta:" {
-					metaChan <- line[5:]
-				}
+			// The scanner splits at line ends, so this is a single line.
+			line := scanner.Text()
+			target := dataChan
+			if strings.HasPrefix(line, "meta:") {
+				target = metaChan
+			} else if !strings.HasPrefix(line, "data:") {
+				continue
+			}
+			select {
+			case target <- line[5:]:
+			case <-ctx.Done():
+				return
 			}
 		}
 		if err := scanner.Err(); err != nil {
 			common.SysLog(common.LogText("error reading stream: %s", err.Error()))
 		}
-		stopChan <- true
 	}()
 	helper.SetEventStreamHeaders(c)
 	c.Stream(func(w io.Writer) bool {

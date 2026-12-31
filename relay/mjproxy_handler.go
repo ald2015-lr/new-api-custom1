@@ -63,8 +63,9 @@ func RelayMidjourneyImage(c *gin.Context) {
 		validateErr = common.ValidateURLWithFetchSetting(midjourneyTask.ImageUrl, fetchSetting.EnableSSRFProtection, fetchSetting.AllowPrivateIp, fetchSetting.DomainFilterMode, fetchSetting.IpFilterMode, fetchSetting.DomainList, fetchSetting.IpList, fetchSetting.AllowedPorts, fetchSetting.ApplyIPFilterForDomain)
 	}
 	if validateErr != nil {
+		logger.LogWarn(c, common.LogText("request blocked: %v", validateErr))
 		c.JSON(http.StatusForbidden, gin.H{
-			"error": fmt.Sprintf("request blocked: %v", validateErr),
+			"error": "request blocked",
 		})
 		return
 	}
@@ -77,9 +78,8 @@ func RelayMidjourneyImage(c *gin.Context) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		responseBody, _ := io.ReadAll(resp.Body)
 		c.JSON(resp.StatusCode, gin.H{
-			"error": string(responseBody),
+			"error": "http_get_image_failed",
 		})
 		return
 	}
@@ -163,9 +163,9 @@ func coverMidjourneyTaskDto(c *gin.Context, originTask *model.Midjourney) (midjo
 		midjourneyTask.VideoUrl = originTask.VideoUrl
 	}
 	midjourneyTask.Status = originTask.Status
-	midjourneyTask.FailReason = originTask.FailReason
+	midjourneyTask.FailReason = common.PublicErrorText(originTask.FailReason)
 	midjourneyTask.Action = originTask.Action
-	midjourneyTask.Description = originTask.Description
+	midjourneyTask.Description = common.PublicErrorText(originTask.Description)
 	midjourneyTask.Prompt = originTask.Prompt
 	if originTask.Buttons != "" {
 		var buttons []dto.ActionButton
@@ -227,9 +227,9 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 			Description: "quota_not_enough",
 		}
 	}
-	requestURL := getMjRequestPath(c.Request.URL.String())
+	requestURL := getMjRequestPath(common.RequestRelativeURL(c.Request.URL))
 	baseURL := c.GetString("base_url")
-	fullRequestURL := fmt.Sprintf("%s%s", baseURL, requestURL)
+	fullRequestURL := common.JoinBaseURLAndRequestPath(baseURL, requestURL)
 	service.RequestPolicy(c).BeginAttempt(&model.Channel{Id: c.GetInt("channel_id")}, info.UsingGroup)
 	mjResp, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	accepted := service.RecordMidjourneyPolicyResponse(c, mjResp, err)
@@ -261,6 +261,7 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 		Progress:    "0%",
 		FailReason:  "",
 		ChannelId:   c.GetInt("channel_id"),
+		ChannelKey:  midjourneyTaskKey(c),
 	}
 	if masked != nil {
 		logger.LogInfo(c, common.LogText("upstream balance error hidden behind the message of channel #%d", midjourneyTask.ChannelId))
@@ -319,10 +320,35 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	if err != nil {
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, "unmarshal_response_body_failed")
 	}
-	_, err = io.Copy(c.Writer, bytes.NewBuffer(respBody))
+	_, err = io.WriteString(c.Writer, common.PublicErrorFieldsJSON(string(respBody)))
 	if err != nil {
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, "copy_response_body_failed")
 	}
+	return nil
+}
+
+// midjourneyTaskKey is the key to store on a task that was just submitted, see
+// model.Midjourney.
+func midjourneyTaskKey(c *gin.Context) string {
+	if common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey) {
+		return common.GetContextKeyString(c, constant.ContextKeyChannelKey)
+	}
+	return ""
+}
+
+// useMidjourneyTaskChannel sends the request to the channel of an earlier task.
+// Address and key change together: the key of another channel must not reach
+// this one's upstream.
+func useMidjourneyTaskChannel(c *gin.Context, channel *model.Channel, task *model.Midjourney) error {
+	key, index, apiErr := channel.KeyForTask(task.ChannelKey)
+	if apiErr != nil {
+		return apiErr
+	}
+	common.SetContextKey(c, constant.ContextKeyChannelId, channel.Id)
+	common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, channel.GetBaseURL())
+	common.SetContextKey(c, constant.ContextKeyChannelKey, key)
+	common.SetContextKey(c, constant.ContextKeyChannelIsMultiKey, channel.ChannelInfo.IsMultiKey)
+	common.SetContextKey(c, constant.ContextKeyChannelMultiKeyIndex, index)
 	return nil
 }
 
@@ -343,11 +369,12 @@ func RelayMidjourneyTaskImageSeed(c *gin.Context) *dto.MidjourneyResponse {
 	if message := service.PinnedChannelAccessMessage(c, channel); message != "" {
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, message)
 	}
-	c.Set("channel_id", originTask.ChannelId)
-	c.Request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", channel.Key))
+	if err := useMidjourneyTaskChannel(c, channel, originTask); err != nil {
+		return service.MidjourneyErrorWrapper(constant.MjRequestError, "get_channel_key_failed")
+	}
 
-	requestURL := getMjRequestPath(c.Request.URL.String())
-	fullRequestURL := fmt.Sprintf("%s%s", channel.GetBaseURL(), requestURL)
+	requestURL := getMjRequestPath(common.RequestRelativeURL(c.Request.URL))
+	fullRequestURL := common.JoinBaseURLAndRequestPath(channel.GetBaseURL(), requestURL)
 	midjResponseWithStatus, _, err := service.DoMidjourneyHttpRequest(c, time.Second*30, fullRequestURL)
 	if err != nil {
 		return &midjResponseWithStatus.Response
@@ -358,7 +385,7 @@ func RelayMidjourneyTaskImageSeed(c *gin.Context) *dto.MidjourneyResponse {
 	if err != nil {
 		return service.MidjourneyErrorWrapper(constant.MjRequestError, "unmarshal_response_body_failed")
 	}
-	service.IOCopyBytesGracefully(c, nil, respBody)
+	service.IOCopyBytesGracefully(c, nil, []byte(common.PublicErrorFieldsJSON(string(respBody))))
 	return nil
 }
 
@@ -520,12 +547,12 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 			if message := service.PinnedChannelAccessMessage(c, channel); message != "" {
 				return service.MidjourneyErrorWrapper(constant.MjRequestError, message)
 			}
-			c.Set("base_url", channel.GetBaseURL())
-			c.Set("channel_id", originTask.ChannelId)
+			if err := useMidjourneyTaskChannel(c, channel, originTask); err != nil {
+				return service.MidjourneyErrorWrapper(constant.MjRequestError, "get_channel_key_failed")
+			}
 			// The task's channel answers, so its settings decide whether its
 			// upstream's balance errors are hidden.
 			common.SetContextKey(c, constant.ContextKeyChannelOtherSetting, channel.GetOtherSettings())
-			c.Request.Header.Set("Authorization", fmt.Sprintf("Bearer %s", channel.Key))
 			logger.LogDebug(c, "Midjourney action uses origin channel: id=%s, base_url=%s", strconv.Itoa(originTask.ChannelId), channel.GetBaseURL())
 		}
 		midjRequest.Prompt = originTask.Prompt
@@ -543,13 +570,13 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	}
 
 	//baseURL := common.ChannelBaseURLs[channelType]
-	requestURL := getMjRequestPath(c.Request.URL.String())
+	requestURL := getMjRequestPath(common.RequestRelativeURL(c.Request.URL))
 
 	baseURL := c.GetString("base_url")
 
 	//midjRequest.NotifyHook = "http://127.0.0.1:3000/mj/notify"
 
-	fullRequestURL := fmt.Sprintf("%s%s", baseURL, requestURL)
+	fullRequestURL := common.JoinBaseURLAndRequestPath(baseURL, requestURL)
 
 	modelName := service.CovertMjpActionToModelName(midjRequest.Action)
 
@@ -608,6 +635,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		Progress:    "0%",
 		FailReason:  "",
 		ChannelId:   c.GetInt("channel_id"),
+		ChannelKey:  midjourneyTaskKey(c),
 	}
 	if midjResponse.Code == 3 {
 		//无实例账号自动禁用渠道（No available account instance）
@@ -721,26 +749,13 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		newBody := strings.Replace(string(responseBody), `"code":22`, `"code":1`, -1)
 		responseBody = []byte(newBody)
 	}
-	//resp.Body = io.NopCloser(bytes.NewBuffer(responseBody))
-	bodyReader := io.NopCloser(bytes.NewBuffer(responseBody))
-
-	//for k, v := range resp.Header {
-	//	c.Writer.Header().Set(k, v[0])
-	//}
 	c.Writer.WriteHeader(statusCode)
 
-	_, err = io.Copy(c.Writer, bodyReader)
+	_, err = io.WriteString(c.Writer, common.PublicErrorFieldsJSON(string(responseBody)))
 	if err != nil {
 		return &dto.MidjourneyResponse{
 			Code:        4,
 			Description: "copy_response_body_failed",
-		}
-	}
-	err = bodyReader.Close()
-	if err != nil {
-		return &dto.MidjourneyResponse{
-			Code:        4,
-			Description: "close_response_body_failed",
 		}
 	}
 	return nil
@@ -752,14 +767,15 @@ type taskChangeParams struct {
 	Index  int
 }
 
-func getMjRequestPath(path string) string {
-	requestURL := path
-	if strings.Contains(requestURL, "/mj-") {
-		urls := strings.Split(requestURL, "/mj/")
-		if len(urls) < 2 {
-			return requestURL
+func getMjRequestPath(rawTarget string) string {
+	path, query, hasQuery := strings.Cut(rawTarget, "?")
+	if strings.Contains(path, "/mj-") {
+		if _, after, ok := strings.Cut(path, "/mj/"); ok {
+			path = "/mj/" + after
 		}
-		requestURL = "/mj/" + urls[1]
 	}
-	return requestURL
+	if hasQuery {
+		return path + "?" + query
+	}
+	return path
 }

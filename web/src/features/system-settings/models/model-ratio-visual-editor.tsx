@@ -78,6 +78,7 @@ import {
 import {
   buildModelRow,
   getSnapshotSignature,
+  hasOnlyProviderPrices,
   isBasePricingUnset,
   type ModelPricingSnapshot,
   type ModelRow,
@@ -183,6 +184,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
   const pricingConfig = useModelPricing(
     editData?.name ? [editData.name] : [],
     Boolean(editData?.name)
+  )
+  const pricingEntry = pricingConfig.data?.entries.find(
+    (entry) => entry.model_name === editData?.name
   )
   const pricingIssuesQuery = useModelPricingIssues()
   const [sorting, setSorting] = useState<SortingState>([])
@@ -384,7 +388,8 @@ const ModelRatioVisualEditorComponent = forwardRef<
         .filter(
           (row) =>
             filterMode !== 'unset' ||
-            (!row.isDraftDeleted && isBasePricingUnset(row.saved))
+            (!row.isDraftDeleted &&
+              (isBasePricingUnset(row.saved) || pricingIssues.has(row.name)))
         )
         .sort((a, b) => a.name.localeCompare(b.name)),
     }
@@ -463,6 +468,10 @@ const ModelRatioVisualEditorComponent = forwardRef<
       [TASK_PRICING_MODE_FILTER]: 0,
     }
     for (const model of models) {
+      if (hasOnlyProviderPrices(model)) {
+        counts[TASK_PRICING_MODE_FILTER] += 1
+        continue
+      }
       const mode =
         model.billingMode === 'per-request' ||
         model.billingMode === 'tiered_expr'
@@ -819,6 +828,15 @@ const ModelRatioVisualEditorComponent = forwardRef<
       setEditData(committed)
     }
 
+    if (
+      sourceData.providerPricesOnly &&
+      !sourceData.billingExpr &&
+      !sourceData.price &&
+      !sourceData.ratio
+    ) {
+      toast.error(t('Only model prices can be copied to other models.'))
+      return
+    }
     if (selectedNames.length === 0) {
       toast.error(t('Select at least one target model'))
       return
@@ -1166,16 +1184,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
               editData={editData}
               scrollHeader={scrollHeader}
               onDirtyChange={setPanelDirty}
-              pluginVariants={
-                pricingConfig.data?.entries.find(
-                  (entry) => entry.model_name === editData?.name
-                )?.plugin_variants
-              }
-              usageSchema={
-                pricingConfig.data?.entries.find(
-                  (entry) => entry.model_name === editData?.name
-                )?.usage_schema
-              }
+              pricingEntry={pricingEntry}
+              pluginVariants={pricingEntry?.plugin_variants}
+              usageSchema={pricingEntry?.usage_schema}
               onSave={onSave}
               isSaving={isSaving}
               className='h-full min-h-0'
@@ -1230,16 +1241,9 @@ const ModelRatioVisualEditorComponent = forwardRef<
           editData={editData}
           scrollHeader={scrollHeader}
           onDirtyChange={setPanelDirty}
-          pluginVariants={
-            pricingConfig.data?.entries.find(
-              (entry) => entry.model_name === editData?.name
-            )?.plugin_variants
-          }
-          usageSchema={
-            pricingConfig.data?.entries.find(
-              (entry) => entry.model_name === editData?.name
-            )?.usage_schema
-          }
+          pricingEntry={pricingEntry}
+          pluginVariants={pricingEntry?.plugin_variants}
+          usageSchema={pricingEntry?.usage_schema}
           onSave={onSave}
           isSaving={isSaving}
         />

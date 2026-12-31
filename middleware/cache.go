@@ -17,8 +17,9 @@ func Cache() func(c *gin.Context) {
 			c.Header("Cache-Control", "public, max-age=31536000, immutable")
 			c.Header("ETag", `"`+strings.TrimPrefix(requestPath, "/")+`"`)
 			c.Header("X-Content-Type-Options", "nosniff")
-		case requestPath == "/":
-			c.Header("Cache-Control", "no-cache")
+		case requestPath == "/", requestPath == "/index.html":
+			// HTML entry points must not outlive a deployment that replaces the chunks they reference.
+			c.Header("Cache-Control", "no-store")
 		default:
 			c.Header("Cache-Control", "max-age=604800") // one week
 		}

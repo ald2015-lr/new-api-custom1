@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -148,7 +149,8 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 				return nil, "", fmt.Errorf("%s does not support ClickHouse; use SQLite, MySQL, or PostgreSQL for the primary database and LOG_SQL_DSN for ClickHouse logs", envName)
 			}
 			common.SysLog(common.LogText("using ClickHouse as log database"))
-			db, err := gorm.Open(clickhouse.Open(normalizeClickHouseDSN(dsn)), newGormConfig(false))
+			dialect := clickHouseDialector{&clickhouse.Dialector{Config: &clickhouse.Config{DSN: normalizeClickHouseDSN(dsn)}}}
+			db, err := openDatabase(dialect, false)
 			return db, common.DatabaseTypeClickHouse, err
 		}
 		if strings.HasPrefix(dsn, "postgres://") || strings.HasPrefix(dsn, "postgresql://") {
@@ -160,12 +162,12 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 			if err != nil {
 				return nil, common.DatabaseTypePostgreSQL, err
 			}
-			db, err := gorm.Open(postgresMigrationDialector{postgres.Dialector{Config: &postgres.Config{Conn: pool}}}, newGormConfig(false))
+			db, err := openDatabase(postgresMigrationDialector{postgres.Dialector{Config: &postgres.Config{Conn: pool}}}, false)
 			return db, common.DatabaseTypePostgreSQL, err
 		}
 		if strings.HasPrefix(dsn, "local") {
 			common.SysLog(common.LogText("SQL_DSN not set, using SQLite as database"))
-			db, err := gorm.Open(sqlite.Open(common.SQLitePath), newGormConfig(true))
+			db, err := openDatabase(sqliteDialector{sqlite.Dialector{DSN: common.SQLitePath}}, true)
 			return db, common.DatabaseTypeSQLite, err
 		}
 		// Use MySQL
@@ -180,12 +182,12 @@ func chooseDB(envName string, isLog bool) (*gorm.DB, common.DatabaseType, error)
 			return nil, common.DatabaseTypeMySQL, err
 		}
 		pool := sql.OpenDB(mysqlConnector{connector})
-		db, err := gorm.Open(newMySQLMigrationDialector(&mysql.Config{DSN: dsn, Conn: pool}), newGormConfig(prepare))
+		db, err := openDatabase(newMySQLMigrationDialector(&mysql.Config{DSN: dsn, Conn: pool}), prepare)
 		return db, common.DatabaseTypeMySQL, err
 	}
 	// Use SQLite
 	common.SysLog(common.LogText("SQL_DSN not set, using SQLite as database"))
-	db, err := gorm.Open(sqlite.Open(common.SQLitePath), newGormConfig(true))
+	db, err := openDatabase(sqliteDialector{sqlite.Dialector{DSN: common.SQLitePath}}, true)
 	return db, common.DatabaseTypeSQLite, err
 }
 
@@ -419,6 +421,9 @@ func migrateTables(tables []any) error {
 	}
 	if err := migrateChannelGroupLength(); err != nil {
 		return err
+	}
+	if !migrateQuotaDataModelNameLength() {
+		incomplete = true
 	}
 	if err := migrateOptionPrimaryKey(DB); err != nil {
 		common.SysError(common.LogText("failed to migrate options primary key: %s", err.Error()))
@@ -877,6 +882,41 @@ func migrateChannelGroupLength() error {
 	return nil
 }
 
+// migrateQuotaDataModelNameLength widens quota_data.model_name, which held 64
+// characters while a channel lists models of up to AbilityModelMaxLength: the
+// usage of a longer one was never stored. It is needed for the reason given at
+// migrateChannelGroupLength, and as safe to run every time. It reports false
+// when that failed; the start goes on all the same.
+//
+// quota_data can have millions of rows, so MySQL may only change the table's
+// definition: where it would copy the table (a character set of at most three
+// bytes per character) it refuses, and the column stays as it is.
+func migrateQuotaDataModelNameLength() bool {
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) || !DB.Migrator().HasTable(&QuotaData{}) {
+		return true
+	}
+	schemaName, alterSQL, inPlace := "DATABASE()", fmt.Sprintf("ALTER TABLE quota_data MODIFY COLUMN model_name varchar(%d) DEFAULT ''", AbilityModelMaxLength), ", ALGORITHM=INPLACE"
+	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		schemaName, alterSQL, inPlace = "current_schema()", fmt.Sprintf("ALTER TABLE quota_data ALTER COLUMN model_name TYPE varchar(%d)", AbilityModelMaxLength), ""
+	}
+	var length sql.NullInt64
+	err := DB.Raw("SELECT character_maximum_length FROM information_schema.columns WHERE table_schema = " + schemaName +
+		" AND table_name = 'quota_data' AND column_name = 'model_name'").Scan(&length).Error
+	if err == nil && (!length.Valid || length.Int64 >= AbilityModelMaxLength) {
+		return true
+	}
+	if err == nil {
+		err = DB.Exec(alterSQL + inPlace).Error
+	}
+	if err == nil {
+		common.SysLog(common.LogText("Widened quota_data.model_name from %d to %d characters", length.Int64, AbilityModelMaxLength))
+		return true
+	}
+	common.SysError(common.LogText("quota_data.model_name was not widened, models with a longer name are missing on the dashboard. To widen it, run at a quiet time: %s: %v", alterSQL, err))
+	var mysqlErr *mysqldriver.MySQLError
+	return errors.As(err, &mysqlErr) && (mysqlErr.Number == 1845 || mysqlErr.Number == 1846) // it would copy the table
+}
+
 // migrateSubscriptionPlanPriceAmount migrates price_amount column from float/double to decimal(10,6)
 // This is safe to run multiple times - it checks the column type first. It
 // reports false when that failed; the start goes on all the same.
@@ -1066,7 +1106,7 @@ func PingDB() error {
 	sqlDB, err := DB.DB()
 	if err != nil {
 		log.Print(common.LogText("Error getting sql.DB from GORM: %v", err))
-		return err
+		return protectDatabaseError(err)
 	}
 
 	// Others wait for this answer.
@@ -1075,7 +1115,7 @@ func PingDB() error {
 	err = sqlDB.PingContext(ctx)
 	if err != nil {
 		log.Print(common.LogText("Error pinging DB: %v", err))
-		return err
+		return protectDatabaseError(err)
 	}
 
 	lastPingTime = time.Now()

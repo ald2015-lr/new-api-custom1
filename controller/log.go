@@ -85,6 +85,14 @@ func canViewUpstreamDiagnostics(c *gin.Context) bool {
 	return authz.Can(c.GetInt("id"), c.GetInt("role"), authz.OpsRead)
 }
 
+// canSeeSiteTotals reports whether the caller sees what all users used together
+// (log_totals:read): root, and administrators whom root granted it. For any
+// other administrator the answers leave out, as unknown and not as 0, what adds
+// up to it: what each channel, user and model used and how many requests it had.
+func canSeeSiteTotals(c *gin.Context) bool {
+	return authz.Can(c.GetInt("id"), c.GetInt("role"), authz.LogTotalsRead)
+}
+
 // limitLogTimeRange returns the start of a log or dashboard search kept within
 // the longest log time range. A missing start reaches back the whole range, and
 // time after now does not count toward it. A page that stays open goes on asking
@@ -272,7 +280,8 @@ func ExportUserLogs(c *gin.Context) {
 // response object: success with the log count and the administrator's texts for
 // reject codes (as in logPage), or the failure. Each user runs
 // one export at a time, and every export stays within the longest log time
-// range.
+// range. An administrator who may not see the totals of the site gets costs and
+// tokens only of one user's logs.
 func exportLogs(c *gin.Context, all bool) {
 	filter := logFilterFromQuery(c, false)
 	if all {
@@ -306,9 +315,14 @@ func exportLogs(c *gin.Context, all bool) {
 	c.Header("X-Accel-Buffering", "no")
 	c.Status(http.StatusOK)
 
+	withUsage := !all || filter.OneUser() || canSeeSiteTotals(c)
 	count := 0
 	writeLog := func(log *model.Log) error {
-		line, err := common.Marshal(log)
+		var row any = log
+		if !withUsage {
+			row = log.WithoutUsage()
+		}
+		line, err := common.Marshal(row)
 		if err != nil {
 			return err
 		}
@@ -362,10 +376,7 @@ func GetLogByKey(c *gin.Context) {
 	}
 	logs, err := model.GetLogByTokenId(tokenId)
 	if err != nil {
-		c.JSON(200, gin.H{
-			"success": false,
-			"message": err.Error(),
-		})
+		common.ApiError(c, err)
 		return
 	}
 	c.JSON(200, gin.H{
@@ -440,22 +451,19 @@ func GetLogsSelfStat(c *gin.Context) {
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
 	filter := model.LogFilter{StartTimestamp: startTimestamp, EndTimestamp: endTimestamp, TokenName: tokenName, ModelName: modelName, Channel: channel, Group: group}
+	userId := c.GetInt("id")
+	if userId <= 0 {
+		// 0 would be all users.
+		common.ApiErrorT(c, "Invalid user ID")
+		return
+	}
 	if answerLogSum(c, false, filter) {
 		return
 	}
-	quotaNum, err := model.SumUsedQuota(c.GetInt("id"), filter)
+	stat, err := model.SumUsedQuota(userId, filter)
 	if err != nil {
 		answerUsageError(c, err)
 		return
 	}
-	c.JSON(200, gin.H{
-		"success": true,
-		"message": "",
-		"data": gin.H{
-			"quota": quotaNum.Quota,
-			"rpm":   quotaNum.Rpm,
-			"tpm":   quotaNum.Tpm,
-		},
-	})
-	return
+	common.ApiSuccess(c, stat)
 }

@@ -50,12 +50,13 @@ export async function getSelf() {
   return assertOwnUserProfile(res.data)
 }
 
-export async function getUserModels(): Promise<{
+export async function getUserModels(group?: string): Promise<{
   success: boolean
   message?: string
   data?: string[]
 }> {
   const res = await api.get('/api/user/models', {
+    ...(group && { params: { group } }),
     askAgainWhenSlow: true,
   })
   return res.data

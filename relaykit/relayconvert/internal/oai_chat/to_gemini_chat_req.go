@@ -275,7 +275,6 @@ func OpenAIChatRequestToGeminiGenerateContent(c context.Context, textRequest dto
 					continue
 				}
 				text := part.Text
-				hasMarkdownImage := false
 				for {
 					startIdx := strings.Index(text, "![")
 					if startIdx == -1 {
@@ -286,13 +285,14 @@ func OpenAIChatRequestToGeminiGenerateContent(c context.Context, textRequest dto
 						break
 					}
 					bracketIdx += startIdx
+					// An earlier image that is a link stays in the text before.
+					startIdx = strings.LastIndex(text[:bracketIdx], "![")
 					closeIdx := strings.Index(text[bracketIdx+2:], ")")
 					if closeIdx == -1 {
 						break
 					}
 					closeIdx += bracketIdx + 2
 
-					hasMarkdownImage = true
 					if startIdx > 0 {
 						textBefore := text[:startIdx]
 						if textBefore != "" {
@@ -319,9 +319,9 @@ func OpenAIChatRequestToGeminiGenerateContent(c context.Context, textRequest dto
 					parts = append(parts, imgPart)
 					text = text[closeIdx+1:]
 				}
-				if !hasMarkdownImage {
+				if text != "" {
 					parts = append(parts, dto.GeminiPart{
-						Text: part.Text,
+						Text: text,
 					})
 				}
 			} else {

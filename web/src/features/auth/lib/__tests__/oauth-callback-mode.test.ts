@@ -354,9 +354,13 @@ describe('OAuth login callback pages', () => {
     render(createElement(route.options.component as ComponentType))
   }
 
-  function openGitHubCallback() {
+  function openGitHubCallback(code = 'provider-code', callbackState = state) {
     callbackPage.params = { provider: 'github' }
-    callbackPage.search = { code: 'provider-code', state }
+    window.history.replaceState(
+      null,
+      '',
+      `/oauth/github?code=${code}&state=${callbackState}`
+    )
     renderPage(OAuthCallbackRoute)
   }
 
@@ -369,8 +373,53 @@ describe('OAuth login callback pages', () => {
 
   afterEach(() => {
     window.sessionStorage.clear()
+    window.opener = null
+    window.history.replaceState(null, '', '/')
     useAuthStore.getState().auth.reset('idle')
   })
+
+  // The router reads these as numbers; the provider's values are opaque text.
+  const numberLike = [
+    ['12345678901234567890', '777'],
+    ['123e456', '1e5'],
+  ]
+
+  test.each(numberLike)(
+    'a login with code %s and state %s sends both exactly as the provider did',
+    async (code, callbackState) => {
+      rememberOAuthLoginFlow(getOAuthSessionStorage(window), callbackState)
+      const get = watchCompletions()
+
+      openGitHubCallback(code, callbackState)
+
+      await waitFor(() => expect(get).toHaveBeenCalledTimes(1))
+      expect(get.mock.calls[0][1]?.params).toMatchObject({
+        code,
+        state: callbackState,
+      })
+    }
+  )
+
+  test.each(numberLike)(
+    'a binding with code %s and state %s hands both over exactly as the provider sent them',
+    (code, callbackState) => {
+      const postMessage = vi.fn()
+      window.opener = { closed: false, postMessage }
+      markOAuthPopup(
+        getOAuthSessionStorage(window),
+        'github',
+        callbackState,
+        'bind'
+      )
+
+      openGitHubCallback(code, callbackState)
+
+      expect(postMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ intent: 'bind', code, state: callbackState }),
+        window.location.origin
+      )
+    }
+  )
 
   test('a login callback this tab did not start sends nothing, says why and goes to sign-in', async () => {
     const get = watchCompletions()

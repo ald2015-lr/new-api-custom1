@@ -44,8 +44,10 @@ func isCreemWebhookConfigured() bool {
 	return strings.TrimSpace(setting.CreemWebhookSecret) != ""
 }
 
+// isCreemWebhookEnabled does not ask whether products are for sale: Creem also
+// reports plans, and payments begun before the last product was taken off sale.
 func isCreemWebhookEnabled() bool {
-	return isCreemTopUpEnabled() && isCreemWebhookConfigured()
+	return isPaymentComplianceConfirmed() && isCreemWebhookConfigured()
 }
 
 func isWaffoTopUpEnabled() bool {

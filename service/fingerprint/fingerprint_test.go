@@ -25174,6 +25174,36 @@ func easySeedTargets(t *testing.T, version string, n int) {
 	}
 }
 
+// A bulk add that the database fails in the middle says so. It must not tell
+// the operator that the names it could not store were added before.
+func TestBulkAddTargetsReportsADatabaseFailure(t *testing.T) {
+	useTestDatabase(t)
+	easyDeps(t, func(d *Deps) {
+		d.ChannelCandidates = func(string, string) ([]ChannelCandidate, error) { return nil, nil }
+	})
+	require.NoError(t, model.DB.AutoMigrate(&model.Ability{}))
+	inserts := 0
+	require.NoError(t, model.DB.Callback().Create().Before("gorm:create").Register("fp_test:insert_fails", func(tx *gorm.DB) {
+		if tx.Statement.Table != "fp_audit_targets" {
+			return
+		}
+		// The statement for all names, then those of the second and third one.
+		if inserts++; inserts != 2 {
+			_ = tx.AddError(errors.New("connection lost"))
+		}
+	}))
+	names := []string{"bulk-a", "bulk-b", "bulk-c"}
+	_, err := BulkAddTargets(BulkAddRequest{Names: names, QuickCheck: true}, logTestNow)
+	require.ErrorContains(t, err, "connection lost")
+
+	require.NoError(t, model.DB.Callback().Create().Remove("fp_test:insert_fails"))
+	result, err := BulkAddTargets(BulkAddRequest{Names: names, QuickCheck: true}, logTestNow)
+	require.NoError(t, err)
+	assert.Equal(t, []BulkSkipped{{Name: "bulk-a", Reason: BulkSkipExists}}, result.Skipped)
+	require.Len(t, result.Created, 2)
+	assert.Equal(t, []string{"bulk-b", "bulk-c"}, []string{result.Created[0].PublicName, result.Created[1].PublicName})
+}
+
 // TestConsoleReadsUseFixedQueryCounts checks that every console read runs
 // a number of statements that does not grow with the site names, within
 // its ceiling: a remote database pays a round trip per statement.

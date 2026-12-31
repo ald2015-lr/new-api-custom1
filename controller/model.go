@@ -230,7 +230,16 @@ func getModelListGroups(c *gin.Context) (modelListGroups, error) {
 	}, nil
 }
 
-func ListModels(c *gin.Context, modelType int) {
+// modelListPolicy applies the same user, token and pricing visibility rules to
+// the host model lists and to plugin-native model discovery.
+type modelListPolicy struct {
+	restrictions     model.UserAccessRestrictions
+	acceptUnsetPrice bool
+	limited          bool
+	models           map[string]bool
+}
+
+func requestModelListPolicy(c *gin.Context) modelListPolicy {
 	acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
 	if !acceptUnsetRatioModel {
 		userId := c.GetInt("id")
@@ -242,7 +251,53 @@ func ListModels(c *gin.Context, modelType int) {
 		}
 	}
 
-	userModelNames := make([]string, 0)
+	limits, _ := common.GetContextKeyType[map[string]bool](c, constant.ContextKeyTokenModelLimit)
+	return modelListPolicy{
+		restrictions:     service.UserAccessRestrictionsFromContext(c),
+		acceptUnsetPrice: acceptUnsetRatioModel,
+		limited:          common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled),
+		models:           limits,
+	}
+}
+
+func (p modelListPolicy) allows(name string, priced bool) bool {
+	if _, denied := service.UserDeniedModelRule(p.restrictions, name); denied {
+		return false
+	}
+	if p.limited && !p.models[name] && !p.models[ratio_setting.RoutingMatchModelName(name)] {
+		return false
+	}
+	return p.acceptUnsetPrice || priced
+}
+
+// listedModelNames returns the models of ownerGroups that the request's user
+// and token may use, as the model lists show them.
+func listedModelNames(c *gin.Context, ownerGroups []string) ([]string, error) {
+	policy := requestModelListPolicy(c)
+	models := service.GetGroupsEnabledModels(ownerGroups)
+	var prices map[string]bool
+	if !policy.acceptUnsetPrice {
+		pin, _, _ := service.GetChannelConstraints(c).ResolvedPin()
+		var err error
+		prices, err = model.PricedTaskModels(models, ownerGroups, pin.ChannelId)
+		if err != nil {
+			return nil, err
+		}
+	}
+	names := make([]string, 0)
+	for _, modelName := range models {
+		priced, scoped := prices[modelName]
+		if !scoped && !policy.acceptUnsetPrice {
+			priced = helper.HasModelBillingConfig(modelName)
+		}
+		if policy.allows(modelName, priced) {
+			names = append(names, modelName)
+		}
+	}
+	return names, nil
+}
+
+func ListModels(c *gin.Context, modelType int) {
 	groups, err := getModelListGroups(c)
 	if err != nil {
 		c.JSON(http.StatusOK, gin.H{
@@ -252,29 +307,10 @@ func ListModels(c *gin.Context, modelType int) {
 		return
 	}
 	ownerGroups := groups.ownerGroups
-	modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
-	var tokenModelLimit map[string]bool
-	if modelLimitEnable {
-		s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
-		if ok {
-			tokenModelLimit, _ = s.(map[string]bool)
-		}
-		if tokenModelLimit == nil {
-			tokenModelLimit = map[string]bool{}
-		}
-	}
-	models := service.FilterUserDeniedModels(service.UserAccessRestrictionsFromContext(c), service.GetGroupsEnabledModels(ownerGroups))
-	for _, modelName := range models {
-		if modelLimitEnable {
-			matchingName := ratio_setting.RoutingMatchModelName(modelName)
-			if !tokenModelLimit[modelName] && !tokenModelLimit[matchingName] {
-				continue
-			}
-		}
-		if !acceptUnsetRatioModel && !helper.HasModelBillingConfig(modelName) {
-			continue
-		}
-		userModelNames = append(userModelNames, modelName)
+	userModelNames, err := listedModelNames(c, ownerGroups)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "get model pricing failed"})
+		return
 	}
 
 	ownerByModel := map[string]string{}
@@ -360,29 +396,47 @@ func EnabledListModels(c *gin.Context) {
 	})
 }
 
+// RetrieveModel answers for one model under the rules of ListModels. A name
+// that a listed model serves in routing, such as one with an @ modifier,
+// exists as well.
 func RetrieveModel(c *gin.Context, modelType int) {
 	modelId := c.Param("model")
-	if aiModel, ok := openAIModelsMap[modelId]; ok {
-		switch modelType {
-		case constant.ChannelTypeAnthropic:
-			c.JSON(200, dto.AnthropicModel{
-				ID:          aiModel.Id,
-				CreatedAt:   time.Unix(int64(aiModel.Created), 0).UTC().Format(time.RFC3339),
-				DisplayName: aiModel.Id,
-				Type:        "model",
-			})
-		default:
-			c.JSON(200, aiModel)
-		}
-	} else {
-		openAIError := types.OpenAIError{
-			Message: fmt.Sprintf("The model '%s' does not exist", modelId),
-			Type:    "invalid_request_error",
-			Param:   "model",
-			Code:    "model_not_found",
-		}
-		c.JSON(200, gin.H{
-			"error": openAIError,
+	groups, err := getModelListGroups(c)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "get user group failed"})
+		return
+	}
+	names, err := listedModelNames(c, groups.ownerGroups)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "get model pricing failed"})
+		return
+	}
+	listed := modelId
+	if !slices.Contains(names, listed) {
+		listed = ratio_setting.RoutingMatchModelName(modelId)
+	}
+	if !slices.Contains(names, listed) {
+		c.JSON(http.StatusNotFound, gin.H{
+			"error": types.OpenAIError{
+				Message: fmt.Sprintf("The model '%s' does not exist", modelId),
+				Type:    "invalid_request_error",
+				Param:   "model",
+				Code:    "model_not_found",
+			},
 		})
+		return
+	}
+	aiModel := buildOpenAIModel(listed, getPreferredModelOwners([]string{listed}, groups.ownerGroups))
+	aiModel.Id = modelId
+	switch modelType {
+	case constant.ChannelTypeAnthropic:
+		c.JSON(http.StatusOK, dto.AnthropicModel{
+			ID:          aiModel.Id,
+			CreatedAt:   time.Unix(int64(aiModel.Created), 0).UTC().Format(time.RFC3339),
+			DisplayName: aiModel.Id,
+			Type:        "model",
+		})
+	default:
+		c.JSON(http.StatusOK, aiModel)
 	}
 }

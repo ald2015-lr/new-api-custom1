@@ -19,8 +19,9 @@ func TestCacheHeadersByPath(t *testing.T) {
 		cacheControl string
 		etag         string
 	}{
-		{path: "/", cacheControl: "no-cache"},
-		{path: "/?utm_source=x", cacheControl: "no-cache"},
+		{path: "/", cacheControl: "no-store"},
+		{path: "/?utm_source=x", cacheControl: "no-store"},
+		{path: "/index.html", cacheControl: "no-store"},
 		{path: "/static/js/index.abc123.js", cacheControl: "public, max-age=31536000, immutable", etag: `"static/js/index.abc123.js"`},
 		{path: "/static/css/index.abc123.css?v=1", cacheControl: "public, max-age=31536000, immutable", etag: `"static/css/index.abc123.css"`},
 		{path: "/logo.png", cacheControl: "max-age=604800"},

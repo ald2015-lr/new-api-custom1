@@ -18,9 +18,12 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { toast } from 'sonner'
 import { afterAll, beforeAll, expect, test, vi } from 'vitest'
 
 import { ParamOverrideEditorDialog } from '../dialogs/param-override-editor-dialog'
+
+const ERROR_MESSAGE = 'e.g. This request does not meet access policy'
 
 const getAnimationsDescriptor = Object.getOwnPropertyDescriptor(
   HTMLElement.prototype,
@@ -352,4 +355,324 @@ test('prune-object conditions offer Regex and preserve literal and empty pattern
       },
     ],
   })
+})
+
+test('the Claude cache preset survives a JSON round trip without turning into a body field', async () => {
+  const user = userEvent.setup()
+  const onSave = vi.fn()
+  render(
+    <ParamOverrideEditorDialog
+      open
+      value={JSON.stringify({
+        operations: [
+          {
+            mode: 'sync_fields',
+            from: 'header:session_id',
+            to: 'json:prompt_cache_key',
+          },
+        ],
+      })}
+      onOpenChange={vi.fn()}
+      onSave={onSave}
+    />
+  )
+  await user.click(
+    screen.getByRole('button', { name: 'Claude prompt cache key' })
+  )
+  await user.click(screen.getByRole('button', { name: 'JSON Text' }))
+  await user.click(screen.getByRole('button', { name: 'Visual' }))
+  expect(screen.getByDisplayValue('claude_prompt_cache_key')).toHaveAttribute(
+    'readonly'
+  )
+  expect(screen.getByDisplayValue('prompt_cache_key')).toHaveAttribute(
+    'readonly'
+  )
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+  expect(JSON.parse(onSave.mock.calls[0][0])).toEqual({
+    operations: [
+      {
+        mode: 'sync_fields',
+        from: 'context:claude_prompt_cache_key',
+        to: 'json:prompt_cache_key',
+      },
+    ],
+  })
+})
+
+test('reopening the editor discards an unsaved cache preset and allows editing the saved rule', async () => {
+  const user = userEvent.setup()
+  const props = {
+    value: JSON.stringify({
+      operations: [
+        {
+          mode: 'sync_fields',
+          from: 'header:session_id',
+          to: 'json:prompt_cache_key',
+        },
+      ],
+    }),
+    onOpenChange: vi.fn(),
+    onSave: vi.fn(),
+  }
+  const { rerender } = render(<ParamOverrideEditorDialog {...props} open />)
+  await user.click(
+    screen.getByRole('button', { name: 'Claude prompt cache key' })
+  )
+  rerender(<ParamOverrideEditorDialog {...props} open={false} />)
+  rerender(<ParamOverrideEditorDialog {...props} open />)
+  expect(screen.getByDisplayValue('session_id')).not.toHaveAttribute('readonly')
+  expect(screen.getByDisplayValue('prompt_cache_key')).not.toHaveAttribute(
+    'readonly'
+  )
+  expect(props.onSave).not.toHaveBeenCalled()
+})
+
+test('a saved context source keeps its read-only fields with the prefix casing and spacing accepted by the relay', () => {
+  render(
+    <ParamOverrideEditorDialog
+      open
+      value={JSON.stringify({
+        operations: [
+          {
+            mode: 'sync_fields',
+            from: 'CONTEXT: claude_prompt_cache_key',
+            to: 'json:prompt_cache_key',
+          },
+        ],
+      })}
+      onOpenChange={vi.fn()}
+      onSave={vi.fn()}
+    />
+  )
+  expect(screen.getByDisplayValue('claude_prompt_cache_key')).toHaveAttribute(
+    'readonly'
+  )
+  expect(screen.getByDisplayValue('prompt_cache_key')).toHaveAttribute(
+    'readonly'
+  )
+})
+
+function renderEditor(value: unknown) {
+  const onSave = vi.fn()
+  render(
+    <ParamOverrideEditorDialog
+      open
+      value={JSON.stringify(value)}
+      onOpenChange={vi.fn()}
+      onSave={onSave}
+    />
+  )
+  return {
+    user: userEvent.setup(),
+    save: async () => {
+      await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+      return JSON.parse(onSave.mock.lastCall?.[0])
+    },
+  }
+}
+
+test('conditions written as an object stay on the rule when it is saved in the visual editor', async () => {
+  const { save } = renderEditor({
+    operations: [
+      {
+        mode: 'return_error',
+        value: 'blocked',
+        logic: 'AND',
+        conditions: { model: 'gpt-4o', stream: true },
+      },
+    ],
+  })
+  expect(screen.getByText('model')).toBeVisible()
+
+  expect(await save()).toEqual({
+    operations: [
+      {
+        mode: 'return_error',
+        value: 'blocked',
+        logic: 'AND',
+        conditions: [
+          { path: 'model', mode: 'full', value: 'gpt-4o' },
+          { path: 'stream', mode: 'full', value: true },
+        ],
+      },
+    ],
+  })
+})
+
+test.each([
+  [
+    'an unknown match mode',
+    {
+      operations: [
+        {
+          mode: 'delete',
+          path: 'user',
+          conditions: [{ path: 'model', mode: 'Prefix', value: 'gpt' }],
+        },
+      ],
+    },
+  ],
+  [
+    'conditions that are neither a list nor an object',
+    { operations: [{ mode: 'delete', path: 'user', conditions: 'model' }] },
+  ],
+  [
+    'fields next to the rules',
+    { temperature: 0, operations: [{ mode: 'delete', path: 'user' }] },
+  ],
+])(
+  'rules with %s are edited as JSON instead of losing them',
+  async (_, value) => {
+    const error = vi.spyOn(toast, 'error')
+    const { user, save } = renderEditor(value)
+    const json = screen.getByRole('textbox', { name: 'Advanced text editing' })
+
+    await user.click(screen.getByRole('button', { name: 'Visual' }))
+
+    expect(error).toHaveBeenCalledOnce()
+    expect(json).toBeVisible()
+    expect(await save()).toEqual(value)
+  }
+)
+
+test('strings that look like JSON or have outer spaces are saved as the same strings', async () => {
+  const override = {
+    operations: [
+      ...['12345678901234567890', '8', 'true', 'null', '"quoted"', '\nend'].map(
+        (value) => ({ mode: 'set', path: 'user', value })
+      ),
+      { mode: 'set', path: 'seed', value: 8 },
+      { mode: 'return_error', value: '404' },
+      { mode: 'prune_objects', path: 'messages', value: '1' },
+      {
+        mode: 'delete',
+        path: 'user',
+        logic: 'OR',
+        conditions: [
+          { path: 'user', mode: 'full', value: '12345' },
+          { path: 'seed', mode: 'full', value: 12345 },
+        ],
+      },
+    ],
+  }
+  const { user, save } = renderEditor(override)
+  expect(await save()).toEqual(override)
+
+  await user.click(screen.getByRole('button', { name: 'JSON Text' }))
+  await user.click(screen.getByRole('button', { name: 'Visual' }))
+  expect(await save()).toEqual(override)
+})
+
+test('a number typed as the custom error message or the pruned type is saved as text', async () => {
+  const { user, save } = renderEditor({
+    operations: [
+      { mode: 'return_error', value: 'x' },
+      { mode: 'prune_objects', path: 'messages', value: 'y' },
+    ],
+  })
+  const message = screen.getByPlaceholderText(ERROR_MESSAGE)
+  await user.clear(message)
+  await user.type(message, '404')
+  expect(message).toHaveValue('404')
+  await user.click(screen.getAllByText('#2')[0])
+  const type = screen.getByPlaceholderText('redacted_thinking')
+  await user.clear(type)
+  await user.type(type, '1')
+
+  expect(await save()).toEqual({
+    operations: [
+      { mode: 'return_error', value: '404' },
+      { mode: 'prune_objects', path: 'messages', value: '1' },
+    ],
+  })
+})
+
+test('spaces and line breaks typed into the custom error stay where they were typed', async () => {
+  const { user, save } = renderEditor({
+    operations: [
+      { mode: 'return_error', value: 'x' },
+      { mode: 'return_error', value: { message: 'y', status_code: 403 } },
+    ],
+  })
+  for (const rule of ['#1', '#2']) {
+    await user.click(screen.getAllByText(rule)[0])
+    const message = screen.getByPlaceholderText(ERROR_MESSAGE)
+    await user.clear(message)
+    await user.type(message, 'Not allowed.{Enter}Ask an admin')
+    expect(message).toHaveValue('Not allowed.\nAsk an admin')
+  }
+
+  const text = 'Not allowed.\nAsk an admin'
+  expect(await save()).toEqual({
+    operations: [
+      { mode: 'return_error', value: text },
+      { mode: 'return_error', value: { message: text, status_code: 403 } },
+    ],
+  })
+})
+
+test('a custom error message of nothing but spaces cannot be saved', async () => {
+  const onSave = vi.fn()
+  render(
+    <ParamOverrideEditorDialog
+      open
+      value={JSON.stringify({
+        operations: [{ mode: 'return_error', value: 'x' }],
+      })}
+      onOpenChange={vi.fn()}
+      onSave={onSave}
+    />
+  )
+  const user = userEvent.setup()
+  const message = screen.getByPlaceholderText(ERROR_MESSAGE)
+  await user.clear(message)
+  await user.type(message, '  ')
+  await user.click(screen.getByRole('button', { name: 'Save' }))
+
+  expect(onSave).not.toHaveBeenCalled()
+})
+
+const saved = { mode: 'delete', path: 'user' }
+const edited = { mode: 'delete', path: 'metadata' }
+const template = {
+  description: 'Set default temperature for openai/* models.',
+  path: 'temperature',
+  mode: 'set',
+  value: 0.7,
+  conditions: [{ path: 'model', mode: 'prefix', value: 'openai/' }],
+  logic: 'AND',
+}
+
+test.each([
+  ['rules', { operations: [edited] }, { operations: [edited, template] }],
+  ['fields', { top_p: 1 }, { top_p: 1, operations: [template] }],
+])(
+  'appending a template in JSON mode adds it to the %s written there',
+  async (_, written, expected) => {
+    const { user, save } = renderEditor({ operations: [saved] })
+    await user.click(screen.getByRole('button', { name: 'JSON Text' }))
+    fireEvent.input(
+      screen.getByRole('textbox', { name: 'Advanced text editing' }),
+      { target: { value: JSON.stringify(written) } }
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Append Template' }))
+
+    expect(await save()).toEqual(expected)
+  }
+)
+
+test('appending a template to unfinished JSON leaves the text and says why', async () => {
+  const error = vi.spyOn(toast, 'error')
+  const { user } = renderEditor({ operations: [saved] })
+  await user.click(screen.getByRole('button', { name: 'JSON Text' }))
+  const json = screen.getByRole('textbox', { name: 'Advanced text editing' })
+  fireEvent.input(json, { target: { value: '{"operations": [' } })
+
+  await user.click(screen.getByRole('button', { name: 'Append Template' }))
+
+  expect(error).toHaveBeenCalledExactlyOnceWith(
+    'Parameter override must be valid JSON format'
+  )
+  expect(json).toHaveValue('{"operations": [')
 })

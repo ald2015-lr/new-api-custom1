@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,10 +13,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relay/channel/advancedcustom"
@@ -26,8 +27,10 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/match"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
@@ -218,12 +221,12 @@ func collectPendingUpstreamModelChangesFromModels(
 		if _, ok := coveredUpstreamSet[modelName]; ok {
 			return false
 		}
-		if lo.ContainsBy(normalizedIgnoredModels, func(ignoredModel string) bool {
+		if slices.ContainsFunc(normalizedIgnoredModels, func(ignoredModel string) bool {
+			// Older ignore lists spell the marker regex: and trim its body.
 			if regexBody, ok := strings.CutPrefix(ignoredModel, "regex:"); ok {
-				matched, err := regexp.MatchString(strings.TrimSpace(regexBody), modelName)
-				return err == nil && matched
+				return match.Regex.Match(modelName, strings.TrimSpace(regexBody))
 			}
-			return ignoredModel == modelName
+			return match.ModelRule.Match(modelName, ignoredModel)
 		}) {
 			return false
 		}
@@ -298,7 +301,7 @@ func sanitizeFetchModelsError(err error, key string) error {
 		err = urlErr.Err
 	}
 
-	message := err.Error()
+	message := common.PublicError(err).Error()
 	key = strings.TrimSpace(key)
 	if key != "" {
 		message = strings.ReplaceAll(message, key, "[REDACTED]")
@@ -615,6 +618,37 @@ func saveChannelUpstreamModels(channel *model.Channel, edit func(settings *dto.C
 	}
 	channel.Models, channel.OtherSettings = saved.Models, saved.OtherSettings
 	return nil
+}
+
+// keepUpstreamCheckResults returns the settings an administrator submitted with
+// the upstream check results that are stored: only the server finds those, and
+// they may be newer than the form. With the check turned off they are as
+// submitted.
+func keepUpstreamCheckResults(submitted, stored string) string {
+	var settings struct {
+		CheckEnabled bool `json:"upstream_model_update_check_enabled"`
+	}
+	var next, before map[string]json.RawMessage
+	if common.UnmarshalJsonStr(submitted, &settings) != nil || !settings.CheckEnabled ||
+		common.UnmarshalJsonStr(submitted, &next) != nil || common.UnmarshalJsonStr(stored, &before) != nil {
+		return submitted
+	}
+	for _, name := range []string{
+		"upstream_model_update_last_check_time",
+		"upstream_model_update_last_detected_models",
+		"upstream_model_update_last_removed_models",
+	} {
+		if value, ok := before[name]; ok {
+			next[name] = value
+		} else {
+			delete(next, name)
+		}
+	}
+	encoded, err := common.Marshal(next)
+	if err != nil {
+		return submitted
+	}
+	return string(encoded)
 }
 
 func checkAndPersistChannelUpstreamModelUpdates(
@@ -990,6 +1024,10 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 	recordManageAudit(c, "channel.upstream_apply", map[string]any{
 		"id": channel.Id,
 	})
+	settings := channel.OtherSettings
+	if !middleware.CallerHas(c, authz.ChannelSensitiveWrite) {
+		settings = modelUpdateSettings(settings)
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1001,7 +1039,7 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 			"remaining_models":        remainingModels,
 			"remaining_remove_models": remainingRemoveModels,
 			"models":                  channel.Models,
-			"settings":                channel.OtherSettings,
+			"settings":                settings,
 		},
 	})
 }

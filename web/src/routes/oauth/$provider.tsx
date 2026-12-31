@@ -16,12 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import {
-  createFileRoute,
-  useNavigate,
-  useParams,
-  useSearch,
-} from '@tanstack/react-router'
+import { createFileRoute, useNavigate, useParams } from '@tanstack/react-router'
 import type { AxiosRequestConfig } from 'axios'
 import i18next from 'i18next'
 import { useEffect, useRef, useState } from 'react'
@@ -86,7 +81,9 @@ function OAuthCallback() {
   const { provider } = useParams({ from: '/oauth/$provider' }) as {
     provider: string
   }
-  const search = useSearch({ from: '/oauth/$provider' }) as {
+  // Read from the address itself: the router turns a code made of digits, or
+  // one like 123e456, into a number, and the server needs what was sent.
+  const [search] = useState<{
     code?: string
     state?: string
     error?: string
@@ -95,7 +92,7 @@ function OAuthCallback() {
     telegram_bind?: string
     flow_token?: string
     error_code?: string
-  }
+  }>(() => Object.fromEntries(new URLSearchParams(window.location.search)))
   const callbackState = search.state ?? ''
   const isTelegramBindCallback =
     provider === 'telegram' &&

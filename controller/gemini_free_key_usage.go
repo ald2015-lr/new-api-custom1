@@ -13,13 +13,15 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// geminiFreeKeyModelUsage leaves the used amounts out for a reader who may not
+// see the totals of the site; the cooldown tells him that a day is used up.
 type geminiFreeKeyModelUsage struct {
 	Model          string `json:"model"`
-	RPMUsed        int    `json:"rpm_used"`
+	RPMUsed        *int   `json:"rpm_used,omitempty"`
 	RPMLimit       int    `json:"rpm_limit"`
-	TPMUsed        int    `json:"tpm_used"`
+	TPMUsed        *int   `json:"tpm_used,omitempty"`
 	TPMLimit       int    `json:"tpm_limit"`
-	RPDUsed        int    `json:"rpd_used"`
+	RPDUsed        *int   `json:"rpd_used,omitempty"`
 	RPDLimit       int    `json:"rpd_limit"`
 	CooldownUntil  int64  `json:"cooldown_until"`
 	CooldownReason string `json:"cooldown_reason"`
@@ -102,6 +104,7 @@ func GetGeminiFreeKeyUsage(c *gin.Context) {
 		}
 		return t.Unix()
 	}
+	totals := canSeeSiteTotals(c)
 	for _, usage := range limiter.Usage(keys, settings.EffectiveGeminiFreeKeyModelLimits(), upstreamModels) {
 		entry := geminiFreeKeyKeyUsage{
 			Index:          usage.Key.Index,
@@ -112,17 +115,20 @@ func GetGeminiFreeKeyUsage(c *gin.Context) {
 			Models:         []geminiFreeKeyModelUsage{},
 		}
 		for _, used := range usage.Models {
-			entry.Models = append(entry.Models, geminiFreeKeyModelUsage{
+			view := geminiFreeKeyModelUsage{
 				Model:          used.Model,
-				RPMUsed:        used.RPMUsed,
 				RPMLimit:       used.Limits.RPM,
-				TPMUsed:        used.TPMUsed,
 				TPMLimit:       used.Limits.TPM,
-				RPDUsed:        used.RPDUsed,
 				RPDLimit:       used.Limits.RPD,
 				CooldownUntil:  unix(used.CooldownUntil),
 				CooldownReason: string(used.CooldownReason),
-			})
+			}
+			if totals {
+				view.RPMUsed, view.TPMUsed, view.RPDUsed = &used.RPMUsed, &used.TPMUsed, &used.RPDUsed
+			} else if used.CooldownUntil.IsZero() && used.Limits.RPD > 0 && used.RPDUsed >= used.Limits.RPD {
+				view.CooldownUntil, view.CooldownReason = response.NextResetAt, string(geminifreekey.ReasonDay)
+			}
+			entry.Models = append(entry.Models, view)
 		}
 		response.Keys = append(response.Keys, entry)
 	}

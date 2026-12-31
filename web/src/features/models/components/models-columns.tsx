@@ -37,6 +37,7 @@ import {
 } from '@/features/model-pricing/api'
 import { modelPricingDisplay } from '@/features/model-pricing/pricing'
 import { ModelPriceCell } from '@/features/pricing/components/model-price-cell'
+import { withPluginPricing } from '@/features/pricing/lib/plugin-pricing'
 import { formatTimestampToDate } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
 
@@ -195,20 +196,49 @@ export function useModelsColumns(
             )
           }
           const entry = priceMap.get(row.original.model_name)
-          const priceCell = (
-            <ModelPriceCell
-              model={modelPricingDisplay(
-                entry ?? {
-                  model_name: row.original.model_name,
-                  effective: {},
-                }
-              )}
-              options={{ tokenUnit: 'M' }}
-              showExpression={false}
-            />
+          const model = modelPricingDisplay(
+            entry ?? { model_name: row.original.model_name, effective: {} }
+          )
+          const overrides = entry?.plugin_variants?.filter(
+            (variant) =>
+              variant.configured && !variant.stale && variant.compatible
+          )
+          const priceCells = (
+            <span className='grid w-full min-w-0 gap-2'>
+              <span className='min-w-0'>
+                {!!overrides?.length && (
+                  <span className='text-muted-foreground block text-xs'>
+                    {t('Default price')}
+                  </span>
+                )}
+                <ModelPriceCell
+                  model={model}
+                  options={{ tokenUnit: 'M' }}
+                  showExpression={false}
+                />
+              </span>
+              {overrides?.map((variant) => (
+                <span key={variant.plugin_key} className='min-w-0'>
+                  <span className='text-muted-foreground block truncate text-xs'>
+                    {variant.plugin_name || variant.plugin_key}
+                  </span>
+                  <ModelPriceCell
+                    model={withPluginPricing(model, {
+                      plugin_key: variant.plugin_key,
+                      plugin_name: variant.plugin_name,
+                      billing_expr: variant.effective,
+                      billing_usage_schema: variant.usage_schema,
+                      billing_usage_examples: variant.usage_examples,
+                    })}
+                    options={{ tokenUnit: 'M' }}
+                    showExpression={false}
+                  />
+                </span>
+              ))}
+            </span>
           )
           // The price dialog edits prices; other readers see the price only.
-          if (!canPrice) return <div className='py-1'>{priceCell}</div>
+          if (!canPrice) return <div className='py-1'>{priceCells}</div>
           return (
             <Button
               variant='ghost'
@@ -221,7 +251,7 @@ export function useModelsColumns(
                 setOpen('price-model')
               }}
             >
-              {priceCell}
+              {priceCells}
             </Button>
           )
         },

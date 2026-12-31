@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { ArrowRight, Info, Loader2, TriangleAlert } from 'lucide-react'
-import { useCallback, useState } from 'react'
+import { useState } from 'react'
 import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -79,17 +79,11 @@ export function ForgotPasswordForm({
 
   const {
     isTurnstileEnabled,
-    turnstileSiteKey,
-    turnstileToken,
-    setTurnstileToken,
-    validateTurnstile,
+    turnstileReady,
+    turnstileWidgetKey,
+    turnstileProps,
+    consumeTurnstileToken,
   } = useTurnstile()
-  const [turnstileWidgetKey, setTurnstileWidgetKey] = useState(0)
-  // Stable, so the widget is not rendered again on every render.
-  const clearTurnstileToken = useCallback(
-    () => setTurnstileToken(''),
-    [setTurnstileToken]
-  )
   // The short wait after a sent email, whatever address is typed next.
   const resendWait = useWaitDeadline()
   // The server's cooldown, which holds only the address it counted.
@@ -103,7 +97,6 @@ export function ForgotPasswordForm({
     defaultValues: { email: '' },
   })
   const email = useWatch({ control: form.control, name: 'email' })
-  const turnstileReady = !isTurnstileEnabled || Boolean(turnstileToken)
   const addressLimited =
     dailyWait.active &&
     dailyLimit !== null &&
@@ -145,15 +138,11 @@ export function ForgotPasswordForm({
   }
 
   async function onSubmit(data: z.infer<typeof forgotPasswordFormSchema>) {
-    if (!validateTurnstile()) return
+    if (isLoading || waitSeconds > 0 || addressLimited) return
     if (!captcha.validate()) return
+    const turnstileToken = consumeTurnstileToken()
+    if (turnstileToken === null) return
     const captchaParams = captcha.params
-    // The server spends a Turnstile token once it has checked it.
-    const submittedTurnstileToken = turnstileToken
-    if (isTurnstileEnabled) {
-      setTurnstileToken('')
-      setTurnstileWidgetKey((current) => current + 1)
-    }
 
     setNotice(null)
     setIsLoading(true)
@@ -161,7 +150,7 @@ export function ForgotPasswordForm({
     try {
       const res = await sendPasswordResetEmail(
         data.email,
-        submittedTurnstileToken,
+        turnstileToken,
         captchaParams
       )
       outcome = res
@@ -171,7 +160,9 @@ export function ForgotPasswordForm({
         addressWait.start(status?.password_reset_email_cooldown ?? 0)
         setHeldAddress(data.email)
         setNotice({ kind: 'sent' })
-        toast.success(t('Reset email sent, please check your inbox'))
+        toast.success(
+          t('If this email is registered, we will send a password reset link.')
+        )
       } else if (!showLimit(res, data.email)) {
         handleServerError(
           createServerError(res, t('Failed to send reset email'))
@@ -201,10 +192,10 @@ export function ForgotPasswordForm({
           name='email'
           render={({ field }) => (
             <FormItem>
-              <FormLabel>Email</FormLabel>
+              <FormLabel>{t('Email')}</FormLabel>
               <FormControl>
                 <Input
-                  placeholder='name@example.com'
+                  placeholder={t('name@example.com')}
                   {...field}
                   onChange={(event) => {
                     // What was said about the previous address is stale.
@@ -278,12 +269,7 @@ export function ForgotPasswordForm({
 
         {isTurnstileEnabled && (
           <div className='mt-2'>
-            <Turnstile
-              key={turnstileWidgetKey}
-              siteKey={turnstileSiteKey}
-              onVerify={setTurnstileToken}
-              onExpire={clearTurnstileToken}
-            />
+            <Turnstile key={turnstileWidgetKey} {...turnstileProps} />
           </div>
         )}
       </form>

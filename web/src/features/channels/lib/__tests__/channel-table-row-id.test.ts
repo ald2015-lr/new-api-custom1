@@ -19,7 +19,11 @@ For commercial licensing, please contact support@quantumnous.com
 import { describe, expect, test } from 'vitest'
 
 import type { Channel } from '../../types'
-import { getChannelTableRowId, type TagRow } from '../channel-utils'
+import {
+  aggregateChannelsByTag,
+  getChannelTableRowId,
+  type TagRow,
+} from '../channel-utils'
 
 function channel(id: number): Channel {
   return { id } as Channel
@@ -49,3 +53,20 @@ describe('channel table row identity', () => {
     expect(getChannelTableRowId(channel(202))).toBe('channel:202')
   })
 })
+
+test.each([
+  { used: [3, 0], sum: 3 },
+  { used: [undefined, undefined], sum: undefined },
+])(
+  'a tag row has the used quota $sum of channels with $used',
+  ({ used, sum }) => {
+    const channels = used.map((used_quota, index) => ({
+      ...channel(index),
+      tag: 'pool',
+      group: 'default',
+      used_quota,
+    }))
+
+    expect(aggregateChannelsByTag(channels)[0].used_quota).toBe(sum)
+  }
+)

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -421,6 +422,108 @@ func TestDistributeModelAvailability(t *testing.T) {
 	}
 }
 
+// An administrator can switch a multi-key channel on again while all its keys
+// stay disabled. No attempt runs on it: the request takes the next channel,
+// also when a retry meets it, and the channel is disabled again unless its
+// automatic disabling is off.
+func TestDistributePassesOverChannelsWithoutAnEnabledKey(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	autoDisable := common.AutomaticDisableChannelEnabled
+	common.AutomaticDisableChannelEnabled = true
+	t.Cleanup(func() { common.AutomaticDisableChannelEnabled = autoDisable })
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := setupChannelRoutingTestDB(t, dialect)
+			for _, tc := range []struct {
+				name    string
+				cache   bool
+				autoBan int
+				status  int
+			}{
+				{name: "database", autoBan: 1, status: common.ChannelStatusAutoDisabled},
+				{name: "cache", cache: true, autoBan: 1, status: common.ChannelStatusAutoDisabled},
+				{name: "cache, automatic disabling off", cache: true, status: common.ChannelStatusEnabled},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					for _, table := range []any{&model.Ability{}, &model.Channel{}} {
+						require.NoError(t, db.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
+					}
+					create := func(name, models string, priority int64, keyless bool) *model.Channel {
+						channel := &model.Channel{Name: name, Type: constant.ChannelTypeOpenAI, Group: "default", Models: models, Key: "sk-" + name, Status: common.ChannelStatusEnabled, AutoBan: &tc.autoBan, Priority: &priority}
+						if keyless {
+							channel.Key = "sk-a\nsk-b"
+							channel.ChannelInfo = model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyStatusList: map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}}
+						}
+						require.NoError(t, db.Create(channel).Error)
+						require.NoError(t, channel.AddAbilities(db))
+						return channel
+					}
+					keylessFirst := create("keyless-first", "first", 9, true)
+					firstOther := create("first-other", "first", 1, false)
+					retryFails := create("retry-fails", "retry", 9, false)
+					keylessRetry := create("keyless-retry", "retry", 5, true)
+					retryOther := create("retry-other", "retry", 1, false)
+					alone := create("alone", "alone", 1, true)
+					pinned := create("pinned", "pinned", 1, true)
+					common.MemoryCacheEnabled = tc.cache
+					model.InitChannelCache()
+
+					serve := func(modelName string, pin int, next gin.HandlerFunc) *httptest.ResponseRecorder {
+						router := gin.New()
+						router.POST("/v1/chat/completions", func(c *gin.Context) {
+							common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+							common.SetContextKey(c, constant.ContextKeyUserGroup, "default")
+							if pin != 0 {
+								service.GetChannelConstraints(c).AddPin(taskdto.ChannelPin{ChannelId: pin, Source: taskdto.PinSourceToken, Rank: taskdto.PinRankToken, RetryMode: taskdto.PinRetrySingleAttempt})
+							}
+						}, Distribute(), next)
+						req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(fmt.Sprintf(`{"model":%q}`, modelName)))
+						req.Header.Set("Content-Type", "application/json")
+						w := httptest.NewRecorder()
+						router.ServeHTTP(w, req)
+						return w
+					}
+					unexpected := func(c *gin.Context) {
+						t.Errorf("the request reached channel #%d", c.GetInt("channel_id"))
+					}
+
+					response := serve("first", 0, func(c *gin.Context) {
+						assert.Equal(t, firstOther.Id, c.GetInt("channel_id"))
+						assert.Equal(t, firstOther.Key, common.GetContextKeyString(c, constant.ContextKeyChannelKey))
+						c.Status(http.StatusNoContent)
+					})
+					assert.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
+					response = serve("retry", 0, func(c *gin.Context) {
+						assert.Equal(t, retryFails.Id, c.GetInt("channel_id"))
+						service.AppendUsedChannel(c, retryFails.Id)
+						next, _, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{Ctx: c, TokenGroup: "default", ModelName: "retry", RequestPath: "/v1/chat/completions", Retry: common.GetPointer(1)})
+						require.NoError(t, err)
+						require.NotNil(t, next)
+						assert.Equal(t, retryOther.Id, next.Id)
+						c.Status(http.StatusNoContent)
+					})
+					assert.Equal(t, http.StatusNoContent, response.Code, response.Body.String())
+					assert.Equal(t, http.StatusServiceUnavailable, serve("alone", 0, unexpected).Code)
+					assert.Equal(t, http.StatusForbidden, serve("pinned", pinned.Id, unexpected).Code)
+
+					for _, channel := range []*model.Channel{keylessFirst, keylessRetry, alone, pinned} {
+						var stored *model.Channel
+						require.Eventually(t, func() bool {
+							var err error
+							stored, err = model.GetChannelById(channel.Id, true)
+							return err == nil && stored.Status == tc.status
+						}, 5*time.Second, 20*time.Millisecond, channel.Name)
+						assert.Equal(t, map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}, stored.ChannelInfo.MultiKeyStatusList)
+						if tc.status == common.ChannelStatusAutoDisabled {
+							assert.Equal(t, model.ChannelStatusReasonAllKeysDisabled, stored.GetOtherInfo()["status_reason"])
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestDistributeHidesTaskPluginDetailsButLogsDiagnostics(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	const group = "private-plugin-error-test-group"
@@ -745,6 +848,299 @@ func TestDistributeRefusesAnAdminPinToADeniedGroup(t *testing.T) {
 			require.Equal(t, tc.status, w.Code, w.Body.String())
 			if tc.status == http.StatusForbidden {
 				assert.JSONEq(t, fmt.Sprintf(`{"error":{"message":"Your account is not allowed to use group vip. Contact the administrator if you need it. (request id: %s)","type":"new_api_error","code":"access_denied"}}`, w.Header().Get(common.RequestIdKey)), w.Body.String())
+			}
+		})
+	}
+}
+
+func TestGeminiModelPathParsingAndRejection(t *testing.T) {
+	tests := []struct {
+		name      string
+		target    string
+		body      string
+		wantModel string
+		wantErr   bool
+	}{
+		{
+			name:      "v1beta generateContent",
+			target:    "/v1beta/models/gemini-2.5-flash:generateContent",
+			wantModel: "gemini-2.5-flash",
+		},
+		{
+			name:      "v1beta streamGenerateContent with query",
+			target:    "/v1beta/models/gemini-2.5-pro-preview-03-25:streamGenerateContent?alt=sse",
+			wantModel: "gemini-2.5-pro-preview-03-25",
+		},
+		{
+			name:      "v1 embedContent",
+			target:    "/v1/models/gemini-embedding-001:embedContent",
+			wantModel: "gemini-embedding-001",
+		},
+		{
+			name:      "v1beta batchEmbedContents",
+			target:    "/v1beta/models/text-embedding-004:batchEmbedContents",
+			wantModel: "text-embedding-004",
+		},
+		{
+			name:      "v1beta slash-namespaced vendor/model",
+			target:    "/v1beta/models/google/gemini-2.5-flash:generateContent",
+			wantModel: "google/gemini-2.5-flash",
+		},
+		{
+			name:      "v1 slash-namespaced vendor/model streaming",
+			target:    "/v1/models/deepseek-ai/DeepSeek-R1:streamGenerateContent?alt=sse",
+			wantModel: "deepseek-ai/DeepSeek-R1",
+		},
+		{
+			name:      "legacy v1 engines embeddings",
+			target:    "/v1/engines/text-embedding-ada-002/embeddings",
+			body:      `{"input":"hi"}`,
+			wantModel: "text-embedding-ada-002",
+		},
+		{
+			name:    "dot-segment traversal to another model",
+			target:  "/v1beta/models/cheap-model:generateContent/../expensive-model:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "dot-segment traversal to another endpoint on v1",
+			target:  "/v1/models/cheap-model:generateContent/../../v1/chat/completions",
+			wantErr: true,
+		},
+		{
+			name:    "dot-segment traversal inside namespaced model",
+			target:  "/v1beta/models/google/../gemini-2.5-pro:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "single dot segment inside namespaced model",
+			target:  "/v1beta/models/google/./gemini-2.5-pro:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "empty segment double slash in model",
+			target:  "/v1beta/models/google//gemini-2.5-flash:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "leading slash before model",
+			target:  "/v1beta/models//gemini-2.5-flash:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "trailing slash before colon",
+			target:  "/v1beta/models/gemini-2.5-flash/:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "percent-encoded slash traversal",
+			target:  "/v1beta/models/cheap-model:generateContent%2f..%2fexpensive-model:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "percent-encoded dot traversal",
+			target:  "/v1beta/models/cheap-model%2e%2e:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "double-encoded query delimiter in model",
+			target:  "/v1beta/models/gpt-4-gizmo-%253fextra=1:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "triple-encoded slash in model",
+			target:  "/v1beta/models/gpt-4-gizmo-%25252f:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "backslash in model segment",
+			target:  "/v1beta/models/cheap%5cexpensive:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "matrix semicolon in model segment",
+			target:  "/v1beta/models/gemini-2.5-flash;param=1:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "trailing slash after action",
+			target:  "/v1beta/models/gemini-2.5-flash:generateContent/",
+			wantErr: true,
+		},
+		{
+			name:    "unallowlisted action",
+			target:  "/v1beta/models/gemini-2.5-flash:predict",
+			wantErr: true,
+		},
+		{
+			name:    "countTokens on v1 models path",
+			target:  "/v1/models/gemini-2.5-flash:countTokens",
+			wantErr: true,
+		},
+		{
+			name:    "missing action",
+			target:  "/v1beta/models/gemini-2.5-flash",
+			wantErr: true,
+		},
+		{
+			name:    "empty model before colon",
+			target:  "/v1beta/models/:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "control character in model",
+			target:  "/v1beta/models/gemini-2.5-flash%0d%0a:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "c1 control character in model",
+			target:  "/v1beta/models/gemini-2.5-flash%c2%85:generateContent",
+			wantErr: true,
+		},
+		{
+			name:    "legacy engines traversal with body model",
+			target:  "/v1/engines/../embeddings",
+			body:    `{"model":"allowed-model","input":"hi"}`,
+			wantErr: true,
+		},
+		{
+			name:    "legacy engines encoded slash traversal",
+			target:  "/v1/engines/..%2fchat/embeddings",
+			body:    `{"model":"allowed-model","input":"hi"}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := tt.body
+			if body == "" {
+				body = `{"contents":[{"parts":[{"text":"hi"}]}]}`
+			}
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, tt.target, strings.NewReader(body))
+
+			req, shouldSelect, err := getModelRequest(c)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.False(t, shouldSelect)
+				assert.Nil(t, req)
+				return
+			}
+			require.NoError(t, err)
+			assert.True(t, shouldSelect)
+			require.NotNil(t, req)
+			assert.Equal(t, tt.wantModel, req.Model)
+		})
+	}
+}
+
+func TestTokenAuthStripsGeminiQueryKey(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	gin.SetMode(gin.TestMode)
+	setupDashboardAuthMiddlewareTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}))
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+
+	user := createMiddlewarePATUser(t, "gemini-key-owner", "gemini-key-owner-pat")
+	rawKey := "geminiquerykey1234567890"
+	require.NoError(t, model.DB.Create(&model.Token{
+		UserId:         user.Id,
+		Key:            rawKey,
+		Name:           "gemini query key",
+		Status:         common.TokenStatusEnabled,
+		ExpiredTime:    -1,
+		UnlimitedQuota: true,
+	}).Error)
+
+	var seenQuery, seenRequestURI string
+	var seenFlag bool
+	router := gin.New()
+	capture := func(c *gin.Context) {
+		seenQuery = c.Request.URL.RawQuery
+		seenRequestURI = c.Request.RequestURI
+		seenFlag = common.GetContextKeyBool(c, constant.ContextKeyGeminiQueryKey)
+		c.Status(http.StatusOK)
+	}
+	router.GET("/v1/models", TokenAuth(), capture)
+	router.POST("/v1beta/models/*path", TokenAuth(), capture)
+
+	tests := []struct {
+		name       string
+		method     string
+		target     string
+		authHeader string
+		wantStatus int
+		wantQuery  string
+		wantReqURI string
+		wantFlag   bool
+	}{
+		{
+			name:       "strips key while preserving alt=sse on v1beta relay",
+			method:     http.MethodPost,
+			target:     "/v1beta/models/gemini-2.5-flash:streamGenerateContent?key=sk-" + rawKey + "&alt=sse",
+			wantStatus: http.StatusOK,
+			wantQuery:  "alt=sse",
+			wantReqURI: "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse",
+			wantFlag:   true,
+		},
+		{
+			name:       "strips sole key on v1 models list and marks Gemini query flag",
+			method:     http.MethodGet,
+			target:     "/v1/models?key=sk-" + rawKey,
+			wantStatus: http.StatusOK,
+			wantQuery:  "",
+			wantReqURI: "/v1/models",
+			wantFlag:   true,
+		},
+		{
+			name:       "strips percent-encoded key parameter name",
+			method:     http.MethodPost,
+			target:     "/v1beta/models/gemini-2.5-flash:generateContent?%6bey=sk-" + rawKey + "&alt=sse",
+			wantStatus: http.StatusOK,
+			wantQuery:  "alt=sse",
+			wantReqURI: "/v1beta/models/gemini-2.5-flash:generateContent?alt=sse",
+			wantFlag:   true,
+		},
+		{
+			name:       "strips empty key without marking Gemini query flag",
+			method:     http.MethodPost,
+			target:     "/v1beta/models/gemini-2.5-flash:generateContent?key=&alt=sse",
+			authHeader: "Bearer sk-" + rawKey,
+			wantStatus: http.StatusOK,
+			wantQuery:  "alt=sse",
+			wantReqURI: "/v1beta/models/gemini-2.5-flash:generateContent?alt=sse",
+			wantFlag:   false,
+		},
+		{
+			name:       "strips invalid key even when authentication fails",
+			method:     http.MethodPost,
+			target:     "/v1beta/models/gemini-2.5-flash:generateContent?key=sk-invalid-secret&alt=sse",
+			wantStatus: http.StatusUnauthorized,
+			wantQuery:  "alt=sse",
+			wantReqURI: "/v1beta/models/gemini-2.5-flash:generateContent?alt=sse",
+			wantFlag:   false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			seenQuery, seenRequestURI, seenFlag = "", "", false
+			req := httptest.NewRequest(tt.method, tt.target, nil)
+			if tt.authHeader != "" {
+				req.Header.Set("Authorization", tt.authHeader)
+			}
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+
+			assert.Equal(t, tt.wantStatus, rec.Code)
+			assert.Equal(t, tt.wantQuery, req.URL.RawQuery)
+			assert.Equal(t, tt.wantReqURI, req.RequestURI)
+			if tt.wantStatus == http.StatusOK {
+				assert.Equal(t, tt.wantQuery, seenQuery)
+				assert.Equal(t, tt.wantReqURI, seenRequestURI)
+				assert.Equal(t, tt.wantFlag, seenFlag)
 			}
 		})
 	}

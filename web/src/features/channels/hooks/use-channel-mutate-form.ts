@@ -69,6 +69,7 @@ const SHARED_UPDATE_FIELDS = [
   'test_model',
   'auto_ban',
   'remark',
+  'settings',
 ] satisfies (keyof Channel)[]
 
 const SENSITIVE_UPDATE_FIELDS = [

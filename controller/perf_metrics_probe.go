@@ -342,6 +342,7 @@ func (p *perfProbeRun) test(i int, channel *model.Channel) {
 		if err == nil {
 			err = tested.newAPIError
 		}
+		err = common.PublicError(err)
 		result.Message = err.Error()
 		if len(result.Message) > perfProbeMessageBytes {
 			cut := perfProbeMessageBytes

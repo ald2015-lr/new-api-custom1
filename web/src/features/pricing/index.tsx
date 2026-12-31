@@ -115,10 +115,11 @@ export function Pricing() {
         ? sortModelFamilies(
             groupModelFamilies(filteredModels, index),
             sortBy,
-            modelOrder
+            modelOrder,
+            groupFilter
           )
         : undefined,
-    [filteredModels, index, sortBy, modelOrder]
+    [filteredModels, index, sortBy, modelOrder, groupFilter]
   )
   // Without any filter section the sidebar and the mobile drawer are left out.
   const hasFilterSections = Object.values(sections).some(Boolean)

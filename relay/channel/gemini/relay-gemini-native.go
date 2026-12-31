@@ -1,7 +1,6 @@
 package gemini
 
 import (
-	"fmt"
 	"io"
 	"net/http"
 
@@ -31,32 +30,24 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 
 	// 解析为 Gemini 原生响应格式
 	var geminiResponse dto.GeminiChatResponse
-	err = common.Unmarshal(responseBody, &geminiResponse)
-	if err != nil {
-		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+	usage, apiErr := decodeGeminiResponse(c, info, responseBody, &geminiResponse)
+	if apiErr != nil {
+		return nil, apiErr
 	}
-	info.ObserveResponseModel(ojson.GetBytes(responseBody, "modelVersion").Str)
-	var grounding geminiGroundingCounter
-	grounding.observe(&geminiResponse)
-	grounding.commit(info)
-	countGeminiBillableFunctionCalls(info, &geminiResponse)
-
-	if len(geminiResponse.Candidates) == 0 && geminiResponse.PromptFeedback != nil && geminiResponse.PromptFeedback.BlockReason != nil {
-		info.PerformanceBusinessRejection = true
-		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, fmt.Sprintf("gemini_block_reason=%s", *geminiResponse.PromptFeedback.BlockReason))
-	} else if len(geminiResponse.Candidates) == 0 && geminiResponse.HasUsageMetadata {
+	// Some forwarders answer a failure with status 200.
+	if envelope := ojson.GetBytes(responseBody, "error"); envelope.IsObject() && len(geminiResponse.Candidates) == 0 {
+		return nil, geminiEnvelopeError(envelope)
+	}
+	if len(geminiResponse.Candidates) == 0 && geminiResponse.HasUsageMetadata &&
+		(geminiResponse.PromptFeedback == nil || geminiResponse.PromptFeedback.BlockReason == nil) {
 		// Without usageMetadata the body is not a generateContent answer:
 		// countTokens and predict answers also come through here.
 		common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_empty_candidates")
 	}
-	noteGeminiFilteredAnswer(c, &geminiResponse)
-
-	// 计算使用量（优先上游 UsageMetadata，缺失时本地估算并保留 Gemini 计费语义）
-	usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
 
-	return &usage, nil
+	return usage, nil
 }
 
 func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
@@ -111,10 +102,14 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 		info.SendResponseCount++
 		return true
 	})
-	if apiErr == nil {
-		// A Gemini stream has no terminator of its own; a cut one ends with
-		// an error instead of looking complete.
-		helper.ReportStreamInterruption(c, info)
+	if apiErr != nil {
+		if billFailedGeminiStream(c, info, apiErr) {
+			return usage, nil
+		}
+		return usage, apiErr
 	}
-	return usage, apiErr
+	// A Gemini stream has no terminator of its own; a cut one ends with
+	// an error instead of looking complete.
+	helper.ReportStreamInterruption(c, info)
+	return usage, nil
 }

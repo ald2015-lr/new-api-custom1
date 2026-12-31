@@ -9,7 +9,6 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
-	"github.com/QuantumNous/new-api/setting/model_setting"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -36,7 +35,7 @@ func requestAnswered(c *gin.Context, info *relaycommon.RelayInfo) bool {
 		return true
 	}
 	if info.GetFinalRequestRelayFormat() == types.RelayFormatClaude &&
-		!model_setting.GetGlobalSettings().PassThroughRequestEnabled && !info.ChannelSetting.PassThroughBodyEnabled {
+		!info.UsePassThroughBody() {
 		// A converted Claude request never carries a limit of 0: the gateway
 		// sends the model's default limit instead.
 		return false

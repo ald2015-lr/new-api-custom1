@@ -34,7 +34,9 @@ import type {
   RefundTopUser,
 } from '@/features/empty-refund/types'
 import { toIntlLocale } from '@/i18n/languages'
+import { canSeeSiteTotals } from '@/lib/admin-permissions'
 import { formatNumber, formatPercent, formatQuota } from '@/lib/format'
+import { useAuthStore } from '@/stores/auth-store'
 
 type EmptyRefundTopUsersProps = {
   overview: RefundOverview
@@ -47,6 +49,9 @@ type EmptyRefundTopUsersProps = {
 export function EmptyRefundTopUsers(props: EmptyRefundTopUsersProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const canSeeTotals = useAuthStore((state) =>
+    canSeeSiteTotals(state.auth.user)
+  )
   const [chosen, setChosen] = useState<RefundSource>('site')
   const [days, setDays] = useState<number | undefined>(RECENT_REFUND_DAYS)
   // The switch is gone when the last imported refund was taken back.
@@ -102,9 +107,11 @@ export function EmptyRefundTopUsers(props: EmptyRefundTopUsersProps) {
           )}
         </p>
         <p>
-          {t(
-            'The used quota is all a user ever used, before refunds, and the percentage is the share of it that was refunded here. Choose a user to list their refunds below.'
-          )}
+          {canSeeTotals
+            ? t(
+                'The used quota is all a user ever used, before refunds, and the percentage is the share of it that was refunded here. Choose a user to list their refunds below.'
+              )
+            : t('Choose a user to list their refunds below.')}
         </p>
       </div>
       <StaticDataTable
@@ -158,13 +165,17 @@ export function EmptyRefundTopUsers(props: EmptyRefundTopUsersProps) {
             cellClassName: 'text-right',
             cell: (user) => formatQuota(user.quota),
           },
-          {
-            id: 'used',
-            header: t('Quota used'),
-            className: 'text-right',
-            cellClassName: 'text-right',
-            cell: (user) => <UsedQuota user={user} />,
-          },
+          ...(canSeeTotals
+            ? [
+                {
+                  id: 'used',
+                  header: t('Quota used'),
+                  className: 'text-right',
+                  cellClassName: 'text-right',
+                  cell: (user: RefundTopUser) => <UsedQuota user={user} />,
+                },
+              ]
+            : []),
         ]}
       />
     </div>
@@ -178,7 +189,7 @@ export function EmptyRefundTopUsers(props: EmptyRefundTopUsersProps) {
 function UsedQuota(props: { user: RefundTopUser }) {
   const { t } = useTranslation()
   const used = props.user.used_before_refunds
-  if (used === null) return '-'
+  if (used == null) return '-'
   const percent = used > 0 ? (props.user.quota / used) * 100 : null
   return (
     <div className='flex flex-col items-end gap-0.5'>

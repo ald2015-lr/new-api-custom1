@@ -82,7 +82,7 @@ func SetWebRouter(router *gin.Engine, assets WebAssets, pluginDispatcher gin.Han
 					indexPage = assets.PrivateIndexPage
 				}
 			}
-			c.Header("Cache-Control", "no-cache")
+			c.Header("Cache-Control", "no-store")
 			c.Data(http.StatusOK, "text/html; charset=utf-8", indexPage)
 		},
 	)

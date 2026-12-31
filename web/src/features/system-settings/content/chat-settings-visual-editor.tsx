@@ -34,7 +34,8 @@ type ChatSettingsVisualEditorProps = {
   onChange: (value: string) => void
 }
 
-type ChatEntry = ChatEntryData
+// The index in the saved list, which is the number in /chat/<index>.
+type ChatEntry = ChatEntryData & { index: number }
 
 export function ChatSettingsVisualEditor({
   value,
@@ -54,12 +55,12 @@ export function ChatSettingsVisualEditor({
     })
 
     return parsed
-      .map((item) => {
+      .map((item, index) => {
         if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
           const entries = Object.entries(item)
           if (entries.length === 1) {
             const [name, url] = entries[0]
-            return { name, url: String(url) }
+            return { name, url: String(url), index }
           }
         }
         return null
@@ -84,35 +85,24 @@ export function ChatSettingsVisualEditor({
       silent: true,
     })
 
-    let updatedArray = [...chatsArray]
-
-    if (editData) {
-      updatedArray = updatedArray.filter((item) => {
-        if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
-          return !Object.keys(item).includes(editData.name)
-        }
-        return true
-      })
-    }
-
-    updatedArray.push({ [data.name]: data.url })
+    const entry = { [data.name]: data.url }
+    const updatedArray = editData
+      ? chatsArray.map((item, index) =>
+          index === editData.index ? entry : item
+        )
+      : [...chatsArray, entry]
 
     onChange(JSON.stringify(updatedArray, null, 2))
   }
 
-  const handleDelete = (name: string) => {
+  const handleDelete = (deletedIndex: number) => {
     const chatsArray = safeJsonParseWithValidation<unknown[]>(value, {
       fallback: [],
       validator: isArray,
       silent: true,
     })
 
-    const updatedArray = chatsArray.filter((item) => {
-      if (typeof item === 'object' && item !== null && !Array.isArray(item)) {
-        return !Object.keys(item).includes(name)
-      }
-      return true
-    })
+    const updatedArray = chatsArray.filter((_, index) => index !== deletedIndex)
 
     onChange(JSON.stringify(updatedArray, null, 2))
   }
@@ -147,7 +137,7 @@ export function ChatSettingsVisualEditor({
 
       <StaticDataTable
         data={filteredChats}
-        getRowKey={(chat) => chat.name}
+        getRowKey={(chat) => chat.index}
         emptyContent={
           searchText
             ? t('No chat presets match your search')
@@ -179,7 +169,7 @@ export function ChatSettingsVisualEditor({
                 deleteLabel={t('Delete')}
                 menuLabel={t('Open menu')}
                 onEdit={() => handleEdit(chat)}
-                onDelete={() => handleDelete(chat.name)}
+                onDelete={() => handleDelete(chat.index)}
               />
             ),
           },

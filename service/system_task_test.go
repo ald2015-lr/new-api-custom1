@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -131,7 +132,9 @@ func TestSystemTaskClaimPassDispatchesByType(t *testing.T) {
 	_, err := model.CreateSystemTask(handler.taskType, nil, nil)
 	require.NoError(t, err)
 
-	runSystemTaskClaimPass("runner-dispatch")
+	var running sync.WaitGroup
+	defer running.Wait()
+	runSystemTaskClaimPass(t.Context(), "runner-dispatch", &running)
 
 	select {
 	case got := <-ran:
@@ -145,50 +148,6 @@ func TestSystemTaskClaimPassDispatchesByType(t *testing.T) {
 		latest, err := model.GetLatestSystemTask(handler.taskType)
 		return err == nil && latest != nil && latest.Status == model.SystemTaskStatusSucceeded
 	}, 2*time.Second, 20*time.Millisecond)
-}
-
-type stubInterruptibleHandler struct{ stubScheduledHandler }
-
-func (*stubInterruptibleHandler) Interruptible() {}
-
-// The server starts again within seconds. A polling pass that is still running
-// when it stops ends and gives back its lease, or nobody would poll until that
-// is over; what cannot be interrupted is left alone, and nothing new is begun.
-func TestStoppingServerGivesBackTheLeaseOfAPoll(t *testing.T) {
-	truncate(t)
-	t.Cleanup(func() { systemTasksStop, stopSystemTasks = context.WithCancelCause(context.Background()) })
-	started := make(chan struct{}, 3)
-	release := make(chan struct{})
-	run := func(ctx context.Context, task *model.SystemTask, runnerID string) {
-		started <- struct{}{}
-		select {
-		case <-ctx.Done():
-		case <-release:
-		}
-		assert.NoError(t, model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, nil, ""))
-	}
-	poll := &stubInterruptibleHandler{stubScheduledHandler{taskType: "test_poll", enabled: true, onRun: run}}
-	other := &stubScheduledHandler{taskType: "test_other", enabled: true, onRun: run}
-	withSystemTaskRegistry(t, poll, other)
-	runSystemTaskScheduler()
-	runSystemTaskClaimPass("runner-stop")
-	<-started
-	<-started
-
-	StopSystemTasks()(time.Minute)
-	holds := func(taskType string) bool {
-		var locks int64
-		require.NoError(t, model.DB.Model(&model.SystemTaskLock{}).Where("type = ?", taskType).Count(&locks).Error)
-		return locks > 0
-	}
-	assert.False(t, holds(poll.taskType))
-	assert.True(t, holds(other.taskType))
-	runSystemTaskScheduler()
-	runSystemTaskClaimPass("runner-stop")
-	assert.False(t, holds(poll.taskType), "the next start takes the new task")
-	assert.Equal(t, int64(2), countSystemTasks(t, poll.taskType))
-	close(release)
-	require.Eventually(t, func() bool { return !holds(other.taskType) }, 2*time.Second, 10*time.Millisecond)
 }
 
 func TestSystemTaskClaimPassDispatchesEarliestPendingByType(t *testing.T) {
@@ -232,7 +191,9 @@ func TestSystemTaskClaimPassDispatchesEarliestPendingByType(t *testing.T) {
 	firstB, err := model.CreateSystemTask(handlerB.taskType, nil, nil)
 	require.NoError(t, err)
 
-	runSystemTaskClaimPass("runner-dispatch")
+	var running sync.WaitGroup
+	defer running.Wait()
+	runSystemTaskClaimPass(t.Context(), "runner-dispatch", &running)
 
 	got := map[string]bool{}
 	for range 2 {
@@ -412,4 +373,78 @@ func TestLogCleanupGoesOnAfterErrors(t *testing.T) {
 	assert.Equal(t, model.SystemTaskStatusFailed, task.Status)
 	assert.Equal(t, "invalid connection", task.Error)
 	assert.Equal(t, 6, deletes)
+}
+
+func TestStopSystemTaskRunnerJoinsSettlementAndPreventsNewClaims(t *testing.T) {
+	truncate(t)
+	oldMaster := common.IsMasterNode
+	common.IsMasterNode = true
+	entered, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	seedUser(t, 1, 900)
+	handler := &stubScheduledHandler{taskType: "shutdown_settlement", onRun: func(ctx context.Context, task *model.SystemTask, runnerID string) {
+		close(entered)
+		<-ctx.Done()
+		close(canceled)
+		<-release
+		_ = model.IncreaseUserQuota(1, 100, false)
+		_ = model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, nil, "")
+	}}
+	withSystemTaskRegistry(t, handler)
+	t.Cleanup(func() {
+		unblock()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, StopSystemTaskRunner(ctx))
+		systemTaskRunner.mu.Lock()
+		systemTaskRunner.cancel, systemTaskRunner.done, systemTaskRunner.stopped = nil, nil, false
+		systemTaskRunner.mu.Unlock()
+		common.IsMasterNode = oldMaster
+	})
+	first, err := model.CreateSystemTask(handler.taskType, nil, nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	StartSystemTaskRunner()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("runner did not claim settlement")
+	}
+
+	expired, stop := context.WithCancel(ctx)
+	stop()
+	require.ErrorIs(t, StopSystemTaskRunner(expired), context.Canceled)
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("runner did not cancel handler")
+	}
+	done := make(chan error, 1)
+	go func() { done <- StopSystemTaskRunner(ctx) }()
+	StartSystemTaskRunner() // A concurrent startup cannot re-enable claims.
+	select {
+	case err := <-done:
+		t.Fatalf("stop returned before settlement: %v", err)
+	default:
+	}
+	unblock()
+	require.NoError(t, <-done)
+	require.NoError(t, StopSystemTaskRunner(expired))
+	var user model.User
+	require.NoError(t, model.DB.First(&user, 1).Error)
+	assert.Equal(t, 1000, user.Quota)
+	finished, err := model.GetSystemTaskByTaskID(first.TaskID)
+	require.NoError(t, err)
+	assert.Equal(t, model.SystemTaskStatusSucceeded, finished.Status)
+	var leases int64
+	require.NoError(t, model.DB.Model(&model.SystemTaskLock{}).Where("type = ?", handler.taskType).Count(&leases).Error)
+	assert.Zero(t, leases, "the next start can run the task at once")
+	second, _, err := EnqueueSystemTask(handler.taskType, nil)
+	require.NoError(t, err)
+	StartSystemTaskRunner()
+	require.NoError(t, StopSystemTaskRunner(ctx))
+	pending, err := model.GetSystemTaskByTaskID(second.TaskID)
+	require.NoError(t, err)
+	assert.Equal(t, model.SystemTaskStatusPending, pending.Status)
 }

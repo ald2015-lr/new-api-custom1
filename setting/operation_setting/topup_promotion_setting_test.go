@@ -58,7 +58,6 @@ func TestSelectTopUpPromotionVectors(t *testing.T) {
 	cases := []struct {
 		name       string
 		now        int64
-		provider   string
 		oldUser    bool
 		used       string
 		amount     int64
@@ -68,30 +67,30 @@ func TestSelectTopUpPromotionVectors(t *testing.T) {
 		bonusQuota int
 		noConfig   bool
 	}{
-		{name: "V1 below every threshold", now: 1500, provider: "epay", oldUser: true, amount: 9, applied: "-", payRate: 1},
-		{name: "V2 disabled, not started and new-user offers skipped", now: 1500, provider: "epay", oldUser: true, amount: 10, applied: "o1", payRate: 1, bonus: 1, bonusQuota: 500000},
-		{name: "V3 new user discount beats bonus", now: 1500, provider: "epay", amount: 10, applied: "o5", payRate: 0.8},
-		{name: "V4 highest reached tier", now: 1500, provider: "epay", oldUser: true, amount: 60, applied: "o2", payRate: 1, bonus: 5, bonusQuota: 2500000},
-		{name: "V5 discount worth more", now: 1500, provider: "epay", amount: 60, applied: "o5", payRate: 0.8},
-		{name: "V6 tie with permanent: activity offer first", now: 1500, provider: "epay", oldUser: true, amount: 100, applied: "o3", payRate: 1, bonus: 12, bonusQuota: 6000000},
-		{name: "V7 threshold", now: 1500, provider: "epay", oldUser: true, amount: 150, applied: "o3", payRate: 1, bonus: 12, bonusQuota: 6000000},
-		{name: "V8 tier discount", now: 1500, provider: "epay", oldUser: true, amount: 200, applied: "o6", payRate: 0.85},
-		{name: "V9 once-only used", now: 1500, provider: "epay", oldUser: true, used: "o6", amount: 200, applied: "o3", payRate: 1, bonus: 12, bonusQuota: 6000000},
-		{name: "V10 above tier max", now: 1500, provider: "epay", oldUser: true, amount: 201, applied: "o3", payRate: 1, bonus: 12, bonusQuota: 6000000},
-		{name: "V11 permanent beats restricted on tie", now: 1500, provider: "epay", oldUser: true, amount: 300, applied: "-", payRate: 0.9},
-		{name: "V12 no permanent candidate on Stripe", now: 1500, provider: "stripe", oldUser: true, amount: 300, applied: "o9", payRate: 1, bonus: 30, bonusQuota: 15000000},
-		{name: "V13 new user discount", now: 1500, provider: "epay", amount: 300, applied: "o5", payRate: 0.8},
-		{name: "V14 tie: lower activity index", now: 1500, provider: "epay", oldUser: true, amount: 1000, applied: "o4", payRate: 1, bonus: 75, bonusQuota: 37500000},
-		{name: "V15 end exclusive, exact tie: lower offer index", now: 2000, provider: "epay", oldUser: true, amount: 1000, applied: "o11", payRate: 0.9251},
-		{name: "V16 discount excluded on Stripe", now: 2000, provider: "stripe", oldUser: true, amount: 1000, applied: "o12", payRate: 1, bonus: 74.9, bonusQuota: 37450000},
-		{name: "V17 nothing live applies", now: 2000, provider: "epay", oldUser: true, amount: 60, applied: "-", payRate: 1},
-		{name: "V18 not started", now: 999, provider: "epay", oldUser: true, amount: 60, applied: "-", payRate: 1},
-		{name: "V19 start inclusive", now: 5000, provider: "epay", oldUser: true, amount: 10, applied: "o8", payRate: 1, bonus: 100, bonusQuota: 50000000},
-		{name: "V20 Stripe skips discount", now: 1500, provider: "stripe", amount: 60, applied: "o2", payRate: 1, bonus: 5, bonusQuota: 2500000},
-		{name: "V21 legacy Stripe quote factor", now: 2000, provider: "stripe", oldUser: true, used: "o9", amount: 300, applied: "-", payRate: 0.9},
-		{name: "V22 permanent discount only", now: 2000, provider: "epay", oldUser: true, used: "o9", amount: 300, applied: "-", payRate: 0.9},
-		{name: "V23 new user discount", now: 1500, provider: "epay", amount: 200, applied: "o5", payRate: 0.8},
-		{name: "V24 nothing configured", now: 1500, provider: "epay", oldUser: true, amount: 300, applied: "-", payRate: 0.9, noConfig: true},
+		{name: "V1 below every threshold", now: 1500, oldUser: true, amount: 9, applied: "-", payRate: 1},
+		{name: "V2 disabled, not started and new-user offers skipped", now: 1500, oldUser: true, amount: 10, applied: "o1", payRate: 1, bonus: 1, bonusQuota: 500000},
+		{name: "V3 new user discount beats bonus", now: 1500, amount: 10, applied: "o5", payRate: 0.8},
+		{name: "V4 highest reached tier", now: 1500, oldUser: true, amount: 60, applied: "o2", payRate: 1, bonus: 5, bonusQuota: 2500000},
+		{name: "V5 discount worth more", now: 1500, amount: 60, applied: "o5", payRate: 0.8},
+		{name: "V6 tie with permanent: activity offer first", now: 1500, oldUser: true, amount: 100, applied: "o3", payRate: 1, bonus: 12, bonusQuota: 6000000},
+		{name: "V7 threshold", now: 1500, oldUser: true, amount: 150, applied: "o3", payRate: 1, bonus: 12, bonusQuota: 6000000},
+		{name: "V8 tier discount", now: 1500, oldUser: true, amount: 200, applied: "o6", payRate: 0.85},
+		{name: "V9 once-only used", now: 1500, oldUser: true, used: "o6", amount: 200, applied: "o3", payRate: 1, bonus: 12, bonusQuota: 6000000},
+		{name: "V10 above tier max", now: 1500, oldUser: true, amount: 201, applied: "o3", payRate: 1, bonus: 12, bonusQuota: 6000000},
+		{name: "V11 permanent beats restricted on tie", now: 1500, oldUser: true, amount: 300, applied: "-", payRate: 0.9},
+		{name: "V12 on Stripe as V11", now: 1500, oldUser: true, amount: 300, applied: "-", payRate: 0.9},
+		{name: "V13 new user discount", now: 1500, amount: 300, applied: "o5", payRate: 0.8},
+		{name: "V14 tie: lower activity index", now: 1500, oldUser: true, amount: 1000, applied: "o4", payRate: 1, bonus: 75, bonusQuota: 37500000},
+		{name: "V15 end exclusive, exact tie: lower offer index", now: 2000, oldUser: true, amount: 1000, applied: "o11", payRate: 0.9251},
+		{name: "V16 on Stripe as V15", now: 2000, oldUser: true, amount: 1000, applied: "o11", payRate: 0.9251},
+		{name: "V17 nothing live applies", now: 2000, oldUser: true, amount: 60, applied: "-", payRate: 1},
+		{name: "V18 not started", now: 999, oldUser: true, amount: 60, applied: "-", payRate: 1},
+		{name: "V19 start inclusive", now: 5000, oldUser: true, amount: 10, applied: "o8", payRate: 1, bonus: 100, bonusQuota: 50000000},
+		{name: "V20 on Stripe as V5", now: 1500, amount: 60, applied: "o5", payRate: 0.8},
+		{name: "V21 on Stripe as V22", now: 2000, oldUser: true, used: "o9", amount: 300, applied: "-", payRate: 0.9},
+		{name: "V22 permanent discount only", now: 2000, oldUser: true, used: "o9", amount: 300, applied: "-", payRate: 0.9},
+		{name: "V23 new user discount", now: 1500, amount: 200, applied: "o5", payRate: 0.8},
+		{name: "V24 nothing configured", now: 1500, oldUser: true, amount: 300, applied: "-", payRate: 0.9, noConfig: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -103,7 +102,7 @@ func TestSelectTopUpPromotionVectors(t *testing.T) {
 			if tc.noConfig {
 				list = nil
 			}
-			selection := SelectTopUpPromotion(list, tc.amount, tc.provider, tc.now, history, amountDiscount)
+			selection := SelectTopUpPromotion(list, tc.amount, tc.now, history, amountDiscount)
 			assert.Equal(t, tc.payRate, selection.PayRate)
 			assert.Equal(t, tc.bonusQuota, selection.BonusQuota())
 			if tc.applied == "-" {
@@ -127,13 +126,13 @@ func TestSelectTopUpPromotionSkipsBonusWithoutQuota(t *testing.T) {
 		{Id: "o3", Kind: TopUpPromotionKindBonus, MinAmount: 1, Bonus: 0.2},
 		{Id: "o4", Kind: TopUpPromotionKindBonus, MinAmount: 1, Bonus: 0.01},
 	}}}
-	selection := SelectTopUpPromotion(activities, 1000, "epay", 1, TopUpPromotionHistory{}, nil)
+	selection := SelectTopUpPromotion(activities, 1000, 1, TopUpPromotionHistory{}, nil)
 	require.NotNil(t, selection.Applied)
 	assert.Equal(t, "o2", selection.Applied.Offer.Id)
 	assert.Equal(t, 3, selection.BonusQuota())
 
 	activities[0].Offers = activities[0].Offers[2:]
-	selection = SelectTopUpPromotion(activities, 1000, "epay", 1, TopUpPromotionHistory{}, map[int]float64{1000: 1.2})
+	selection = SelectTopUpPromotion(activities, 1000, 1, TopUpPromotionHistory{}, map[int]float64{1000: 1.2})
 	assert.Nil(t, selection.Applied)
 	assert.Equal(t, 1.2, selection.PayRate, "a misconfigured amount_discount keeps today's factor")
 }

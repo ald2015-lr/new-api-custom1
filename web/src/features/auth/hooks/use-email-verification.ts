@@ -30,8 +30,6 @@ import { EMAIL_VERIFICATION_COUNTDOWN } from '../constants'
 import type { RegisterCaptchaParams } from '../types'
 
 interface UseEmailVerificationOptions {
-  turnstileToken?: string
-  validateTurnstile?: () => boolean
   /** Registration captcha answer sent with the request */
   captcha?: RegisterCaptchaParams
   validateCaptcha?: () => boolean
@@ -42,7 +40,10 @@ interface UseEmailVerificationOptions {
 /**
  * Hook for managing email verification code sending
  */
-export function useEmailVerification(options?: UseEmailVerificationOptions) {
+export function useEmailVerification(
+  consumeTurnstileToken: () => string | null,
+  options?: UseEmailVerificationOptions
+) {
   const [isSending, setIsSending] = useState(false)
   const {
     secondsLeft,
@@ -59,26 +60,28 @@ export function useEmailVerification(options?: UseEmailVerificationOptions) {
       return false
     }
 
-    // Validate turnstile if validation function is provided
-    if (options?.validateTurnstile && !options.validateTurnstile()) {
-      return false
-    }
     if (options?.validateCaptcha && !options.validateCaptcha()) {
       return false
     }
+    const turnstileToken = consumeTurnstileToken()
+    if (turnstileToken === null) return false
 
     setIsSending(true)
     let outcome: unknown
     try {
       const res = await sendEmailVerification(
         email,
-        options?.turnstileToken,
+        turnstileToken,
         options?.captcha
       )
       outcome = res
       if (res?.success) {
         startCountdown()
-        toast.success(i18next.t('Verification email sent'))
+        toast.success(
+          i18next.t(
+            'If this email is available for registration, we will send a verification code.'
+          )
+        )
         return true
       }
       handleServerError(

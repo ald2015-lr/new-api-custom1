@@ -130,26 +130,50 @@ type testConfigWithSlices struct {
 
 // A list is replaced as a whole or not at all: an entry does not keep the
 // members of the one that was at its index, and a list that cannot be read
-// leaves the one in force alone. A struct still merges into its defaults.
+// leaves the one in force alone.
 func TestUpdateConfigFromMap_SliceReplacement(t *testing.T) {
 	first := testRule{Name: "first", Agents: []string{"cli"}, Template: map[string]any{"temperature": 0.0}, Strict: true}
 	defaults := []testRule{first, {Name: "second"}}
-	cfg := &testConfigWithSlices{Rules: defaults, Ports: []string{"80", "443"}, Own: selfLoadingList{"old"}, Policy: first}
+	cfg := &testConfigWithSlices{Rules: defaults, Ports: []string{"80", "443"}, Own: selfLoadingList{"old"}}
 
 	require.NoError(t, UpdateConfigFromMap(cfg, map[string]string{
-		"rules":  `[{"name":"second"}]`,
-		"ports":  `[3000]`,
-		"own":    `["new"]`,
-		"policy": `{"name":"changed"}`,
+		"rules": `[{"name":"second"}]`,
+		"ports": `[3000]`,
+		"own":   `["new"]`,
 	}))
 	assert.Equal(t, []testRule{{Name: "second"}}, cfg.Rules)
 	assert.Equal(t, first, defaults[0], "the list in use before is not written to")
 	assert.Equal(t, []string{"80", "443"}, cfg.Ports)
 	assert.Equal(t, selfLoadingList{"new"}, cfg.Own)
 	assert.Same(t, &cfg.Own, selfLoaded)
-	assert.Equal(t, testRule{Name: "changed", Agents: []string{"cli"}, Template: map[string]any{"temperature": 0.0}, Strict: true}, cfg.Policy)
 
 	require.NoError(t, UpdateConfigFromMap(cfg, map[string]string{"rules": `[]`, "ports": `["8080"]`}))
 	assert.Empty(t, cfg.Rules)
 	assert.Equal(t, []string{"8080"}, cfg.Ports)
+}
+
+// What the JSON of a struct leaves out is the default the setting was
+// registered with, as after a restart, not the value in force: clearing a
+// policy with {} takes effect at once. A value that cannot be read changes
+// nothing, and the default is not written to.
+func TestUpdateConfigFromMap_StructReplacement(t *testing.T) {
+	registered := testRule{Name: "default", Agents: []string{"cli"}, Template: map[string]any{"temperature": 0.0}}
+	cfg := &testConfigWithSlices{Policy: registered}
+	manager := NewConfigManager()
+	manager.Register("test", cfg)
+	load := func(value string) testRule {
+		require.NoError(t, manager.LoadFromDB(map[string]string{"test.policy": value}))
+		return cfg.Policy
+	}
+
+	saved := load(`{"name":"saved","agents":["api","web"],"template":{"top_p":1},"strict":true}`)
+	assert.Equal(t, "saved", saved.Name)
+	assert.Equal(t, []string{"api", "web"}, saved.Agents)
+	assert.True(t, saved.Strict)
+
+	assert.Equal(t, saved, load(`{"name":"broken","strict":"yes"}`))
+	assert.Equal(t, registered, load(`{}`))
+	assert.Equal(t, testRule{Name: "changed", Agents: []string{"api"}, Template: registered.Template}, load(`{"name":"changed","agents":["api"]}`))
+	assert.Equal(t, registered, load(`{}`))
+	assert.Equal(t, []string{"api", "web"}, saved.Agents, "the value in use before is not written to")
 }

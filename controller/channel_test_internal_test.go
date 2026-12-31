@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +23,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
@@ -30,8 +34,10 @@ import (
 	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/fingerprint"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	mysqldriver "github.com/go-sql-driver/mysql"
@@ -40,6 +46,72 @@ import (
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestChannelTagPagination(t *testing.T) {
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			channels := []model.Channel{
+				{Id: 1, Tag: new("b"), Name: "hit-b", Models: "target", Group: "vip", Type: 1},
+				{Id: 2, Tag: new("a"), Name: "hit-a", Models: "target", Group: "default,vip", Type: 1},
+				{Id: 3, Tag: new("a"), Name: "sibling", Models: "other", Group: "vip", Type: 1},
+				{Id: 4, Tag: new("a"), Name: "another type", Group: "vip", Type: 2},
+				{Id: 5, Tag: new("a"), Name: "another group", Group: "default", Type: 1},
+				{Id: 6, Tag: new("0-disabled"), Name: "hit-disabled", Models: "target", Group: "vip", Type: 1, Status: common.ChannelStatusAutoDisabled},
+				{Id: 7, Tag: new("0-other"), Name: "hit-other", Models: "target", Group: "vip", Type: 2},
+				{Id: 8, Tag: new("c"), Name: "hit-c", Models: "other", Group: "vip", Type: 1},
+				{Id: 9, Tag: new(""), Name: "hit-empty", Models: "target", Group: "vip", Type: 1},
+				{Id: 10, Name: "hit-untagged", Models: "target", Group: "vip", Type: 1},
+			}
+			require.NoError(t, db.Create(&channels).Error)
+
+			const filters = "group=vip&status=enabled&type=1&sort_by=id"
+			const search = "/api/channel/search?keyword=hit&model=target&" + filters
+			const tags = search + "&tag_mode=true&page_size=1"
+			tagCounts := map[int]int{1: 3, 2: 2}
+			for _, tc := range []struct {
+				name    string
+				handler gin.HandlerFunc
+				path    string
+				total   int
+				ids     []int
+				counts  map[int]int
+			}{
+				{"list", GetAllChannels, "/api/channel/?" + filters + "&tag_mode=true&page_size=1", 3, []int{3, 2}, map[int]int{1: 6, 2: 2}},
+				{"first tag", SearchChannels, tags + "&p=1", 2, []int{3, 2}, tagCounts},
+				{"second tag", SearchChannels, tags + "&p=2", 2, []int{1}, tagCounts},
+				{"past last tag", SearchChannels, tags + "&p=3", 2, []int{}, tagCounts},
+				{"overflowing offset", SearchChannels, fmt.Sprintf("%s&tag_mode=true&page_size=2&p=%d", search, math.MaxInt), 2, []int{}, tagCounts},
+				{"no matches", SearchChannels, "/api/channel/search?tag_mode=true&keyword=missing", 0, []int{}, map[int]int{}},
+				{"sort within tags", SearchChannels, search + "&tag_mode=true&page_size=2&sort_order=asc", 2, []int{2, 3, 1}, tagCounts},
+				{"individual channels", SearchChannels, search + "&page_size=1&p=2", 4, []int{9}, map[int]int{1: 4, 2: 1}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					var result struct {
+						Success bool
+						Data    struct {
+							Total      int
+							Items      []model.Channel
+							TypeCounts map[int]int `json:"type_counts"`
+						}
+					}
+					recorder := modelManagementRequest(t, tc.handler, http.MethodGet, tc.path, nil, &result)
+					require.True(t, result.Success, recorder.Body.String())
+					assert.Equal(t, tc.total, result.Data.Total)
+					ids := make([]int, len(result.Data.Items))
+					for i, item := range result.Data.Items {
+						ids[i] = item.Id
+					}
+					assert.Equal(t, tc.ids, ids)
+					assert.Equal(t, tc.counts, result.Data.TypeCounts)
+				})
+			}
+		})
+	}
+}
 
 func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {
 	originalBaseURLs := constant.ChannelBaseURLs
@@ -66,6 +138,7 @@ func TestGetChannelDefaultBaseURLsUsesBuiltInDefaults(t *testing.T) {
 	assert.NotContains(t, response.Data, constant.ChannelTypeAzure)
 	assert.NotContains(t, response.Data, constant.ChannelTypeNewAPI)
 	assert.NotContains(t, response.Data, constant.ChannelTypeTaskPlugin)
+	assert.Equal(t, "https://opencode.ai/inference/openai", response.Data[constant.ChannelTypeOpenCode])
 }
 
 func TestValidateChannelProxy(t *testing.T) {
@@ -167,6 +240,30 @@ func TestNovelAIChannelRegistration(t *testing.T) {
 	assert.Equal(t, novelai.ModelList, models)
 }
 
+func TestOpenCodeChannelRegistration(t *testing.T) {
+	apiType, ok := common.ChannelType2APIType(constant.ChannelTypeOpenCode)
+
+	require.True(t, ok)
+	// Stored channels have the number: 64, as upstream numbers it, is NovelAI here.
+	assert.Equal(t, 65, constant.ChannelTypeOpenCode)
+	assert.Equal(t, constant.APITypeOpenCode, apiType)
+	assert.Equal(t, "OpenCode", constant.GetChannelTypeName(constant.ChannelTypeOpenCode))
+	assert.Equal(t, "https://opencode.ai/inference/openai", constant.GetChannelBaseURL(constant.ChannelTypeOpenCode))
+	assert.Equal(t, "opencode", channelOwnerName(constant.ChannelTypeOpenCode))
+	assert.Equal(t, []constant.EndpointType{
+		constant.EndpointTypeOpenAI,
+		constant.EndpointTypeOpenAIResponse,
+	}, common.GetEndpointTypesByChannelType(constant.ChannelTypeOpenCode, "deepseek-v4.1-flash"))
+	assert.Equal(t, []constant.EndpointType{
+		constant.EndpointTypeOpenAIResponse,
+	}, common.GetEndpointTypesByChannelType(constant.ChannelTypeOpenCode, "o3-pro"))
+	assert.Equal(t, []constant.EndpointType{
+		constant.EndpointTypeImageGeneration,
+		constant.EndpointTypeOpenAI,
+		constant.EndpointTypeOpenAIResponse,
+	}, common.GetEndpointTypesByChannelType(constant.ChannelTypeOpenCode, "gpt-image-2.5-sunburst"))
+}
+
 func TestResponsesCompactChannelSupport(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -180,6 +277,7 @@ func TestResponsesCompactChannelSupport(t *testing.T) {
 		{name: "Advanced Custom", channelType: constant.ChannelTypeAdvancedCustom, apiType: constant.APITypeAdvancedCustom, want: true},
 		{name: "Sub2API", channelType: constant.ChannelTypeSub2API, apiType: constant.APITypeSub2API, want: true},
 		{name: "New API", channelType: constant.ChannelTypeNewAPI, apiType: constant.APITypeNewAPI, want: true},
+		{name: "OpenCode", channelType: constant.ChannelTypeOpenCode, apiType: constant.APITypeOpenCode, want: false},
 		{name: "Anthropic", channelType: constant.ChannelTypeAnthropic, apiType: constant.APITypeAnthropic, want: false},
 	}
 
@@ -311,7 +409,7 @@ func TestMidjourneyTasksOfADeletedChannelAreRefunded(t *testing.T) {
 	require.NoError(t, db.Create(added).Error)
 	tasks := []model.Midjourney{
 		{UserId: user.Id, MjId: "gone", ChannelId: 4711, Status: "IN_PROGRESS", Progress: "10%", Quota: 700},
-		{UserId: user.Id, MjId: "running", ChannelId: added.Id, Status: "IN_PROGRESS", Progress: "10%", Quota: 50},
+		{UserId: user.Id, MjId: "running", ChannelId: added.Id, Status: "IN_PROGRESS", Progress: "10%", Quota: 50, SubmitTime: time.Now().Add(-30 * time.Minute).UnixMilli()},
 		// Its request may still be charging for it.
 		{UserId: user.Id, MjId: "submitted just now", ChannelId: 4711, Progress: "0%", Quota: 90, SubmitTime: time.Now().UnixMilli()},
 	}
@@ -363,6 +461,95 @@ func TestMidjourneyTasksOfADeletedChannelAreRefunded(t *testing.T) {
 	runMidjourneyTaskUpdateOnce(context.Background(), nil)
 	balance, _ = state()
 	assert.Equal(t, 1740, balance)
+}
+
+// The upstream answers each key of a multi-key channel only for the tasks that
+// this key submitted. All keys in one header are not even a valid request.
+func TestMidjourneyTasksArePolledWithTheKeyThatSubmittedThem(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	service.InitHttpClient()
+	require.NoError(t, db.AutoMigrate(&model.Midjourney{}, &model.Token{}, &model.Log{}))
+	user := model.User{Username: "painter", Status: common.UserStatusEnabled, Group: "default", Quota: 1000}
+	require.NoError(t, db.Create(&user).Error)
+	knownTo := map[string][]string{"key-a": {"of a"}, "key-b": {"of b", "before the update"}, "key-c": {"of a removed key"}}
+	var queries []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var query struct {
+			IDs []string `json:"ids"`
+		}
+		assert.NoError(t, common.DecodeJson(r.Body, &query))
+		key := r.Header.Get("mj-api-secret")
+		queries = append(queries, key+": "+strings.Join(query.IDs, ", "))
+		if key == "key-blocked" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		answer := []taskdto.MidjourneyDto{}
+		for _, id := range query.IDs {
+			if slices.Contains(knownTo[key], id) {
+				answer = append(answer, taskdto.MidjourneyDto{MjId: id, Status: "SUCCESS", Progress: "100%", SubmitTime: time.Now().UnixMilli()})
+			}
+		}
+		body, err := common.Marshal(answer)
+		assert.NoError(t, err)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(upstream.Close)
+	channel := &model.Channel{
+		Type: constant.ChannelTypeMidjourney, Name: "multi", Key: "key-a\nkey-blocked\nkey-b\nkey-c", Status: common.ChannelStatusEnabled, BaseURL: &upstream.URL,
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 4},
+	}
+	require.NoError(t, db.Create(channel).Error)
+	recently, longAgo := time.Now().Add(-30*time.Minute).UnixMilli(), time.Now().Add(-2*time.Hour).UnixMilli()
+	for i, task := range []model.Midjourney{
+		{MjId: "of a", ChannelKey: "key-a", SubmitTime: recently},
+		{MjId: "of b", ChannelKey: "key-b", SubmitTime: recently},
+		{MjId: "before the update", SubmitTime: recently},
+		{MjId: "of a removed key", ChannelKey: "key-removed", SubmitTime: recently},
+		{MjId: "lost", ChannelKey: "key-a", SubmitTime: longAgo},
+		{MjId: "lost before the update", SubmitTime: longAgo},
+		{MjId: "not known yet", ChannelKey: "key-a", SubmitTime: recently},
+		{MjId: "of the blocked key", ChannelKey: "key-blocked", SubmitTime: longAgo},
+	} {
+		task.UserId, task.ChannelId, task.Status, task.Progress, task.Quota = user.Id, channel.Id, "IN_PROGRESS", "10%", 1<<i
+		require.NoError(t, db.Create(&task).Error)
+	}
+
+	runMidjourneyTaskUpdateOnce(context.Background(), nil)
+
+	// A task without a key of the channel is looked for until one finds it.
+	assert.Equal(t, []string{
+		"key-a: of a, lost, not known yet, before the update, of a removed key, lost before the update",
+		"key-blocked: of the blocked key, before the update, of a removed key, lost before the update",
+		"key-b: of b, before the update, of a removed key, lost before the update",
+		"key-c: of a removed key, lost before the update",
+	}, queries)
+	var stored []model.Midjourney
+	require.NoError(t, db.Order("id").Find(&stored).Error)
+	states := make(map[string]string)
+	for _, task := range stored {
+		states[task.MjId] = strings.TrimSpace(task.Status + " " + task.FailReason)
+	}
+	const timedOut = "FAILURE Upstream task timed out (over 1 hour)"
+	assert.Equal(t, map[string]string{
+		"of a": "SUCCESS", "of b": "SUCCESS", "before the update": "SUCCESS", "of a removed key": "SUCCESS",
+		"lost": timedOut, "lost before the update": timedOut,
+		"not known yet": "IN_PROGRESS", "of the blocked key": "IN_PROGRESS",
+	}, states)
+	var balance int
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", user.Id).Pluck("quota", &balance).Error)
+	assert.Equal(t, 1000+1<<4+1<<5, balance, "the two lost tasks are refunded")
+	assert.Equal(t, "key-a", stored[0].ChannelKey, "the poll keeps the key")
+
+	for name, list := range map[string]gin.HandlerFunc{"all": GetAllMidjourney, "own": GetUserMidjourney} {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Set("id", user.Id)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/mj/?p=1&page_size=20", nil)
+		list(ctx)
+		assert.Contains(t, recorder.Body.String(), "lost before the update", name)
+		assert.NotContains(t, recorder.Body.String(), "key-", name)
+	}
 }
 
 func TestSettleTestQuotaUsesTieredBilling(t *testing.T) {
@@ -448,7 +635,7 @@ func TestSelectChannelsForAutomaticTestPassiveRecoveryOnlyUsesAutoDisabled(t *te
 		{Id: 3, Status: common.ChannelStatusManuallyDisabled},
 	}
 
-	selected := selectChannelsForAutomaticTest(channels, operation_setting.ChannelTestModePassiveRecovery)
+	selected := selectChannelsForAutomaticTest(channels, channelTestTaskPayload{Mode: operation_setting.ChannelTestModePassiveRecovery})
 
 	require.Len(t, selected, 1)
 	require.Equal(t, 2, selected[0].Id)
@@ -461,7 +648,7 @@ func TestSelectChannelsForAutomaticTestScheduledSkipsManualDisabled(t *testing.T
 		{Id: 3, Status: common.ChannelStatusManuallyDisabled},
 	}
 
-	selected := selectChannelsForAutomaticTest(channels, operation_setting.ChannelTestModeScheduledAll)
+	selected := selectChannelsForAutomaticTest(channels, channelTestTaskPayload{Mode: operation_setting.ChannelTestModeScheduledAll})
 
 	require.Len(t, selected, 2)
 	require.Equal(t, 1, selected[0].Id)
@@ -479,7 +666,7 @@ func TestSelectChannelsForAutomaticTestAutoBanOnlyUsesEligibleChannels(t *testin
 		{Id: 5, Status: common.ChannelStatusEnabled},
 	}
 
-	selected := selectChannelsForAutomaticTest(channels, operation_setting.ChannelTestModeAutoBanOnly)
+	selected := selectChannelsForAutomaticTest(channels, channelTestTaskPayload{Mode: operation_setting.ChannelTestModeAutoBanOnly})
 
 	require.Len(t, selected, 2)
 	require.Equal(t, 1, selected[0].Id)
@@ -678,10 +865,9 @@ func TestChannelTestsGoOnPastASilentUpstream(t *testing.T) {
 	}
 }
 
-// A test that stops before building its request (here an unsupported channel
-// type; in production also a failed test-user lookup on a stalled database)
-// must not reach the disable path, which used to dereference the missing
-// request context and crash the process.
+// A test that stops before its request, because the channel's type has no test
+// or because the lookup of the test user failed on a stalled database, says
+// nothing about the channel and must not disable it, however long it took.
 func TestHealthCheckIgnoresTestsThatNeverReachTheChannel(t *testing.T) {
 	originalAutoDisable := common.AutomaticDisableChannelEnabled
 	common.AutomaticDisableChannelEnabled = true
@@ -695,6 +881,8 @@ func TestHealthCheckIgnoresTestsThatNeverReachTheChannel(t *testing.T) {
 	})
 
 	assert.Equal(t, channelTestSummary{}, summary)
+	summary = applyChannelHealthCheck(channel, testResult{localErr: errors.New("record not found")}, 60_000, true, 20_000)
+	assert.Equal(t, channelTestSummary{Tested: 1, Failed: 1}, summary)
 }
 
 // A NovelAI channel test, manual or automatic, reads the account with the
@@ -1209,7 +1397,7 @@ func TestTestChannelGolden(t *testing.T) {
 				},
 				"cache_ratio": 1.0, "cache_tokens": 0.0, "completion_ratio": 4.0, "content_parts": []any{map[string]any{"key": "Model test"}},
 				"group_ratio": 1.0, "model_price": -1.0, "model_ratio": 2.5, "user_group_ratio": -1.0,
-				"request_conversion": []any{tc.conversion}, "request_path": tc.requestPath,
+				"request_conversion": []any{tc.conversion}, "request_path": tc.requestPath, "is_channel_test": true,
 			}
 			maps.Copy(wantOther, tc.wantOther)
 			assert.Equal(t, wantOther, other)
@@ -1241,7 +1429,7 @@ func TestTestChannelFailures(t *testing.T) {
 		status       int
 		reply        string
 		wantRequests int
-		wantContext  bool
+		unsupported  bool
 		wantErr      string
 		wantCode     relaytypes.ErrorCode
 		wantStatus   int
@@ -1250,7 +1438,7 @@ func TestTestChannelFailures(t *testing.T) {
 		{
 			// The upstream's status, error code and body reach the result.
 			name: "upstream 400 with a JSON error", channelType: constant.ChannelTypeOpenAI, model: "golden-chat",
-			status: http.StatusBadRequest, reply: badRequest, wantRequests: 1, wantContext: true,
+			status: http.StatusBadRequest, reply: badRequest, wantRequests: 1,
 			wantErr:  "bad response status code 400, message: golden bad request, body: " + badRequest,
 			wantCode: "golden_invalid", wantStatus: http.StatusBadRequest,
 			wantErrorLog: "channel test bad response: channel_id=%d name=golden type=1 model=golden-chat endpoint_type= status=400 " +
@@ -1258,32 +1446,31 @@ func TestTestChannelFailures(t *testing.T) {
 		},
 		{
 			name: "200 with an error member", channelType: constant.ChannelTypeOpenAI, model: "golden-chat",
-			status: http.StatusOK, reply: `{"error":{"message":"golden failure"}}`, wantRequests: 1, wantContext: true,
+			status: http.StatusOK, reply: `{"error":{"message":"golden failure"}}`, wantRequests: 1,
 			wantErr: "upstream error: golden failure", wantCode: relaytypes.ErrorCodeBadResponseBody, wantStatus: http.StatusInternalServerError,
 		},
 		{
 			name: "unpriced model", channelType: constant.ChannelTypeOpenAI, model: "golden-unpriced",
-			status: http.StatusOK, reply: chatReply, wantContext: true,
+			status: http.StatusOK, reply: chatReply,
 			wantErr: "golden-unpriced", wantCode: relaytypes.ErrorCodeModelPriceError, wantStatus: http.StatusBadRequest,
 		},
 		{
 			name: "unsupported channel type", channelType: constant.ChannelTypeSunoAPI, model: "golden-chat",
-			status: http.StatusOK, reply: chatReply,
+			status: http.StatusOK, reply: chatReply, unsupported: true,
 			wantErr: "SunoAPI channel test is not supported",
 		},
 		{
 			// The test user's lookup fails before the channel is selected.
 			name: "unknown user", channelType: constant.ChannelTypeOpenAI, model: "golden-chat", userID: user.Id + 1000,
-			status: http.StatusOK, reply: chatReply, wantRequests: 0, wantContext: false,
+			status: http.StatusOK, reply: chatReply, wantRequests: 0,
 			wantErr: "record not found",
 		},
 		{
-			// Selecting the channel fails: the error is both results, with the
-			// context.
+			// Selecting the channel fails: the error is both results.
 			name: "every key of a multi-key channel disabled", channelType: constant.ChannelTypeOpenAI, model: "golden-chat",
 			channelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling,
 				MultiKeyStatusList: map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}},
-			status: http.StatusOK, reply: chatReply, wantRequests: 0, wantContext: true,
+			status: http.StatusOK, reply: chatReply, wantRequests: 0,
 			wantErr: "no enabled keys", wantCode: relaytypes.ErrorCodeChannelNoAvailableKey, wantStatus: http.StatusInternalServerError,
 		},
 	} {
@@ -1307,7 +1494,7 @@ func TestTestChannelFailures(t *testing.T) {
 			result := testChannel(context.Background(), channel, userID, tc.model, "", false)
 
 			require.ErrorContains(t, result.localErr, tc.wantErr)
-			assert.Equal(t, tc.wantContext, result.context != nil, "reached the channel")
+			assert.Equal(t, tc.unsupported, result.unsupported)
 			assert.Len(t, requests, tc.wantRequests)
 			if tc.wantCode == "" {
 				assert.Nil(t, result.newAPIError)
@@ -2375,4 +2562,205 @@ func TestChannelTestsFeedTheModelStatus(t *testing.T) {
 	require.NoError(t, db.Model(healthOff).Update("status", common.ChannelStatusAutoDisabled).Error)
 	testChannelForHealthCheck(context.Background(), healthOff, user.Id, true, 1_000_000)
 	assert.Empty(t, perfGroupRates(t, "feed-health-off"))
+}
+
+func TestChannelTestSchedulesCarryIndependentStartTimes(t *testing.T) {
+	settings := &operation_setting.MonitorSetting{
+		AutoTestChannelEnabled: true, AutoTestChannelMinutes: 5,
+		ChannelRecoveryMinutes: 2, ChannelTestMode: operation_setting.ChannelTestModeScheduledAll,
+	}
+	channels := []*model.Channel{
+		{Id: 1, Status: common.ChannelStatusEnabled},
+		{Id: 2, Status: common.ChannelStatusAutoDisabled},
+		{Id: 3, Status: common.ChannelStatusManuallyDisabled},
+	}
+	// A legacy row has no payload or recorded start. After a long round
+	// recovery is already due when its lease is released.
+	latest := &model.SystemTask{CreatedAt: 1000, UpdatedAt: 1120}
+	for _, step := range []struct {
+		now, started int64
+		want         []*model.Channel
+	}{
+		{1120, 1130, channels[1:2]},
+		{1240, 0, nil}, // queued for ten seconds, so the next start is 1250
+		{1250, 1250, channels[1:2]},
+		{1300, 1300, channels[:1]},
+		{1370, 1370, channels[1:2]},
+		{1600, 1600, channels[:2]}, // coalesce overdue work, no catch-up loop
+	} {
+		payload, due := nextChannelTest(settings, latest, step.now)
+		require.Equal(t, step.want != nil, due, "at %d", step.now)
+		if !due {
+			continue
+		}
+		assert.Equal(t, step.want, selectChannelsForAutomaticTest(channels, payload), "at %d", step.now)
+		encoded, err := common.Marshal(payload)
+		require.NoError(t, err)
+		result, err := common.Marshal(channelTestSummary{StartedAt: step.started})
+		require.NoError(t, err)
+		latest = &model.SystemTask{CreatedAt: step.now, UpdatedAt: step.started + 30, Payload: string(encoded), Result: string(result)}
+	}
+
+	settings.ChannelTestMode = operation_setting.ChannelTestModePassiveRecovery
+	passive, due := nextChannelTest(settings, nil, 2000)
+	require.True(t, due)
+	assert.Equal(t, channels[1:2], selectChannelsForAutomaticTest(channels, passive))
+	settings.ChannelTestMode = operation_setting.ChannelTestModeAutoBanOnly
+	filtered, due := nextChannelTest(settings, latest, 1720)
+	require.True(t, due)
+	assert.Empty(t, selectChannelsForAutomaticTest(channels, filtered))
+}
+
+func TestChannelMonitorOptionsAndLegacyRunner(t *testing.T) {
+	t.Setenv("CHANNEL_TEST_ENABLED", "true")
+	t.Setenv("CHANNEL_TEST_FREQUENCY", "10")
+	current := config.GlobalConfig.Get("monitor_setting").(*operation_setting.MonitorSetting)
+	previous, options := *current, common.OptionMap
+	t.Cleanup(func() {
+		*current, common.OptionMap = previous, options
+	})
+	*current = operation_setting.MonitorSetting{
+		AutoTestChannelMinutes: 5, ChannelRecoveryMinutes: 2,
+		ChannelTestMode: operation_setting.ChannelTestModeAutoBanOnly, ChannelTestConcurrency: 10,
+	}
+	common.OptionMap = map[string]string{"monitor_setting.auto_test_channel_minutes": "5"}
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Set("role", common.RoleRootUser)
+	GetOptions(ctx)
+	var response struct {
+		Data    []model.Option                            `json:"data"`
+		Monitor operation_setting.EffectiveMonitorSetting `json:"channel_monitor"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	assert.Contains(t, response.Data, model.Option{Key: "monitor_setting.auto_test_channel_minutes", Value: "5"})
+	assert.True(t, response.Monitor.AutoTestChannelEnabled)
+	assert.Equal(t, "CHANNEL_TEST_ENABLED", response.Monitor.EnabledBy)
+	assert.Equal(t, "CHANNEL_TEST_FREQUENCY", response.Monitor.IntervalBy)
+	assert.Equal(t, 10.0, response.Monitor.AutoTestChannelMinutes)
+	assert.Equal(t, 2.0, response.Monitor.ChannelRecoveryMinutes)
+	assert.Equal(t, "auto_ban_only", response.Monitor.ChannelTestMode)
+
+	payload, due := (channelTestHandler{}).NextRun(&model.SystemTask{CreatedAt: 1000}, 1120)
+	require.True(t, due)
+	encoded, err := common.Marshal(payload)
+	require.NoError(t, err)
+	var legacy struct {
+		Mode string `json:"mode"`
+	}
+	require.NoError(t, common.Unmarshal(encoded, &legacy))
+	assert.Equal(t, "passive_recovery", legacy.Mode)
+}
+
+func TestChannelTestModelSelection(t *testing.T) {
+	channel := &model.Channel{Models: "default-model,other-model"}
+	assert.Equal(t, "default-model", resolveChannelTestModel(channel, ""))
+	channel.TestModel = new(" configured-model ")
+	assert.Equal(t, "configured-model", resolveChannelTestModel(channel, ""))
+	assert.Equal(t, "manual", resolveChannelTestModel(channel, "manual"))
+	assert.Equal(t, "gpt-4o-mini", resolveChannelTestModel(&model.Channel{}, ""))
+}
+
+func TestChannelRecoveryDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			disable, enable := common.AutomaticDisableChannelEnabled, common.AutomaticEnableChannelEnabled
+			t.Cleanup(func() {
+				common.AutomaticDisableChannelEnabled, common.AutomaticEnableChannelEnabled = disable, enable
+			})
+			common.AutomaticDisableChannelEnabled, common.AutomaticEnableChannelEnabled = true, true
+			channel := &model.Channel{Name: "probe", Type: 1, Status: common.ChannelStatusAutoDisabled, Models: "probe-a,probe-b", Group: "default", Key: "fixture-key"}
+			require.NoError(t, channel.Insert())
+			result := testResult{model: "mapped-a"}
+			slow := applyChannelHealthCheck(channel, result, 49000, false, 20000)
+			assert.Equal(t, 1, slow.Failed)
+			assert.Equal(t, []channelRecoveryFailure{{
+				ChannelID: channel.Id, Model: "mapped-a", Reason: "slow", ElapsedMS: 49000, ThresholdMS: 20000,
+			}}, slow.RecoveryFailures)
+			local := applyChannelHealthCheck(channel, testResult{localErr: fmt.Errorf("missing user")}, 1, false, 20000)
+			assert.Equal(t, 1, local.Failed)
+			assert.Zero(t, local.Succeeded)
+			common.AutomaticEnableChannelEnabled = false
+			off := applyChannelHealthCheck(channel, result, 1, false, 20000)
+			require.Len(t, off.RecoveryFailures, 1)
+			assert.Equal(t, "disabled", off.RecoveryFailures[0].Reason)
+			common.AutomaticEnableChannelEnabled = true
+			var current model.Channel
+			require.NoError(t, db.First(&current, channel.Id).Error)
+			assert.Equal(t, common.ChannelStatusAutoDisabled, current.Status)
+			ok := applyChannelHealthCheck(channel, result, 20000, false, 20000)
+			assert.Equal(t, 1, ok.Enabled)
+			assert.Empty(t, ok.RecoveryFailures)
+			require.NoError(t, db.First(&current, channel.Id).Error)
+			assert.Equal(t, common.ChannelStatusEnabled, current.Status)
+			// Simulate the operator disabling it while the last probe was in flight.
+			require.NoError(t, db.Model(&current).Update("status", common.ChannelStatusManuallyDisabled).Error)
+			stale := applyChannelHealthCheck(channel, result, 2000, false, 20000)
+			assert.Zero(t, stale.Enabled)
+			require.Len(t, stale.RecoveryFailures, 1)
+			assert.Equal(t, "unchanged", stale.RecoveryFailures[0].Reason)
+			require.NoError(t, db.First(&current, channel.Id).Error)
+			assert.Equal(t, common.ChannelStatusManuallyDisabled, current.Status)
+		})
+	}
+}
+
+func TestChannelRecoveryTaskRecordsActualProbe(t *testing.T) {
+	t.Setenv("TEST_CHANNEL_SQL_DSN", "")
+	setupChannelCreateTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}, &model.SystemTaskLock{}))
+	fetch := system_setting.GetFetchSetting()
+	previousFetch, previousRatios := *fetch, ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() {
+		*fetch = previousFetch
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios))
+	})
+	fetch.AllowPrivateIp = true
+	fetch.AllowedPorts = []string{"1-65535"}
+	service.InitHttpClient()
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-4o-mini":1,"probe":1}`))
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Model string `json:"model"`
+		}
+		assert.NoError(t, common.DecodeJson(r.Body, &request))
+		assert.Equal(t, "gpt-4o-mini", request.Model)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(524)
+		_, _ = w.Write([]byte(`{"error":{"message":"private upstream details"}}`))
+	}))
+	t.Cleanup(upstream.Close)
+	channel := model.Channel{
+		Name: "recovery", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusAutoDisabled,
+		Key: "fixture-key", BaseURL: &upstream.URL, Group: "default", Models: "probe,other",
+		ModelMapping: new(`{"probe":"gpt-4o-mini"}`),
+	}
+	require.NoError(t, channel.Insert())
+	handler := channelTestHandler{}
+	task, err := model.CreateSystemTask(handler.Type(), channelTestTaskPayload{Mode: operation_setting.ChannelTestModePassiveRecovery, Recover: true}, nil)
+	require.NoError(t, err)
+	claimed, ok, err := model.ClaimSystemTask(task.ID, task.Type, "worker", common.GetTimestamp()+60)
+	require.NoError(t, err)
+	require.True(t, ok)
+	handler.Run(t.Context(), claimed, "worker")
+	stored, err := model.GetSystemTaskByTaskID(task.TaskID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	require.Equal(t, model.SystemTaskStatusSucceeded, stored.Status, stored.Error)
+	var result channelTestSummary
+	require.NoError(t, common.UnmarshalJsonStr(stored.Result, &result))
+	assert.NotZero(t, result.StartedAt)
+	assert.Equal(t, 1, result.Failed)
+	require.Len(t, result.RecoveryFailures, 1)
+	failure := result.RecoveryFailures[0]
+	assert.Equal(t, channel.Id, failure.ChannelID)
+	assert.Equal(t, "gpt-4o-mini", failure.Model)
+	assert.Equal(t, "upstream", failure.Reason)
+	assert.Equal(t, 524, failure.StatusCode)
+	assert.NotContains(t, stored.Result, "private upstream details")
+	assert.NotContains(t, stored.Result, channel.Key)
 }

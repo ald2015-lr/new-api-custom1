@@ -42,6 +42,12 @@ type FilterDef = {
     count?: number
   }[]
   singleSelect?: boolean
+  /**
+   * Translate option labels as i18n keys. Defaults to `true`. Set `false`
+   * for user-defined values such as group names, and pass fixed labels
+   * (like "All Groups") already translated.
+   */
+  translateOptionLabels?: boolean
 }
 
 type SearchDraft = {
@@ -183,6 +189,9 @@ export function DataTableToolbar<TData>(props: DataTableToolbarProps<TData>) {
     (isSearchComposing || searchDraft.baseValue === currentSearchValue)
       ? searchDraft
       : null
+  // A draft ends when the search value under it changes. Kept, it would come
+  // back, and be searched again, once the value returns to the old one.
+  if (searchDraft && !activeSearchDraft) setSearchDraft(null)
   const searchValue = activeSearchDraft?.value ?? currentSearchValue
   const searchDebounceMs = Math.max(0, props.searchDebounceMs ?? 0)
   const debouncedSearchValue = useDebounce(searchValue, searchDebounceMs)
@@ -272,6 +281,7 @@ export function DataTableToolbar<TData>(props: DataTableToolbarProps<TData>) {
             title={filter.title}
             options={filter.options}
             singleSelect={filter.singleSelect}
+            translateOptionLabels={filter.translateOptionLabels}
           />
         )
       }),

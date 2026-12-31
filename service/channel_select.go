@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/gin-gonic/gin"
 )
 
@@ -42,7 +43,7 @@ func AppendTaskPluginIdentityFilter(c *gin.Context, pluginKey string) {
 	}
 	if c.Request != nil && c.Request.URL != nil {
 		// An ordinary request may run on a plugin channel whose relay routes serve its path.
-		filter.RequestPath = c.Request.URL.Path
+		filter.RequestPath = common.NormalizeRelayPath(c.Request.URL.Path)
 	}
 	GetChannelConstraints(c).AddFilter(filter)
 }
@@ -142,7 +143,6 @@ func (p *RetryParam) AttemptsLeft() int {
 //	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
 //	         分组B, 优先级1
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
-	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
 	// The channels this request already tried keep their priority tiers.
 	var tried []int
@@ -185,13 +185,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			priorityRetry := max(groupRetry-affinityRetryOffset, 0)
 			logger.LogDebug(param.Ctx, "Auto selecting group: %s, priorityRetry: %d", autoGroup, priorityRetry)
 
-			candidate, groupErr := model.GetRandomSatisfiedChannel(
-				autoGroup,
-				param.ModelName,
-				priorityRetry,
-				filters,
-				tried...,
-			)
+			candidate, groupErr := randomChannelWithKey(param.Ctx, autoGroup, param.ModelName, priorityRetry, tried)
 			if groupErr != nil {
 				// Remember a quota-limit refusal so it is reported if no later group has a channel.
 				var quotaErr *model.ChannelQuotaExhaustedError
@@ -245,17 +239,50 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		return nil, param.TokenGroup, lookupErr
 	}
 
-	channel, err := model.GetRandomSatisfiedChannel(
-		param.TokenGroup,
-		param.ModelName,
-		max(param.GetRetry()-affinityRetryOffset, 0),
-		filters,
-		tried...,
-	)
+	channel, err := randomChannelWithKey(param.Ctx, param.TokenGroup, param.ModelName, max(param.GetRetry()-affinityRetryOffset, 0), tried)
 	if err != nil {
 		return nil, param.TokenGroup, err
 	}
 	return channel, param.TokenGroup, nil
+}
+
+// randomChannelWithKey is model.GetRandomSatisfiedChannel without the
+// channels that have no enabled key.
+func randomChannelWithKey(c *gin.Context, group, modelName string, retry int, tried []int) (*model.Channel, error) {
+	for {
+		channel, err := model.GetRandomSatisfiedChannel(group, modelName, retry, GetChannelConstraints(c).Filters, tried...)
+		if err != nil || channel == nil || !passOverKeylessChannel(c, channel) {
+			return channel, err
+		}
+	}
+}
+
+// passOverKeylessChannel reports whether channel is a multi-key channel
+// without an enabled key, as an administrator leaves it by switching only the
+// channel on again. It can serve nothing: the request does not choose it any
+// more, and it is disabled again unless its automatic disabling is off.
+func passOverKeylessChannel(c *gin.Context, channel *model.Channel) bool {
+	if !channel.ChannelInfo.IsMultiKey {
+		return false
+	}
+	if _, enabled := channel.EnabledMultiKeys(); len(enabled) > 0 {
+		return false
+	}
+	logger.LogWarn(c, common.LogText("channel %q (#%d) is enabled but all of its keys are disabled, passing over it", channel.Name, channel.Id))
+	GetChannelConstraints(c).AddFilter(dto.ChannelFilter{Kind: dto.FilterExcludedChannel, ExcludedChannelID: channel.Id})
+	if channel.GetAutoBan() && ShouldDisableChannel(types.NewError(errors.New("no enabled keys"), types.ErrorCodeChannelNoAvailableKey)) {
+		gopool.Go(func() {
+			// This node's memory may not know yet that a key was enabled.
+			stored, err := model.GetChannelById(channel.Id, true)
+			if err != nil {
+				return
+			}
+			if _, enabled := stored.EnabledMultiKeys(); len(enabled) == 0 {
+				DisableChannel(*types.NewChannelError(channel.Id, channel.Type, channel.Name, true, "", true), model.ChannelStatusReasonAllKeysDisabled)
+			}
+		})
+	}
+	return true
 }
 
 func pinnedTaskPluginIdentities(c *gin.Context, expected string) ([]int, []string) {
@@ -358,7 +385,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		if err != nil {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusBadRequest, i18n.MsgDistributorInvalidChannelId)
 		}
-		if channel.Status != common.ChannelStatusEnabled {
+		if channel.Status != common.ChannelStatusEnabled || passOverKeylessChannel(c, channel) {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusForbidden, i18n.MsgDistributorChannelDisabled)
 		}
 		if exhausted, message := model.ChannelQuotaExhaustion(channel.Id); exhausted {
@@ -385,7 +412,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			affinityUsable := false
 			preferred, err := model.CacheGetChannel(preferredChannelID)
 			affinitySatisfied := false
-			if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled && !channelQuotaExhausted(preferred.Id) {
+			if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled && !channelQuotaExhausted(preferred.Id) && !passOverKeylessChannel(c, preferred) {
 				affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)
 			}
 			if affinitySatisfied {

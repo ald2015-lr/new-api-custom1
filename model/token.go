@@ -150,11 +150,23 @@ func (token *Token) GetIpLimits() []string {
 	return ipLimits
 }
 
-func GetAllUserTokens(userId int, startIdx int, num int) ([]*Token, error) {
-	var tokens []*Token
-	var err error
-	err = DB.Where("user_id = ?", userId).Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
-	return tokens, err
+// userTokensQuery selects the tokens of a user; status 0 is every status.
+func userTokensQuery(userId int, status int) *gorm.DB {
+	query := DB.Model(&Token{}).Where("user_id = ?", userId)
+	if status != 0 {
+		query = query.Where("status = ?", status)
+	}
+	return query
+}
+
+// GetAllUserTokens returns one page of a user's tokens and how many there are
+// with that status; status 0 is every status.
+func GetAllUserTokens(userId int, status int, startIdx int, num int) (tokens []*Token, total int64, err error) {
+	if err = userTokensQuery(userId, status).Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	err = userTokensQuery(userId, status).Order("id desc").Limit(num).Offset(startIdx).Find(&tokens).Error
+	return tokens, total, err
 }
 
 // sanitizeLikePattern 校验并清洗用户输入的 LIKE 搜索模式。
@@ -203,7 +215,7 @@ func validateLikePattern(input string) error {
 
 const searchHardLimit = 100
 
-func SearchUserTokens(userId int, keyword string, token string, offset int, limit int) (tokens []*Token, total int64, err error) {
+func SearchUserTokens(userId int, keyword string, token string, status int, offset int, limit int) (tokens []*Token, total int64, err error) {
 	// model 层强制截断
 	if limit <= 0 || limit > searchHardLimit {
 		limit = searchHardLimit
@@ -230,7 +242,7 @@ func SearchUserTokens(userId int, keyword string, token string, offset int, limi
 		}
 	}
 
-	baseQuery := DB.Model(&Token{}).Where("user_id = ?", userId)
+	baseQuery := userTokensQuery(userId, status)
 
 	// 非空才加 LIKE 条件，空则跳过（不过滤该字段）
 	if keyword != "" {

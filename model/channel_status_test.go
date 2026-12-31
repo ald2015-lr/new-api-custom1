@@ -169,6 +169,54 @@ func TestUpdateChannelStatusPersistsMultiKeyState(t *testing.T) {
 	assert.Equal(t, 1, stored.ChannelInfo.MultiKeyPollingIndex)
 }
 
+// Without the memory cache the polling cursor is stored with the key statuses.
+// A request that read the channel before a key was disabled or deleted moves
+// the cursor only: it neither brings back an older status nor uses such a key.
+func TestPollingKeyChoiceKeepsNewerKeyStatuses(t *testing.T) {
+	useScheduledChannelDatabase(t)
+	setMemoryCache(false)
+	channel := Channel{
+		Name: "polling-statuses", Key: "key-a\nkey-b\nkey-c", Status: common.ChannelStatusEnabled, Group: "default", Models: "gpt-4o",
+		ChannelInfo: ChannelInfo{
+			IsMultiKey: true, MultiKeySize: 3, MultiKeyMode: constant.MultiKeyModePolling, MultiKeyPollingIndex: 1,
+			MultiKeyStatusList: map[int]int{2: common.ChannelStatusManuallyDisabled},
+		},
+	}
+	require.NoError(t, channel.Insert())
+	read := func() *Channel {
+		selected, err := CacheGetChannel(channel.Id)
+		require.NoError(t, err)
+		return selected
+	}
+
+	early := read()
+	require.True(t, UpdateChannelStatus(channel.Id, "key-b", common.ChannelStatusAutoDisabled, "provider rejected key"))
+	key, index, keyErr := early.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	assert.Equal(t, "key-a", key)
+	assert.Zero(t, index)
+	stored := read()
+	assert.Equal(t, map[int]int{1: common.ChannelStatusAutoDisabled, 2: common.ChannelStatusManuallyDisabled}, stored.ChannelInfo.MultiKeyStatusList)
+	assert.Equal(t, "provider rejected key", stored.ChannelInfo.MultiKeyDisabledReason[1])
+	assert.Equal(t, 1, stored.ChannelInfo.MultiKeyPollingIndex)
+
+	// Deleting key-a moves the disabled keys up.
+	early = read()
+	_, err := UpdateChannelLockedAs(channel.Id, "", func(stored *Channel) error {
+		stored.Key = "key-b\nkey-c\nkey-d"
+		stored.ChannelInfo.MultiKeyStatusList = map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}
+		return nil
+	})
+	require.NoError(t, err)
+	key, index, keyErr = early.GetNextEnabledKey()
+	require.Nil(t, keyErr)
+	assert.Equal(t, "key-d", key)
+	assert.Equal(t, 2, index)
+	stored = read()
+	assert.Equal(t, map[int]int{0: common.ChannelStatusAutoDisabled, 1: common.ChannelStatusManuallyDisabled}, stored.ChannelInfo.MultiKeyStatusList)
+	assert.Zero(t, stored.ChannelInfo.MultiKeyPollingIndex)
+}
+
 // writeAfterNextChannelRead stands for another node: right after the next
 // read of the channel, before the writer under test writes, it stores the
 // columns write returns for the channel it reads.
@@ -924,4 +972,51 @@ func sortedKeys[V any](values map[string]V) []string {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+// A test that succeeds enables a channel that failing requests disabled, in the
+// database and in memory, but not one that an administrator disabled on another
+// node while the test ran. The recovery locks the row it reads, so nothing
+// changes the status after that.
+func TestRecoverAutoDisabledChannelKeepsConcurrentManualDisable(t *testing.T) {
+	setupChannelStatusTest(t)
+	setMemoryCache(true)
+	single := Channel{Name: "recovery", Key: "fixture-key", Status: common.ChannelStatusAutoDisabled, Models: "test-model", Group: "default"}
+	multi := Channel{Name: "recovery-keys", Key: "key-a\nkey-b", Status: common.ChannelStatusAutoDisabled, Models: "test-model", Group: "default",
+		ChannelInfo: ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyStatusList: map[int]int{0: common.ChannelStatusManuallyDisabled, 1: common.ChannelStatusAutoDisabled}}}
+	for _, tc := range []struct {
+		name, usingKey string
+		channel        Channel
+		disabledByHand bool
+		wantStatus     int
+	}{
+		{"disabled by hand meanwhile", "fixture-key", single, true, common.ChannelStatusManuallyDisabled},
+		{"single key", "fixture-key", single, false, common.ChannelStatusEnabled},
+		{"multi-key", "key-b", multi, false, common.ChannelStatusEnabled},
+		{"key gone", "key-c", multi, false, common.ChannelStatusAutoDisabled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channel := tc.channel
+			require.NoError(t, channel.Insert())
+			require.NoError(t, ReloadChannelCache())
+			if tc.disabledByHand {
+				require.NoError(t, DB.Model(&Channel{}).Where("id = ?", channel.Id).Update("status", common.ChannelStatusManuallyDisabled).Error)
+			}
+			enabled := tc.wantStatus == common.ChannelStatusEnabled
+			assert.Equal(t, enabled, RecoverAutoDisabledChannel(channel.Id, tc.usingKey))
+			stored, err := GetChannelById(channel.Id, true)
+			require.NoError(t, err)
+			cached, err := CacheGetChannel(channel.Id)
+			require.NoError(t, err)
+			for _, got := range []*Channel{stored, cached} {
+				assert.Equal(t, tc.wantStatus, got.Status)
+				if tc.channel.ChannelInfo.IsMultiKey && enabled {
+					assert.Equal(t, map[int]int{0: common.ChannelStatusManuallyDisabled}, got.ChannelInfo.MultiKeyStatusList)
+				}
+			}
+			var ability Ability
+			require.NoError(t, DB.First(&ability, "channel_id = ?", channel.Id).Error)
+			assert.Equal(t, enabled, ability.Enabled)
+		})
+	}
 }

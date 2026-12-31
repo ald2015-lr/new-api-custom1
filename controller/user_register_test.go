@@ -7,7 +7,10 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/middleware"
@@ -69,6 +72,7 @@ func performRegisterTestRequest(t *testing.T, router http.Handler, method string
 	request.Header.Set("User-Agent", "register-test-agent")
 	request.RemoteAddr = "203.0.113.7:4321"
 	router.ServeHTTP(recorder, request)
+	require.NoError(t, WaitForAccountEmails(t.Context()))
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 	var response registerTestResponse
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response), recorder.Body.String())
@@ -101,6 +105,13 @@ func registrationMailCode(t *testing.T, mailbox *securityMailbox, receiver strin
 	match := regexp.MustCompile(`<strong>([0-9a-f]{6})</strong>`).FindStringSubmatch(messages[len(messages)-1])
 	require.Len(t, match, 2)
 	return match[1]
+}
+
+func registrationCodeWorks(t *testing.T, email, code string) bool {
+	t.Helper()
+	works, err := model.CheckRegistrationCode(email, code)
+	require.NoError(t, err)
+	return works
 }
 
 func assertRegisterAudit(t *testing.T, user model.User, method string) {
@@ -177,7 +188,7 @@ func TestRegisterWithEmailVerificationAsksForTheCaptchaBeforeTheCode(t *testing.
 	require.NoError(t, db.Where("username = ?", "reg-email").First(&created).Error)
 	assert.Equal(t, "10001@qq.com", created.Email)
 	assertRegisterAudit(t, created, "password")
-	assert.False(t, common.VerifyCodeWithKey("10001@qq.com", code, common.EmailVerificationPurpose), "a registration code is single use")
+	assert.False(t, registrationCodeWorks(t, "10001@qq.com", code), "a registration code is single use")
 
 	common.RegisterCaptchaEnabled = false
 	response = performRegisterTestRequest(t, router, http.MethodGet, "/api/verification?email=10002@qq.com", "")
@@ -188,7 +199,7 @@ func TestRegisterWithEmailVerificationAsksForTheCaptchaBeforeTheCode(t *testing.
 // A registration code only serves password registration with email
 // verification: while registration or password registration is closed, the
 // request is refused with Register's message, while email verification is
-// off with the unavailable verification method, and nothing is mailed.
+// off with its own, and nothing is mailed.
 func TestSendEmailVerificationIsRefusedWhileRegistrationTakesNoCode(t *testing.T) {
 	setupRegisterTest(t, true, false)
 	mailbox := newSecurityMailbox(t)
@@ -200,7 +211,7 @@ func TestSendEmailVerificationIsRefusedWhileRegistrationTakesNoCode(t *testing.T
 	}{
 		{"registration closed", false, true, true, "New user registration has been disabled by administrator"},
 		{"password registration closed", true, false, true, "Password registration has been disabled by administrator, please use third-party account verification"},
-		{"email verification off", true, true, false, "This verification method is currently unavailable."},
+		{"email verification off", true, true, false, "Email verification for registration is disabled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			common.RegisterEnabled, common.PasswordRegisterEnabled, common.EmailVerificationEnabled = tc.register, tc.password, tc.verification
@@ -271,7 +282,7 @@ func TestRegisterEmailCodeIsDeletedAfterFiveWrongGuesses(t *testing.T) {
 	db := setupRegisterTest(t, true, false)
 	router := newRegisterTestRouter()
 
-	common.RegisterVerificationCodeWithKey("10003@qq.com", "a1b2c3", common.EmailVerificationPurpose)
+	require.NoError(t, model.SaveRegistrationCode("10003@qq.com", "a1b2c3"))
 	for _, input := range []string{"ffffff", "ffffff", "ffffff", "ffffff", "a1b2c", "a1b2c3d", "a1b2cg", "a1 b2c3", "１２３４５６", "   "} {
 		response := performRegisterTestRequest(t, router, http.MethodPost, "/api/user/register", registerTestBody("reg-guess", "10003@qq.com", input, ""))
 		assert.Equal(t, "Verification code is incorrect or has expired", response.MessageKey, input)
@@ -280,7 +291,7 @@ func TestRegisterEmailCodeIsDeletedAfterFiveWrongGuesses(t *testing.T) {
 	require.True(t, response.Success, "four wrong guesses and any number of inputs that cannot be a code leave the code usable: %s", response.Message)
 
 	// Wrong guesses count after the same normalisation.
-	common.RegisterVerificationCodeWithKey("10004@qq.com", "d4e5f6", common.EmailVerificationPurpose)
+	require.NoError(t, model.SaveRegistrationCode("10004@qq.com", "d4e5f6"))
 	for _, guess := range []string{"ffffff", " FFFFFF", "000000\n", "D4E5F7", "abcdef"} {
 		response = performRegisterTestRequest(t, router, http.MethodPost, "/api/user/register", registerTestBody("reg-locked", "10004@qq.com", guess, ""))
 		assert.Equal(t, "Verification code is incorrect or has expired", response.MessageKey, guess)
@@ -289,15 +300,54 @@ func TestRegisterEmailCodeIsDeletedAfterFiveWrongGuesses(t *testing.T) {
 	assert.False(t, response.Success)
 	assert.Equal(t, "Verification code is incorrect or has expired", response.MessageKey, "the fifth wrong guess deletes the code")
 	assert.Zero(t, countUsersNamed(t, db, "reg-locked"))
+}
 
-	// A password reset token is too long to guess, and wrong guesses must not
-	// let others cancel the owner's reset link.
-	common.RegisterVerificationCodeWithKey("10004@qq.com", "0123456789abcdef0123456789abcdef", common.PasswordResetPurpose)
-	for range 5 {
-		assert.False(t, common.VerifyCodeWithKey("10004@qq.com", "ffffffffffffffffffffffffffffffff", common.PasswordResetPurpose))
+// Any server of the site checks a registration code, also one that started
+// after the code was sent. Parallel requests on several servers get no more
+// guesses than one after the other, and one of them uses the code.
+func TestRegistrationCodeIsSharedByTheServersOfASite(t *testing.T) {
+	db, location := setupManageUserTestDatabase(t)
+	const email = "shared@example.org"
+	inParallel := func(call func() (bool, error)) (successes int32) {
+		var succeeded atomic.Int32
+		var servers sync.WaitGroup
+		for range 8 {
+			servers.Go(func() {
+				ok, err := call()
+				assert.NoError(t, err)
+				if ok {
+					succeeded.Add(1)
+				}
+			})
+		}
+		servers.Wait()
+		return succeeded.Load()
 	}
-	assert.True(t, common.VerifyCodeWithKey("10004@qq.com", "0123456789abcdef0123456789abcdef", common.PasswordResetPurpose))
-	common.DeleteKey("10004@qq.com", common.PasswordResetPurpose)
+
+	require.NoError(t, model.SaveRegistrationCode(email, "a1b2c3"))
+	var stored model.AuthFlow
+	require.NoError(t, db.Where("purpose = ?", model.AuthFlowPurposeRegistration).First(&stored).Error)
+	assert.NotContains(t, stored.TokenHash+stored.Payload, "shared")
+	assert.NotContains(t, stored.TokenHash+stored.Payload, "a1b2c3")
+	(&authGuardTest{location: location}).reopenDatabase(t)
+	serializeSQLiteWriters(t)
+	assert.True(t, registrationCodeWorks(t, email, "a1b2c3"))
+	assert.False(t, registrationCodeWorks(t, "other@example.org", "a1b2c3"))
+	assert.EqualValues(t, 1, inParallel(func() (bool, error) { return model.ConsumeRegistrationCode(email, "a1b2c3") }))
+	assert.False(t, registrationCodeWorks(t, email, "a1b2c3"))
+
+	require.NoError(t, model.SaveRegistrationCode(email, "0a0a0a"))
+	require.NoError(t, model.SaveRegistrationCode(email, "0b0b0b"))
+	assert.False(t, registrationCodeWorks(t, email, "0a0a0a"), "a newer code replaces the earlier one")
+	assert.Zero(t, inParallel(func() (bool, error) { return model.CheckRegistrationCode(email, "ffffff") }))
+	assert.False(t, registrationCodeWorks(t, email, "0b0b0b"), "wrong guesses end the code")
+	consumed, err := model.ConsumeRegistrationCode(email, "0b0b0b")
+	require.NoError(t, err)
+	assert.False(t, consumed)
+
+	require.NoError(t, model.SaveRegistrationCode(email, "0c0c0c"))
+	require.NoError(t, model.DB.Model(&model.AuthFlow{}).Where("purpose = ?", model.AuthFlowPurposeRegistration).Update("expires_at", time.Now().Add(-time.Second)).Error)
+	assert.False(t, registrationCodeWorks(t, email, "0c0c0c"), "expired")
 }
 
 func TestRegistrationEmailPolicyAppliesWhenTheCodeIsSentAndWhenItIsUsed(t *testing.T) {
@@ -317,16 +367,16 @@ func TestRegistrationEmailPolicyAppliesWhenTheCodeIsSentAndWhenItIsUsed(t *testi
 	mailbox.mutex.Unlock()
 
 	// A code issued before the rule changed no longer registers the address.
-	common.RegisterVerificationCodeWithKey("owneralias@qq.com", "a1b2c3", common.EmailVerificationPurpose)
+	require.NoError(t, model.SaveRegistrationCode("owneralias@qq.com", "a1b2c3"))
 	response = performRegisterTestRequest(t, router, http.MethodPost, "/api/user/register", registerTestBody("reg-alias", "owneralias@qq.com", "a1b2c3", ""))
 	assert.Equal(t, "EMAIL_ADDRESS_REJECTED", response.Code)
 	assert.Equal(t, qqNumberKey, response.MessageKey)
 	common.EmailDomainRestrictionEnabled, common.EmailDomainWhitelist = true, []string{"qq.com"}
-	common.RegisterVerificationCodeWithKey("10005@163.com", "d4e5f6", common.EmailVerificationPurpose)
+	require.NoError(t, model.SaveRegistrationCode("10005@163.com", "d4e5f6"))
 	response = performRegisterTestRequest(t, router, http.MethodPost, "/api/user/register", registerTestBody("reg-domain", "10005@163.com", "d4e5f6", ""))
 	assert.Equal(t, "EMAIL_ADDRESS_REJECTED", response.Code)
 	assert.Equal(t, "This email address is not allowed by the administrator's email policy.", response.MessageKey)
-	assert.True(t, common.VerifyCodeWithKey("10005@163.com", "d4e5f6", common.EmailVerificationPurpose), "a refused address does not spend a guess")
+	assert.True(t, registrationCodeWorks(t, "10005@163.com", "d4e5f6"), "a refused address does not spend a guess")
 	assert.Zero(t, countUsersNamed(t, db, "reg-alias")+countUsersNamed(t, db, "reg-domain"))
 
 	common.EmailQQNumericOnlyEnabled = false

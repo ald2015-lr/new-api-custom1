@@ -50,6 +50,7 @@ import {
 } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { BundledLanguage } from 'shiki'
+import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
 import {
@@ -57,6 +58,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { copyToClipboard } from '@/lib/copy-to-clipboard'
 import { cn } from '@/lib/utils'
 
 type CodeBlockProps = HTMLAttributes<HTMLDivElement> & {
@@ -652,20 +654,15 @@ export const CodeBlockCopyButton = ({
   const [isCopied, setIsCopied] = useState(false)
   const { code } = useContext(CodeBlockContext)
 
-  const copyToClipboard = async () => {
-    if (typeof window === 'undefined' || !navigator?.clipboard?.writeText) {
-      onError?.(new Error('Clipboard API not available'))
+  const copyCode = async () => {
+    if (!(await copyToClipboard(code))) {
+      toast.error(t('Failed to copy'))
+      onError?.(new Error('Failed to copy'))
       return
     }
-
-    try {
-      await navigator.clipboard.writeText(code)
-      setIsCopied(true)
-      onCopy?.()
-      setTimeout(() => setIsCopied(false), timeout)
-    } catch (error) {
-      onError?.(error as Error)
-    }
+    setIsCopied(true)
+    onCopy?.()
+    setTimeout(() => setIsCopied(false), timeout)
   }
 
   const Icon = isCopied ? CheckIcon : CopyIcon
@@ -674,7 +671,7 @@ export const CodeBlockCopyButton = ({
     <Button
       aria-label={isCopied ? t('Copied!') : t('Copy code')}
       className={cn('size-8 shrink-0', className)}
-      onClick={copyToClipboard}
+      onClick={copyCode}
       size='icon-sm'
       type='button'
       variant='ghost'

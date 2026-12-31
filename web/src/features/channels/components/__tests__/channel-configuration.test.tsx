@@ -208,6 +208,7 @@ beforeEach(() => {
         data: {
           success: true,
           data: {
+            17: 'https://dashscope.aliyuncs.com',
             22: 'https://fastgpt.server.example/api/openapi',
             24: 'https://gemini.server.example',
             43: 'https://deepseek.server.example',
@@ -351,6 +352,76 @@ test.each([
     expect(put.mock.calls[0]?.[1]).toMatchObject({ id: 42, base_url: savedUrl })
   }
 )
+
+test.each([
+  {
+    type: 17,
+    setting: '',
+    endpoint: 'https://ap-southeast-1.maas.qwencloudapi.com',
+  },
+  {
+    type: 61,
+    setting: '{"task_plugin_key":"alibaba"}',
+    endpoint: 'https://dashscope.aliyuncs.com',
+  },
+])(
+  'Alibaba channel type $type preserves a custom address and saves the selected Base URL',
+  async ({ type, setting, endpoint }) => {
+    pluginOptions = [
+      {
+        key: 'alibaba',
+        name: 'Alibaba Bailian',
+        models: ['custom-model'],
+        channelTypes: [17],
+      },
+    ]
+    editingChannel = { ...editingChannel, type, setting }
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = userEvent.setup()
+    render(<ConfigurationHarness currentRow={editingChannel} />)
+    await screen.findByDisplayValue('Existing channel')
+    const address = await screen.findByRole('combobox', { name: /^Base URL/ })
+    expect(address).toHaveValue('https://saved.example')
+    await user.click(address)
+    expect(address).toHaveAttribute('aria-expanded', 'true')
+    expect(
+      screen.getByRole('option', { name: /dashscope\.aliyuncs\.com/ })
+    ).toBeVisible()
+    expect(screen.getByRole('option', { name: /QwenCloud/ })).toBeVisible()
+    if (type === 17) {
+      await user.keyboard('{ArrowDown}{ArrowDown}{Enter}')
+    } else {
+      await user.click(
+        screen.getByRole('option', { name: /dashscope\.aliyuncs\.com/ })
+      )
+    }
+    expect(address).toHaveAttribute('aria-expanded', 'false')
+    await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+    await waitFor(() => expect(put).toHaveBeenCalled())
+    expect(put.mock.calls[0]?.[1]).toMatchObject({ type, base_url: endpoint })
+  }
+)
+
+test('a custom Alibaba endpoint stays editable after selecting a preset', async () => {
+  editingChannel.type = 17
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  const address = await screen.findByRole('combobox', { name: 'Base URL' })
+  await user.click(address)
+  await user.click(screen.getByRole('option', { name: /QwenCloud/ }))
+  await user.clear(address)
+  await user.type(address, 'https://custom.example/proxy/')
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  expect(put.mock.calls[0]?.[1]).toMatchObject({
+    base_url: 'https://custom.example/proxy',
+  })
+})
 
 test('an unavailable default URL endpoint keeps the fallback placeholder and allows saving a custom address', async () => {
   const onInternalServerError = vi.fn()
@@ -1147,6 +1218,55 @@ test('a failed creation keeps its draft and prevents duplicate submission while 
   expect(screen.getByLabelText('Name *')).toHaveValue('Video A')
 })
 
+test.each(['create', 'edit'] as const)(
+  'VolcEngine %s exposes upstream discovery and lets users select fetched models',
+  async (mode) => {
+    editingChannel.type = 45
+    const post = vi.spyOn(api, 'post').mockResolvedValue({
+      data: { success: true, data: ['upstream-model'] },
+    })
+    const user = userEvent.setup()
+    render(
+      <ConfigurationHarness
+        currentRow={mode === 'edit' ? editingChannel : undefined}
+      />
+    )
+    if (mode === 'create') {
+      await user.click(screen.getByRole('option', { name: /^VolcEngine / }))
+      fireEvent.change(screen.getByLabelText('API Key *'), {
+        target: { value: 'test-key' },
+      })
+    } else {
+      await screen.findByDisplayValue('Existing channel')
+    }
+
+    const fetch = screen.getByRole('button', { name: 'Fetch from Upstream' })
+    expect(fetch).toBeEnabled()
+    await user.click(fetch)
+    await user.click(
+      await screen.findByRole('checkbox', { name: 'upstream-model' })
+    )
+    expect(screen.getByRole('button', { name: 'upstream-model' })).toBeVisible()
+    if (mode === 'create') {
+      expect(post).toHaveBeenCalledWith(
+        '/api/channel/fetch_models',
+        expect.objectContaining({
+          type: 45,
+          key: 'test-key',
+          base_url: 'https://ark.cn-beijing.volces.com',
+        }),
+        expect.anything()
+      )
+    } else {
+      expect(api.get).toHaveBeenCalledWith(
+        '/api/channel/fetch_models/42',
+        expect.anything()
+      )
+      expect(post).not.toHaveBeenCalled()
+    }
+  }
+)
+
 test('model discovery discards a response for old credentials and retains manually selected models', async () => {
   const oldReply = deferredResponse<{
     data: { success: boolean; data: string[] }
@@ -1289,19 +1409,13 @@ test('quick options and detailed settings share changes across tabs and save the
   ).not.toBeChecked()
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  const payload = put.mock.calls[0]?.[1] as {
-    setting: string
-    settings: string
-  }
+  const payload = put.mock.calls[0]?.[1] as { setting: string }
   // Switched on and off again: nothing to change.
   expect(payload).not.toHaveProperty('auto_ban')
+  expect(payload).not.toHaveProperty('settings')
   expect(JSON.parse(payload.setting)).toMatchObject({
     pass_through_body_enabled: true,
     responses_websocket_enabled: false,
-  })
-  expect(JSON.parse(payload.settings)).toMatchObject({
-    upstream_model_update_check_enabled: true,
-    upstream_model_update_auto_sync_enabled: true,
   })
 })
 
@@ -1406,7 +1520,7 @@ test('quick options show only applicable shortcuts when the provider changes', a
   render(<ConfigurationHarness />)
   await user.click(screen.getByRole('option', { name: 'OpenAI Built-in #1' }))
   let quick = within(screen.getByRole('group', { name: 'Quick options' }))
-  expect(quick.getAllByRole('switch')).toHaveLength(5)
+  expect(quick.getAllByRole('switch')).toHaveLength(6)
   expect(
     quick.queryByRole('switch', { name: 'Force Format' })
   ).not.toBeInTheDocument()
@@ -1424,7 +1538,7 @@ test('quick options show only applicable shortcuts when the provider changes', a
   await user.click(screen.getByRole('button', { name: 'Change provider' }))
   await user.click(screen.getByRole('option', { name: /^DeepSeek / }))
   quick = within(screen.getByRole('group', { name: 'Quick options' }))
-  expect(quick.getAllByRole('switch')).toHaveLength(4)
+  expect(quick.getAllByRole('switch')).toHaveLength(5)
   expect(
     quick.queryByRole('switch', { name: 'Responses WebSocket' })
   ).not.toBeInTheDocument()
@@ -1568,7 +1682,7 @@ test('opening and reselecting an existing plugin preserves its saved configurati
   expect(screen.getByLabelText('Priority')).toHaveValue(7)
 })
 
-test('a provider plugin without a model list opens, changes provider and keeps the channel models', async () => {
+test('a provider plugin without a model list opens, and choosing it drops only the models of the provider before', async () => {
   // A manifest need not declare models; older servers send null for them.
   pluginOptions = [
     ...plugins,
@@ -1602,6 +1716,7 @@ test('a provider plugin without a model list opens, changes provider and keeps t
     name: 'Change provider',
   })
   expect(await within(providerControl).findByText('Bare Relay')).toBeVisible()
+  expect(screen.getByText('custom-model')).toBeVisible()
   await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
   expect(
     screen.getByRole('switch', { name: '/v1/chat/completions' })
@@ -1620,7 +1735,7 @@ test('a provider plugin without a model list opens, changes provider and keeps t
   await user.click(
     screen.getByRole('option', { name: 'Bare Relay Plugin bare-relay' })
   )
-  expect(screen.getByText('video-a-1')).toBeVisible()
+  expect(screen.queryByText('video-a-1')).not.toBeInTheDocument()
   expect(consoleError).not.toHaveBeenCalled()
 })
 
@@ -1919,6 +2034,10 @@ test('an OpenAI channel saved with the NovelAI settings saves its other settings
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  await user.click(
+    screen.getByRole('switch', { name: HIDE_UPSTREAM_BALANCE_ERRORS })
+  )
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
   const payload = put.mock.calls[0]?.[1] as { settings: string }
@@ -2375,10 +2494,7 @@ test('a NovelAI channel with an out-of-Anlas error of only spaces saves without 
   expect(requestTab).not.toHaveAccessibleName(/Configured/)
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  const payload = put.mock.calls[0]?.[1] as { settings: string }
-  expect(JSON.parse(payload.settings)).not.toHaveProperty(
-    'novelai_no_anlas_message'
-  )
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('settings')
 })
 
 test('a NovelAI channel with an out-of-Anlas error over 500 characters is not saved and shows the limit', async () => {
@@ -2788,6 +2904,9 @@ test('an OpenAI channel saved with a MiniMax voice mapping shows no voice mappin
   expect(
     screen.queryByRole('group', { name: MINIMAX_VOICE_MAPPING })
   ).not.toBeInTheDocument()
+  await user.click(
+    screen.getByRole('switch', { name: HIDE_UPSTREAM_BALANCE_ERRORS })
+  )
   const settings = await saveAndReadSettings(user)
   expect(settings).not.toHaveProperty('minimax_voice_mapping')
   expect(settings).toMatchObject({ future_option: { level: 2 } })
@@ -3998,7 +4117,7 @@ test('on wide screens the quick options move into the header as a compact toggle
   await screen.findByDisplayValue('Existing channel')
   const quick = screen.getByRole('group', { name: 'Quick options' })
   expect(quick.closest('[data-slot="sheet-header"]')).not.toBeNull()
-  expect(within(quick).getAllByRole('switch')).toHaveLength(5)
+  expect(within(quick).getAllByRole('switch')).toHaveLength(6)
   // Second header row: status badge and description on the left, toggles right.
   const statusRow = quick.parentElement
   if (!statusRow) throw new Error('status row missing')
@@ -4307,7 +4426,7 @@ test.each([1, 14, 24, CHANNEL_TYPE_NOVELAI])(
   }
 )
 
-test('saving a channel without touching the switch writes no upstream balance error setting', async () => {
+test('saving a channel without changing its settings leaves the stored ones alone', async () => {
   editingChannel = {
     ...editingChannel,
     settings: '{"future_option":{"level":2}}',
@@ -4320,12 +4439,7 @@ test('saving a channel without touching the switch writes no upstream balance er
   await screen.findByDisplayValue('Existing channel')
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  const payload = put.mock.calls[0]?.[1] as { settings: string }
-  const settings = JSON.parse(payload.settings)
-  expect(settings).not.toHaveProperty('upstream_quota_error_mask_enabled')
-  expect(settings).not.toHaveProperty('upstream_quota_error_message')
-  expect(settings).not.toHaveProperty('upstream_quota_error_status_code')
-  expect(settings).toMatchObject({ future_option: { level: 2 } })
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('settings')
 })
 
 test('turning the switch on marks Request & Response and saves it with a trimmed Chinese message, a custom status and the other settings intact', async () => {
@@ -4557,7 +4671,10 @@ test('a channel saved with status 0 shows the default status and saves without o
   const status = screen.getByRole('spinbutton', { name: 'Status Code' })
   expect(status).toHaveValue(null)
   expect(status).toHaveAttribute('placeholder', '403')
-
+  await user.type(
+    screen.getByRole('textbox', { name: 'Error returned to users' }),
+    'busy'
+  )
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
 
   await waitFor(() => expect(put).toHaveBeenCalled())
@@ -4657,8 +4774,9 @@ async function saveAndReadSettings(
     .mockResolvedValue({ data: { success: true } })
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  const payload = put.mock.calls[0]?.[1] as { settings: string }
-  return JSON.parse(payload.settings)
+  const payload = put.mock.calls[0]?.[1] as { settings?: string }
+  // Settings that the form did not change are not sent and stay as stored.
+  return JSON.parse(payload.settings ?? editingChannel.settings ?? '{}')
 }
 
 test.each([1, 41, CHANNEL_TYPE_NOVELAI])(
@@ -5123,6 +5241,7 @@ test('a saved table with the default rows in another order and letter case count
   expect(within(limits).getByLabelText('Model #1')).toHaveValue(
     'DEEP-RESEARCH-PRO-PREVIEW-12-2025'
   )
+  await user.click(screen.getByRole('switch', { name: HIDE_FREE_TIER_ERRORS }))
   const settings = await saveAndReadSettings(user)
   expect(settings).not.toHaveProperty('gemini_free_key_model_limits')
 })
@@ -5249,6 +5368,10 @@ test('an OpenAI channel saved with free key settings, even ones a Gemini channel
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
+  await user.click(
+    screen.getByRole('switch', { name: HIDE_UPSTREAM_BALANCE_ERRORS })
+  )
   const settings = await saveAndReadSettings(user)
   expect(freeKeySettingsOf(settings)).toEqual({})
   expect(settings).toMatchObject({ future_option: { level: 2 } })
@@ -5548,6 +5671,29 @@ test('the free key usage dialog shows each key and model in local time with why 
   } finally {
     process.env.TZ = timeZone
   }
+})
+
+test('the free key usage dialog shows only the limits when the server leaves the used amounts out', async () => {
+  const [key] = FREE_KEY_USAGE.keys
+  const models = key.models.map((model) => ({
+    ...model,
+    rpm_used: undefined,
+    tpm_used: undefined,
+    rpd_used: undefined,
+  }))
+  const { dialog } = await openFreeKeyUsage({
+    success: true,
+    data: { ...FREE_KEY_USAGE, keys: [{ ...key, models }] },
+  })
+
+  const first = await within(dialog).findByRole('region', { name: 'Key #1' })
+  const rows = within(first).getAllByRole('row')
+  expect(rows[1]).toHaveTextContent('Limit 5')
+  expect(rows[1]).toHaveTextContent('Limit 250,000')
+  expect(rows[1]).not.toHaveTextContent('/')
+  expect(rows[2]).toHaveTextContent('Per-minute limit')
+  expect(rows[4]).toHaveTextContent('Unlimited')
+  expect(rows[4]).toHaveTextContent('Available')
 })
 
 test('the free key usage dialog explains a mode not saved as on yet', async () => {
@@ -6587,6 +6733,9 @@ test('settings this console does not accept are dropped on load and not saved ba
     settings:
       '{"moderation_rule_presets":["gone","en-reveal-cot"],"moderation_categories":["x"],"moderation_max_chars":"x","moderation_rules":{}}',
   })
+  await user.click(
+    screen.getByRole('switch', { name: HIDE_UPSTREAM_BALANCE_ERRORS })
+  )
   const settings = await saveAndReadSettings(user)
   expect(moderationSettingsOf(settings)).toEqual({
     moderation_rule_presets: ['en-reveal-cot'],
@@ -6741,6 +6890,57 @@ test('a login plugin saves without a key, then logs in on the new channel', asyn
   ).not.toBeInTheDocument()
   await waitFor(() =>
     expect(dialog.contains(document.activeElement)).toBe(true)
+  )
+})
+
+test('a login plugin without static models saves with empty models, clears stale plugin models on switch, and opens login', async () => {
+  const dynamicLoginPlugin: TaskPluginOption = {
+    ...loginPlugin,
+    key: 'acct-dynamic',
+    name: 'Dynamic Account Plugin',
+    models: [],
+  }
+  pluginOptions = [...plugins, loginPlugin, dynamicLoginPlugin]
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/channel/') {
+      return { data: { success: true, message: '', data: { ids: [88] } } }
+    }
+    if (url === '/api/channel/88/plugin_login') return redirectStart
+    throw new Error(`Unexpected POST ${url}`)
+  })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness />)
+  // Pick a plugin with static models first, then switch to one without models;
+  // the previous plugin's auto-filled models must not carry over.
+  await user.click(
+    await screen.findByRole('option', { name: /^Account Plugin Plugin/ })
+  )
+  await user.click(screen.getByRole('button', { name: 'Change provider' }))
+  await user.click(
+    await screen.findByRole('option', {
+      name: /^Dynamic Account Plugin Plugin/,
+    })
+  )
+
+  await user.click(screen.getByRole('button', { name: 'Save and log in' }))
+  const dialog = await screen.findByRole('dialog', {
+    name: 'Log in to Dynamic Account Plugin',
+  })
+  expect(dialog).toBeVisible()
+  expect(post).toHaveBeenNthCalledWith(
+    1,
+    '/api/channel/',
+    expect.objectContaining({
+      mode: 'single',
+      channel: expect.objectContaining({ type: 61, key: null, models: null }),
+    }),
+    expect.anything()
+  )
+  expect(post).toHaveBeenNthCalledWith(
+    2,
+    '/api/channel/88/plugin_login',
+    { key_index: null },
+    expect.anything()
   )
 })
 

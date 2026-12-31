@@ -146,6 +146,23 @@ func productionPluginRouteHandlers(generation *jsplugin.RoutingGeneration, group
 			c.Writer.Status(),
 		)
 	}
+	// Plugin routes answer per API key, and a presenter can set no cache
+	// header (pluginkit/v1.md: __headers carries only Location and
+	// Retry-After), so every response, the credential refusals included,
+	// carries the private-response headers.
+	if binding.Route.Type == jsplugin.RouteTypeRead {
+		// A read submits nothing, so like a query it does not count against
+		// the key's own limit.
+		return []gin.HandlerFunc{
+			pinRoute,
+			middleware.NoSharedCache(),
+			middleware.NativeReadCredential(binding.Route.AuthHeader),
+			middleware.TokenAuth(),
+			middleware.SystemPerformanceCheck(),
+			middleware.ModelRequestRateLimit(),
+			controller.ReadPluginResource,
+		}
+	}
 	// On a path that only submits, the key's own limit comes first, as on the
 	// other relay routes: what it refuses must not use up the site's limit,
 	// which all keys of the user share. A path that also takes queries tells
@@ -157,10 +174,6 @@ func productionPluginRouteHandlers(generation *jsplugin.RoutingGeneration, group
 	}) {
 		limits = []gin.HandlerFunc{middleware.ModelRequestRateLimit(), middleware.PrepareTaskPluginRoute(), middleware.TokenRateLimit()}
 	}
-	// Plugin routes answer per API key, and a presenter can set no cache
-	// header (pluginkit/v1.md: __headers carries only Location and
-	// Retry-After), so every response, the credential refusals included,
-	// carries the private-response headers.
 	return []gin.HandlerFunc{
 		pinRoute,
 		middleware.NoSharedCache(),
@@ -510,6 +523,8 @@ func (d *pluginRouteDispatcher) handOffNativeTaskQuery(c *gin.Context) {
 	for _, binding := range jsplugin.PluginRouteBindings(plugin) {
 		route := binding.Route
 		switch {
+		case route.Type == jsplugin.RouteTypeRead:
+			continue
 		case route.Type != jsplugin.RouteTypeQuery:
 			submittedNatively = submittedNatively || routePatternsIntersect(route.Path, task.PrivateData.Execution.RequestPath)
 		case route.Method == c.Request.Method && routePatternsIntersect(route.Path, c.Request.URL.Path):

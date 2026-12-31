@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -391,25 +390,13 @@ func TestAdvancedCustomMatchPathForModelRegexRules(t *testing.T) {
 	assert.Equal(t, advancedCustomConverterNone, fallbackRoute.Converter)
 }
 
-func TestAdvancedCustomRouteModelRegexRulesAreCachedCompiled(t *testing.T) {
-	require.True(t, matchAdvancedCustomRouteModelRule("re:^cache-probe-", "cache-probe-model"))
-
-	cached, ok := advancedCustomModelRegexCache.Load("^cache-probe-")
-	require.True(t, ok)
-	require.NotNil(t, cached)
-	_, isRegexp := cached.(*regexp.Regexp)
-	require.True(t, isRegexp)
-
-	// Invalid patterns never match and are cached as nil so they are not recompiled.
-	require.False(t, matchAdvancedCustomRouteModelRule("re:(", "anything"))
-	cached, ok = advancedCustomModelRegexCache.Load("(")
-	require.True(t, ok)
-	re, _ := cached.(*regexp.Regexp)
-	require.Nil(t, re)
-
-	// Cached entries keep matching correctly on subsequent calls.
-	require.True(t, matchAdvancedCustomRouteModelRule("re:^cache-probe-", "cache-probe-other"))
-	require.False(t, matchAdvancedCustomRouteModelRule("re:^cache-probe-", "other-model"))
+func TestAdvancedCustomRouteAcceptsUnnormalizedModelRules(t *testing.T) {
+	route := AdvancedCustomRoute{Models: []string{" ", "re:(", " re:^gpt- ", " exact "}}
+	assert.True(t, route.AcceptsModel(" gpt-4o "))
+	assert.True(t, route.AcceptsModel("exact"))
+	assert.False(t, route.AcceptsModel("other-model"))
+	assert.False(t, route.AcceptsModel("re:("))
+	assert.True(t, (AdvancedCustomRoute{Models: []string{" "}}).AcceptsModel("other-model"))
 }
 
 func TestAdvancedCustomMatchPathForModelExactRuleDoesNotMatchPrefix(t *testing.T) {
@@ -1221,4 +1208,17 @@ func TestModerationRulePresetsAreValid(t *testing.T) {
 	presets[0].Hints[0] = "x"
 	assert.NotEqual(t, "x", ModerationRulePresets()[0].Pattern)
 	assert.Equal(t, "chain", ModerationRulePresets()[0].Hints[0])
+}
+
+func TestAdvancedCustomVideoRouteReportsOpenAIVideoEndpoint(t *testing.T) {
+	config := &AdvancedCustomConfig{
+		Routes: []AdvancedCustomRoute{
+			{
+				IncomingPath: "/v1/videos",
+				UpstreamPath: "/v1/videos",
+			},
+		},
+	}
+	require.NoError(t, config.Validate())
+	assert.Equal(t, []types.EndpointType{types.EndpointTypeOpenAIVideo}, config.SupportedEndpointTypesForModel("seedance-1-pro"))
 }

@@ -23,6 +23,10 @@ const (
 	// omittedBase64Length is how many characters of base64 text in a row are an
 	// image, audio or a file, and not text.
 	omittedBase64Length = 1024
+	// wrappedBase64Line is how many characters of base64 text a line needs to go on
+	// in the next one. Encoders break lines after 64 or 76; a list of words must
+	// not look like one text.
+	wrappedBase64Line = 60
 )
 
 const (
@@ -58,7 +62,8 @@ var (
 
 // mediaFreeText keeps the first limit bytes of the text written to it, however it
 // is divided, with a note in place of each long run of base64 text. The runs may
-// have the escapes of JSON in them, such as \/. Without lower and upper case
+// have the escapes of JSON in them, such as \/, and line breaks after full lines
+// (wrappedBase64Line), as those of MIME have. Without lower and upper case
 // letters and digits a run stays: it is a line of dashes or a number in
 // hexadecimal, but no image.
 type mediaFreeText struct {
@@ -69,7 +74,9 @@ type mediaFreeText struct {
 
 	run      []byte // the base64 text at the end that may still become long, as it came
 	escape   []byte // the escape at the end that is not complete
-	length   int64  // how many characters run or the omitted text has
+	length   int64  // how many characters run or the omitted text has, without line breaks
+	line     int64  // those since the last line break
+	broken   bool   // it ends with the \r that a \n may follow
 	classes  uint8  // those in run
 	omitting bool
 }
@@ -98,6 +105,8 @@ func (t *mediaFreeText) Write(data []byte) (int, error) {
 			t.escape = append(t.escape, rest[0])
 			n = 1
 		case rest[0] == '=' && t.omitting:
+			t.line, n = 0, 1
+		case t.breakLine(rest[0], rest[:1]):
 			n = 1
 		default:
 			t.endRun()
@@ -110,9 +119,24 @@ func (t *mediaFreeText) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
+// breakLine adds a character, which came as raw, to the run and reports whether
+// it could: it is a line break after a full line of base64 text.
+func (t *mediaFreeText) breakLine(char byte, raw []byte) bool {
+	full := t.line >= wrappedBase64Line
+	if !(char == '\r' && full || char == '\n' && (full || t.broken)) {
+		return false
+	}
+	t.line, t.broken = 0, char == '\r'
+	if !t.omitting {
+		t.run = append(t.run, raw...)
+	}
+	return true
+}
+
 // addBase64 adds length characters of base64 text, which came as raw.
 func (t *mediaFreeText) addBase64(raw []byte, length int, classes uint8) {
 	t.length += int64(length)
+	t.line, t.broken = t.line+int64(length), false
 	if t.omitting {
 		return
 	}
@@ -129,7 +153,7 @@ func (t *mediaFreeText) addBase64(raw []byte, length int, classes uint8) {
 }
 
 // endEscape goes on once the escape is complete. One that stands for a character
-// of base64 text belongs to the run.
+// of base64 text, or for a line break in it, belongs to the run.
 func (t *mediaFreeText) endEscape() {
 	unicode := t.escape[1] == 'u'
 	if unicode && len(t.escape) < len(`\u002F`) {
@@ -140,12 +164,21 @@ func (t *mediaFreeText) endEscape() {
 		if code, err := strconv.ParseUint(string(t.escape[2:]), 16, 8); err == nil {
 			char = byte(code)
 		}
-	} else if t.escape[1] == '/' {
-		char = '/'
+	} else {
+		switch t.escape[1] {
+		case '/':
+			char = '/'
+		case 'n':
+			char = '\n'
+		case 'r':
+			char = '\r'
+		}
 	}
 	if class := base64Classes[char]; class != 0 {
 		t.addBase64(t.escape, 1, class)
-	} else if char != '=' || !t.omitting {
+	} else if char == '=' && t.omitting {
+		t.line = 0
+	} else if !t.breakLine(char, t.escape) {
 		t.endRun()
 		t.keep(t.escape)
 	}
@@ -158,7 +191,7 @@ func (t *mediaFreeText) endRun() {
 	} else {
 		t.keep(t.run)
 	}
-	t.run, t.length, t.classes, t.omitting = t.run[:0], 0, 0, false
+	t.run, t.length, t.line, t.broken, t.classes, t.omitting = t.run[:0], 0, 0, false, 0, false
 }
 
 func (t *mediaFreeText) keep(data []byte) {

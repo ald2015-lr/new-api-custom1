@@ -125,3 +125,95 @@ describe('model details image code sample', () => {
     }
   )
 })
+
+// The gateway does not tell visitors its limits, so the page has none to show.
+it('shows no per-minute or per-day limits for a model', () => {
+  render(<ModelDetailsApi model={imageModel} endpointMap={endpointMap} />)
+
+  expect(screen.getByText('Supported parameters')).toBeInTheDocument()
+  expect(screen.queryByText('Rate limits')).not.toBeInTheDocument()
+  for (const name of ['RPM', 'TPM', 'RPD']) {
+    expect(screen.queryByRole('columnheader', { name })).not.toBeInTheDocument()
+  }
+})
+
+const geminiModel: PricingModel = {
+  ...imageModel,
+  model_name: 'gemini-2.5-pro',
+  vendor_name: 'Google',
+  tags: '',
+  supported_endpoint_types: ['gemini'],
+}
+
+const rerankModel: PricingModel = {
+  ...imageModel,
+  model_name: 'jina-reranker-v2',
+  vendor_name: 'Jina',
+  tags: '',
+  supported_endpoint_types: ['jina-rerank'],
+}
+
+async function copySample(model: PricingModel, path: string, tab: string) {
+  const user = userEvent.setup()
+  render(
+    <ModelDetailsApi
+      model={model}
+      endpointMap={{
+        [model.supported_endpoint_types?.[0] ?? '']: { path, method: 'POST' },
+      }}
+    />
+  )
+  await user.click(screen.getByRole('tab', { name: tab }))
+  await user.click(await screen.findByRole('button', { name: 'Copy code' }))
+  return navigator.clipboard.readText()
+}
+
+// A key inside single quotes is sent as written, and an SDK without a base URL
+// sends the user's key to Google.
+describe('model details Gemini code sample', () => {
+  const url =
+    'https://gateway.example.com/v1beta/models/gemini-2.5-pro:generateContent'
+
+  it.each([
+    ['cURL', url, '"x-goog-api-key: $NEW_API_KEY"'],
+    ['JavaScript', url, `'x-goog-api-key': process.env.NEW_API_KEY,`],
+    [
+      'Python',
+      'http_options={"base_url": "https://gateway.example.com"}',
+      'api_key="<YOUR_API_KEY>"',
+    ],
+    [
+      'TypeScript',
+      `httpOptions: { baseUrl: 'https://gateway.example.com' }`,
+      'apiKey: process.env.NEW_API_KEY',
+    ],
+  ])(
+    'the copied %s sample sends the key of this site to this site',
+    async (tab, target, key) => {
+      const code = await copySample(
+        geminiModel,
+        '/v1beta/models/{model}:generateContent',
+        tab
+      )
+
+      expect(code).toContain(target)
+      expect(code).toContain(key)
+      expect(code).not.toContain('?key=')
+    }
+  )
+})
+
+describe('model details rerank code sample', () => {
+  it.each(['cURL', 'Python', 'TypeScript', 'JavaScript'])(
+    'the copied %s sample sends a query and documents',
+    async (tab) => {
+      const code = await copySample(rerankModel, '/v1/rerank', tab)
+
+      expect(code).toContain('https://gateway.example.com/v1/rerank')
+      expect(code).toContain('jina-reranker-v2')
+      expect(code).toMatch(/\bquery"?: /)
+      expect(code).toMatch(/\bdocuments"?: \[/)
+      expect(code).not.toMatch(/\binput"?[:=]|embeddings/)
+    }
+  )
+})

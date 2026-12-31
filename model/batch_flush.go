@@ -1,6 +1,7 @@
 package model
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -26,255 +27,194 @@ const (
 	answerLimit  = 3 * time.Second
 )
 
-// batchFlushMu runs one flush of the batched deltas at a time, so a flush
-// returns only after a flush the updater had already started has written its
-// deltas too.
-var batchFlushMu sync.Mutex
-
-// batchFlushRow is what one flush writes to one row of the database.
-type batchFlushRow struct {
-	kind  int // BatchUpdateTypeTokenQuota, BatchUpdateTypeChannelUsedQuota, or BatchUpdateTypeUserQuota for all stores of a user
-	id    int
-	value int
-	user  batchedUserDeltas
-	sent  bool // its statement may have reached the database; guarded by batchFlushUnfinishedMu
+// batchWrite is what one flush writes to one row of the database.
+type batchWrite struct {
+	batchRow
+	delta batchDelta
+	sent  bool // its statement may have reached the database; guarded by batchUpdateMu
 }
 
-// batchFlushUnfinished holds the rows taken out of the stores and not yet
-// written, put back or logged. An exit in the middle of a flush logs them. Its
-// lock is taken before those of the stores.
-var (
-	batchFlushUnfinished   = map[*batchFlushRow]struct{}{}
-	batchFlushUnfinishedMu sync.Mutex
-)
-
-// FlushBatchUpdates writes every batched delta to the database now, as the
-// next periodic flush would.
-func FlushBatchUpdates() {
-	batchUpdate()
-}
-
-// batchUpdate writes the batched deltas, each row in one statement: the users
-// first, because their rows hold the money, then the tokens and the channels.
-// Statements for different rows cannot deadlock, since each one locks its row
-// only.
-func batchUpdate() {
-	batchFlushMu.Lock()
-	defer batchFlushMu.Unlock()
-	batchFlushUnfinishedMu.Lock()
-	rows := takeBatchedRowsLocked()
-	batchFlushUnfinishedMu.Unlock()
-	if len(rows) == 0 {
-		return
+// FlushBatchUpdates writes every queued delta to the database now, each row in
+// one statement: the users first, because their rows hold the money, then the
+// tokens and the channels. Statements for different rows cannot deadlock, since
+// each one locks its row only. A flush that runs already does not hold it up.
+// The error is that of the rows it did not write, which are logged.
+func FlushBatchUpdates() error {
+	batchUpdateMu.Lock()
+	writes := takeBatchLocked()
+	batchUpdateMu.Unlock()
+	if len(writes) == 0 {
+		return nil
 	}
 	common.SysLog(common.LogText("batch update started"))
-	writeBatchFlushRows(rows)
+	err := writeBatch(writes)
 	common.SysLog(common.LogText("batch update finished"))
+	return err
 }
 
-// takeBatchedRowsLocked empties every store under all locks (ascending order),
-// so a wallet quota delta and its usage delta can never be split across two
-// flushes. The caller holds batchFlushUnfinishedMu.
-func takeBatchedRowsLocked() []*batchFlushRow {
-	stores := make([]map[int]int, BatchUpdateTypeCount)
-	for i := range BatchUpdateTypeCount {
-		batchUpdateLocks[i].Lock()
-	}
-	for i := range BatchUpdateTypeCount {
-		stores[i] = batchUpdateStores[i]
-		batchUpdateStores[i] = make(map[int]int)
-	}
-	for i := BatchUpdateTypeCount - 1; i >= 0; i-- {
-		batchUpdateLocks[i].Unlock()
-	}
-	userIDs := map[int]struct{}{}
-	for _, type_ := range batchedUserStores {
-		for id := range stores[type_] {
-			userIDs[id] = struct{}{}
-		}
-	}
-	rows := make([]*batchFlushRow, 0, len(userIDs)+len(stores[BatchUpdateTypeTokenQuota])+len(stores[BatchUpdateTypeChannelUsedQuota]))
-	for _, id := range slices.Sorted(maps.Keys(userIDs)) {
-		if deltas := userDeltasOf(stores, id); deltas != (batchedUserDeltas{}) {
-			rows = append(rows, &batchFlushRow{kind: BatchUpdateTypeUserQuota, id: id, user: deltas})
-		}
-	}
-	for _, type_ := range []int{BatchUpdateTypeTokenQuota, BatchUpdateTypeChannelUsedQuota} {
-		for id, value := range stores[type_] {
-			rows = append(rows, &batchFlushRow{kind: type_, id: id, value: value})
-		}
-	}
+// takeBatchLocked moves the whole queue to writingBatch. The caller holds
+// batchUpdateMu.
+func takeBatchLocked() []*batchWrite {
+	rows := slices.SortedFunc(maps.Keys(batchUpdateStores), func(a, b batchRow) int {
+		return cmp.Or(cmp.Compare(a.kind, b.kind), cmp.Compare(a.id, b.id))
+	})
+	writes := make([]*batchWrite, 0, len(rows))
 	for _, row := range rows {
-		batchFlushUnfinished[row] = struct{}{}
+		if write := takeBatchRowLocked(row); write != nil {
+			writes = append(writes, write)
+		}
 	}
-	return rows
+	return writes
 }
 
-// batchedUserStores are the stores keyed by user id, in ascending lock order.
-var batchedUserStores = []int{
-	BatchUpdateTypeUserQuota, BatchUpdateTypeUsedQuota, BatchUpdateTypeRequestCount,
-	BatchUpdateTypeWalletSpent, BatchUpdateTypeWalletUse, BatchUpdateTypeWalletRefund, BatchUpdateTypeWalletRefundAt,
-}
-
-func userDeltasOf(stores []map[int]int, id int) batchedUserDeltas {
-	return batchedUserDeltas{
-		quota:        stores[BatchUpdateTypeUserQuota][id],
-		usedQuota:    stores[BatchUpdateTypeUsedQuota][id],
-		requestCount: stores[BatchUpdateTypeRequestCount][id],
-		walletSpent:  stores[BatchUpdateTypeWalletSpent][id],
-		walletUses:   stores[BatchUpdateTypeWalletUse][id],
-		refund:       stores[BatchUpdateTypeWalletRefund][id],
-		refundAt:     stores[BatchUpdateTypeWalletRefundAt][id],
+// takeBatchRowLocked moves what is queued for one row to writingBatch. It
+// returns nil when there is nothing to write.
+func takeBatchRowLocked(row batchRow) *batchWrite {
+	delta, queued := batchUpdateStores[row]
+	delete(batchUpdateStores, row)
+	if !queued || row.kind == BatchUpdateTypeUserQuota && delta == (batchDelta{}) {
+		return nil
 	}
+	write := &batchWrite{batchRow: row, delta: delta}
+	if writingBatch == nil {
+		writingBatch = make(map[*batchWrite]struct{})
+	}
+	writingBatch[write] = struct{}{}
+	batchGeneration++
+	return write
 }
 
-// flushUserBatchedDeltas writes this process's batched deltas of one user now,
+// flushUserBatchedDeltas writes this process's queued deltas of one user now,
 // exactly as the next batch flush would. A wallet grant calls it before its
 // transaction, so wallet usage this node queued before the grant is settled
-// before the grant exists. The caller must not hold a transaction.
+// before the grant exists. That holds for usage a flush is just writing, too: it
+// waits for that, for as long as a database that answers takes. The caller must
+// not hold a transaction.
 func flushUserBatchedDeltas(userId int) {
 	if !common.BatchUpdateEnabled {
 		return
 	}
-	batchFlushUnfinishedMu.Lock()
-	lockBatchedUserStores()
-	row := &batchFlushRow{kind: BatchUpdateTypeUserQuota, id: userId, user: userDeltasOf(batchUpdateStores, userId)}
-	for _, type_ := range batchedUserStores {
-		delete(batchUpdateStores[type_], userId)
+	for deadline := time.Now().Add(connectLimit); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if _, writing, _ := batchedUserQuota(userId); !writing {
+			break
+		}
 	}
-	unlockBatchedUserStores()
-	queued := row.user != (batchedUserDeltas{})
-	if queued {
-		batchFlushUnfinished[row] = struct{}{}
-	}
-	batchFlushUnfinishedMu.Unlock()
-	if queued {
-		writeBatchFlushRows([]*batchFlushRow{row})
+	batchUpdateMu.Lock()
+	write := takeBatchRowLocked(batchRow{BatchUpdateTypeUserQuota, userId})
+	batchUpdateMu.Unlock()
+	if write != nil {
+		_ = writeBatch([]*batchWrite{write})
 	}
 }
 
-func lockBatchedUserStores() {
-	for _, type_ := range batchedUserStores {
-		batchUpdateLocks[type_].Lock()
+// batchedUserQuota returns the balance change of a user that waits for the next
+// flush, and whether a flush is writing one now. generation is another one
+// after each flush that has begun.
+func batchedUserQuota(userId int) (queued int, writing bool, generation uint64) {
+	row := batchRow{BatchUpdateTypeUserQuota, userId}
+	batchUpdateMu.Lock()
+	defer batchUpdateMu.Unlock()
+	for write := range writingBatch {
+		writing = writing || write.batchRow == row && write.delta.quota != 0
 	}
-}
-
-func unlockBatchedUserStores() {
-	for _, type_ := range slices.Backward(batchedUserStores) {
-		batchUpdateLocks[type_].Unlock()
-	}
+	return batchUpdateStores[row].quota, writing, batchGeneration
 }
 
 // errBatchFlushEnded is the error of a row that the exit has logged before its
 // statement was sent.
 var errBatchFlushEnded = errors.New("the server stopped before the row was written")
 
-// startBatchFlushRow marks a row whose statement is sent now.
-func startBatchFlushRow(row *batchFlushRow) error {
-	batchFlushUnfinishedMu.Lock()
-	defer batchFlushUnfinishedMu.Unlock()
-	if _, unfinished := batchFlushUnfinished[row]; !unfinished {
+// start marks a row whose statement is sent now.
+func (w *batchWrite) start() error {
+	batchUpdateMu.Lock()
+	defer batchUpdateMu.Unlock()
+	if _, open := writingBatch[w]; !open {
 		return errBatchFlushEnded
 	}
-	row.sent = true
+	w.sent = true
 	return nil
 }
 
-// finishBatchFlushRow ends the flush of a row, whose deltas go back to the
-// stores when putBack is set. Rows an exit has already logged stay out.
-func finishBatchFlushRow(row *batchFlushRow, putBack bool) {
-	batchFlushUnfinishedMu.Lock()
-	defer batchFlushUnfinishedMu.Unlock()
-	if _, unfinished := batchFlushUnfinished[row]; !unfinished {
+// finish ends the write of a row, whose deltas go back to the queue when
+// putBack is set. Rows an exit has already logged stay out.
+func (w *batchWrite) finish(putBack bool) {
+	batchUpdateMu.Lock()
+	defer batchUpdateMu.Unlock()
+	if _, open := writingBatch[w]; !open {
 		return
 	}
-	delete(batchFlushUnfinished, row)
+	delete(writingBatch, w)
 	if putBack {
-		row.putBack()
+		mergeBatchDelta(w.batchRow, w.delta)
 	}
 }
 
-// writeBatchFlushRows writes rows and settles each of them. A statement that
-// certainly did not run gives its deltas back to the stores for the next
-// flush. One with an unknown result is not repeated, because it may have
-// counted: its deltas are logged for the operator.
-func writeBatchFlushRows(rows []*batchFlushRow) {
-	untried, err := writeEach(rows, func(db *gorm.DB, row *batchFlushRow) error {
-		if err := startBatchFlushRow(row); err != nil {
+// writeBatch writes rows and settles each of them. A statement that certainly
+// did not run gives its deltas back to the queue for the next flush. One with
+// an unknown result is not repeated, because it may have counted: its deltas
+// are logged for the operator.
+func writeBatch(writes []*batchWrite) error {
+	var (
+		failures   []error
+		failuresMu sync.Mutex
+	)
+	untried, unreachable := writeEach(writes, func(db *gorm.DB, w *batchWrite) error {
+		if err := w.start(); err != nil {
 			return err
 		}
-		return row.write(db)
-	}, func(row *batchFlushRow, err error) {
+		return w.write(db)
+	}, func(w *batchWrite, err error) {
 		if err == nil || errors.Is(err, errBatchFlushEnded) {
-			finishBatchFlushRow(row, false)
+			w.finish(false)
 			return
 		}
+		failuresMu.Lock()
+		failures = append(failures, err)
+		failuresMu.Unlock()
 		if !IsWriteResultUnknown(err) {
-			common.SysError(common.LogText("batch update: not written and kept for the next flush: %s: %v", row, err))
-			finishBatchFlushRow(row, true)
+			common.SysError(common.LogText("batch update: not written and kept for the next flush: %s: %v", w, loggedError(err)))
+			w.finish(true)
 			return
 		}
-		common.SysError(common.LogText("batch update: the connection was lost during a write, it is not known whether it counted and it is not written again, please check: %s: %v", row, err))
-		finishBatchFlushRow(row, false)
+		common.SysError(common.LogText("batch update: the connection was lost during a write, it is not known whether it counted and it is not written again, please check: %s: %v", w, loggedError(err)))
+		w.finish(false)
 	})
-	if len(untried) == 0 {
-		return
+	if len(untried) > 0 {
+		for _, w := range untried {
+			w.finish(true)
+		}
+		common.SysError(common.LogText("batch update: the database cannot be reached, %d rows are kept for the next flush: %v", len(untried), loggedError(unreachable)))
+		failures = append(failures, unreachable)
 	}
-	for _, row := range untried {
-		finishBatchFlushRow(row, true)
-	}
-	common.SysError(common.LogText("batch update: the database cannot be reached, %d rows are kept for the next flush: %v", len(untried), err))
+	return errors.Join(failures...)
 }
 
-func (r *batchFlushRow) write(db *gorm.DB) error {
-	switch r.kind {
+func (w *batchWrite) write(db *gorm.DB) error {
+	switch w.kind {
 	case BatchUpdateTypeTokenQuota:
-		return db.Model(&Token{}).Where("id = ?", r.id).Updates(map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota + ?", r.value),
-			"used_quota":    gorm.Expr("used_quota - ?", r.value),
+		// Unscoped: a token deleted during a request still pays for it.
+		return db.Unscoped().Model(&Token{}).Where("id = ?", w.id).Updates(map[string]any{
+			"remain_quota":  gorm.Expr("remain_quota + ?", w.delta.quota),
+			"used_quota":    gorm.Expr("used_quota - ?", w.delta.quota),
 			"accessed_time": common.GetTimestamp(),
 		}).Error
 	case BatchUpdateTypeChannelUsedQuota:
-		return db.Model(&Channel{}).Where("id = ?", r.id).Update("used_quota", gorm.Expr("used_quota + ?", r.value)).Error
+		return db.Model(&Channel{}).Where("id = ?", w.id).Update("used_quota", gorm.Expr("used_quota + ?", w.delta.quota)).Error
 	default:
-		return updateUserQuotaUsedQuotaAndRequestCount(db, r.id, r.user)
-	}
-}
-
-func (r *batchFlushRow) putBack() {
-	if r.kind != BatchUpdateTypeUserQuota {
-		addNewRecord(r.kind, r.id, r.value)
-		return
-	}
-	lockBatchedUserStores()
-	defer unlockBatchedUserStores()
-	for _, delta := range []struct{ type_, value int }{
-		{BatchUpdateTypeUserQuota, r.user.quota},
-		{BatchUpdateTypeUsedQuota, r.user.usedQuota},
-		{BatchUpdateTypeRequestCount, r.user.requestCount},
-		{BatchUpdateTypeWalletSpent, r.user.walletSpent},
-		{BatchUpdateTypeWalletUse, r.user.walletUses},
-		{BatchUpdateTypeWalletRefund, r.user.refund},
-	} {
-		if delta.value != 0 {
-			addLocked(delta.type_, r.id, delta.value)
-		}
-	}
-	if r.user.refund != 0 {
-		keepEarliestRefundLocked(r.id, r.user.refundAt)
+		return updateUserQuotaUsedQuotaAndRequestCount(db, w.id, w.delta)
 	}
 }
 
 // String names the row and its amounts for the operator.
-func (r *batchFlushRow) String() string {
-	switch r.kind {
+func (w *batchWrite) String() string {
+	switch w.kind {
 	case BatchUpdateTypeTokenQuota:
-		return common.LogText("token %d: remaining quota %+d", r.id, r.value)
+		return common.LogText("token %d: remaining quota %+d", w.id, w.delta.quota)
 	case BatchUpdateTypeChannelUsedQuota:
-		return common.LogText("channel %d: used quota %+d", r.id, r.value)
+		return common.LogText("channel %d: used quota %+d", w.id, w.delta.quota)
 	default:
 		return common.LogText("user %d: balance %+d, used quota %+d, requests %+d, wallet usage %+d, wallet refunds %d",
-			r.id, r.user.quota, r.user.usedQuota, r.user.requestCount, r.user.walletSpent, r.user.refund)
+			w.id, w.delta.quota, w.delta.usedQuota, w.delta.requestCount, w.delta.walletSpent, w.delta.refund)
 	}
 }
 

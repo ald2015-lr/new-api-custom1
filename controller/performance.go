@@ -18,7 +18,7 @@ import (
 // PerformanceStats 性能统计信息
 type PerformanceStats struct {
 	// 缓存统计
-	CacheStats common.DiskCacheStats `json:"cache_stats"`
+	CacheStats diskCacheStatsView `json:"cache_stats"`
 	// 系统内存统计
 	MemoryStats MemoryStats `json:"memory_stats"`
 	// 磁盘缓存目录信息
@@ -27,6 +27,14 @@ type PerformanceStats struct {
 	DiskSpaceInfo common.DiskSpaceInfo `json:"disk_space_info"`
 	// 配置信息
 	Config PerformanceConfig `json:"config"`
+}
+
+// diskCacheStatsView leaves the hits out for a reader who may not see the totals
+// of the site: every request with a body counts as one.
+type diskCacheStatsView struct {
+	common.DiskCacheStats
+	DiskCacheHits   *int64 `json:"disk_cache_hits,omitempty"`
+	MemoryCacheHits *int64 `json:"memory_cache_hits,omitempty"`
 }
 
 // MemoryStats 内存统计
@@ -119,7 +127,7 @@ func GetPerformanceStats(c *gin.Context) {
 	diskSpaceInfo = common.GetDiskSpaceInfo()
 
 	stats := PerformanceStats{
-		CacheStats: cacheStats,
+		CacheStats: diskCacheStatsView{DiskCacheStats: cacheStats},
 		MemoryStats: MemoryStats{
 			Alloc:        memStats.Alloc,
 			TotalAlloc:   memStats.TotalAlloc,
@@ -130,6 +138,10 @@ func GetPerformanceStats(c *gin.Context) {
 		DiskCacheInfo: diskCacheInfo,
 		DiskSpaceInfo: diskSpaceInfo,
 		Config:        config,
+	}
+
+	if canSeeSiteTotals(c) {
+		stats.CacheStats.DiskCacheHits, stats.CacheStats.MemoryCacheHits = &cacheStats.DiskCacheHits, &cacheStats.MemoryCacheHits
 	}
 
 	c.JSON(http.StatusOK, gin.H{

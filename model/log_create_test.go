@@ -31,7 +31,7 @@ import (
 // keep the default transaction, and an INSERT the database refuses still
 // returns its error.
 func TestCreateLogRunsOutsideTheDefaultTransaction(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open(":memory:"), newGormConfig(true))
+	db, err := openDatabase(sqliteDialector{sqlite.Dialector{DSN: ":memory:"}}, true)
 	require.NoError(t, err)
 	require.NoError(t, db.AutoMigrate(&Log{}))
 	previousLogDB := LOG_DB

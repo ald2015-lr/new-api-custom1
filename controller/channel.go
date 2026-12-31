@@ -12,10 +12,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
@@ -70,13 +72,72 @@ func parseStatusFilter(statusParam string) int {
 	}
 }
 
-func clearChannelInfo(channel *model.Channel) {
-	channel.BalanceDetail = channel.GetBalanceDetail()
-	channel.ShowNovelAIAccount(time.Now())
-	if channel.ChannelInfo.IsMultiKey {
-		channel.ChannelInfo.MultiKeyDisabledReason = nil
-		channel.ChannelInfo.MultiKeyDisabledTime = nil
+type channelResponse struct {
+	model.Channel
+	HasParamOverride bool `json:"has_param_override,omitempty"`
+	// UsedQuota is left out for a reader who may not see the totals of the site.
+	UsedQuota *int64 `json:"used_quota,omitempty"`
+}
+
+// Project a copy. The model getters can repair invalid settings in storage,
+// which must never happen while listing channels.
+func channelForReader(stored *model.Channel, sensitive, totals bool) channelResponse {
+	view := channelResponse{Channel: *stored}
+	if totals {
+		view.UsedQuota = &stored.UsedQuota
 	}
+	view.Key = ""
+	view.ShowNovelAIAccount(time.Now())
+	view.OtherInfo = common.PublicErrorFieldsJSON(view.OtherInfo)
+	view.BalanceDetail = view.GetBalanceDetail()
+	view.ChannelInfo.MultiKeyDisabledReason = nil
+	view.ChannelInfo.MultiKeyDisabledTime = nil
+	view.HasParamOverride = view.ParamOverride != nil && strings.TrimSpace(*view.ParamOverride) != ""
+	if sensitive {
+		return view
+	}
+	view.HeaderOverride, view.ParamOverride, view.Setting = nil, nil, nil
+	var routing struct {
+		Plugin      string   `json:"task_plugin_key,omitempty"`
+		Extensions  []string `json:"task_extend_plugin_keys,omitempty"`
+		PassThrough bool     `json:"pass_through_body_enabled,omitempty"`
+	}
+	if stored.Setting != nil && common.UnmarshalJsonStr(*stored.Setting, &routing) == nil {
+		if data, err := common.Marshal(routing); err == nil {
+			view.Setting = new(string(data))
+		}
+	}
+	view.OtherSettings = modelUpdateSettings(stored.OtherSettings)
+	return view
+}
+
+func modelUpdateSettings(raw string) string {
+	var updates struct {
+		Check     bool     `json:"upstream_model_update_check_enabled,omitempty"`
+		Sync      bool     `json:"upstream_model_update_auto_sync_enabled,omitempty"`
+		CheckedAt int64    `json:"upstream_model_update_last_check_time,omitempty"`
+		Added     []string `json:"upstream_model_update_last_detected_models,omitempty"`
+		Removed   []string `json:"upstream_model_update_last_removed_models,omitempty"`
+		Ignored   []string `json:"upstream_model_update_ignored_models,omitempty"`
+	}
+	if raw == "" || common.UnmarshalJsonStr(raw, &updates) != nil {
+		return ""
+	}
+	data, err := common.Marshal(updates)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+func channelsForReader(c *gin.Context, channels []*model.Channel) []channelResponse {
+	sensitive := middleware.CallerHas(c, authz.ChannelSensitiveWrite)
+	totals := canSeeSiteTotals(c)
+	views := make([]channelResponse, 0, len(channels))
+	for _, ch := range channels {
+		views = append(views, channelForReader(ch, sensitive, totals))
+	}
+	return views
 }
 
 func channelIDsFromChannels(channels []*model.Channel) []int {
@@ -154,16 +215,6 @@ func applyChannelStatusFilter(query *gorm.DB, statusFilter int) *gorm.DB {
 	return query
 }
 
-func buildChannelListQuery(group string, statusFilter int, typeFilter int) *gorm.DB {
-	query := model.DB.Model(&model.Channel{})
-	query = model.ApplyChannelGroupFilter(query, group)
-	query = applyChannelStatusFilter(query, statusFilter)
-	if typeFilter >= 0 {
-		query = query.Where("type = ?", typeFilter)
-	}
-	return query
-}
-
 func GetChannelOps(c *gin.Context) {
 	snapshot := model.CurrentRequestPolicy()
 	automaticDisable, source := snapshot.AutoDisable, "global"
@@ -202,99 +253,100 @@ func GetAllChannels(c *gin.Context) {
 		respondNovelAIAttention(c, filter, false)
 		return
 	}
+	if filter := c.Query("novelai_v5"); novelAIV5Filters[filter] {
+		respondNovelAIAttention(c, filter, false)
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
-	channelData := make([]*model.Channel, 0)
+	pageInfo.Page = max(pageInfo.Page, 1)
+	if pageInfo.PageSize < 1 {
+		pageInfo.PageSize = common.ItemsPerPage
+	}
+	listChannels(c, pageInfo, false)
+}
+
+func SearchChannels(c *gin.Context) {
+	if filter := c.Query("novelai_v5"); novelAIV5Filters[filter] {
+		respondNovelAIAttention(c, filter, true)
+		return
+	}
+	page, _ := strconv.Atoi(c.Query("p"))
+	pageSize, _ := strconv.Atoi(c.Query("page_size"))
+	if pageSize <= 0 {
+		pageSize = 20
+	}
+	listChannels(c, &common.PageInfo{Page: max(page, 1), PageSize: pageSize}, true)
+}
+
+func listChannels(c *gin.Context, pageInfo *common.PageInfo, search bool) {
 	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
 	sortOptions := model.NewChannelSortOptions(c.Query("sort_by"), c.Query("sort_order"), idSort)
-	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
-	groupFilter := model.NormalizeChannelGroupFilter(c.Query("group"))
-	statusParam := c.Query("status")
-	// statusFilter: -1 all, 1 enabled, 0 disabled (include auto & manual)
-	statusFilter := parseStatusFilter(statusParam)
-	// type filter
-	typeStr := c.Query("type")
-	typeFilter := -1
-	if typeStr != "" {
-		if t, err := strconv.Atoi(typeStr); err == nil {
-			typeFilter = t
-		}
+	tagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
+	query := model.ApplyChannelGroupFilter(model.DB.Model(&model.Channel{}), c.Query("group"))
+	if search {
+		query = model.ApplyChannelSearchFilter(query, c.Query("keyword"), c.Query("model"), tagMode)
 	}
+	query = applyChannelStatusFilter(query, parseStatusFilter(c.Query("status")))
 
+	// Type counts cover all matching channels before the type filter and pagination.
+	var results []struct {
+		Type  int64
+		Count int64
+	}
+	if err := query.Session(&gorm.Session{}).Select("type, count(*) as count").Group("type").Find(&results).Error; err != nil {
+		common.SysError(common.LogText("failed to count channel types: %s", err.Error()))
+		common.ApiErrorT(c, "Failed to count channel types. Please try again later")
+		return
+	}
 	var total int64
-
-	if enableTagMode {
-		tags, err := model.GetPaginatedChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
-		if err != nil {
-			common.SysError(common.LogText("failed to get paginated tags: %s", err.Error()))
-			common.ApiErrorT(c, "Failed to fetch tags. Please try again later")
-			return
-		}
-		total, err = model.CountChannelTags(buildChannelListQuery(groupFilter, statusFilter, typeFilter))
+	typeCounts := make(map[int64]int64, len(results))
+	for _, r := range results {
+		typeCounts[r.Type] = r.Count
+		total += r.Count
+	}
+	if channelType, err := strconv.Atoi(c.Query("type")); err == nil && channelType >= 0 {
+		query = query.Where("type = ?", channelType)
+		total = typeCounts[int64(channelType)]
+	}
+	if tagMode {
+		query = query.Session(&gorm.Session{})
+		var err error
+		total, err = model.CountChannelTags(query)
 		if err != nil {
 			common.SysError(common.LogText("failed to count tags: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to count tags. Please try again later")
 			return
 		}
-		for _, tag := range tags {
-			if tag == nil || *tag == "" {
-				continue
-			}
-			var tagChannels []*model.Channel
-			err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter).Where("tag = ?", *tag)).
-				Omit("key").
-				Find(&tagChannels).Error
+	}
+
+	var channelData []*model.Channel
+	// Check the page before multiplying by its size so an oversized page cannot wrap to the first.
+	if total > 0 && int64(pageInfo.Page-1) <= (total-1)/int64(pageInfo.PageSize) {
+		if tagMode {
+			tags, err := model.GetPaginatedChannelTags(query, pageInfo.GetStartIdx(), pageInfo.PageSize)
 			if err != nil {
-				common.SysError(common.LogText("failed to get channels by tag: %s", err.Error()))
-				common.ApiErrorT(c, "Failed to fetch channels with this tag. Please try again later")
+				common.SysError(common.LogText("failed to get paginated tags: %s", err.Error()))
+				common.ApiErrorT(c, "Failed to fetch tags. Please try again later")
 				return
 			}
-			channelData = append(channelData, tagChannels...)
+			query = query.Where("tag IN ?", tags).Order("tag")
+		} else {
+			query = query.Limit(pageInfo.PageSize).Offset(pageInfo.GetStartIdx())
 		}
-	} else {
-		if err := buildChannelListQuery(groupFilter, statusFilter, typeFilter).Count(&total).Error; err != nil {
-			common.SysError(common.LogText("failed to count channels: %s", err.Error()))
-			common.ApiErrorT(c, "Failed to count channels. Please try again later")
-			return
-		}
-
-		err := sortOptions.Apply(buildChannelListQuery(groupFilter, statusFilter, typeFilter)).
-			Limit(pageInfo.GetPageSize()).
-			Offset(pageInfo.GetStartIdx()).
-			Omit("key").
-			Find(&channelData).Error
-		if err != nil {
+		if err := sortOptions.Apply(query).Omit("key").Find(&channelData).Error; err != nil {
 			common.SysError(common.LogText("failed to get channels: %s", err.Error()))
 			common.ApiErrorT(c, "Failed to fetch channels. Please try again later")
 			return
 		}
 	}
 
-	for _, datum := range channelData {
-		clearChannelInfo(datum)
-	}
-
-	countQuery := buildChannelListQuery(groupFilter, statusFilter, -1)
-	var results []struct {
-		Type  int64
-		Count int64
-	}
-	if err := countQuery.Select("type, count(*) as count").Group("type").Find(&results).Error; err != nil {
-		common.SysError(common.LogText("failed to count channel types: %s", err.Error()))
-		common.ApiErrorT(c, "Failed to count channel types. Please try again later")
-		return
-	}
-	typeCounts := make(map[int64]int64)
-	for _, r := range results {
-		typeCounts[r.Type] = r.Count
-	}
 	common.ApiSuccess(c, gin.H{
-		"items":       channelData,
+		"items":       channelsForReader(c, channelData),
 		"total":       total,
 		"page":        pageInfo.GetPage(),
 		"page_size":   pageInfo.GetPageSize(),
 		"type_counts": typeCounts,
 	})
-	return
 }
 
 func buildFetchModelsHeaders(channel *model.Channel, key string) (http.Header, error) {
@@ -373,117 +425,6 @@ func FixChannelsAbilities(c *gin.Context) {
 	})
 }
 
-func SearchChannels(c *gin.Context) {
-	if filter := c.Query("novelai_v5"); novelAIV5Filters[filter] {
-		respondNovelAIAttention(c, filter, true)
-		return
-	}
-	keyword := c.Query("keyword")
-	group := c.Query("group")
-	modelKeyword := c.Query("model")
-	statusParam := c.Query("status")
-	statusFilter := parseStatusFilter(statusParam)
-	idSort, _ := strconv.ParseBool(c.Query("id_sort"))
-	sortOptions := model.NewChannelSortOptions(c.Query("sort_by"), c.Query("sort_order"), idSort)
-	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
-	channelData := make([]*model.Channel, 0)
-	if enableTagMode {
-		tags, err := model.SearchTags(keyword, group, modelKeyword, idSort)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		for _, tag := range tags {
-			if tag != nil && *tag != "" {
-				var tagChannels []*model.Channel
-				err := sortOptions.Apply(buildChannelListQuery(group, -1, -1).Where("tag = ?", *tag)).
-					Omit("key").
-					Find(&tagChannels).Error
-				if err != nil {
-					common.ApiError(c, err)
-					return
-				}
-				channelData = append(channelData, tagChannels...)
-			}
-		}
-	} else {
-		channels, err := model.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-		channelData = channels
-	}
-
-	if statusFilter == common.ChannelStatusEnabled || statusFilter == 0 {
-		filtered := make([]*model.Channel, 0, len(channelData))
-		for _, ch := range channelData {
-			if statusFilter == common.ChannelStatusEnabled && ch.Status != common.ChannelStatusEnabled {
-				continue
-			}
-			if statusFilter == 0 && ch.Status == common.ChannelStatusEnabled {
-				continue
-			}
-			filtered = append(filtered, ch)
-		}
-		channelData = filtered
-	}
-
-	// calculate type counts for search results
-	typeCounts := make(map[int64]int64)
-	for _, channel := range channelData {
-		typeCounts[int64(channel.Type)]++
-	}
-
-	typeParam := c.Query("type")
-	typeFilter := -1
-	if typeParam != "" {
-		if tp, err := strconv.Atoi(typeParam); err == nil {
-			typeFilter = tp
-		}
-	}
-
-	if typeFilter >= 0 {
-		filtered := make([]*model.Channel, 0, len(channelData))
-		for _, ch := range channelData {
-			if ch.Type == typeFilter {
-				filtered = append(filtered, ch)
-			}
-		}
-		channelData = filtered
-	}
-
-	page, _ := strconv.Atoi(c.DefaultQuery("p", "1"))
-	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
-	if page < 1 {
-		page = 1
-	}
-	if pageSize <= 0 {
-		pageSize = 20
-	}
-
-	total := len(channelData)
-	startIdx := min((page-1)*pageSize, total)
-	endIdx := min(startIdx+pageSize, total)
-
-	pagedData := channelData[startIdx:endIdx]
-
-	for _, datum := range pagedData {
-		clearChannelInfo(datum)
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data": gin.H{
-			"items":       pagedData,
-			"total":       total,
-			"type_counts": typeCounts,
-		},
-	})
-	return
-}
-
 // channelError says in words that a channel is gone, which another
 // administrator may have deleted; other errors stay as they are.
 func channelError(err error) error {
@@ -504,14 +445,8 @@ func GetChannel(c *gin.Context) {
 		common.ApiError(c, channelError(err))
 		return
 	}
-	if channel != nil {
-		clearChannelInfo(channel)
-	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    channel,
-	})
+	sensitive := middleware.CallerHas(c, authz.ChannelSensitiveWrite)
+	common.ApiSuccess(c, channelForReader(channel, sensitive, canSeeSiteTotals(c)))
 	return
 }
 
@@ -588,6 +523,11 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	// edit as on an add.
 	if err := channel.ValidateRouting(); err != nil {
 		return err
+	}
+	if channel.ParamOverride != nil {
+		if err := relaycommon.ValidateParamOverride(*channel.ParamOverride); err != nil {
+			return common.NewMessage("Invalid parameter override: {{error}}", map[string]any{"error": err.Error()})
+		}
 	}
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		pluginKey := strings.TrimSpace(channel.GetSetting().TaskPluginKey)
@@ -909,7 +849,7 @@ func AddChannel(c *gin.Context) {
 		if key == "" {
 			continue
 		}
-		localChannel := addChannelRequest.Channel
+		localChannel := *addChannelRequest.Channel
 		localChannel.Key = key
 		if addChannelRequest.BatchAddSetKeyPrefix2Name && len(keys) > 1 {
 			keyPrefix := localChannel.Key
@@ -918,7 +858,7 @@ func AddChannel(c *gin.Context) {
 			}
 			localChannel.Name = fmt.Sprintf("%s %s", localChannel.Name, keyPrefix)
 		}
-		channels = append(channels, *localChannel)
+		channels = append(channels, localChannel)
 		if addChannelRequest.Mode == "multi_to_single" {
 			channelInputIndices = append(channelInputIndices, inputIndices)
 		} else {
@@ -1087,7 +1027,7 @@ func EditTagChannels(c *gin.Context) {
 		return
 	}
 	if (channelTag.ParamOverride != nil || channelTag.HeaderOverride != nil) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!middleware.CallerHas(c, authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -1095,6 +1035,10 @@ func EditTagChannels(c *gin.Context) {
 		trimmed := strings.TrimSpace(*channelTag.ParamOverride)
 		if trimmed != "" && !json.Valid([]byte(trimmed)) {
 			common.ApiErrorT(c, "Parameter override must be valid JSON format")
+			return
+		}
+		if err := relaycommon.ValidateParamOverride(trimmed); err != nil {
+			common.ApiErrorT(c, "Invalid parameter override: {{error}}", map[string]any{"error": err.Error()})
 			return
 		}
 		channelTag.ParamOverride = common.GetPointer[string](trimmed)
@@ -1185,15 +1129,23 @@ func UpdateChannel(c *gin.Context) {
 
 	baseURLFromPluginDefault := channel.Type == constant.ChannelTypeTaskPlugin &&
 		(channel.BaseURL == nil || strings.TrimSpace(*channel.BaseURL) == "")
-	// 使用统一的校验函数
-	if err := validateChannel(&channel.Channel, false); err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
 	originChannel, err := model.GetChannelById(channel.Id, true)
 	if err != nil {
 		common.ApiError(c, channelError(err))
+		return
+	}
+	// Some types need their settings. A request that leaves them out keeps the
+	// stored ones, so it is checked with those; they are not written below. An
+	// older stored value that would be refused today does not stop other edits.
+	settingsKept := channel.OtherSettings == ""
+	if settingsKept && channel.Type != 0 &&
+		(&model.Channel{OtherSettings: originChannel.OtherSettings}).ValidateSettings() == nil {
+		channel.OtherSettings = originChannel.OtherSettings
+	}
+	// 使用统一的校验函数
+	if err := validateChannel(&channel.Channel, false); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 	originProxy := originChannel.GetSetting().Proxy
@@ -1220,8 +1172,8 @@ func UpdateChannel(c *gin.Context) {
 	// Always copy the original ChannelInfo so that fields like IsMultiKey and MultiKeySize are retained.
 	channel.ChannelInfo = originChannel.ChannelInfo
 
-	if channelHasSensitiveChanges(&channel, originChannel, requestData) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+	sensitive := middleware.CallerHas(c, authz.ChannelSensitiveWrite)
+	if channelHasSensitiveChanges(&channel, originChannel, requestData) && !sensitive {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -1362,6 +1314,9 @@ func UpdateChannel(c *gin.Context) {
 	var keyBefore, keyAfter string
 	submitted := channel.Channel
 	submitted.ChannelInfo = model.ChannelInfo{}
+	if settingsKept {
+		submitted.OtherSettings = ""
+	}
 	_, err = model.SaveChannelEdit(&submitted, requestSaveID(c), func(before, edited *model.Channel) error {
 		if channel.MultiKeyMode != nil && *channel.MultiKeyMode != "" {
 			edited.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
@@ -1369,6 +1324,9 @@ func UpdateChannel(c *gin.Context) {
 		if channel.OtherInfo != "" {
 			// Only the server writes a NovelAI channel's account readings.
 			edited.OtherInfo = model.KeepNovelAIAccount(channel.OtherInfo, before.OtherInfo)
+		}
+		if !settingsKept {
+			edited.OtherSettings = keepUpstreamCheckResults(channel.OtherSettings, before.OtherSettings)
 		}
 		if keyChanged {
 			next, err := nextKey(before.Key)
@@ -1463,12 +1421,15 @@ func UpdateChannel(c *gin.Context) {
 		updateAudit["base_url_source"] = "plugin_default"
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
-	channel.Key = ""
-	clearChannelInfo(&channel.Channel)
+	view := channelForReader(&channel.Channel, sensitive, canSeeSiteTotals(c))
+	channel.Channel = view.Channel
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    channel,
+		"data": struct {
+			PatchChannel
+			UsedQuota *int64 `json:"used_quota,omitempty"`
+		}{channel, view.UsedQuota},
 	})
 	return
 }
@@ -1926,7 +1887,7 @@ type KeyStatus struct {
 	Status       int    `json:"status"` // 1: enabled, 2: disabled
 	DisabledTime int64  `json:"disabled_time,omitempty"`
 	Reason       string `json:"reason,omitempty"`
-	KeyPreview   string `json:"key_preview"` // first 10 chars of key for identification
+	KeyPreview   string `json:"key_preview"`
 }
 
 // checkKeyIndex refuses a key index that no longer names the key it was chosen
@@ -1961,7 +1922,7 @@ func ManageMultiKeys(c *gin.Context) {
 		return
 	}
 	if multiKeyActionRequiresSensitiveWrite(request.Action) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!middleware.CallerHas(c, authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -2025,19 +1986,20 @@ func ManageMultiKeys(c *gin.Context) {
 				}
 			}
 
-			// Create key preview (first 10 chars); a plugin credential shows its label.
-			keyPreview := key
-			if preview, ok := service.PluginCredentialPreview(key); ok {
-				keyPreview = preview
-			} else if len(key) > 10 {
-				keyPreview = key[:10] + "..."
+			// Status never returns a full key. Show only a short, valid prefix.
+			keyPreview, labeled := service.PluginCredentialPreview(key)
+			if !labeled {
+				keyPreview = "****"
+				if len(key) >= 16 && utf8.ValidString(key[:4]) {
+					keyPreview = key[:4] + "****"
+				}
 			}
 
 			allKeyStatusList = append(allKeyStatusList, KeyStatus{
 				Index:        i,
 				Status:       status,
 				DisabledTime: disabledTime,
-				Reason:       reason,
+				Reason:       common.PublicErrorText(reason),
 				KeyPreview:   keyPreview,
 			})
 		}
@@ -2433,7 +2395,7 @@ func OllamaPullModel(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
-			"message": fmt.Sprintf("Failed to pull model: %s", err.Error()),
+			"message": fmt.Sprintf("Failed to pull model: %s", common.PublicError(err)),
 		})
 		return
 	}
@@ -2501,7 +2463,8 @@ func OllamaPullModelStream(c *gin.Context) {
 
 	// 创建进度回调函数
 	progressCallback := func(progress ollama.OllamaPullResponse) {
-		data, _ := json.Marshal(progress)
+		progress.Status = common.PublicErrorText(progress.Status)
+		data, _ := common.Marshal(progress)
 		fmt.Fprintf(c.Writer, "data: %s\n\n", string(data))
 		c.Writer.Flush()
 	}
@@ -2510,8 +2473,8 @@ func OllamaPullModelStream(c *gin.Context) {
 	err = ollama.PullOllamaModelStream(baseURL, key, req.ModelName, progressCallback)
 
 	if err != nil {
-		errorData, _ := json.Marshal(gin.H{
-			"error": err.Error(),
+		errorData, _ := common.Marshal(gin.H{
+			"error": common.PublicError(err).Error(),
 		})
 		fmt.Fprintf(c.Writer, "data: %s\n\n", string(errorData))
 	} else {
@@ -2578,7 +2541,7 @@ func OllamaDeleteModel(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
-			"message": fmt.Sprintf("Failed to delete model: %s", err.Error()),
+			"message": fmt.Sprintf("Failed to delete model: %s", common.PublicError(err)),
 		})
 		return
 	}

@@ -55,17 +55,22 @@ import {
 import { renderTable } from './response-renderer-table'
 import type { BlockRendererOptions, RenderChildren } from './response-types'
 
-function createRenderChildren(fadeRun?: FadeRun): RenderChildren {
-  return (nodes) => renderChildren(nodes, fadeRun)
+function createRenderChildren(
+  footnoteScope: string,
+  fadeRun?: FadeRun
+): RenderChildren {
+  return (nodes) => renderChildren(nodes, footnoteScope, fadeRun)
 }
 
 export function renderChildren(
   nodes: ParsedNode[],
+  footnoteScope: string,
   fadeRun?: FadeRun
 ): ReactNode {
   const options: BlockRendererOptions = {
     fadeRun,
-    renderChildren: createRenderChildren(fadeRun),
+    footnoteScope,
+    renderChildren: createRenderChildren(footnoteScope, fadeRun),
   }
   return nodes.map((node, index) =>
     renderNode(node, getNodeKey(node, index), options)
@@ -74,16 +79,15 @@ export function renderChildren(
 
 export function renderFootnotes(
   footnotes: FootnoteNode[],
+  footnoteScope: string,
   fadeRun?: FadeRun
 ): ReactNode {
   return renderFootnotesBlock(footnotes, {
     fadeRun,
-    renderChildren: createRenderChildren(fadeRun),
+    footnoteScope,
+    renderChildren: createRenderChildren(footnoteScope, fadeRun),
   })
 }
-
-/** Settled (non-animated) renderChildren for skipped subtrees */
-const settledRenderChildren = createRenderChildren()
 
 function renderNode(
   node: ParsedNode,
@@ -219,8 +223,8 @@ function renderNode(
       <sup className='text-primary mx-0.5 text-xs' key={key}>
         <a
           className='underline-offset-2 hover:underline'
-          href={`#footnote-${String(node.id)}`}
-          id={`footnote-ref-${String(node.id)}`}
+          href={`#footnote-${options.footnoteScope}${String(node.id)}`}
+          id={`footnote-ref-${options.footnoteScope}${String(node.id)}`}
         >
           [{String(node.id)}]
         </a>
@@ -234,7 +238,9 @@ function renderNode(
 
   if (isHtmlBlockNode(node) && node.tag === 'details') {
     return renderDetails(node, key, {
-      renderChildren: settledRenderChildren,
+      footnoteScope: options.footnoteScope,
+      // Settled: the words of this subtree do not fade in.
+      renderChildren: createRenderChildren(options.footnoteScope),
     })
   }
 

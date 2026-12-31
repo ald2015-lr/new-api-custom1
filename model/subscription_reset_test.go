@@ -1,20 +1,27 @@
 package model
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
-	"github.com/go-sql-driver/mysql"
+	mysqldriver "github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 func seedSubscriptionResetPlan(t *testing.T, plan *SubscriptionPlan) {
@@ -32,6 +39,146 @@ func getSubscriptionResetSub(t *testing.T, id int) UserSubscription {
 	var sub UserSubscription
 	require.NoError(t, DB.Where("id = ?", id).First(&sub).Error)
 	return sub
+}
+
+func TestRefundSubscriptionPreConsumeDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			var driver gorm.Dialector
+			switch dialect {
+			case "sqlite":
+				// Use separate connections to a WAL file, with the production transaction mode.
+				driver = sqlite.Open(filepath.Join(t.TempDir(), "refund.db") + "?_pragma=busy_timeout(1000)&_pragma=journal_mode(WAL)&_txlock=immediate")
+			case "mysql":
+				dsn := os.Getenv("TEST_MYSQL_DSN")
+				if dsn == "" {
+					t.Skip("TEST_MYSQL_DSN not configured")
+				}
+				driver = mysql.Open(dsn)
+			case "postgres":
+				dsn := os.Getenv("TEST_POSTGRES_DSN")
+				if dsn == "" {
+					t.Skip("TEST_POSTGRES_DSN not configured")
+				}
+				driver = postgres.Open(dsn)
+			}
+			db, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: "refund_test_"}})
+			require.NoError(t, err)
+			pool, err := db.DB()
+			require.NoError(t, err)
+			previousDB, previousType := DB, common.MainDatabaseType()
+			DB = db
+			common.SetMainDatabaseType(common.DatabaseType(dialect))
+			t.Cleanup(func() {
+				DB = previousDB
+				common.SetMainDatabaseType(previousType)
+				assert.NoError(t, db.Migrator().DropTable(&SubscriptionPreConsumeRecord{}, &UserSubscription{}))
+				assert.NoError(t, pool.Close())
+			})
+			require.NoError(t, db.AutoMigrate(&UserSubscription{}, &SubscriptionPreConsumeRecord{}))
+			sub := UserSubscription{UserId: 1, AmountTotal: 100, AmountUsed: 70, Status: "active"}
+			seedSubscriptionResetSub(t, &sub)
+			record := SubscriptionPreConsumeRecord{
+				RequestId: "refund-once", UserId: sub.UserId, UserSubscriptionId: sub.Id,
+				PreConsumed: 20, Status: "consumed",
+			}
+			require.NoError(t, db.Create(&record).Error)
+
+			// A failed status write must also roll back the quota adjustment.
+			writeErr := errors.New("refund status write failed")
+			failStatus := true
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register("fail_refund_status", func(tx *gorm.DB) {
+				if _, ok := tx.Statement.Model.(*SubscriptionPreConsumeRecord); ok && failStatus {
+					tx.AddError(writeErr)
+				}
+			}))
+			require.ErrorIs(t, RefundSubscriptionPreConsume(record.RequestId), writeErr)
+			assert.EqualValues(t, 70, getSubscriptionResetSub(t, sub.Id).AmountUsed)
+			require.NoError(t, db.First(&record, record.Id).Error)
+			assert.Equal(t, "consumed", record.Status)
+
+			failStatus = false
+			// SQLite's immediate transactions already serialize writers at BEGIN.
+			var firstRead <-chan struct{}
+			if dialect != "sqlite" {
+				firstRead = holdFirstRefundAfterRead(t, db)
+			}
+			firstDone := make(chan error, 1)
+			go func() { firstDone <- RefundSubscriptionPreConsume(record.RequestId) }()
+			if firstRead != nil {
+				select {
+				case <-firstRead:
+				case err := <-firstDone:
+					require.NoError(t, err)
+					t.Fatal("first refund finished without reading the pre-consumption record")
+				}
+			}
+			secondErr := RefundSubscriptionPreConsume(record.RequestId)
+			require.NoError(t, <-firstDone)
+			if dialect == "sqlite" {
+				require.NoError(t, secondErr)
+			} else {
+				// Retry the blocked refund after the lock holder commits.
+				assert.Error(t, secondErr)
+				require.NoError(t, RefundSubscriptionPreConsume(record.RequestId))
+			}
+			assert.EqualValues(t, 50, getSubscriptionResetSub(t, sub.Id).AmountUsed)
+			require.NoError(t, db.First(&record, record.Id).Error)
+			assert.Equal(t, "refunded", record.Status)
+		})
+	}
+}
+
+func holdFirstRefundAfterRead(t *testing.T, db *gorm.DB) <-chan struct{} {
+	t.Helper()
+	firstRead := make(chan struct{})
+	secondRead := make(chan struct{})
+	var reads atomic.Int32
+
+	// Bound the competing SELECT on its own connection. Only a database lock
+	// timeout proves contention; slow scheduling must never count as success.
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("limit_refund_lock_wait", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*SubscriptionPreConsumeRecord); !ok || reads.Load() != 1 {
+			return
+		}
+		timeoutSQL := "SET LOCAL lock_timeout = '250ms'"
+		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+			timeoutSQL = "SET SESSION innodb_lock_wait_timeout = 1"
+		}
+		_, err := tx.Statement.ConnPool.ExecContext(tx.Statement.Context, timeoutSQL)
+		tx.AddError(err)
+	}))
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register("hold_first_refund", func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*SubscriptionPreConsumeRecord); !ok {
+			return
+		}
+		switch reads.Add(1) {
+		case 1:
+			if tx.Error != nil {
+				return
+			}
+			close(firstRead)
+			select {
+			case <-secondRead:
+			case <-time.After(5 * time.Second):
+				tx.AddError(errors.New("second refund did not finish its record query"))
+			}
+		case 2:
+			if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
+				var lockErr *mysqldriver.MySQLError
+				if assert.ErrorAs(t, tx.Error, &lockErr) {
+					assert.EqualValues(t, 1205, lockErr.Number)
+				}
+			} else {
+				var lockErr *pgconn.PgError
+				if assert.ErrorAs(t, tx.Error, &lockErr) {
+					assert.Equal(t, "55P03", lockErr.Code)
+				}
+			}
+			close(secondRead)
+		}
+	}))
+	return firstRead
 }
 
 func TestAdminResetUserSubscriptionsByPlanResetsAllActiveMatchesAndAdvancesTime(t *testing.T) {
@@ -479,6 +626,58 @@ func TestSubscriptionUsageDatabaseMatrix(t *testing.T) {
 	}
 }
 
+// A plan whose reset period became longer, or never, leaves subscriptions with
+// a reset time that passes without a reset. They keep their usage and get the
+// reset time of the plan as it is now: a time left in the past would bring them
+// back to the task without end, ahead of those whose reset is due.
+func TestDueSubscriptionsFollowALongerResetPeriod(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			useUsageDB(t, dialect)
+			now := GetDBTimestamp()
+			lastReset, end := now-3600, now+90*86400
+			plans := map[int]*SubscriptionPlan{
+				31: {QuotaResetPeriod: SubscriptionResetNever},
+				32: {QuotaResetPeriod: SubscriptionResetCustom, QuotaResetCustomSeconds: 30 * 86400},
+				33: {QuotaResetPeriod: SubscriptionResetCustom, QuotaResetCustomSeconds: 120 * 86400}, // after the end
+				34: {QuotaResetPeriod: SubscriptionResetCustom, QuotaResetCustomSeconds: 1800},
+			}
+			for id, plan := range plans {
+				plan.Id, plan.Title, plan.DurationUnit, plan.DurationValue, plan.TotalAmount = id, "Reset", SubscriptionDurationMonth, 3, 100
+				seedSubscriptionResetPlan(t, plan)
+				InvalidateSubscriptionPlanCache(id)
+			}
+			for i, planId := range []int{31, 31, 32, 32, 33, 34} {
+				seedSubscriptionResetSub(t, &UserSubscription{
+					Id: i + 1, UserId: 1, PlanId: planId, AmountTotal: 100, AmountUsed: 40, Status: "active",
+					StartTime: lastReset, EndTime: end, LastResetTime: lastReset, NextResetTime: now - 60 + int64(i),
+				})
+			}
+
+			calls := 0
+			for ; calls < 10; calls++ {
+				changed, err := ResetDueSubscriptions(2)
+				require.NoError(t, err)
+				if changed < 2 {
+					break
+				}
+			}
+			assert.Equal(t, 3, calls, "the task ends once the six subscriptions are done")
+			for id, want := range map[int][3]int64{
+				1: {40, lastReset, 0},
+				2: {40, lastReset, 0},
+				3: {40, lastReset, lastReset + 30*86400},
+				4: {40, lastReset, lastReset + 30*86400},
+				5: {40, lastReset, 0},
+				6: {0, lastReset + 2*1800, lastReset + 3*1800},
+			} {
+				sub := getSubscriptionResetSub(t, id)
+				assert.Equal(t, want, [3]int64{sub.AmountUsed, sub.LastResetTime, sub.NextResetTime}, "subscription %d", id)
+			}
+		})
+	}
+}
+
 // The subscription is read before the transaction, whose last statement before
 // COMMIT takes the only lock on its row. The settlement has nothing else in its
 // transaction, which only tells whether a lost connection leaves the result open.
@@ -518,7 +717,7 @@ func TestPreConsumeUserSubscriptionFailures(t *testing.T) {
 	previousPauses := unknownPreConsumePauses
 	unknownPreConsumePauses = []time.Duration{0}
 	t.Cleanup(func() { unknownPreConsumePauses = previousPauses })
-	const readSubscriptions, chargeRow = "SELECT user_subscriptions.*", "UPDATE `user_subscriptions`"
+	const readSubscriptions, chargeRow = "AS db_now FROM", "UPDATE `user_subscriptions`"
 	always := func(part string, lostAnswer bool, err error) func(string, bool) error {
 		return func(step string, done bool) error {
 			if done == lostAnswer && strings.Contains(step, part) {
@@ -532,13 +731,13 @@ func TestPreConsumeUserSubscriptionFailures(t *testing.T) {
 		fault   func(string, bool) error
 		wantErr error
 	}{
-		{name: "deadlock", fault: failOnce(chargeRow, false, &mysql.MySQLError{Number: 1213})},
-		{name: "connection lost while reading", fault: failOnce(readSubscriptions, false, mysql.ErrInvalidConn)},
-		{name: "connection lost before COMMIT", fault: failOnce("commit", false, mysql.ErrInvalidConn)},
-		{name: "answer to COMMIT lost", fault: failOnce("commit", true, mysql.ErrInvalidConn)},
-		{name: "lock wait timeout while reading", fault: always(readSubscriptions, false, &mysql.MySQLError{Number: 1205}), wantErr: &mysql.MySQLError{Number: 1205}},
-		{name: "every connection lost while reading", fault: always(readSubscriptions, false, mysql.ErrInvalidConn), wantErr: mysql.ErrInvalidConn},
-		{name: "no answer to any COMMIT", fault: always("commit", false, mysql.ErrInvalidConn), wantErr: mysql.ErrInvalidConn},
+		{name: "deadlock", fault: failOnce(chargeRow, false, &mysqldriver.MySQLError{Number: 1213})},
+		{name: "connection lost while reading", fault: failOnce(readSubscriptions, false, mysqldriver.ErrInvalidConn)},
+		{name: "connection lost before COMMIT", fault: failOnce("commit", false, mysqldriver.ErrInvalidConn)},
+		{name: "answer to COMMIT lost", fault: failOnce("commit", true, mysqldriver.ErrInvalidConn)},
+		{name: "lock wait timeout while reading", fault: always(readSubscriptions, false, &mysqldriver.MySQLError{Number: 1205}), wantErr: &mysqldriver.MySQLError{Number: 1205}},
+		{name: "every connection lost while reading", fault: always(readSubscriptions, false, mysqldriver.ErrInvalidConn), wantErr: mysqldriver.ErrInvalidConn},
+		{name: "no answer to any COMMIT", fault: always("commit", false, mysqldriver.ErrInvalidConn), wantErr: mysqldriver.ErrInvalidConn},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			faults := useFaultyDB(t)
@@ -569,13 +768,13 @@ func TestPreConsumeUserSubscriptionFailures(t *testing.T) {
 		faults.set(func(step string, done bool) error {
 			if committed || step == "commit" && done {
 				committed = true
-				return mysql.ErrInvalidConn
+				return mysqldriver.ErrInvalidConn
 			}
 			return nil
 		})
 		_, err := PreConsumeUserSubscription(requestId, 1, "m", 0, 100)
 		faults.set(nil)
-		require.ErrorIs(t, err, mysql.ErrInvalidConn)
+		require.ErrorIs(t, err, mysqldriver.ErrInvalidConn)
 		require.EqualValues(t, 100, usedOf(t, 11))
 	}
 	unknownPreConsumePauses = []time.Duration{50 * time.Millisecond}

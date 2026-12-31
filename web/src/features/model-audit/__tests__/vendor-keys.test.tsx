@@ -38,8 +38,8 @@ function serve(answer = vendorKeysAnswer(['openrouter'])) {
       [`${ADMIN}/vendor-keys/openai`]: () => ok(answer.data[1]),
       [`${ADMIN}/vendor-keys/openrouter`]: () => ok(answer.data[0]),
     },
-    delete: {
-      [`${ADMIN}/vendor-keys/openrouter`]: () =>
+    post: {
+      [`${ADMIN}/vendor-keys/openrouter/delete`]: () =>
         ok({ source: 'openrouter', references_using: 3 }),
     },
   })
@@ -145,7 +145,10 @@ describe('vendor keys', () => {
     )
 
     await waitFor(() =>
-      expect(api.delete).toHaveBeenCalledWith(`${ADMIN}/vendor-keys/openrouter`)
+      expect(api.post).toHaveBeenCalledWith(
+        `${ADMIN}/vendor-keys/openrouter/delete`,
+        {}
+      )
     )
   })
 

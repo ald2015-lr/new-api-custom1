@@ -17,8 +17,8 @@ var shutdownSaveInterval = 2 * time.Second
 // data and the addresses of the users: at once, then every
 // shutdownSaveInterval, because the last answers can take longer than the time
 // the process is given to stop. It also looks up the charges nobody could look
-// up yet (settleUnknownPreConsumes). The addresses are written on their own:
-// what users paid does not wait for them.
+// up yet (settleUnknownPreConsumes). The dashboard data and the addresses are
+// written on their own: what users paid does not wait for them.
 //
 // finish is called when no request runs any more. It saves the rest, for at
 // most limit, and logs every amount that did not reach the database. ended is
@@ -47,6 +47,7 @@ func SaveUsageDuringShutdown() (finish func(limit time.Duration) (ended <-chan s
 	}
 	var saves sync.WaitGroup
 	saves.Go(func() { saveUntilTheEnd(saveUsageNow, usageUnsaved) })
+	saves.Go(func() { saveUntilTheEnd(SaveQuotaDataCache, quotaDataUnsaved) })
 	saves.Go(func() { saveUntilTheEnd(SaveUserIps, userIpsUnsaved) })
 	go func() {
 		saves.Wait()
@@ -65,11 +66,8 @@ func SaveUsageDuringShutdown() (finish func(limit time.Duration) (ended <-chan s
 }
 
 func saveUsageNow() {
-	FlushBatchUpdates()
+	_ = FlushBatchUpdates()
 	FlushChannelQuotaLimitUsage()
-	if quotaDataUnsaved() {
-		SaveQuotaDataCache()
-	}
 	settleUnknownPreConsumes()
 }
 
@@ -80,18 +78,13 @@ func quotaDataUnsaved() bool {
 }
 
 func usageUnsaved() bool {
-	for i := range BatchUpdateTypeCount {
-		batchUpdateLocks[i].Lock()
-		queued := len(batchUpdateStores[i])
-		batchUpdateLocks[i].Unlock()
-		if queued > 0 {
-			return true
-		}
-	}
+	batchUpdateMu.Lock()
+	batched := len(batchUpdateStores) + len(writingBatch)
+	batchUpdateMu.Unlock()
 	channelQuotaLimitMu.Lock()
 	limited := len(channelQuotaPending)
 	channelQuotaLimitMu.Unlock()
-	return limited > 0 || quotaDataUnsaved() || len(openUnknownPreConsumes()) > 0
+	return batched > 0 || limited > 0 || len(openUnknownPreConsumes()) > 0
 }
 
 // errStoppedBeforeSave is the reason for which an amount was not saved at exit.
@@ -110,15 +103,15 @@ func logUnsavedUsage() {
 	logUnsavedChannelQuotaUsage()
 	// Under one lock, so that a flush cannot put a row back in between, which
 	// would neither be written nor logged.
-	batchFlushUnfinishedMu.Lock()
-	defer batchFlushUnfinishedMu.Unlock()
-	takeBatchedRowsLocked() // adds what is queued to batchFlushUnfinished
-	for row := range batchFlushUnfinished {
-		if row.sent {
-			common.SysError(common.LogText("usage at exit: it is not known whether it was written, please check: %s", row))
+	batchUpdateMu.Lock()
+	defer batchUpdateMu.Unlock()
+	takeBatchLocked() // adds what is queued to writingBatch
+	for write := range writingBatch {
+		if write.sent {
+			common.SysError(common.LogText("usage at exit: it is not known whether it was written, please check: %s", write))
 		} else {
-			common.SysError(common.LogText("usage at exit: not written, please correct it: %s", row))
+			common.SysError(common.LogText("usage at exit: not written, please correct it: %s", write))
 		}
 	}
-	clear(batchFlushUnfinished)
+	clear(writingBatch)
 }

@@ -1,6 +1,8 @@
 package controller
 
 import (
+	"cmp"
+	"context"
 	"errors"
 	"html"
 	"net"
@@ -69,7 +71,7 @@ func passwordResetLinkValidMinutes() int {
 // the address on file; request collects the outcome for the audit row. A
 // link that cannot be stored sends no mail; a link whose mail the provider
 // did not confirm is revoked.
-func sendPasswordResetLink(c *gin.Context, user *model.User, request *passwordResetRequest) {
+func sendPasswordResetLink(ctx context.Context, user *model.User, request *passwordResetRequest) {
 	request.user, request.outcome = user, "sent"
 	minutes := passwordResetLinkValidMinutes()
 	token, link, err := model.IssuePasswordResetToken(user, time.Duration(minutes)*time.Minute, time.Now())
@@ -78,21 +80,20 @@ func sendPasswordResetLink(c *gin.Context, user *model.User, request *passwordRe
 		return
 	}
 	request.linkID, request.validMinutes = link.Id, minutes
-	request.linkHost, request.requestHost = passwordResetHostMismatch(c)
-	lang := user.GetSetting().Language
-	if lang == "" {
-		lang = i18n.StatedLang(c)
-	}
-	address := strings.TrimRight(system_setting.ServerAddress, "/") + "/user/reset?token=" + token
-	subject, content := passwordResetMail(lang, address, minutes)
+	common.OptionMapRWMutex.RLock()
+	serverAddress, systemName := system_setting.ServerAddress, common.SystemName
+	common.OptionMapRWMutex.RUnlock()
+	request.linkHost, request.requestHost = passwordResetHostMismatch(ctx, serverAddress, request.host)
+	address := strings.TrimRight(serverAddress, "/") + "/user/reset?token=" + token
+	subject, content := passwordResetMail(cmp.Or(user.GetSetting().Language, request.lang), systemName, address, minutes)
 	// Keep the mailbox spelling on file for delivery, including legacy mixed-case local parts.
 	if err := common.SendEmail(subject, strings.TrimSpace(user.Email), content); err != nil {
 		// A failed send does not prove the mail was not delivered, but the
 		// link of an unconfirmed mail must not stay usable.
 		if revokeErr := model.RevokePasswordResetToken(link.Id, model.PasswordResetRevokedUndelivered, time.Now()); revokeErr != nil {
-			logger.LogError(c.Request.Context(), common.LogText("password reset: could not revoke the undelivered link %d", link.Id))
+			logger.LogError(ctx, common.LogText("password reset: could not revoke the undelivered link %d", link.Id))
 		}
-		logger.LogError(c.Request.Context(), common.LogText("failed to send password reset email to %s: %s", link.Email, err.Error()))
+		logger.LogError(ctx, common.LogText("failed to send password reset email to %s: %s", link.Email, err.Error()))
 		request.outcome, request.detail = "send_failed", "smtp_error"
 	}
 }
@@ -101,8 +102,8 @@ func sendPasswordResetLink(c *gin.Context, user *model.User, request *passwordRe
 // paragraphs are separated by CRLF so no line of the message comes near the
 // 998-octet limit of RFC 5322, beyond which some servers fold a line,
 // possibly inside the link.
-func passwordResetMail(lang string, link string, minutes int) (string, string) {
-	systemName := map[string]any{"SystemName": common.SystemName}
+func passwordResetMail(lang string, siteName string, link string, minutes int) (string, string) {
+	systemName := map[string]any{"SystemName": siteName}
 	linkParams := map[string]any{"Link": html.EscapeString(link)}
 	paragraphs := []string{
 		i18n.Translate(lang, i18n.MsgEmailPasswordResetGreeting, systemName),
@@ -124,16 +125,15 @@ func passwordResetMail(lang string, link string, minutes int) (string, string) {
 // domain. Skipped while ServerAddress is unset or the default, and for
 // requests to an IP address or localhost (a reverse proxy that does not pass
 // the Host header). Only the parsed hostname of the Host header is kept.
-func passwordResetHostMismatch(c *gin.Context) (linkHost string, requestHost string) {
-	if system_setting.ServerAddress == "" || strings.TrimRight(system_setting.ServerAddress, "/") == defaultServerAddress {
+func passwordResetHostMismatch(ctx context.Context, serverAddress string, requestHost string) (string, string) {
+	if serverAddress == "" || strings.TrimRight(serverAddress, "/") == defaultServerAddress {
 		return "", ""
 	}
-	parsed, err := url.Parse(system_setting.ServerAddress)
+	parsed, err := url.Parse(serverAddress)
 	if err != nil {
 		return "", ""
 	}
-	linkHost = strings.ToLower(parsed.Hostname())
-	requestHost = c.Request.Host
+	linkHost := strings.ToLower(parsed.Hostname())
 	if host, _, err := net.SplitHostPort(requestHost); err == nil {
 		requestHost = host
 	}
@@ -147,7 +147,7 @@ func passwordResetHostMismatch(c *gin.Context) (linkHost string, requestHost str
 	now := time.Now().Unix()
 	last := passwordResetHostLoggedAt.Load()
 	if now-last >= int64(passwordResetHostLogInterval/time.Second) && passwordResetHostLoggedAt.CompareAndSwap(last, now) {
-		logger.LogWarn(c.Request.Context(), common.LogText("password reset: links point to %s but this request came to %s; check ServerAddress", linkHost, requestHost))
+		logger.LogWarn(ctx, common.LogText("password reset: links point to %s but this request came to %s; check ServerAddress", linkHost, requestHost))
 	}
 	return linkHost, requestHost
 }

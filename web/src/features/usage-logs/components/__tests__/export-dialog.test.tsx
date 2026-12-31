@@ -35,6 +35,7 @@ import userEvent from '@testing-library/user-event'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
+import type { AdminPermissionMatrix } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
 import { useAuthStore } from '@/stores/auth-store'
@@ -66,13 +67,19 @@ afterEach(() => {
 
 function renderExport(options: {
   role: number
+  permissions?: AdminPermissionMatrix
   status?: Record<string, unknown>
   search: Record<string, string | number>
 }) {
   useAuthStore.setState((state) => ({
     auth: {
       ...state.auth,
-      user: { id: 7, username: 'alice', role: options.role },
+      user: {
+        id: 7,
+        username: 'alice',
+        role: options.role,
+        permissions: { admin_permissions: options.permissions },
+      },
       accessToken: 'test-token',
       accessExpiresAt: Math.floor(Date.now() / 1000) + 3600,
     },
@@ -348,3 +355,63 @@ it('exports a content moderation row with the Moderation type and its rejection 
   expect(values[columns.indexOf('"Type"')]).toBe('"Moderation"')
   expect(row).toContain('"Rejected by content moderation"')
 })
+
+const LEFT_OUT_HINT =
+  'Costs and tokens are left out. Filter by one username to include them.'
+
+it.each([
+  { name: 'all users', role: ROLE.ADMIN, username: undefined, whole: false },
+  { name: 'a pattern', role: ROLE.ADMIN, username: 'bo%', whole: false },
+  { name: 'one user', role: ROLE.ADMIN, username: 'bob', whole: true },
+  {
+    name: 'all users, with the permission',
+    role: ROLE.ADMIN,
+    permissions: { log_totals: { read: true } },
+    username: undefined,
+    whole: true,
+  },
+  { name: 'all users, as root', role: ROLE.SUPER_ADMIN, whole: true },
+  { name: 'the own logs', role: ROLE.USER, whole: true },
+])(
+  'has costs and tokens in an export of $name: $whole',
+  async ({ role, permissions, username, whole }) => {
+    mockExportResponse([
+      {
+        id: 1,
+        created_at: 1760000000,
+        type: 2,
+        content: '',
+        username: 'bob',
+        token_name: 'prod',
+        model_name: 'gpt-4o',
+        ...(whole && { quota: 500000, prompt_tokens: 77 }),
+        other: '{}',
+        request_id: 'req-1',
+      },
+      { success: true, message: '', data: { count: 1 } },
+    ])
+    const user = userEvent.setup()
+    renderExport({
+      role,
+      permissions,
+      search: { ...recentRange(), ...(username && { username }) },
+    })
+
+    await user.click(await screen.findByRole('button', { name: 'Export' }))
+    const dialog = within(screen.getByRole('dialog'))
+    expect(dialog.queryByText(LEFT_OUT_HINT) === null).toBe(whole)
+    await user.click(dialog.getByRole('button', { name: 'Export' }))
+
+    await waitFor(() => expect(createObjectURL).toHaveBeenCalled())
+    const file = createObjectURL.mock.lastCall?.[0]
+    const [header = '', row = ''] = ((await file?.text()) ?? '')
+      .trimEnd()
+      .split('\r\n')
+    expect(row.split('","')).toHaveLength(header.split('","').length)
+    expect(row).toContain('"req-1"')
+    for (const column of ['Cost', 'Input Tokens', 'Cache Read']) {
+      expect(header.includes(`"${column}"`)).toBe(whole)
+    }
+    expect(row.includes('"77"')).toBe(whole)
+  }
+)

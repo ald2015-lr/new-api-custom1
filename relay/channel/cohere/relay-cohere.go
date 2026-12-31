@@ -1,6 +1,7 @@
 package cohere
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -32,8 +33,14 @@ func requestOpenAI2Cohere(textRequest dto.GeneralOpenAIRequest) *CohereRequest {
 	if cohereReq.MaxTokens == 0 {
 		cohereReq.MaxTokens = 4000
 	}
-	for _, msg := range textRequest.Messages {
+	lastUser := -1
+	for i, msg := range textRequest.Messages {
 		if msg.Role == "user" {
+			lastUser = i
+		}
+	}
+	for i, msg := range textRequest.Messages {
+		if i == lastUser {
 			cohereReq.Message = msg.StringContent()
 		} else {
 			var role string
@@ -80,12 +87,39 @@ func stopReasonCohere2OpenAI(reason string) string {
 	}
 }
 
+// Cohere reports the stop reason on the final stream frame or in its
+// nested response. An empty COMPLETE is a valid answer.
+func observeCohereOutcome(info *relaycommon.RelayInfo, reason string, result *CohereResponseResult) {
+	if result != nil {
+		info.Generation.HasOutput = info.Generation.HasOutput || result.Text != "" || result.Meta.BilledUnits.OutputTokens > 0
+		if reason == "" {
+			reason = result.FinishReason
+		}
+	}
+	switch reason {
+	case "ERROR", "ERROR_LIMIT", "TIMEOUT":
+		if info.StreamStatus == nil {
+			info.Generation.JSONUnfinished = true
+		} else {
+			info.StreamStatus.MarkFailed(reason, "", 0)
+		}
+	case "USER_CANCEL":
+		info.StreamStatus.MarkCancelled()
+	case "ERROR_TOXIC":
+		info.PerformanceBusinessRejection = true
+		info.StreamStatus.MarkCompleted()
+	default:
+		info.StreamStatus.MarkCompleted()
+	}
+}
+
 func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	responseId := helper.GetResponseID(c)
 	createdTime := common.GetTimestamp()
 	usage := &dto.Usage{}
 	responseText := ""
 	scanner := helper.NewStreamScanner(resp.Body)
+	defer helper.TrackGenerationStream(c, info, scanner)()
 	scanner.Split(func(data []byte, atEOF bool) (advance int, token []byte, err error) {
 		if atEOF && len(data) == 0 {
 			return 0, nil, nil
@@ -99,20 +133,26 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		return 0, nil, nil
 	})
 	dataChan := make(chan string)
-	stopChan := make(chan bool)
+	stopChan := make(chan bool, 1)
+	// Nobody receives after the client left, so the reader stops with the handler.
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
 	go func() {
+		defer func() { stopChan <- true }()
 		for scanner.Scan() {
-			data := scanner.Text()
-			dataChan <- data
+			select {
+			case dataChan <- scanner.Text():
+			case <-ctx.Done():
+				return
+			}
 		}
 		if err := scanner.Err(); err != nil {
 			common.SysLog(common.LogText("error reading stream: %s", err.Error()))
 		}
-		stopChan <- true
 	}()
 	helper.SetEventStreamHeaders(c)
 	isFirst := true
-	c.Stream(func(w io.Writer) bool {
+	info.Generation.DownstreamStopped = c.Stream(func(w io.Writer) bool {
 		select {
 		case data := <-dataChan:
 			if isFirst {
@@ -121,10 +161,14 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			}
 			data = strings.TrimSuffix(data, "\r")
 			var cohereResp CohereResponse
-			err := json.Unmarshal([]byte(data), &cohereResp)
+			err := common.UnmarshalJsonStr(data, &cohereResp)
 			if err != nil {
 				common.SysLog(common.LogText("error unmarshalling stream response: %s", err.Error()))
 				return true
+			}
+			info.Generation.HasOutput = info.Generation.HasOutput || cohereResp.Text != ""
+			if cohereResp.IsFinished || cohereResp.EventType == "stream-end" {
+				observeCohereOutcome(info, cohereResp.FinishReason, cohereResp.Response)
 			}
 			var openaiResp dto.ChatCompletionsStreamResponse
 			openaiResp.Id = responseId
@@ -156,7 +200,7 @@ func cohereStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 				}
 				responseText += cohereResp.Text
 			}
-			jsonStr, err := json.Marshal(openaiResp)
+			jsonStr, err := common.Marshal(openaiResp)
 			if err != nil {
 				common.SysLog(common.LogText("error marshalling stream response: %s", err.Error()))
 				return true
@@ -182,10 +226,11 @@ func cohereHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 	}
 	service.CloseResponseBodyGracefully(resp)
 	var cohereResp CohereResponseResult
-	err = json.Unmarshal(responseBody, &cohereResp)
+	err = common.Unmarshal(responseBody, &cohereResp)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
+	observeCohereOutcome(info, cohereResp.FinishReason, &cohereResp)
 	usage := dto.Usage{}
 	usage.PromptTokens = cohereResp.Meta.BilledUnits.InputTokens
 	usage.CompletionTokens = cohereResp.Meta.BilledUnits.OutputTokens
@@ -206,7 +251,7 @@ func cohereHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Respo
 		},
 	}
 
-	jsonResponse, err := json.Marshal(openaiResp)
+	jsonResponse, err := common.Marshal(openaiResp)
 	if err != nil {
 		return nil, types.NewError(err, types.ErrorCodeBadResponseBody)
 	}

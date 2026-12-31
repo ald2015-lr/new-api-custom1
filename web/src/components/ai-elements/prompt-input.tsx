@@ -869,7 +869,9 @@ export const PromptInputTextarea = ({
       }
     }
 
-    if (files.length > 0) {
+    // Spreadsheet cells are copied as text plus a picture of themselves: the
+    // browser pastes the text.
+    if (files.length > 0 && !event.clipboardData.getData('text/plain')) {
       event.preventDefault()
       attachments.add(files)
     }
@@ -889,7 +891,10 @@ export const PromptInputTextarea = ({
 
   return (
     <InputGroupTextarea
-      className={cn('field-sizing-content max-h-48 min-h-16 break-all', className)}
+      className={cn(
+        'field-sizing-content max-h-48 min-h-16 break-all',
+        className
+      )}
       name='message'
       onCompositionEnd={() => setIsComposing(false)}
       onCompositionStart={() => setIsComposing(true)}

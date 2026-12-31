@@ -242,7 +242,7 @@ describe('a channel save whose answer gets lost', () => {
     const put = vi.spyOn(api, 'put').mockRejectedValue(lostAnswer())
     const get = vi.spyOn(api, 'get').mockResolvedValue(saveState())
     const withdraw = vi
-      .spyOn(api, 'delete')
+      .spyOn(api, 'post')
       .mockResolvedValue(saveState({ withdrawn: true }))
     const error = vi.spyOn(toast, 'error')
 
@@ -250,8 +250,9 @@ describe('a channel save whose answer gets lost', () => {
 
     expect(get).toHaveBeenCalledTimes(3)
     expect(withdraw).toHaveBeenCalledOnce()
-    expect(SAVE_CHECK_URL.exec(withdraw.mock.calls[0][0])?.[1]).toBe(
-      put.mock.calls[0][2]?.headers?.['X-Save-Id']
+    const saveId = put.mock.calls[0][2]?.headers?.['X-Save-Id']
+    expect(withdraw.mock.calls[0][0]).toBe(
+      `/api/channel/save/${saveId}/withdraw`
     )
     expect(error).toHaveBeenCalledExactlyOnceWith(
       'The server did not answer in time. Nothing was saved, please try again.'
@@ -261,7 +262,7 @@ describe('a channel save whose answer gets lost', () => {
   test('counts as saved when it was stored before it could be withdrawn', async () => {
     vi.spyOn(api, 'put').mockRejectedValue(lostAnswer())
     vi.spyOn(api, 'get').mockResolvedValue(saveState())
-    vi.spyOn(api, 'delete').mockResolvedValue(
+    vi.spyOn(api, 'post').mockResolvedValue(
       saveState({ saved: true, channel_ids: [7] })
     )
     const success = vi.spyOn(toast, 'success')
@@ -278,7 +279,7 @@ describe('a channel save whose answer gets lost', () => {
     const get = vi
       .spyOn(api, 'get')
       .mockResolvedValue(saveState({ running: true }))
-    const withdraw = vi.spyOn(api, 'delete')
+    const withdraw = vi.spyOn(api, 'post')
     const success = vi.spyOn(toast, 'success')
 
     const save = handleUpdateChannelField(7, 'priority', 3, queryClient)
@@ -294,7 +295,7 @@ describe('a channel save whose answer gets lost', () => {
   test('says that it is not known when the server cannot be asked', async () => {
     vi.spyOn(api, 'put').mockRejectedValue(lostAnswer())
     vi.spyOn(api, 'get').mockRejectedValue(lostAnswer())
-    vi.spyOn(api, 'delete').mockRejectedValue(lostAnswer())
+    vi.spyOn(api, 'post').mockRejectedValue(lostAnswer())
     const error = vi.spyOn(toast, 'error')
 
     await settle(handleUpdateChannelField(7, 'priority', 3, queryClient))
@@ -375,15 +376,22 @@ describe('a channel save whose answer gets lost', () => {
         (call[2] as { headers: Record<string, string> }).headers['X-Save-Id']
     )
 
+  /** The saves and the withdrawals, which both are POST requests. */
+  function spyOnPosts() {
+    const post = vi.fn()
+    const withdraw = vi.fn().mockRejectedValue(lostAnswer())
+    vi.spyOn(api, 'post').mockImplementation((...call) =>
+      call[0].endsWith('/withdraw') ? withdraw(...call) : post(...call)
+    )
+    return { post, withdraw }
+  }
+
   test('does not add the channel twice when the button is pressed again', async () => {
-    const post = vi
-      .spyOn(api, 'post')
-      .mockRejectedValueOnce(lostAnswer())
-      .mockResolvedValue({
-        data: { success: true, data: { ids: [9], already_added: true } },
-      })
+    const { post } = spyOnPosts()
+    post.mockRejectedValueOnce(lostAnswer()).mockResolvedValue({
+      data: { success: true, data: { ids: [9], already_added: true } },
+    })
     vi.spyOn(api, 'get').mockRejectedValue(lostAnswer())
-    vi.spyOn(api, 'delete').mockRejectedValue(lostAnswer())
     const success = vi.spyOn(toast, 'success')
 
     await addTwice()
@@ -398,14 +406,10 @@ describe('a channel save whose answer gets lost', () => {
 
   test('can be added again under a new name once it is withdrawn', async () => {
     const added = { data: { success: true, data: { ids: [9] } } }
-    const post = vi
-      .spyOn(api, 'post')
-      .mockRejectedValueOnce(lostAnswer())
-      .mockResolvedValue(added)
+    const { post, withdraw } = spyOnPosts()
+    post.mockRejectedValueOnce(lostAnswer()).mockResolvedValue(added)
     vi.spyOn(api, 'get').mockResolvedValue(saveState())
-    const withdraw = vi
-      .spyOn(api, 'delete')
-      .mockResolvedValue(saveState({ withdrawn: true }))
+    withdraw.mockResolvedValue(saveState({ withdrawn: true }))
 
     await addTwice()
     expect(new Set(namesOf(post)).size).toBe(2)
@@ -477,9 +481,23 @@ describe('a channel edit', () => {
       name: 'renamed',
       tag: '',
     })
-    for (const field of ['priority', 'weight', 'models', 'group', 'remark']) {
+    for (const field of [
+      'priority',
+      'weight',
+      'models',
+      'group',
+      'remark',
+      'settings',
+    ]) {
       expect(sent).not.toHaveProperty(field)
     }
+
+    await act(() =>
+      result.current.mutateAsync({ ...loaded, allow_service_tier: true })
+    )
+    expect(
+      JSON.parse((put.mock.calls[1][1] as { settings: string }).settings)
+    ).toMatchObject({ allow_service_tier: true })
     vi.restoreAllMocks()
   })
 })

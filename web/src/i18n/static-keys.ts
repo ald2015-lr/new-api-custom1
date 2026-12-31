@@ -210,6 +210,9 @@ export const STATIC_I18N_KEYS = [
   'Full-price image ×{{count}}',
   'Extra vibe reference ×{{count}}',
   'HD ×{{count}}',
+  'OpenCode',
+  'OpenCode API Key',
+  'Connect to OpenCode model inference services',
 
   'Price per image',
   'Per image',
@@ -1037,7 +1040,7 @@ export const STATIC_I18N_KEYS = [
   'Detailed logs',
   'View the saved requests and answers of users whose detailed logs root turned on.',
   'Site-wide usage totals',
-  'View the total usage, RPM and TPM above the usage logs of all users, and the dashboard of all users.',
+  'View the total usage, RPM and TPM above the usage logs of all users, the dashboard of all users, and how much each channel, user and model used.',
   'Model audit',
   'View model audit status, runs, references, settings and the private transparency log.',
   'Run model audits and change their references, vendor keys, targets and settings.',

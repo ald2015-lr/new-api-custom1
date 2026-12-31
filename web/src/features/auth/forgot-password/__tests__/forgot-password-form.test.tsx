@@ -318,7 +318,7 @@ it('keeps the spam folder note after a sent email clears the form, and waits for
     screen.getByRole('button', { name: /Resend \((29|30)s\)/ })
   ).toBeDisabled()
   expect(success).toHaveBeenCalledWith(
-    'Reset email sent, please check your inbox'
+    'If this email is registered, we will send a password reset link.'
   )
 
   // The same address, whatever its case or spaces, waits for the server.
@@ -374,9 +374,10 @@ it('sends a new Turnstile token with every request', async () => {
       widgets += 1
       const callback = options.callback as (token: string) => void
       callback(`turnstile-${widgets}`)
+      return `widget-${widgets}`
     }
   )
-  window.turnstile = { render: renderWidget }
+  window.turnstile = { render: renderWidget, remove: vi.fn() }
   const get = mockGet()
   resetReplies = [
     async () => ({

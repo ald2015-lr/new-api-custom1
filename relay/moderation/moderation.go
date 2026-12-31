@@ -169,10 +169,10 @@ func CheckTask(c *gin.Context, info *relaycommon.RelayInfo, plugin string) *task
 		return nil
 	}
 	if !moderated(c) {
-		// Channel selection puts the channel's settings in the context
-		// (middleware.SetupContextForSelectedChannel). ResolveOriginTask
-		// locks a remix to its origin task's channel by key and address
-		// alone, so the channel itself is asked: one with moderation on is
+		// Channel selection, and ResolveOriginTask for a remix, put the
+		// channel's settings in the context
+		// (middleware.SetupContextForSelectedChannel). Should an attempt come
+		// without them, the channel itself is asked: one with moderation on is
 		// refused, as its rules and limits are not here to check with.
 		channel, err := model.CacheGetChannel(info.ChannelId)
 		if err != nil || !channel.GetOtherSettings().ModerationEnabled {

@@ -26,7 +26,8 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 
 type UserQuotaCellProps = {
   remaining: number
-  used: number
+  /** Unknown to viewers who may not see what users used. */
+  used?: number
 }
 
 export function UserQuotaCell(props: UserQuotaCellProps) {
@@ -35,25 +36,32 @@ export function UserQuotaCell(props: UserQuotaCellProps) {
 
   const { meta: currency } = getCurrencyDisplay()
   const quotaUnit = currency.kind === 'tokens' ? t('Tokens') : currency.symbol
-  const hasQuota = props.remaining !== 0 || props.used !== 0
+  const used = props.used
+  const hasQuota = props.remaining !== 0 || (used ?? 0) !== 0
   const formattedRemaining = formatQuotaWithCurrency(props.remaining, {
     showSymbol: false,
   })
-  const formattedUsed = formatQuotaWithCurrency(props.used, {
-    showSymbol: false,
-  })
+  const formattedUsed =
+    used === undefined
+      ? null
+      : formatQuotaWithCurrency(used, { showSymbol: false })
+  let triggerLabel = t('No Quota')
+  if (hasQuota) {
+    triggerLabel = `${t('Available Balance')} ${formattedRemaining}`
+    if (formattedUsed !== null) {
+      triggerLabel += `; ${t('Used amount')} ${formattedUsed}`
+    }
+  }
 
   return (
     <QuotaDetailsPopover
       title={`${t('Quota')} (${quotaUnit})`}
-      triggerLabel={
-        hasQuota
-          ? `${t('Available Balance')} ${formattedRemaining}; ${t('Used amount')} ${formattedUsed}`
-          : t('No Quota')
-      }
+      triggerLabel={triggerLabel}
       details={[
         { label: t('Available Balance'), value: formattedRemaining },
-        { label: t('Total Used'), value: formattedUsed },
+        ...(formattedUsed === null
+          ? []
+          : [{ label: t('Total Used'), value: formattedUsed }]),
       ]}
     >
       {hasQuota ? (
@@ -66,13 +74,15 @@ export function UserQuotaCell(props: UserQuotaCellProps) {
           >
             {formattedRemaining}
           </span>
-          <span
-            data-table-text='secondary'
-            className='text-muted-foreground flex items-baseline gap-1 text-xs font-normal'
-          >
-            <span>{t('Used amount')}</span>
-            <span>{formattedUsed}</span>
-          </span>
+          {formattedUsed !== null && (
+            <span
+              data-table-text='secondary'
+              className='text-muted-foreground flex items-baseline gap-1 text-xs font-normal'
+            >
+              <span>{t('Used amount')}</span>
+              <span>{formattedUsed}</span>
+            </span>
+          )}
         </span>
       ) : (
         <StatusBadge

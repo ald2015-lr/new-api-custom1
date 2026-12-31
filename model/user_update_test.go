@@ -142,7 +142,7 @@ func TestUsageAccountingSupportsSignedDirectAndBatchDeltas(t *testing.T) {
 	require.NoError(t, DB.Select("used_quota").First(&gotChannel, channel.Id).Error)
 	assert.Equal(t, int64(850), gotChannel.UsedQuota, "batch deltas must remain queued until flush")
 
-	batchUpdate()
+	require.NoError(t, batchUpdate())
 	require.NoError(t, DB.Select("used_quota", "request_count").First(&got, user.Id).Error)
 	assert.Equal(t, 1150, got.UsedQuota)
 	assert.Equal(t, 3, got.RequestCount)
@@ -718,6 +718,13 @@ func TestPasswordLoginLookupAndPasswordCheck(t *testing.T) {
 	assert.ErrorIs(t, noPassword.CheckLoginPassword("RightPassword123"), ErrInvalidCredentials)
 	assert.ErrorIs(t, disabled.CheckLoginPassword("RightPassword123"), ErrLoginUserDisabled)
 	assert.ErrorIs(t, disabled.CheckLoginPassword("WrongPassword123"), ErrInvalidCredentials)
+	argon2, err := common.HashAccountPassword("RightPassword123")
+	require.NoError(t, err)
+	for _, stored := range []string{argon2, hash} {
+		user := &User{Password: stored, Status: common.UserStatusEnabled}
+		assert.NoError(t, user.CheckLoginPassword("RightPassword123"))
+		assert.ErrorIs(t, user.CheckLoginPassword("WrongPassword123"), ErrInvalidCredentials)
+	}
 
 	// ValidateAndFill keeps its contract: a disabled account is invalid credentials.
 	login := User{Username: "login-disabled", Password: "RightPassword123"}

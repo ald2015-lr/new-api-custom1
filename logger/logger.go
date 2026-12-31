@@ -27,11 +27,8 @@ const (
 
 const maxLogCount = 1000000
 
-// logCount counts the lines written since the log file was last rotated;
-// concurrent requests log at once.
-var logCount atomic.Int64
+var logCount atomic.Uint64
 var setupLogLock sync.Mutex
-var setupLogWorking atomic.Bool
 var currentLogPath string
 var currentLogPathMu sync.RWMutex
 var currentLogFile *os.File
@@ -43,7 +40,6 @@ func GetCurrentLogPath() string {
 }
 
 func SetupLogger() {
-	defer setupLogWorking.Store(false)
 	if *common.LogDir != "" {
 		ok := setupLogLock.TryLock()
 		if !ok {
@@ -112,9 +108,13 @@ func logHelper(ctx context.Context, level string, msg string) {
 	}
 	_, _ = fmt.Fprintf(writer, "[%s] %v | %s | %s \n", level, now.Format("2006/01/02 - 15:04:05"), id, msg)
 	common.LogWriterMu.RUnlock()
-	if logCount.Add(1) > maxLogCount && setupLogWorking.CompareAndSwap(false, true) {
-		logCount.Store(0)
-		gopool.Go(SetupLogger)
+	// Only the caller crossing the threshold starts rotation. Leave the
+	// count above the threshold until the writer has been replaced.
+	if logCount.Add(1) == maxLogCount+1 {
+		gopool.Go(func() {
+			defer logCount.Store(0)
+			SetupLogger()
+		})
 	}
 }
 

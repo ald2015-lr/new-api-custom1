@@ -13,7 +13,6 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/shopspring/decimal"
 	"github.com/thanhpk/randstr"
@@ -30,17 +29,9 @@ func RequestWaffoPancakeAmount(c *gin.Context) {
 		return
 	}
 
-	if req.Amount < int64(setting.WaffoPancakeMinTopUp) {
-		paymentError(c, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": setting.WaffoPancakeMinTopUp}))
-		return
-	}
 	id := c.GetInt("id")
-	promotion, err := resolveTopUpPromotion(id, req.Amount, model.PaymentProviderWaffoPancake, common.GetTimestamp())
-	if err != nil {
-		paymentError(c, err)
-		return
-	}
-	if rejectInvalidTopUpQuota(c, id, req.Amount, promotion.BonusQuota()) {
+	quantity, ok := checkedTopUpQuantity(c, id, req.Amount, int64(setting.WaffoPancakeMinTopUp))
+	if !ok {
 		return
 	}
 
@@ -50,63 +41,40 @@ func RequestWaffoPancakeAmount(c *gin.Context) {
 		return
 	}
 
-	payMoney := getWaffoPancakePayMoney(req.Amount, group, promotion.PayRate)
-	if payMoney <= 0.01 {
+	payMoney, regularMoney := getWaffoPancakePayMoney(quantity, group)
+	if payMoney < 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
 
-	writeTopUpQuote(c, fmt.Sprintf("%.2f", payMoney), promotion, fmt.Sprintf("%.2f", getWaffoPancakePayMoney(req.Amount, group, 1)))
+	amount, _ := formatWaffoPancakeAmount(payMoney)
+	regular, _ := formatWaffoPancakeAmount(regularMoney)
+	writeTopUpQuote(c, amount, quantity.promotion, regular)
 }
 
-// getWaffoPancakePayMoney is the Waffo Pancake price of amount; payRate is the
-// resolved promotion pay rate (today's amount_discount factor without an
-// offer), applied before the fee gross-up.
-func getWaffoPancakePayMoney(amount int64, group string, payRate float64) float64 {
-	dAmount := decimal.NewFromInt(amount)
-	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
-		dAmount = dAmount.Div(decimal.NewFromFloat(common.QuotaPerUnit))
+// getWaffoPancakePayMoney is the Waffo Pancake price of q, with and without its
+// promotion or preset discount. Both apply before the fee gross-up.
+func getWaffoPancakePayMoney(q topUpQuantity, group string) (money, regular float64) {
+	_, total, regularTotal := q.paymentTerms(setting.WaffoPancakeUnitPrice, group)
+	if !total.IsPositive() {
+		return 0, 0
 	}
-
-	topupGroupRatio := common.GetTopupGroupRatio(group)
-	if topupGroupRatio == 0 {
-		topupGroupRatio = 1
-	}
-
-	payMoney := dAmount.
-		Mul(decimal.NewFromFloat(setting.WaffoPancakeUnitPrice)).
-		Mul(decimal.NewFromFloat(topupGroupRatio)).
-		Mul(decimal.NewFromFloat(payRate))
-
 	// 反推应收金额 C，使 C - C*rate - fixed = payMoney
 	if setting.WaffoPancakeFeePassThrough {
 		denominator := decimal.NewFromInt(1).Sub(decimal.NewFromFloat(setting.WaffoPancakeFeeRate))
 		if denominator.IsPositive() {
-			payMoney = payMoney.
-				Add(decimal.NewFromFloat(setting.WaffoPancakeFeeFixed)).
-				Div(denominator)
+			fixed := decimal.NewFromFloat(setting.WaffoPancakeFeeFixed)
+			total = total.Add(fixed).Div(denominator)
+			regularTotal = regularTotal.Add(fixed).Div(denominator)
 		}
 	}
-
-	return payMoney.Round(2).InexactFloat64()
+	return total.Round(2).InexactFloat64(), regularTotal.Round(2).InexactFloat64()
 }
 
-func normalizeWaffoPancakeTopUpAmount(amount int64) int64 {
-	if operation_setting.GetQuotaDisplayType() != operation_setting.QuotaDisplayTypeTokens {
-		return amount
-	}
-
-	normalized := decimal.NewFromInt(amount).
-		Div(decimal.NewFromFloat(common.QuotaPerUnit)).
-		IntPart()
-	if normalized < 1 {
-		return 1
-	}
-	return normalized
-}
-
-func formatWaffoPancakeAmount(payMoney float64) string {
-	return decimal.NewFromFloat(payMoney).StringFixed(2)
+// Use the same rounded cents for the checkout string and the recorded payment.
+func formatWaffoPancakeAmount(payMoney float64) (string, float64) {
+	amount := decimal.NewFromFloat(payMoney).Round(2)
+	return amount.StringFixed(2), amount.InexactFloat64()
 }
 
 func getWaffoPancakeBuyerEmail(user *model.User) string {
@@ -217,7 +185,7 @@ func CreateWaffoPancakePair(c *gin.Context) {
 				return result.StoreID
 			}(), err.Error(),
 		))
-		data := gin.H{"error": err.Error()}
+		data := gin.H{"error": common.PublicError(err).Error()}
 		if orphan {
 			data["store_id"] = result.StoreID
 			data["store_name"] = result.StoreName
@@ -382,17 +350,9 @@ func RequestWaffoPancakePay(c *gin.Context) {
 		paymentError(c, common.NewMessage("Invalid parameters"))
 		return
 	}
-	if req.Amount < int64(setting.WaffoPancakeMinTopUp) {
-		paymentError(c, common.NewMessage("Top-up amount cannot be less than {{min}}", map[string]any{"min": setting.WaffoPancakeMinTopUp}))
-		return
-	}
 	id := c.GetInt("id")
-	promotion, err := resolveTopUpPromotion(id, req.Amount, model.PaymentProviderWaffoPancake, common.GetTimestamp())
-	if err != nil {
-		paymentError(c, err)
-		return
-	}
-	if rejectInvalidTopUpQuota(c, id, req.Amount, promotion.BonusQuota()) {
+	quantity, ok := checkedTopUpQuantity(c, id, req.Amount, int64(setting.WaffoPancakeMinTopUp))
+	if !ok {
 		return
 	}
 
@@ -402,30 +362,15 @@ func RequestWaffoPancakePay(c *gin.Context) {
 		return
 	}
 
-	group, err := model.GetUserGroup(id, true)
-	if err != nil {
-		paymentError(c, common.NewMessage("Failed to get the user group"))
-		return
-	}
-
-	payMoney := getWaffoPancakePayMoney(req.Amount, group, promotion.PayRate)
+	payMoney, _ := getWaffoPancakePayMoney(quantity, user.Group)
 	if payMoney < 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
 		return
 	}
 
+	amount, payMoney := formatWaffoPancakeAmount(payMoney)
 	tradeNo := fmt.Sprintf("WAFFO_PANCAKE-%d-%d-%s", id, time.Now().UnixMilli(), randstr.String(6))
-	topUp := &model.TopUp{
-		UserId:          id,
-		Amount:          normalizeWaffoPancakeTopUpAmount(req.Amount),
-		Money:           payMoney,
-		TradeNo:         tradeNo,
-		PaymentMethod:   model.PaymentMethodWaffoPancake,
-		PaymentProvider: model.PaymentProviderWaffoPancake,
-		CreateTime:      time.Now().Unix(),
-		Status:          common.TopUpStatusPending,
-	}
-	topUp.SetPromotion(promotion.Applied)
+	topUp := quantity.pendingOrder(id, tradeNo, model.PaymentProviderWaffoPancake, model.PaymentMethodWaffoPancake, payMoney)
 	if err := topUp.Insert(); err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake failed to create top-up order user_id=%d trade_no=%s amount=%d error=%q", id, tradeNo, req.Amount, err.Error()))
 		paymentError(c, common.NewMessage("Failed to create order"))
@@ -437,7 +382,7 @@ func RequestWaffoPancakePay(c *gin.Context) {
 		ProductID:     setting.WaffoPancakeProductID,
 		BuyerIdentity: getWaffoPancakeBuyerIdentity(user),
 		PriceSnapshot: &service.WaffoPancakePriceSnapshot{
-			Amount:      formatWaffoPancakeAmount(payMoney),
+			Amount:      amount,
 			TaxCategory: "saas",
 		},
 		BuyerEmail:              getWaffoPancakeBuyerEmail(user),
@@ -518,40 +463,20 @@ func WaffoPancakeWebhook(c *gin.Context) {
 		return
 	}
 
-	completeWaffoPancakeOrder(c, event, bodyBytes)
+	handleWaffoPancakeOrderCompleted(c, event, bodyBytes)
 }
 
-// completeWaffoPancakeOrder settles the order of a verified order.completed
-// event and answers it.
-func completeWaffoPancakeOrder(c *gin.Context, event *service.WaffoPancakeWebhookEvent, bodyBytes []byte) {
+func handleWaffoPancakeOrderCompleted(c *gin.Context, event *service.WaffoPancakeWebhookEvent, bodyBytes []byte) {
 	// Dispatch by trade_no prefix. OrderMerchantExternalID = our trade_no;
 	// OrderID is Pancake's internal ORD_* (logs only).
 	rawTradeNo := strings.TrimSpace(event.Data.OrderMerchantExternalID)
 	isSubscription := strings.HasPrefix(rawTradeNo, "WAFFO_PANCAKE_SUB-")
 
+	resolve := service.ResolveWaffoPancakeTradeNo
 	if isSubscription {
-		tradeNo, err := service.ResolveWaffoPancakeSubscriptionTradeNo(event)
-		if err != nil {
-			logger.LogError(c.Request.Context(), common.LogText(
-				"Waffo Pancake webhook failed to resolve subscription order event_id=%s order_id=%s buyer_identity=%q client_ip=%s error=%q",
-				event.ID, event.Data.OrderID, event.Data.MerchantProvidedBuyerIdentity, c.ClientIP(), err.Error(),
-			))
-			answerWaffoPancakeFailure(c, err)
-			return
-		}
-		LockOrder(tradeNo)
-		defer UnlockOrder(tradeNo)
-		if err := model.CompleteSubscriptionOrder(tradeNo, string(bodyBytes), model.PaymentProviderWaffoPancake, ""); err != nil {
-			logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake subscription completion failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
-			answerWaffoPancakeFailure(c, err)
-			return
-		}
-		logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake subscription completed trade_no=%s event_id=%s order_id=%s client_ip=%s", tradeNo, event.ID, event.Data.OrderID, c.ClientIP()))
-		c.String(http.StatusOK, "OK")
-		return
+		resolve = service.ResolveWaffoPancakeSubscriptionTradeNo
 	}
-
-	tradeNo, err := service.ResolveWaffoPancakeTradeNo(event)
+	tradeNo, err := resolve(event)
 	if err != nil {
 		// LogError (not LogWarn): covers order-not-found and buyer-identity
 		// mismatch — both warrant human attention.
@@ -562,9 +487,19 @@ func completeWaffoPancakeOrder(c *gin.Context, event *service.WaffoPancakeWebhoo
 		answerWaffoPancakeFailure(c, err)
 		return
 	}
-
 	LockOrder(tradeNo)
 	defer UnlockOrder(tradeNo)
+
+	if isSubscription {
+		if err := model.CompleteSubscriptionOrder(tradeNo, string(bodyBytes), model.PaymentProviderWaffoPancake, ""); err != nil {
+			logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake subscription completion failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
+			answerWaffoPancakeFailure(c, err)
+			return
+		}
+		logger.LogInfo(c.Request.Context(), common.LogText("Waffo Pancake subscription completed trade_no=%s event_id=%s order_id=%s client_ip=%s", tradeNo, event.ID, event.Data.OrderID, c.ClientIP()))
+		c.String(http.StatusOK, "OK")
+		return
+	}
 
 	if err := model.RechargeWaffoPancake(tradeNo); err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake top-up processing failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))

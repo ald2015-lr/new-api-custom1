@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -27,19 +28,61 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 
 	filtered := make([]model.Pricing, 0, len(pricing))
 	for _, item := range pricing {
-		// The pricing cache is shared by all viewers.
-		groups := make([]string, 0, len(item.EnableGroup))
-		for _, group := range item.EnableGroup {
-			if _, ok := usableGroup[group]; ok || group == "all" {
-				groups = append(groups, group)
-			}
+		// The pricing cache is shared by all viewers. Rebuild group lists
+		// without changing the cached variants or revealing other groups.
+		item.EnableGroup = usablePricingGroups(item.EnableGroup, usableGroup)
+		if len(item.EnableGroup) == 0 {
+			continue
 		}
-		if len(groups) > 0 {
-			item.EnableGroup = groups
+		if !item.OrdinaryPricing {
+			item.OrdinaryPricingGroups = nil
+		} else if item.OrdinaryPricingGroups != nil {
+			item.OrdinaryPricingGroups = usablePricingGroups(item.OrdinaryPricingGroups, usableGroup)
+			item.OrdinaryPricing = len(item.OrdinaryPricingGroups) > 0
+		}
+		variants := item.BillingPluginVariants
+		if len(variants) == 0 {
 			filtered = append(filtered, item)
+			continue
 		}
+		item.BillingPluginVariants = nil
+		for _, variant := range variants {
+			if variant.EnableGroups != nil {
+				variant.EnableGroups = usablePricingGroups(variant.EnableGroups, usableGroup)
+				if len(variant.EnableGroups) == 0 {
+					// Preserve field units for historical logs without offering
+					// this provider's price or disclosing its channel groups.
+					if item.BillingPluginUsageSchemas == nil {
+						item.BillingPluginUsageSchemas = make(map[string]map[string]jsplugin.UsageFieldSchema)
+					}
+					item.BillingPluginUsageSchemas[variant.PluginKey] = variant.BillingUsageSchema
+					continue
+				}
+			}
+			item.BillingPluginVariants = append(item.BillingPluginVariants, variant)
+		}
+		// Clearing a task expression must not expose a saved per-request
+		// price when no remaining channel offers an ordinary quote.
+		if len(item.BillingPluginVariants) == 0 && !item.OrdinaryPricing {
+			item.BillingMode = ""
+			item.BillingExpr = ""
+			item.QuotaType = 0
+			item.ModelPrice = 0
+			item.PriceUnavailable = true
+		}
+		filtered = append(filtered, item)
 	}
 	return filtered
+}
+
+func usablePricingGroups(groups []string, usable map[string]string) []string {
+	visible := make([]string, 0, len(groups))
+	for _, group := range groups {
+		if _, ok := usable[group]; ok || group == "all" {
+			visible = append(visible, group)
+		}
+	}
+	return visible
 }
 
 func GetPricing(c *gin.Context) {
@@ -131,7 +174,10 @@ func applyNovelAIPricing(pricing []model.Pricing, novelAI billing_setting.NovelA
 		item.BillingUsageSchema = nil
 		item.BillingUsageExamples = nil
 		item.BillingPluginVariants = nil
+		item.BillingPluginUsageSchemas = nil
 		item.OrdinaryPricing = false
+		item.OrdinaryPricingGroups = nil
+		item.PriceUnavailable = false
 	}
 }
 
@@ -140,8 +186,27 @@ type modelSquareUsage struct {
 	Icon       string `json:"icon,omitempty"`
 	VendorName string `json:"vendor_name,omitempty"`
 	VendorIcon string `json:"vendor_icon,omitempty"`
-	Requests   int64  `json:"requests"`
-	Tokens     int64  `json:"tokens"`
+	// The usage is for readers who may see the totals of the site. Others get the
+	// place of a model with usage, which the order of the model square tells too.
+	Requests     *int64 `json:"requests,omitempty"`
+	Tokens       *int64 `json:"tokens,omitempty"`
+	RequestsRank int    `json:"requests_rank,omitempty"`
+	TokensRank   int    `json:"tokens_rank,omitempty"`
+}
+
+// rankUsage returns the place of used among all, 1 for the most, and 0 for no
+// usage.
+func rankUsage(used int64, all []int64) int {
+	if used <= 0 {
+		return 0
+	}
+	rank := 1
+	for _, other := range all {
+		if other > used {
+			rank++
+		}
+	}
+	return rank
 }
 
 // GetModelSquareUsage lists every model of the model square, whichever group
@@ -159,8 +224,10 @@ func GetModelSquareUsage(c *gin.Context) {
 		return
 	}
 	usage := make(map[string]model.ModelUsageTotal, len(totals))
+	var requests, tokens []int64
 	for _, total := range totals {
 		usage[total.ModelName] = total
+		requests, tokens = append(requests, total.Requests), append(tokens, total.Tokens)
 	}
 	pricing := model.GetPricing()
 	vendors := make(map[int]model.PricingVendor)
@@ -168,17 +235,21 @@ func GetModelSquareUsage(c *gin.Context) {
 		vendors[vendor.ID] = vendor
 	}
 	rows := make([]modelSquareUsage, 0, len(pricing))
+	showTotals := canSeeSiteTotals(c)
 	for _, item := range pricing {
 		vendor := vendors[item.VendorID]
-		total := usage[item.ModelName]
-		rows = append(rows, modelSquareUsage{
+		row := modelSquareUsage{
 			ModelName:  item.ModelName,
 			Icon:       item.Icon,
 			VendorName: vendor.Name,
 			VendorIcon: vendor.Icon,
-			Requests:   total.Requests,
-			Tokens:     total.Tokens,
-		})
+		}
+		if total := usage[item.ModelName]; showTotals {
+			row.Requests, row.Tokens = &total.Requests, &total.Tokens
+		} else {
+			row.RequestsRank, row.TokensRank = rankUsage(total.Requests, requests), rankUsage(total.Tokens, tokens)
+		}
+		rows = append(rows, row)
 	}
 	common.ApiSuccess(c, rows)
 }

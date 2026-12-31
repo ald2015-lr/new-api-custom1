@@ -517,6 +517,41 @@ test('keeps the condition tree as the default after switching models and applyin
   )
 })
 
+test('adds and negates a Chinese holiday condition in the visual editor', async () => {
+  const onBillingExprChange = vi.fn()
+  render(
+    <TieredPricingEditor
+      billingExpr={expression}
+      requestRuleExpr=''
+      onBillingExprChange={onBillingExprChange}
+      onRequestRuleExprChange={vi.fn()}
+    />
+  )
+  const user = userEvent.setup()
+  await user.click(screen.getByRole('button', { name: 'Add to group 1' }))
+  await user.click(screen.getByRole('menuitem', { name: 'Add condition' }))
+  const row = within(screen.getByRole('group', { name: 'Condition 1.3' }))
+  await user.click(row.getByRole('combobox', { name: 'Condition input' }))
+  await user.click(
+    screen.getByRole('option', { name: 'Chinese public holiday' })
+  )
+  expect(onBillingExprChange.mock.lastCall?.[0]).toContain('holiday("CN")')
+  await user.click(row.getByRole('button', { name: 'Condition actions 1.3' }))
+  await user.click(screen.getByRole('menuitem', { name: 'Negate condition' }))
+  const source = onBillingExprChange.mock.lastCall?.[0]
+  for (const [day, matchedTier] of [
+    ['01', 'off_peak'],
+    ['04', 'peak'],
+  ]) {
+    expect(
+      evaluateBillingExpression(source, {
+        now: new Date(`2027-01-${day}T10:00:00+08:00`),
+        tokens: { p: 100, c: 0, cr: 0 },
+      })
+    ).toMatchObject({ status: 'success', matchedTier })
+  }
+})
+
 test('builds weekday peak pricing with two time ranges from an empty visual form', async () => {
   const onBillingExprChange = vi.fn()
   render(
@@ -1229,4 +1264,79 @@ test('preserves legacy numeric drafts when editing an independent time multiplie
   expect(onRequestRuleExprChange.mock.lastCall?.[0]).toContain('>= 0')
   fireEvent.blur(start)
   expect(start).toHaveValue(0)
+})
+
+describe('unfinished request rules', () => {
+  const HINT =
+    'Fill in every condition and the multiplier with valid values, or remove this rule group.'
+
+  function renderRules(requestRuleExpr: string) {
+    const onRequestRuleExprChange = vi.fn()
+    const { container } = render(
+      <TieredPricingEditor
+        billingExpr='tier("base", p * 3 + c * 9)'
+        requestRuleExpr={requestRuleExpr}
+        onBillingExprChange={vi.fn()}
+        onRequestRuleExprChange={onRequestRuleExprChange}
+      />
+    )
+    return {
+      user: userEvent.setup(),
+      onRequestRuleExprChange,
+      // The pricing sheet refuses to save while this is there.
+      blocked: () =>
+        container.querySelector('[data-billing-invalid="true"]') !== null,
+    }
+  }
+
+  test('a condition without a field blocks saving instead of widening the rule', async () => {
+    const { user, onRequestRuleExprChange, blocked } = renderRules(
+      '(param("priority") == true ? 2 : 1)'
+    )
+    expect(blocked()).toBe(false)
+
+    await user.click(screen.getByRole('button', { name: 'Add param/header' }))
+
+    expect(screen.getByText(HINT)).toBeVisible()
+    expect(blocked()).toBe(true)
+    expect(onRequestRuleExprChange).not.toHaveBeenCalled()
+
+    await user.type(
+      screen.getAllByPlaceholderText('service_tier')[1],
+      'stream{Tab}'
+    )
+    await user.type(screen.getAllByPlaceholderText('Value')[1], 'true')
+
+    expect(screen.queryByText(HINT)).not.toBeInTheDocument()
+    expect(blocked()).toBe(false)
+    expect(onRequestRuleExprChange).toHaveBeenLastCalledWith(
+      '(param("priority") == true && param("stream") == true ? 2 : 1)'
+    )
+  })
+
+  test('a multiplier or time value left empty stays empty instead of becoming 0', async () => {
+    const { user, onRequestRuleExprChange, blocked } = renderRules('')
+    await user.click(screen.getByRole('button', { name: 'Add rule group' }))
+    await user.type(screen.getByPlaceholderText('service_tier'), 'stream')
+    await user.click(screen.getByRole('button', { name: 'Add time condition' }))
+    const [, time] = screen.getAllByPlaceholderText('Value')
+    const multiplier = screen.getByPlaceholderText('1.0')
+
+    await user.click(time)
+    await user.click(multiplier)
+    await user.tab()
+
+    expect(time).toHaveValue(null)
+    expect(multiplier).toHaveValue(null)
+    expect(blocked()).toBe(true)
+    expect(onRequestRuleExprChange).not.toHaveBeenCalled()
+
+    await user.type(time, '9')
+    await user.type(multiplier, '2')
+
+    expect(blocked()).toBe(false)
+    expect(onRequestRuleExprChange).toHaveBeenLastCalledWith(
+      '(param("stream") == "" && hour("Asia/Shanghai") >= 9 ? 2 : 1)'
+    )
+  })
 })

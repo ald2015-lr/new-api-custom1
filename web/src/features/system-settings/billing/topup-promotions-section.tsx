@@ -216,11 +216,6 @@ export function TopupPromotionsSection(props: TopupPromotionsSectionProps) {
               </li>
               <li>
                 {t(
-                  'Stripe takes bonus offers only, because the server cannot lower what Stripe charges.'
-                )}
-              </li>
-              <li>
-                {t(
                   'Editing a promotion keeps who used its once-per-user offers. To run such an offer again for everyone, add a new promotion.'
                 )}
               </li>

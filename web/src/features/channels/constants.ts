@@ -267,6 +267,8 @@ export const GEMINI_FREE_KEY_COOLDOWN_REASON_LABELS: Record<
   unknown: 'Upstream rate limit',
 }
 
+export const CHANNEL_TYPE_OPENCODE = 65
+
 export const CHANNEL_TYPES = {
   0: 'Unknown',
   1: 'OpenAI',
@@ -329,6 +331,7 @@ export const CHANNEL_TYPES = {
   62: 'vLLM',
   63: 'SGLang',
   64: 'NovelAI',
+  65: 'OpenCode',
 } as const
 
 export type ChannelProviderPresentation = {
@@ -416,6 +419,7 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
     descriptionKey:
       "Generate images with NovelAI's official API (native and OpenAI formats)",
   },
+  65: { descriptionKey: 'Connect to OpenCode model inference services' },
 } satisfies Record<
   Exclude<keyof typeof CHANNEL_TYPES, 0 | typeof CHANNEL_TYPE_TASK_PLUGIN>,
   ChannelProviderPresentation
@@ -423,8 +427,8 @@ export const CHANNEL_PROVIDER_PRESENTATION: Partial<
 
 const CHANNEL_TYPE_DISPLAY_ORDER: number[] = [
   1, 14, 24, 33, 43, 3, 41, 17, 45, 25, 26, 23, 48, 64, 60, 58, 59, 61, 42, 34,
-  20, 4, 62, 40, 27, 15, 46, 18, 31, 35, 49, 19, 47, 37, 38, 39, 11, 8, 57, 22,
-  21, 44, 2, 5, 36, 50, 51, 52, 53, 54, 55, 56,
+  20, 65, 4, 62, 40, 27, 15, 46, 18, 31, 35, 49, 19, 47, 37, 38, 39, 11, 8, 57,
+  22, 21, 44, 2, 5, 36, 50, 51, 52, 53, 54, 55, 56,
 ]
 
 export const CHANNEL_TYPE_OPTIONS: { value: number; label: string }[] = (() => {
@@ -813,6 +817,7 @@ export const MODEL_FETCHABLE_TYPES = new Set([
   40,
   42,
   43,
+  45,
   47,
   48,
   57,
@@ -823,6 +828,7 @@ export const MODEL_FETCHABLE_TYPES = new Set([
   CHANNEL_TYPE_SGLANG,
   // The server answers with NovelAI's built-in models, without a request.
   CHANNEL_TYPE_NOVELAI,
+  CHANNEL_TYPE_OPENCODE,
 ])
 
 // A plugin channel relays the formats its plugin's routes serve, so it takes
@@ -874,6 +880,7 @@ export const TYPE_TO_KEY_PROMPT: Record<number, string> = {
   62: 'vLLM API key, or EMPTY if authentication is disabled',
   63: 'SGLang API key, or EMPTY if authentication is disabled',
   [CHANNEL_TYPE_NOVELAI]: 'NovelAI persistent API token (pst-...)',
+  65: 'OpenCode API Key',
 }
 
 export const CHANNEL_TYPE_WARNINGS: Record<number, string> = {

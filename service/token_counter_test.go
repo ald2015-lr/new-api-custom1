@@ -127,3 +127,26 @@ func TestCountRequestTokenCountsHistoryImagesAsImages(t *testing.T) {
 		})
 	}
 }
+
+// One request may carry two images of equal length whose data starts alike;
+// each keeps its own content.
+func TestGetBase64DataKeepsSimilarInlineImagesApart(t *testing.T) {
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	t.Cleanup(func() { CleanupFileSources(ctx) })
+	images := make([]string, 2)
+	for i := range images {
+		picture := image.NewGray(image.Rect(0, 0, 64, 64))
+		picture.Pix[len(picture.Pix)-1] = uint8(i + 1)
+		var encoded bytes.Buffer
+		require.NoError(t, (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&encoded, picture))
+		images[i] = base64.StdEncoding.EncodeToString(encoded.Bytes())
+	}
+	require.Len(t, images[1], len(images[0]))
+	require.Equal(t, images[0][:128], images[1][:128])
+	for _, want := range images {
+		got, mimeType, err := GetBase64Data(ctx, types.NewBase64FileSource(want, "image/png"))
+		require.NoError(t, err)
+		assert.Equal(t, "image/png", mimeType)
+		assert.True(t, got == want, "the image was replaced by another one")
+	}
+}

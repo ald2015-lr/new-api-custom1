@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -71,7 +72,10 @@ var adminUserBatchActions = []string{"enable", "disable", "delete"}
 const StepUpWindow = 30 * time.Minute
 
 var (
-	ErrVerificationFailed         = errors.New("Verification failed. Please try again.")
+	ErrVerificationFailed = errors.New("Verification failed. Please try again.")
+	// ErrVerificationCodeSpent is an ErrVerificationFailed for a right
+	// authenticator code that was used before: refused, but no bad guess.
+	ErrVerificationCodeSpent      = fmt.Errorf("%w (the code was used before)", ErrVerificationFailed)
 	ErrVerificationUnavailable    = errors.New("This verification method is currently unavailable.")
 	ErrVerificationLocked         = errors.New("Two-factor authentication is temporarily locked.")
 	ErrVerificationFlowRequired   = errors.New("This verification method requires its dedicated verification flow.")
@@ -825,6 +829,7 @@ func VerifyTwoFactorCode(twoFA *model.TwoFA, code string) error {
 		return ErrVerificationLocked
 	}
 	code = strings.TrimSpace(code)
+	failures := twoFA.FailedAttempts // every bad guess changes it, or finds the factor locked
 	var valid bool
 	var err error
 	if numeric, numericErr := common.ValidateNumericCode(code); numericErr == nil {
@@ -836,6 +841,9 @@ func VerifyTwoFactorCode(twoFA *model.TwoFA, code string) error {
 	}
 	if err != nil {
 		return err
+	}
+	if !valid && twoFA.FailedAttempts == failures && !twoFA.IsLocked() {
+		return ErrVerificationCodeSpent
 	}
 	if !valid {
 		return ErrVerificationFailed

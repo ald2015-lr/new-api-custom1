@@ -48,6 +48,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { toIntlLocale } from '@/i18n/languages'
+import { canSeeSiteTotals } from '@/lib/admin-permissions'
 import {
   formatCurrencyFromUSD,
   formatQuotaWithCurrency,
@@ -65,6 +66,7 @@ import {
   translateServerText,
 } from '@/lib/server-error-message'
 import { cn, truncateText } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { getCodexUsage, updateChannelBalance } from '../api'
 import {
@@ -384,7 +386,8 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   const { sensitiveVisible, setCurrentRow, setOpen } = useChannels()
   const isTagRow = isTagAggregateRow(channel)
   const balance = channel.balance || 0
-  const usedQuota = channel.used_quota || 0
+  // Undefined for a viewer who may not see what channels used.
+  const usedQuota = channel.used_quota
   const quotaLimit = useChannelQuotaLimit(channel.id)
   const balanceQueryable = useChannelBalanceQueryable(channel)
   const detail = channel.balance_detail
@@ -435,11 +438,11 @@ export function BalanceCell({ channel }: { channel: Channel }) {
       })
     )
   }
-  const usedFull = formatQuotaFull(usedQuota)
+  const usedFull = formatQuotaFull(usedQuota ?? 0)
   let remainingFull = withSuffix(
     formatCurrencyFromUSD(balance, balanceFormatOptions)
   )
-  const usedDisplay = formatQuotaInline(usedQuota)
+  const usedDisplay = formatQuotaInline(usedQuota ?? 0)
   let remainingDisplay =
     remainingFull.length > MAX_INLINE_BALANCE_CHARS
       ? withSuffix(
@@ -488,6 +491,9 @@ export function BalanceCell({ channel }: { channel: Channel }) {
   const maskedRemainingLabel = `${t('Remaining:')} ${SENSITIVE_MASK}`
 
   // Tag row: only show cumulative used quota
+  if (isTagRow && usedQuota === undefined) {
+    return <span className='text-muted-foreground'>-</span>
+  }
   if (isTagRow) {
     return (
       <TooltipProvider>
@@ -626,27 +632,30 @@ export function BalanceCell({ channel }: { channel: Channel }) {
     />
   )
   const balanceQueryHint = balanceClickable && channel.type !== 57
+  const masked = (text: string) => (sensitiveVisible ? text : SENSITIVE_MASK)
 
   return (
     <TooltipProvider>
       <div className='-ml-1.5 flex items-center gap-1'>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <StatusBadge
-                label={sensitiveVisible ? usedDisplay : SENSITIVE_MASK}
-                variant='neutral'
-                size='sm'
-                copyable={false}
-                showDot={false}
-                className='cursor-help'
-              />
-            }
-          />
-          <TooltipContent>
-            <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
-          </TooltipContent>
-        </Tooltip>
+        {usedQuota !== undefined && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <StatusBadge
+                  label={sensitiveVisible ? usedDisplay : SENSITIVE_MASK}
+                  variant='neutral'
+                  size='sm'
+                  copyable={false}
+                  showDot={false}
+                  className='cursor-help'
+                />
+              }
+            />
+            <TooltipContent>
+              <p>{sensitiveVisible ? usedLabel : maskedUsedLabel}</p>
+            </TooltipContent>
+          </Tooltip>
+        )}
         <Tooltip>
           <TooltipTrigger
             render={
@@ -697,26 +706,28 @@ export function BalanceCell({ channel }: { channel: Channel }) {
         >
           {quotaLimit.limit_quota > 0 && (
             <span className='whitespace-nowrap'>
-              {t('Limit {{used}} / {{limit}}', {
-                used: sensitiveVisible
-                  ? formatQuotaInline(quotaLimit.current_used)
-                  : SENSITIVE_MASK,
-                limit: sensitiveVisible
-                  ? formatQuotaInline(quotaLimit.limit_quota)
-                  : SENSITIVE_MASK,
-              })}
+              {quotaLimit.current_used === undefined
+                ? t('Limit {{limit}}', {
+                    limit: masked(formatQuotaInline(quotaLimit.limit_quota)),
+                  })
+                : t('Limit {{used}} / {{limit}}', {
+                    used: masked(formatQuotaInline(quotaLimit.current_used)),
+                    limit: masked(formatQuotaInline(quotaLimit.limit_quota)),
+                  })}
             </span>
           )}
           {quotaLimit.limit_count > 0 && (
             <span className='whitespace-nowrap'>
-              {t('Requests {{used}} / {{limit}}', {
-                used: sensitiveVisible
-                  ? formatNumber(quotaLimit.current_used_count, locale)
-                  : SENSITIVE_MASK,
-                limit: sensitiveVisible
-                  ? formatNumber(quotaLimit.limit_count, locale)
-                  : SENSITIVE_MASK,
-              })}
+              {quotaLimit.current_used_count === undefined
+                ? t('Up to {{limit}} requests', {
+                    limit: masked(formatNumber(quotaLimit.limit_count, locale)),
+                  })
+                : t('Requests {{used}} / {{limit}}', {
+                    used: masked(
+                      formatNumber(quotaLimit.current_used_count, locale)
+                    ),
+                    limit: masked(formatNumber(quotaLimit.limit_count, locale)),
+                  })}
             </span>
           )}
           {quotaLimit.daily_reset && (
@@ -790,6 +801,9 @@ export function useChannelsColumns(
 ): ColumnDef<Channel>[] {
   const { t, i18n } = useTranslation()
   const { sensitiveVisible } = useChannels()
+  const canSeeTotals = useAuthStore((state) =>
+    canSeeSiteTotals(state.auth.user)
+  )
   const enableSelection = options.enableSelection ?? true
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   // The column definitions only depend on the translation function, the active
@@ -894,8 +908,10 @@ export function useChannelsColumns(
 
           // Regular channel row
           const settings = parseChannelSettings(channel.setting)
-          const isPassThrough = settings.pass_through_body_enabled === true
-          const hasParamOverride = Boolean(channel.param_override?.trim())
+          const isPassThrough = settings?.pass_through_body_enabled === true
+          const hasParamOverride =
+            channel.has_param_override ??
+            Boolean(channel.param_override?.trim())
 
           return (
             <div className='flex max-w-full min-w-0 items-center gap-2'>
@@ -927,7 +943,10 @@ export function useChannelsColumns(
                       <Tooltip>
                         <TooltipTrigger
                           render={
-                            <SlidersHorizontal className='text-info h-3.5 w-3.5 flex-shrink-0' />
+                            <SlidersHorizontal
+                              aria-label={t('Override request parameters')}
+                              className='text-info h-3.5 w-3.5 flex-shrink-0'
+                            />
                           }
                         />
                         <TooltipContent side='top'>
@@ -1337,7 +1356,7 @@ export function useChannelsColumns(
       // Balance column (Used/Remaining)
       {
         accessorKey: 'balance',
-        header: t('Used / Remaining'),
+        header: canSeeTotals ? t('Used / Remaining') : t('Remaining'),
         cell: ({ row }) => <BalanceCell channel={row.original} />,
         size: 180,
       },
@@ -1441,6 +1460,6 @@ export function useChannelsColumns(
         meta: { pinned: 'right' as const },
       },
     ],
-    [enableSelection, t, locale, sensitiveVisible]
+    [enableSelection, t, locale, sensitiveVisible, canSeeTotals]
   )
 }

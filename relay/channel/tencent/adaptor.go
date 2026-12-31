@@ -1,6 +1,7 @@
 package tencent
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -57,6 +58,8 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
 	channel.SetupApiRequestHeader(info, c, req)
+	// The signature covers this exact value.
+	req.Set("Content-Type", "application/json")
 	req.Set("Authorization", a.Sign)
 	req.Set("X-TC-Action", a.Action)
 	req.Set("X-TC-Version", a.Version)
@@ -70,15 +73,12 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	}
 	apiKey := common.GetContextKeyString(c, constant.ContextKeyChannelKey)
 	apiKey = strings.TrimPrefix(apiKey, "Bearer ")
-	appId, secretId, secretKey, err := parseTencentConfig(apiKey)
+	appId, _, _, err := parseTencentConfig(apiKey)
 	a.AppID = appId
 	if err != nil {
 		return nil, err
 	}
-	tencentRequest := requestOpenAI2Tencent(a, *request)
-	// we have to calculate the sign here
-	a.Sign = getTencentSign(*tencentRequest, a, secretId, secretKey)
-	return tencentRequest, nil
+	return requestOpenAI2Tencent(a, *request), nil
 }
 
 func (a *Adaptor) ConvertRerankRequest(c *gin.Context, relayMode int, request dto.RerankRequest) (any, error) {
@@ -96,7 +96,18 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {
-	return channel.DoApiRequest(a, c, info, requestBody)
+	_, secretId, secretKey, err := parseTencentConfig(strings.TrimPrefix(info.ApiKey, "Bearer "))
+	if err != nil {
+		return nil, err
+	}
+	// Sign the final bytes: param overrides and request plugins change the
+	// request after ConvertOpenAIRequest.
+	payload, err := io.ReadAll(requestBody)
+	if err != nil {
+		return nil, err
+	}
+	a.Sign = getTencentSign(payload, a, secretId, secretKey)
+	return channel.DoApiRequest(a, c, info, bytes.NewReader(payload))
 }
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {

@@ -15,23 +15,27 @@ import (
 	"gorm.io/gorm"
 )
 
+// channelQuotaLimitResponse leaves out what the channel used for a reader who may
+// not see the totals of the site.
 type channelQuotaLimitResponse struct {
 	model.ChannelQuotaLimit
-	CurrentUsed      int64 `json:"current_used"`
-	CurrentUsedCount int64 `json:"current_used_count"`
-	Exhausted        bool  `json:"exhausted"`
+	UsedQuota        *int64 `json:"used_quota,omitempty"`
+	UsedCount        *int64 `json:"used_count,omitempty"`
+	CurrentUsed      *int64 `json:"current_used,omitempty"`
+	CurrentUsedCount *int64 `json:"current_used_count,omitempty"`
+	Exhausted        bool   `json:"exhausted"`
 }
 
-func newChannelQuotaLimitResponse(limit *model.ChannelQuotaLimit, now time.Time) *channelQuotaLimitResponse {
+func newChannelQuotaLimitResponse(limit *model.ChannelQuotaLimit, now time.Time, totals bool) *channelQuotaLimitResponse {
 	if limit == nil {
 		return nil
 	}
-	return &channelQuotaLimitResponse{
-		ChannelQuotaLimit: *limit,
-		CurrentUsed:       limit.CurrentUsed(now),
-		CurrentUsedCount:  limit.CurrentUsedCount(now),
-		Exhausted:         limit.Exhausted(now),
+	response := &channelQuotaLimitResponse{ChannelQuotaLimit: *limit, Exhausted: limit.Exhausted(now)}
+	if totals {
+		response.UsedQuota, response.UsedCount = &limit.UsedQuota, &limit.UsedCount
+		response.CurrentUsed, response.CurrentUsedCount = new(limit.CurrentUsed(now)), new(limit.CurrentUsedCount(now))
 	}
+	return response
 }
 
 // GetChannelQuotaLimits lists every channel quota limit with its current usage.
@@ -41,10 +45,10 @@ func GetChannelQuotaLimits(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	now := time.Now()
+	now, totals := time.Now(), canSeeSiteTotals(c)
 	items := make([]*channelQuotaLimitResponse, 0, len(limits))
 	for i := range limits {
-		items = append(items, newChannelQuotaLimitResponse(&limits[i], now))
+		items = append(items, newChannelQuotaLimitResponse(&limits[i], now, totals))
 	}
 	common.ApiSuccess(c, items)
 }
@@ -99,7 +103,7 @@ func UpdateChannelQuotaLimit(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, newChannelQuotaLimitResponse(limit, time.Now()))
+	common.ApiSuccess(c, newChannelQuotaLimitResponse(limit, time.Now(), canSeeSiteTotals(c)))
 }
 
 // ResetChannelQuotaLimit sets a channel's counted usage back to zero.
@@ -117,5 +121,5 @@ func ResetChannelQuotaLimit(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	common.ApiSuccess(c, newChannelQuotaLimitResponse(limit, time.Now()))
+	common.ApiSuccess(c, newChannelQuotaLimitResponse(limit, time.Now(), canSeeSiteTotals(c)))
 }

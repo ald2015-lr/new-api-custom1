@@ -176,6 +176,19 @@ func TestAddChannelReturnsCreatedIDs(t *testing.T) {
 	}
 }
 
+func TestAddChannelBatchNamesCarryOnlyTheirOwnKeyPrefix(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	request, err := common.Marshal(AddChannelRequest{Mode: "batch", BatchAddSetKeyPrefix2Name: true, Channel: &model.Channel{
+		Name: "prefixed", Type: 1, Key: "sk-first-key\nsk-second-key\nshort", Models: "test-model", Group: "default",
+	}})
+	require.NoError(t, err)
+	response := postAddChannel(t, rootID, common.RoleRootUser, string(request))
+	require.Equal(t, http.StatusOK, response.Code)
+	var names []string
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("name LIKE ?", "prefixed%").Order("id").Pluck("name", &names).Error)
+	assert.Equal(t, []string{"prefixed sk-first", "prefixed sk-secon", "prefixed short"}, names)
+}
+
 func TestAddChannelInvalidVertexBatchDoesNotReturnResults(t *testing.T) {
 	rootID := setupChannelCreateTest(t)
 	for _, mode := range []string{"batch", "multi_to_single"} {
@@ -431,6 +444,70 @@ func TestUpdateChannelAuditsContentModerationChanges(t *testing.T) {
 	assert.JSONEq(t, `{"moderation_enabled":true}`, stored.OtherSettings)
 }
 
+// An edit form that was open while the upstream was checked for new models does
+// not put the old results back, and settings it leaves out stay as stored.
+func TestUpdateChannelKeepsUpstreamCheckResults(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	const routes = `"advanced_custom":{"advanced_routes":[{"incoming_path":"/v1/models","upstream_path":"/v1/models","converter":"none"}]}`
+	const results = `"upstream_model_update_last_check_time":200,"upstream_model_update_last_detected_models":["m-new"],"upstream_model_update_last_removed_models":["m-1"]`
+	const checked = `{"upstream_model_update_check_enabled":true,` + results + `,` + routes + `}`
+	for _, tc := range []struct {
+		name, settings, want string
+	}{
+		{name: "settings left out", want: checked},
+		{
+			name: "an older form changed another setting",
+			settings: `{"upstream_model_update_check_enabled":true,"upstream_model_update_ignored_models":["m-x"],` +
+				`"upstream_model_update_last_check_time":100,"upstream_model_update_last_detected_models":["m-old"],` + routes + `}`,
+			want: `{"upstream_model_update_check_enabled":true,"upstream_model_update_ignored_models":["m-x"],` + results + `,` + routes + `}`,
+		},
+		{
+			name:     "the check is turned off",
+			settings: `{"upstream_model_update_check_enabled":false,"upstream_model_update_last_detected_models":[],` + routes + `}`,
+			want:     `{"upstream_model_update_check_enabled":false,"upstream_model_update_last_detected_models":[],` + routes + `}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			channel := &model.Channel{Name: "check-results", Type: constant.ChannelTypeAdvancedCustom, Key: "sk-1", Status: common.ChannelStatusEnabled,
+				Models: "m-1", Group: "default", BaseURL: common.GetPointer("https://upstream.example"), OtherSettings: checked}
+			require.NoError(t, model.DB.Create(channel).Error)
+			t.Cleanup(func() {
+				_, err := model.BatchDeleteChannels([]int{channel.Id})
+				require.NoError(t, err)
+			})
+			body := gin.H{"id": channel.Id, "type": channel.Type, "base_url": channel.BaseURL, "remark": "edited"}
+			if tc.settings != "" {
+				body["settings"] = tc.settings
+			}
+			answer := channelRequest(t, rootID, UpdateChannel, body, nil)
+			require.Equal(t, true, answer["success"], answer)
+
+			var stored model.Channel
+			require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+			assert.Equal(t, "edited", *stored.Remark)
+			assert.JSONEq(t, tc.want, stored.OtherSettings)
+		})
+	}
+
+	t.Run("a stored value that is refused today does not stop another edit", func(t *testing.T) {
+		const refused = `{"moderation_max_chars":-1}`
+		require.Error(t, (&model.Channel{OtherSettings: refused}).ValidateSettings())
+		channel := &model.Channel{Name: "check-results-old", Type: constant.ChannelTypeOpenAI, Key: "sk-1", Status: common.ChannelStatusEnabled,
+			Models: "m-1", Group: "default", OtherSettings: refused}
+		require.NoError(t, model.DB.Create(channel).Error)
+		t.Cleanup(func() {
+			_, err := model.BatchDeleteChannels([]int{channel.Id})
+			require.NoError(t, err)
+		})
+		answer := channelRequest(t, rootID, UpdateChannel, gin.H{"id": channel.Id, "type": channel.Type, "remark": "edited"}, nil)
+		require.Equal(t, true, answer["success"], answer)
+		var stored model.Channel
+		require.NoError(t, model.DB.First(&stored, channel.Id).Error)
+		assert.Equal(t, "edited", *stored.Remark)
+		assert.JSONEq(t, refused, stored.OtherSettings)
+	})
+}
+
 // channelRequest sends one console request to handler and returns its answer.
 func channelRequest(t *testing.T, rootID int, handler gin.HandlerFunc, body any, header http.Header, params ...gin.Param) map[string]any {
 	t.Helper()
@@ -570,6 +647,21 @@ func TestChannelSaveAnswersMatchTheDatabase(t *testing.T) {
 				assert.Equal(t, false, answer["success"], name)
 				assert.Equal(t, "Channel does not exist", answer["message"], name)
 			}
+		},
+		"an override rule that cannot be read is refused": func(t *testing.T, channel *model.Channel, before state) {
+			const override = `{"operations":[{"path":"temperature","mode":"set","value":0},{"path":"top_p","value":1}]}`
+			for name, answer := range map[string]map[string]any{
+				"add":      channelRequest(t, rootID, AddChannel, gin.H{"mode": "single", "channel": gin.H{"name": "bad-override", "type": 1, "key": "sk-x", "models": "m-1", "group": "default", "param_override": override}}, nil),
+				"edit":     channelRequest(t, rootID, UpdateChannel, edit(channel, gin.H{"param_override": override}), nil),
+				"tag edit": channelRequest(t, rootID, EditTagChannels, gin.H{"tag": "tag-a", "param_override": override}, nil),
+			} {
+				assert.Equal(t, false, answer["success"], name)
+				assert.Equal(t, "Invalid parameter override: operation 2: mode is required", answer["message"], name)
+			}
+			assert.Equal(t, before, read(t, channel.Id))
+			var added int64
+			require.NoError(t, model.DB.Model(&model.Channel{}).Where("name = ?", "bad-override").Count(&added).Error)
+			assert.Zero(t, added)
 		},
 		"an empty new tag takes the tag off": func(t *testing.T, channel *model.Channel, before state) {
 			answer := channelRequest(t, rootID, EditTagChannels, gin.H{"tag": "tag-a", "new_tag": ""}, nil)
