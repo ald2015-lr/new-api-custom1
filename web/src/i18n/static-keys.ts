@@ -1080,6 +1080,7 @@ export const STATIC_I18N_KEYS = [
   'Save group access',
   'The auto group cannot be gated',
   'Must be 1,000,000,000 or less',
+  'A start or end time needs a threshold above 0',
   'User IDs must be positive integers',
   // Group billing settings: save label.
   'Save group billing',

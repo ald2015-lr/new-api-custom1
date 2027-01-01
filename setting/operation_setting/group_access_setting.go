@@ -19,8 +19,9 @@ import (
 //
 // A rule gates one group: a user may use it only when the cumulative top-up
 // (in top-up units) reaches min_topup, or when the user id is whitelisted.
-// min_topup == 0 means whitelist only. Exemptions (admins, the user's own
-// group) are applied by the service layer.
+// min_topup == 0 means whitelist only. starts_at and ends_at make the rule a
+// new top-up activity: only top-ups of that time count. Exemptions (admins,
+// the user's own group) are applied by the service layer.
 // ---------------------------------------------------------------------------
 
 const (
@@ -45,10 +46,24 @@ type GroupAccessUser struct {
 	Username string `json:"username"`
 }
 
+// TopupWindow is the time whose top-ups count toward a threshold: from
+// StartsAt until before EndsAt, in unix seconds, 0 leaving that side open. Who
+// reached the threshold in time keeps access after EndsAt.
+type TopupWindow struct {
+	StartsAt int64 `json:"starts_at,omitempty"`
+	EndsAt   int64 `json:"ends_at,omitempty"`
+}
+
+// EndedAt reports whether top-ups paid at now are too late to count.
+func (window TopupWindow) EndedAt(now int64) bool {
+	return window.EndsAt > 0 && now >= window.EndsAt
+}
+
 type GroupAccessRule struct {
-	Group    string            `json:"group"`
-	MinTopup float64           `json:"min_topup"`
-	Users    []GroupAccessUser `json:"users"`
+	Group    string  `json:"group"`
+	MinTopup float64 `json:"min_topup"`
+	TopupWindow
+	Users []GroupAccessUser `json:"users"`
 }
 
 // GroupAccessRequirement is the public part of a rule. Whitelists are never
@@ -56,6 +71,7 @@ type GroupAccessRule struct {
 type GroupAccessRequirement struct {
 	MinTopup      float64 `json:"min_topup"`
 	WhitelistOnly bool    `json:"whitelist_only"`
+	TopupWindow
 }
 
 type groupAccessGate struct {
@@ -66,8 +82,9 @@ type groupAccessGate struct {
 // groupAccessSnapshot is replaced atomically so request paths read a
 // consistent rule set without locking.
 type groupAccessSnapshot struct {
-	rules string
-	gates map[string]groupAccessGate
+	rules   string
+	gates   map[string]groupAccessGate
+	windows []TopupWindow
 }
 
 var groupAccessSetting = GroupAccessSetting{
@@ -121,6 +138,13 @@ func ParseGroupAccessRules(value string, requireUserIds bool) ([]GroupAccessRule
 		}
 		if rule.MinTopup == 0 {
 			rule.MinTopup = 0 // normalize -0
+		}
+		if rule.StartsAt < 0 || rule.EndsAt < 0 || rule.StartsAt > MaxTopUpPromotionTime || rule.EndsAt > MaxTopUpPromotionTime ||
+			(rule.StartsAt > 0 && rule.EndsAt > 0 && rule.EndsAt <= rule.StartsAt) {
+			return nil, common.NewMessage("Group {{group}}: start and end must be valid times, and the end must be later than the start", map[string]any{"group": rule.Group})
+		}
+		if rule.MinTopup == 0 && rule.TopupWindow != (TopupWindow{}) {
+			return nil, common.NewMessage("Group {{group}}: a start or end time needs a top-up threshold above 0", map[string]any{"group": rule.Group})
 		}
 		for j := range rule.Users {
 			user := &rule.Users[j]
@@ -192,18 +216,22 @@ func LoadGroupAccessOption(key string, value string) {
 			return
 		}
 		gates := make(map[string]groupAccessGate, len(rules))
+		var windows []TopupWindow
 		for _, rule := range rules {
 			users := make(map[int]struct{}, len(rule.Users))
 			for _, user := range rule.Users {
 				users[user.Id] = struct{}{}
 			}
 			gates[rule.Group] = groupAccessGate{
-				requirement: GroupAccessRequirement{MinTopup: rule.MinTopup, WhitelistOnly: rule.MinTopup == 0},
+				requirement: GroupAccessRequirement{MinTopup: rule.MinTopup, WhitelistOnly: rule.MinTopup == 0, TopupWindow: rule.TopupWindow},
 				users:       users,
+			}
+			if rule.TopupWindow != (TopupWindow{}) && !slices.Contains(windows, rule.TopupWindow) {
+				windows = append(windows, rule.TopupWindow)
 			}
 		}
 		groupAccessSetting.Rules = value
-		groupAccessCurrent.Store(&groupAccessSnapshot{rules: value, gates: gates})
+		groupAccessCurrent.Store(&groupAccessSnapshot{rules: value, gates: gates, windows: windows})
 	case GroupAccessCountRedemptionOptionKey:
 		countRedemption, err := strconv.ParseBool(value)
 		if err != nil {
@@ -234,6 +262,12 @@ func GetGroupAccessRequirements() map[string]GroupAccessRequirement {
 		requirements[group] = gate.requirement
 	}
 	return requirements
+}
+
+// GroupAccessTopupWindows returns the distinct times the rules restrict their
+// thresholds to. The result must not be modified.
+func GroupAccessTopupWindows() []TopupWindow {
+	return groupAccessCurrent.Load().windows
 }
 
 // GroupAccessRulesJSON returns the stored form of the rules currently in effect.

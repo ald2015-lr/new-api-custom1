@@ -104,6 +104,35 @@ describe('pricing controls', () => {
     expect(screen.getByRole('button', { name: /^default\s*x1$/ })).toBeVisible()
   })
 
+  it('marks a new top-up activity with its time until it ends', () => {
+    render(
+      <PricingSidebar
+        {...toolbarProps()}
+        groups={['event', 'past']}
+        groupAccess={{
+          event: {
+            min_topup: 50,
+            whitelist_only: false,
+            starts_at: 1_000_000_000,
+          },
+          past: {
+            min_topup: 50,
+            whitelist_only: false,
+            ends_at: 1_000_000_000,
+          },
+        }}
+      />
+    )
+
+    expect(screen.getByText('New top-up ≥ 50')).toBeVisible()
+    expect(
+      screen.getByTitle(/^Only top-ups in this time count: From 2001-/)
+    ).toHaveTextContent('New top-up ≥ 50')
+    expect(
+      screen.getByRole('button', { name: /^past\s*Restricted/ })
+    ).toBeVisible()
+  })
+
   it('marks recharge-gated groups in the table view Groups column', () => {
     const model: PricingModel = {
       id: 1,

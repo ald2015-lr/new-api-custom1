@@ -134,7 +134,8 @@ moderation.unsupported: "開啟內容審查的管道不支援此介面"
 moderation.unsupported_input: "請求包含內容審查無法檢查的內容，未送出"
 
 # 分組充值門檻訊息
-group_access.topup_required: "分組 {{.Group}} 需要累計充值滿 {{.Required}} 才能使用（目前累計 {{.Current}}）"
+group_access.topup_required: "分組 {{.Group}} 需要{{if .Start}}從 {{.Start}} 起{{end}}{{if .End}}到 {{.End}} 前{{end}}累計充值滿 {{.Required}} 才能使用（目前累計 {{.Current}}）"
+group_access.topup_ended: "分組 {{.Group}} 的充值活動已於 {{.End}} 結束，現在充值不能取得使用權限"
 group_access.whitelist_only: "分組 {{.Group}} 僅限指定使用者使用"
 channel_quota.exhausted: "該分組已達限額，請切換為其它分組"
 

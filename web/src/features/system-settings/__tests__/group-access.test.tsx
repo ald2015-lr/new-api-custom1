@@ -49,6 +49,20 @@ const STORED_RULES =
   '[{"group":"svip","min_topup":50,"users":[{"id":12,"username":"alice"}]},' +
   '{"group":"partner","min_topup":0,"users":[]}]'
 
+const FUTURE_START = 4_000_000_000
+
+const ACTIVITY_RULES = JSON.stringify([
+  { group: 'always', min_topup: 10, users: [] },
+  {
+    group: 'ended',
+    min_topup: 10,
+    starts_at: 1_000_000_000,
+    ends_at: 1_000_100_000,
+    users: [],
+  },
+  { group: 'later', min_topup: 10, starts_at: FUTURE_START, users: [] },
+])
+
 let savedOptions: Array<{ key: string; value: string }> = []
 let saveResponse: { success: boolean; message?: string } = { success: true }
 /** Rules value the server returns after a save, as it would store it. */
@@ -180,6 +194,15 @@ describe('group access rules option value', () => {
     ])
   })
 
+  it('keeps the activity time and leaves out an open side', () => {
+    const stored =
+      '[{"group":"svip","min_topup":5,"starts_at":1800000000,"users":[]}]'
+
+    expect(serializeGroupAccessRules(parseGroupAccessRules(stored))).toBe(
+      stored
+    )
+  })
+
   it('reads a non-array stored value as no rules', () => {
     expect(parseGroupAccessRules('{"group":"svip"}')).toEqual([])
   })
@@ -270,6 +293,57 @@ describe('group access settings section', () => {
       value:
         '[{"group":"vip","min_topup":25,"users":[{"id":12,"username":""},{"id":0,"username":"123"}]}]',
     })
+  })
+
+  it('saves the start time picked for a new top-up activity', async () => {
+    const user = userEvent.setup()
+    render(<SectionFixture rules={ACTIVITY_RULES} />)
+
+    await user.click(screen.getAllByRole('button', { name: 'Edit' })[2])
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.change(within(dialog).getByLabelText('Starts at Time'), {
+      target: { value: '10:30:00' },
+    })
+    await user.click(within(dialog).getByRole('button', { name: 'Update' }))
+    await user.click(screen.getByRole('button', { name: 'Save group access' }))
+
+    await waitFor(() => expect(savedOptions).toHaveLength(1))
+    const picked = new Date(FUTURE_START * 1000)
+    picked.setHours(10, 30, 0, 0)
+    expect(JSON.parse(savedOptions[0].value)[2]).toEqual({
+      group: 'later',
+      min_topup: 10,
+      starts_at: picked.getTime() / 1000,
+      users: [],
+    })
+  })
+
+  it('says which top-ups count and whether the activity runs', () => {
+    render(<SectionFixture rules={ACTIVITY_RULES} />)
+
+    const rows = screen.getAllByRole('row').slice(1)
+    expect(rows[0]).toHaveTextContent('All top-ups')
+    expect(rows[1]).toHaveTextContent(/2001-\d\d-\d\d .*Ended/)
+    expect(rows[2]).toHaveTextContent(/From 2096-\d\d-\d\d .*Not started/)
+  })
+
+  it('refuses an activity time without a threshold', async () => {
+    const user = userEvent.setup()
+    render(<SectionFixture rules={ACTIVITY_RULES} />)
+
+    await user.click(screen.getAllByRole('button', { name: 'Edit' })[2])
+    const dialog = await screen.findByRole('dialog')
+    fireEvent.change(
+      within(dialog).getByLabelText('Minimum cumulative top-up'),
+      { target: { value: '0' } }
+    )
+    await user.click(within(dialog).getByRole('button', { name: 'Update' }))
+
+    expect(
+      await within(dialog).findByText(
+        'A start or end time needs a threshold above 0'
+      )
+    ).toBeInTheDocument()
   })
 
   it('keeps the unsaved rule when the server rejects the whitelist', async () => {

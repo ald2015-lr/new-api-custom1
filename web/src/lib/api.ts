@@ -20,6 +20,7 @@ import { api } from '@/lib/http-client'
 import { assertOwnUserProfile } from '@/lib/response-identity'
 import { authRequestOptions, authResult } from '@/lib/secure-verification'
 import { requireServerSuccess } from '@/lib/server-error-message'
+import type { TopupWindow } from '@/lib/topup-window'
 
 export {
   applyAuthBundle,
@@ -63,7 +64,7 @@ export async function getUserModels(group?: string): Promise<{
 }
 
 /** A recharge-gated group the current user cannot use yet. */
-export type LockedUserGroup = {
+export type LockedUserGroup = TopupWindow & {
   desc: string
   ratio: number
   /** Cumulative top-up required, in top-up units. 0 with whitelist_only. */

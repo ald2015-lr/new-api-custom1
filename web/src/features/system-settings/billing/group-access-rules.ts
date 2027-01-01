@@ -18,8 +18,10 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import * as z from 'zod'
 
+import type { TopupWindow } from '@/lib/topup-window'
+
 import { safeJsonParseWithValidation } from '../utils/json-parser'
-import { isArray, isObjectRecord } from '../utils/json-validators'
+import { finiteNumber, isArray, isObjectRecord } from '../utils/json-validators'
 
 export const GROUP_ACCESS_RULES_KEY = 'group_access_setting.rules'
 export const GROUP_ACCESS_COUNT_REDEMPTION_KEY =
@@ -36,9 +38,10 @@ export type GroupAccessUser = {
 
 /**
  * A recharge-gated group. `min_topup` is a cumulative top-up amount in top-up
- * units; 0 means only whitelisted users qualify.
+ * units; 0 means only whitelisted users qualify. A start or end time makes it
+ * a new top-up activity: only top-ups of that time count.
  */
-export type GroupAccessRule = {
+export type GroupAccessRule = TopupWindow & {
   group: string
   min_topup: number
   users: GroupAccessUser[]
@@ -48,6 +51,14 @@ export type ParsedGroupAccessUsers = {
   users: GroupAccessUser[]
   /** Tokens that look like user IDs but are not positive safe integers. */
   invalidIds: string[]
+}
+
+/** An open side of a window is left out, as the server stores it. */
+function storedWindow(startsAt?: number, endsAt?: number): TopupWindow {
+  return {
+    ...(startsAt && { starts_at: startsAt }),
+    ...(endsAt && { ends_at: endsAt }),
+  }
 }
 
 /**
@@ -65,10 +76,7 @@ export function parseGroupAccessRules(value: string): GroupAccessRule[] {
     if (!isObjectRecord(entry) || typeof entry.group !== 'string') return []
     const group = entry.group.trim()
     if (!group) return []
-    const minTopup =
-      typeof entry.min_topup === 'number' && Number.isFinite(entry.min_topup)
-        ? entry.min_topup
-        : 0
+    const minTopup = finiteNumber(entry.min_topup)
     const users = Array.isArray(entry.users)
       ? entry.users.flatMap((user): GroupAccessUser[] => {
           if (!isObjectRecord(user)) return []
@@ -81,7 +89,17 @@ export function parseGroupAccessRules(value: string): GroupAccessRule[] {
           return id > 0 || username ? [{ id, username }] : []
         })
       : []
-    return [{ group, min_topup: minTopup, users }]
+    return [
+      {
+        group,
+        min_topup: minTopup,
+        ...storedWindow(
+          finiteNumber(entry.starts_at),
+          finiteNumber(entry.ends_at)
+        ),
+        users,
+      },
+    ]
   })
 }
 
@@ -94,6 +112,7 @@ export function serializeGroupAccessRules(rules: GroupAccessRule[]): string {
     rules.map((rule) => ({
       group: rule.group,
       min_topup: rule.min_topup,
+      ...storedWindow(rule.starts_at, rule.ends_at),
       users: rule.users.map((user) => ({
         id: user.id,
         username: user.username,
@@ -157,24 +176,43 @@ export function formatGroupAccessUser(user: GroupAccessUser): string {
   return `@${user.username}`
 }
 
-export const groupAccessRuleFormSchema = z.object({
-  group: z
-    .string()
-    .trim()
-    .min(1, 'Group is required')
-    .refine((group) => group !== 'auto', {
-      message: 'The auto group cannot be gated',
-    }),
-  minTopup: z
-    .number({ error: 'Must be greater than or equal to 0' })
-    .min(0, 'Must be greater than or equal to 0')
-    .max(GROUP_ACCESS_MAX_MIN_TOPUP, 'Must be 1,000,000,000 or less'),
-  users: z
-    .string()
-    .refine((text) => parseGroupAccessUsers(text).invalidIds.length === 0, {
-      message: 'User IDs must be positive integers',
-    }),
-})
+export const groupAccessRuleFormSchema = z
+  .object({
+    group: z
+      .string()
+      .trim()
+      .min(1, 'Group is required')
+      .refine((group) => group !== 'auto', {
+        message: 'The auto group cannot be gated',
+      }),
+    minTopup: z
+      .number({ error: 'Must be greater than or equal to 0' })
+      .min(0, 'Must be greater than or equal to 0')
+      .max(GROUP_ACCESS_MAX_MIN_TOPUP, 'Must be 1,000,000,000 or less'),
+    startsAt: z.date().nullable(),
+    endsAt: z.date().nullable(),
+    users: z
+      .string()
+      .refine((text) => parseGroupAccessUsers(text).invalidIds.length === 0, {
+        message: 'User IDs must be positive integers',
+      }),
+  })
+  .superRefine((values, ctx) => {
+    if (values.startsAt && values.endsAt && values.endsAt <= values.startsAt) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['endsAt'],
+        message: 'The end must be later than the start',
+      })
+    }
+    if (values.minTopup === 0 && (values.startsAt || values.endsAt)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['minTopup'],
+        message: 'A start or end time needs a threshold above 0',
+      })
+    }
+  })
 
 export type GroupAccessRuleFormValues = z.infer<
   typeof groupAccessRuleFormSchema

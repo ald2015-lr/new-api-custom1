@@ -218,6 +218,11 @@ export function GroupAccessSection(props: GroupAccessSectionProps) {
                 </li>
                 <li>
                   {t(
+                    'Give a rule a start time to run a new top-up activity: earlier top-ups do not count, so every user has to top up again to join.'
+                  )}
+                </li>
+                <li>
+                  {t(
                     'Existing API keys bound to a gated group stop working for users who do not qualify.'
                   )}
                 </li>

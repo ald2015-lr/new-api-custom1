@@ -22,9 +22,10 @@ import {
   promotionBonusQuota,
   type PromotionQuotaUnit,
 } from '@/features/wallet/lib/promotion'
+import { getTopupWindowPhase, type TopupWindowPhase } from '@/lib/topup-window'
 
 import { safeJsonParseWithValidation } from '../utils/json-parser'
-import { isArray, isObjectRecord } from '../utils/json-validators'
+import { finiteNumber, isArray, isObjectRecord } from '../utils/json-validators'
 
 export const TOPUP_PROMOTIONS_KEY = 'payment_setting.topup_promotions'
 
@@ -68,15 +69,7 @@ export type TopupPromotionSetting = {
   offers: TopupPromotionOfferSetting[]
 }
 
-export type TopupPromotionPhase =
-  | 'not_started'
-  | 'active'
-  | 'ended'
-  | 'disabled'
-
-function finiteNumber(value: unknown): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : 0
-}
+export type TopupPromotionPhase = TopupWindowPhase | 'disabled'
 
 /**
  * Reads the stored option value. Malformed entries are dropped so the editor
@@ -149,20 +142,12 @@ export function serializeTopupPromotionSettings(
   )
 }
 
-/**
- * Where a promotion stands at `now` (unix seconds) by the browser clock:
- * the start is inclusive, the end exclusive.
- */
+/** Where a promotion stands at `now` (unix seconds) by the browser clock. */
 export function getTopupPromotionPhase(
   promotion: Pick<TopupPromotionSetting, 'enabled' | 'starts_at' | 'ends_at'>,
   now: number
 ): TopupPromotionPhase {
-  if (!promotion.enabled) return 'disabled'
-  if (promotion.starts_at !== 0 && now < promotion.starts_at) {
-    return 'not_started'
-  }
-  if (promotion.ends_at !== 0 && now >= promotion.ends_at) return 'ended'
-  return 'active'
+  return promotion.enabled ? getTopupWindowPhase(promotion, now) : 'disabled'
 }
 
 // ============================================================================
@@ -215,7 +200,8 @@ function hasAtMostDecimals(value: number, decimals: number): boolean {
   return Math.abs(scaled - Math.round(scaled)) < 1e-6
 }
 
-function unixSeconds(date: Date | null): number {
+/** A picked time as stored: unix seconds, 0 when none is picked. */
+export function unixSeconds(date: Date | null): number {
   return date ? Math.floor(date.getTime() / 1000) : 0
 }
 

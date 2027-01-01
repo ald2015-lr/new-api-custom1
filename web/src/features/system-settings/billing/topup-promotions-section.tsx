@@ -17,7 +17,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
-import type { TFunction } from 'i18next'
 import { Gift, Info, Plus } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useForm } from 'react-hook-form'
@@ -27,7 +26,7 @@ import { toast } from 'sonner'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StaticDataTable, StaticRowActions } from '@/components/data-table'
 import { EmptyState } from '@/components/empty-state'
-import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
+import { StatusBadge } from '@/components/status-badge'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -36,7 +35,7 @@ import {
 } from '@/features/wallet/lib/promotion'
 import { toIntlLocale } from '@/i18n/languages'
 import { requireServerSuccess } from '@/lib/server-error-message'
-import { formatTimestampWithUtcOffset } from '@/lib/time'
+import { formatTopupWindow } from '@/lib/topup-window'
 
 import { getSystemOptions } from '../api'
 import { SettingsForm } from '../components/settings-form-layout'
@@ -47,6 +46,7 @@ import {
 import { SettingsSection } from '../components/settings-section'
 import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
+import { TopupPhaseBadge } from './topup-phase-badge'
 import { TopupPromotionDialog } from './topup-promotion-dialog'
 import {
   TOPUP_PROMOTIONS_KEY,
@@ -54,7 +54,6 @@ import {
   getTopupPromotionPhase,
   parseTopupPromotionSettings,
   serializeTopupPromotionSettings,
-  type TopupPromotionPhase,
   type TopupPromotionSetting,
 } from './topup-promotions'
 
@@ -66,27 +65,6 @@ type TopupPromotionsSectionProps = {
   defaultValues: {
     /** Stored JSON string of `payment_setting.topup_promotions` */
     promotions: string
-  }
-}
-
-const PHASE_VARIANTS: Record<TopupPromotionPhase, StatusBadgeProps['variant']> =
-  {
-    not_started: 'info',
-    active: 'success',
-    ended: 'neutral',
-    disabled: 'warning',
-  }
-
-function phaseLabel(phase: TopupPromotionPhase, t: TFunction): string {
-  switch (phase) {
-    case 'not_started':
-      return t('Not started')
-    case 'active':
-      return t('Active', { context: 'promotion' })
-    case 'ended':
-      return t('Ended')
-    default:
-      return t('Disabled', { context: 'promotion' })
   }
 }
 
@@ -174,18 +152,6 @@ export function TopupPromotionsSection(props: TopupPromotionsSectionProps) {
     form.reset(await loadSavedPromotions(values))
   }
 
-  const formatTimeRange = (promotion: TopupPromotionSetting) => {
-    // With the browser's UTC offset: the times were entered in its zone.
-    const start = formatTimestampWithUtcOffset(promotion.starts_at)
-    const end = formatTimestampWithUtcOffset(promotion.ends_at)
-    if (promotion.starts_at && promotion.ends_at) {
-      return t('{{start}} to {{end}}', { start, end })
-    }
-    if (promotion.starts_at) return t('From {{time}}', { time: start })
-    if (promotion.ends_at) return t('Until {{time}}', { time: end })
-    return t('No time limit')
-  }
-
   const deletingName =
     deletingIndex === null ? '' : (promotions[deletingIndex]?.name ?? '')
   const atLimit = promotions.length >= TOPUP_PROMOTION_LIMITS.activities
@@ -270,23 +236,18 @@ export function TopupPromotionsSection(props: TopupPromotionsSectionProps) {
                 header: t('Time'),
                 cell: (promotion) => (
                   <span className='text-sm whitespace-nowrap'>
-                    {formatTimeRange(promotion)}
+                    {formatTopupWindow(t, promotion)}
                   </span>
                 ),
               },
               {
                 id: 'status',
                 header: t('Status'),
-                cell: (promotion) => {
-                  const phase = getTopupPromotionPhase(promotion, now)
-                  return (
-                    <StatusBadge
-                      label={phaseLabel(phase, t)}
-                      variant={PHASE_VARIANTS[phase]}
-                      copyable={false}
-                    />
-                  )
-                },
+                cell: (promotion) => (
+                  <TopupPhaseBadge
+                    phase={getTopupPromotionPhase(promotion, now)}
+                  />
+                ),
               },
               {
                 id: 'offers',

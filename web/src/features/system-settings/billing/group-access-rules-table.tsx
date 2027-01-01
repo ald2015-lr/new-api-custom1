@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { ShieldCheck } from 'lucide-react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -29,11 +30,13 @@ import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge } from '@/components/status-badge'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
+import { formatTopupWindow, getTopupWindowPhase } from '@/lib/topup-window'
 
 import {
   formatGroupAccessUser,
   type GroupAccessRule,
 } from './group-access-rules'
+import { TopupPhaseBadge } from './topup-phase-badge'
 
 type GroupAccessRulesTableProps = {
   rules: GroupAccessRule[]
@@ -44,6 +47,8 @@ type GroupAccessRulesTableProps = {
 export function GroupAccessRulesTable(props: GroupAccessRulesTableProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+
+  const [now] = useState(() => Date.now() / 1000)
 
   return (
     <StaticDataTable
@@ -75,6 +80,19 @@ export function GroupAccessRulesTable(props: GroupAccessRulesTableProps) {
               <span className='text-muted-foreground'>
                 {t('Whitelist only')}
               </span>
+            ),
+        },
+        {
+          id: 'time',
+          header: t('Counted top-ups'),
+          cell: (rule) =>
+            rule.starts_at || rule.ends_at ? (
+              <div className='flex flex-wrap items-center gap-x-2 gap-y-1'>
+                <span className='text-sm'>{formatTopupWindow(t, rule)}</span>
+                <TopupPhaseBadge phase={getTopupWindowPhase(rule, now)} />
+              </div>
+            ) : (
+              <span className='text-muted-foreground'>{t('All top-ups')}</span>
             ),
         },
         {

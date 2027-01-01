@@ -738,10 +738,7 @@ func checkOptionUpdate(c *gin.Context, key string, values map[string]string) (st
 		// Resolve whitelist usernames to ids before storing; enforcement uses ids only.
 		value, err = model.NormalizeGroupAccessRulesInput(value)
 		if err != nil {
-			c.JSON(http.StatusOK, gin.H{
-				"success": false,
-				"message": err.Error(),
-			})
+			common.ApiError(c, err)
 			return "", false
 		}
 	case "ImageRatio":
