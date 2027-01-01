@@ -142,6 +142,11 @@ export interface SelfSubscriptionData {
   billing_preference: string
   subscriptions: UserSubscriptionRecord[]
   all_subscriptions: UserSubscriptionRecord[]
+  /**
+   * The plans of these subscriptions, on sale or not; absent on older
+   * backends.
+   */
+  plans?: PlanRecord[]
 }
 
 // ============================================================================

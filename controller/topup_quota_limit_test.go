@@ -986,6 +986,72 @@ func TestSubscriptionPlansShownToBuyers(t *testing.T) {
 	}
 }
 
+// A disabled plan can be bought by nobody. Whoever subscribed to it still gets
+// the plan with the subscriptions, other users never see it.
+func TestDisabledPlanIsShownToItsSubscribersOnly(t *testing.T) {
+	db := setupTopUpPromotionTest(t, "[]")
+	require.NoError(t, db.AutoMigrate(&model.SubscriptionPlan{}, &model.UserSubscription{}))
+	quotaSetting := operation_setting.GetQuotaSetting()
+	previous := *quotaSetting
+	t.Cleanup(func() { *quotaSetting = previous })
+	quotaSetting.EnableSubscriptionBalancePay = true
+
+	const subscriber, former, other = topUpPromotionTestUser, topUpPromotionTestUser + 1, topUpPromotionTestUser + 2
+	stopped := model.SubscriptionPlan{Title: "stopped", PriceAmount: 1, Enabled: true, TotalAmount: 1000}
+	onSale := model.SubscriptionPlan{Title: "on sale", PriceAmount: 1, Enabled: true}
+	require.NoError(t, db.Create(&stopped).Error)
+	require.NoError(t, db.Create(&onSale).Error)
+	now := common.GetTimestamp()
+	require.NoError(t, db.Create(&[]model.UserSubscription{
+		{UserId: subscriber, PlanId: stopped.Id, Status: "active", StartTime: now - 10, EndTime: now + 1000, AmountTotal: 1000},
+		{UserId: subscriber, PlanId: stopped.Id, Status: "expired", StartTime: now - 100, EndTime: now - 50, AmountTotal: 1000},
+		{UserId: former, PlanId: stopped.Id, Status: "expired", StartTime: now - 100, EndTime: now - 50, AmountTotal: 1000},
+	}).Error)
+
+	// The payment endpoints read plans from the cache.
+	model.InvalidateSubscriptionPlanCache(stopped.Id)
+	_, err := model.GetSubscriptionPlanById(stopped.Id)
+	require.NoError(t, err)
+
+	ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/", nil, 1)
+	ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(stopped.Id)}}
+	ctx.Request.Body = io.NopCloser(strings.NewReader(`{"enabled":false}`))
+	AdminUpdateSubscriptionPlanStatus(ctx)
+	require.Contains(t, recorder.Body.String(), `"success":true`)
+
+	for user, want := range map[int][]string{subscriber: {"stopped"}, former: {"stopped"}, other: {}} {
+		ctx, recorder := newAuthenticatedContext(t, http.MethodGet, "/api/subscription/plans", nil, user)
+		GetSubscriptionPlans(ctx)
+		assert.Contains(t, recorder.Body.String(), "on sale")
+		assert.NotContains(t, recorder.Body.String(), "stopped", "the plans on sale are the same for everybody")
+
+		ctx, recorder = newAuthenticatedContext(t, http.MethodGet, "/api/subscription/self", nil, user)
+		GetSubscriptionSelf(ctx)
+		var self struct {
+			Data struct {
+				Plans []SubscriptionPlanDTO `json:"plans"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &self))
+		titles := []string{}
+		for _, item := range self.Data.Plans {
+			titles = append(titles, item.Plan.Title)
+			assert.False(t, item.Plan.Enabled)
+		}
+		assert.Equal(t, want, titles)
+
+		for name, buy := range map[string]gin.HandlerFunc{
+			"balance": SubscriptionRequestBalancePay, "epay": SubscriptionRequestEpay, "stripe": SubscriptionRequestStripePay,
+			"creem": SubscriptionRequestCreemPay, "waffo pancake": SubscriptionRequestWaffoPancakePay,
+		} {
+			ctx, recorder := newAuthenticatedContext(t, http.MethodPost, "/", nil, user)
+			ctx.Request.Body = io.NopCloser(strings.NewReader(fmt.Sprintf(`{"plan_id":%d,"payment_method":"alipay"}`, stopped.Id)))
+			buy(ctx)
+			assert.Contains(t, recorder.Body.String(), "Subscription plan is not enabled", "%s, user %d", name, user)
+		}
+	}
+}
+
 // A gateway repeats a callback until it is told that it arrived. It has to
 // repeat it when the database did not answer, or a paid order is never
 // credited, and must stop for an order that is finished, does not exist here
@@ -1110,6 +1176,9 @@ func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
 			model.InvalidateSubscriptionPlanCache(plan.Id)
 			tradeNo := "WAFFO_PANCAKE_SUB-" + common.GetRandomString(12)
 			require.NoError(t, (&model.SubscriptionOrder{UserId: topUpPromotionTestUser, PlanId: plan.Id, Money: 1, TradeNo: tradeNoAt(provider, tradeNo), PaymentMethod: provider, PaymentProvider: provider, Status: common.TopUpStatusPending}).Insert())
+			// Taken off sale before the payment arrives: what was ordered is delivered.
+			require.NoError(t, db.Model(plan).Update("enabled", false).Error)
+			model.InvalidateSubscriptionPlanCache(plan.Id)
 			subscriptions := func() (count int64) {
 				require.NoError(t, db.Model(&model.UserSubscription{}).Where("plan_id = ?", plan.Id).Count(&count).Error)
 				return count

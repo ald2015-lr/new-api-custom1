@@ -188,6 +188,7 @@
   "NovelAI upscale of image %d of %d skipped: %s": "NovelAI 第 %d/%d 张图未放大：%s",
   "NovelAI upscale of image %d of %d: %dx%d to %dx%d in %s, about %d Anlas": "NovelAI 放大第 %d/%d 张图：%dx%d 到 %dx%d，用时 %s，约 %d Anlas",
   "NovelAI bill estimate is not a valid amount, using the model price: %v": "NovelAI 账单预估不是有效金额，改用模型价格: %v",
+  "failed to load the plans of user %d's subscriptions: %s": "读取用户 %d 的订阅对应的套餐失败: %s",
   "failed to load the NovelAI price table, keeping the one in effect: %s": "加载 NovelAI 价格表失败，继续使用当前生效的价格表: %s",
   "failed to store the refreshed Codex credential of channel #%d: %v": "保存渠道 #%d 刷新后的 Codex 凭证失败: %v",
   "provider bill exceeds its reservation and is charged in full: provider=%s actual_usd=%s reserved_usd=%s user=%d model=%s": "渠道账单超出了预扣金额，按实际金额全额扣费：provider=%s 实际=%s 美元 预扣=%s 美元 用户=%d 模型=%s",

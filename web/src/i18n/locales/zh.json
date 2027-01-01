@@ -589,7 +589,6 @@
     "After conversion, expression reservation and rounding rules apply. Effective unit prices are preserved; individual rounded charges may differ.": "转换后采用计费表达式的预扣与舍入规则。保留当前生效单价，单笔舍入后的费用可能不同。",
     "After deleting it, {{count}} references cannot get a key and their registrations and drift checks will fail.": "删除后，{{count}} 个参考源会取不到密钥，登记和漂移检查会失败。",
     "After deleting it, the built-in plugin of the same name takes over.": "删除后，由同名的内置插件接替。",
-    "After disabling, it will no longer be shown to users, but historical orders are not affected. Continue?": "禁用后用户端不再展示，但历史订单不受影响。是否继续？",
     "After enabling, client request headers are forwarded to the upstream, excluding standard authentication headers, cookies and transport headers:": "开启后，客户端请求头会转发给上游，但会过滤常见认证头、Cookie 和传输控制头：",
     "After enabling, the original request body is forwarded to the upstream without gateway rewriting:": "开启后，原始请求体将直接发送给上游，网关不再改写请求体：",
     "After enabling, the plan will be shown to users. Continue?": "启用后套餐将在用户端展示。是否继续？",
@@ -10571,6 +10570,8 @@
     "Group {{group}}: start and end must be valid times, and the end must be later than the start": "分组 {{group}}：开始和结束时间须有效，且结束时间须晚于开始时间",
     "New top-up ≥ {{amount}}": "新充值 ≥ {{amount}}",
     "New top-up activity (optional)": "新充值活动（可选）",
+    "No longer for sale": "已停售",
+    "Nobody can buy this plan once it is disabled, and users without it no longer see it. Users who have it still see it and can use it until it ends. Continue?": "禁用后所有人都不能再购买这个套餐，没有订阅的用户也看不到它；已订阅的用户仍能看到，并可继续使用到期。是否继续？",
     "Only top-ups in this time count: {{time}}": "只计算这段时间的充值：{{time}}",
     "too many emails were being sent": "同时在发的邮件太多",
     "password login was turned off": "密码登录已关闭"

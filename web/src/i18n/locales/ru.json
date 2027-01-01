@@ -589,7 +589,6 @@
     "After conversion, expression reservation and rounding rules apply. Effective unit prices are preserved; individual rounded charges may differ.": "После преобразования действуют правила резервирования и округления выражений. Текущие цены за единицу сохраняются, но округлённые суммы отдельных списаний могут отличаться.",
     "After deleting it, {{count}} references cannot get a key and their registrations and drift checks will fail.": "После удаления эталоны ({{count}}) не смогут получить ключ, и их регистрации и проверки дрейфа будут завершаться ошибкой.",
     "After deleting it, the built-in plugin of the same name takes over.": "После удаления работу продолжит встроенный плагин с тем же именем.",
-    "After disabling, it will no longer be shown to users, but historical orders are not affected. Continue?": "После отключения план не будет отображаться пользователям, но исторические заказы не затронуты. Продолжить?",
     "After enabling, client request headers are forwarded to the upstream, excluding standard authentication headers, cookies and transport headers:": "После включения заголовки клиента передаются вышестоящему сервису, кроме стандартных заголовков аутентификации, Cookie и транспортных заголовков:",
     "After enabling, the original request body is forwarded to the upstream without gateway rewriting:": "После включения исходное тело запроса передаётся вышестоящему сервису без изменений со стороны шлюза:",
     "After enabling, the plan will be shown to users. Continue?": "После включения план будет отображаться пользователям. Продолжить?",
@@ -10571,6 +10570,8 @@
     "Group {{group}}: start and end must be valid times, and the end must be later than the start": "Группа {{group}}: начало и окончание должны быть корректными, а окончание — позже начала",
     "New top-up ≥ {{amount}}": "Новое пополнение ≥ {{amount}}",
     "New top-up activity (optional)": "Акция новых пополнений (необязательно)",
+    "No longer for sale": "Больше не продаётся",
+    "Nobody can buy this plan once it is disabled, and users without it no longer see it. Users who have it still see it and can use it until it ends. Continue?": "После отключения этот план никто не сможет купить, а пользователи без него перестанут его видеть. Те, у кого он есть, по-прежнему видят его и могут пользоваться им до окончания срока. Продолжить?",
     "Only top-ups in this time count: {{time}}": "Учитываются только пополнения за это время: {{time}}",
     "too many emails were being sent": "слишком много писем отправлялось одновременно",
     "password login was turned off": "вход по паролю был отключён"

@@ -589,7 +589,6 @@
     "After conversion, expression reservation and rounding rules apply. Effective unit prices are preserved; individual rounded charges may differ.": "轉換後採用計費運算式的預扣與捨入規則。保留目前生效單價，單筆捨入後的費用可能不同。",
     "After deleting it, {{count}} references cannot get a key and their registrations and drift checks will fail.": "刪除後，{{count}} 個參考源會取不到金鑰，登記和漂移檢查會失敗。",
     "After deleting it, the built-in plugin of the same name takes over.": "刪除後，由同名的內建外掛接替。",
-    "After disabling, it will no longer be shown to users, but historical orders are not affected. Continue?": "停用後用戶端不再展示，但歷史訂單不受影響。是否繼續？",
     "After enabling, client request headers are forwarded to the upstream, excluding standard authentication headers, cookies and transport headers:": "開啟後，用戶端請求標頭會轉送至上游，但會過濾常見驗證標頭、Cookie 和傳輸控制標頭：",
     "After enabling, the original request body is forwarded to the upstream without gateway rewriting:": "開啟後，原始請求主體將直接傳送至上游，閘道不再改寫請求主體：",
     "After enabling, the plan will be shown to users. Continue?": "啟用後套餐將在用戶端展示。是否繼續？",
@@ -10571,6 +10570,8 @@
     "Group {{group}}: start and end must be valid times, and the end must be later than the start": "分組 {{group}}：開始和結束時間須有效，且結束時間須晚於開始時間",
     "New top-up ≥ {{amount}}": "新儲值 ≥ {{amount}}",
     "New top-up activity (optional)": "新儲值活動（選填）",
+    "No longer for sale": "已停售",
+    "Nobody can buy this plan once it is disabled, and users without it no longer see it. Users who have it still see it and can use it until it ends. Continue?": "停用後所有人都不能再購買這個套餐，沒有訂閱的用戶也看不到它；已訂閱的用戶仍能看到，並可繼續使用到期。是否繼續？",
     "Only top-ups in this time count: {{time}}": "只計算這段時間的儲值：{{time}}",
     "too many emails were being sent": "同時在寄的郵件太多",
     "password login was turned off": "密碼登入已關閉"

@@ -589,7 +589,6 @@
     "After conversion, expression reservation and rounding rules apply. Effective unit prices are preserved; individual rounded charges may differ.": "Après conversion, les règles de réservation et d’arrondi des expressions s’appliquent. Les prix unitaires effectifs sont conservés, mais les montants arrondis peuvent différer.",
     "After deleting it, {{count}} references cannot get a key and their registrations and drift checks will fail.": "Après la suppression, {{count}} références ne pourront plus obtenir de clé, et leurs enregistrements et vérifications de dérive échoueront.",
     "After deleting it, the built-in plugin of the same name takes over.": "Après la suppression, le plugin intégré du même nom prend le relais.",
-    "After disabling, it will no longer be shown to users, but historical orders are not affected. Continue?": "Après désactivation, il ne sera plus affiché aux utilisateurs, mais les commandes historiques ne sont pas affectées. Continuer ?",
     "After enabling, client request headers are forwarded to the upstream, excluding standard authentication headers, cookies and transport headers:": "Une fois activé, les en-têtes du client sont transmis au service amont, sauf les en-têtes d'authentification standard, les cookies et les en-têtes de transport :",
     "After enabling, the original request body is forwarded to the upstream without gateway rewriting:": "Une fois activé, le corps original de la requête est transmis au service amont sans réécriture par la passerelle :",
     "After enabling, the plan will be shown to users. Continue?": "Après activation, le plan sera affiché aux utilisateurs. Continuer ?",
@@ -10571,6 +10570,8 @@
     "Group {{group}}: start and end must be valid times, and the end must be later than the start": "Groupe {{group}} : le début et la fin doivent être des dates valides, et la fin doit être postérieure au début",
     "New top-up ≥ {{amount}}": "Nouvelle recharge ≥ {{amount}}",
     "New top-up activity (optional)": "Activité de nouvelle recharge (facultatif)",
+    "No longer for sale": "N’est plus en vente",
+    "Nobody can buy this plan once it is disabled, and users without it no longer see it. Users who have it still see it and can use it until it ends. Continue?": "Une fois ce plan désactivé, personne ne peut plus l’acheter et les utilisateurs qui ne l’ont pas ne le voient plus. Ceux qui l’ont le voient toujours et peuvent l’utiliser jusqu’à son terme. Continuer ?",
     "Only top-ups in this time count: {{time}}": "Seules les recharges de cette période comptent : {{time}}",
     "too many emails were being sent": "trop d'e-mails en cours d'envoi",
     "password login was turned off": "la connexion par mot de passe a été désactivée"

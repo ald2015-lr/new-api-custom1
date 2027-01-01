@@ -301,3 +301,157 @@ describe('buying a plan', () => {
     ).toEqual(['Alipay', 'WeChat'])
   })
 })
+
+describe('a plan that is no longer for sale', () => {
+  const stopped: PlanRecord = {
+    plan: { ...plan.plan, id: 7, title: 'Trial', enabled: false },
+  }
+  const mine = subscription({ id: 9, plan_id: 7 })
+  const ended = subscription({
+    id: 9,
+    plan_id: 7,
+    status: 'expired',
+    end_time: 1000,
+  })
+
+  function renderCard(answers: { plans: () => PlanRecord[]; self: unknown }) {
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url === '/api/subscription/plans') return success(answers.plans())
+      if (url === '/api/subscription/self') return success(answers.self)
+      throw new Error(`Unexpected GET ${url}`)
+    })
+    return render(
+      <QueryClientProvider client={client}>
+        <SubscriptionPlansCard topupInfo={null} />
+      </QueryClientProvider>
+    )
+  }
+
+  it('stays visible to its subscriber, who cannot buy it again', async () => {
+    renderCard({
+      plans: () => [plan],
+      self: {
+        subscriptions: [mine],
+        all_subscriptions: [mine],
+        plans: [stopped],
+      },
+    })
+
+    expect(await screen.findByText(/^Trial · Subscription #9$/)).toBeVisible()
+    expect(screen.getByRole('heading', { name: 'Trial' })).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'No longer for sale' })
+    ).toBeDisabled()
+    // The plan on sale is still the only one to buy.
+    expect(
+      screen.getAllByRole('button', { name: 'Subscribe Now' })
+    ).toHaveLength(1)
+  })
+
+  it('is offered no more once the subscription ended, but keeps its name there', async () => {
+    renderCard({
+      plans: () => [],
+      self: { subscriptions: [], all_subscriptions: [ended], plans: [stopped] },
+    })
+
+    expect(await screen.findByText(/^Trial · Subscription #9$/)).toBeVisible()
+    expect(screen.queryByRole('heading', { name: 'Trial' })).toBeNull()
+    expect(screen.getByText('No plans available')).toBeVisible()
+  })
+
+  it('shows nothing to a user who never had it', async () => {
+    const { container } = renderCard({
+      plans: () => [],
+      self: { subscriptions: [], all_subscriptions: [], plans: [] },
+    })
+
+    await vi.waitFor(() => expect(container).toBeEmptyDOMElement())
+  })
+
+  it('shows a plan on sale once when its subscriber looks at it', async () => {
+    const current = subscription({ id: 9, plan_id: 3 })
+    renderCard({
+      plans: () => [plan],
+      self: {
+        subscriptions: [current],
+        all_subscriptions: [current],
+        plans: [plan],
+      },
+    })
+
+    expect(
+      await screen.findAllByRole('heading', { name: 'Monthly' })
+    ).toHaveLength(1)
+    expect(screen.getByRole('button', { name: 'Subscribe Now' })).toBeEnabled()
+  })
+
+  it('works with a server that does not send the plans of subscriptions', async () => {
+    renderCard({
+      plans: () => [plan],
+      self: { subscriptions: [mine], all_subscriptions: [mine] },
+    })
+
+    expect(await screen.findByText(/^Subscription #9$/)).toBeVisible()
+  })
+
+  it.each([
+    ['disabled', [plan], []],
+    ['enabled again', [], [plan]],
+  ])(
+    'keeps its card for the subscriber when it was just %s and one answer fails',
+    async (_, before, after) => {
+      const current = subscription({ id: 9, plan_id: 3 })
+      const first = { ...plan.plan, enabled: before.length > 0 }
+      let refreshed = false
+      vi.spyOn(api, 'get').mockImplementation(async (url) => {
+        const failing =
+          after.length > 0
+            ? '/api/subscription/plans'
+            : '/api/subscription/self'
+        if (refreshed && url === failing) throw new Error('offline')
+        if (url === '/api/subscription/plans') {
+          return success(refreshed ? after : before)
+        }
+        return success({
+          subscriptions: [current],
+          all_subscriptions: [current],
+          plans: [{ plan: refreshed ? plan.plan : first }],
+        })
+      })
+      render(
+        <QueryClientProvider client={client}>
+          <SubscriptionPlansCard topupInfo={null} />
+        </QueryClientProvider>
+      )
+      await screen.findByRole('heading', { name: 'Monthly' })
+
+      refreshed = true
+      const refresh = screen.getByRole('button', { name: 'Refresh' })
+      await userEvent.setup().click(refresh)
+      await vi.waitFor(() => expect(refresh).toBeEnabled())
+
+      expect(screen.getByRole('heading', { name: 'Monthly' })).toBeVisible()
+      expect(
+        screen.getByRole('button', { name: 'No longer for sale' })
+      ).toBeDisabled()
+    }
+  )
+
+  it('goes away when the user refreshes after it was taken off sale', async () => {
+    let onSale = [plan]
+    renderCard({
+      plans: () => onSale,
+      self: { subscriptions: [], all_subscriptions: [ended], plans: [stopped] },
+    })
+    await screen.findByRole('heading', { name: 'Monthly' })
+
+    onSale = []
+    await userEvent
+      .setup()
+      .click(screen.getByRole('button', { name: 'Refresh' }))
+
+    await vi.waitFor(() =>
+      expect(screen.queryByRole('heading', { name: 'Monthly' })).toBeNull()
+    )
+  })
+})
