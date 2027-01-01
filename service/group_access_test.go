@@ -217,6 +217,7 @@ func TestNewTopupActivityCountsOnlyTheTopupsOfItsTime(t *testing.T) {
 			pay(21, 300, "alipay", start-20, start-1)
 			pay(21, 300, "alipay", end, end)
 			redeem(21, 300*500_000, start-1)
+			redeem(21, 300*500_000, end)
 			// User 22 reaches exactly 50 in it: ordered before and paid in it, the
 			// first second, an early order without a completion time, Creem and a code.
 			pay(22, 10, "alipay", start-20, start+5)
@@ -255,8 +256,18 @@ func TestNewTopupActivityCountsOnlyTheTopupsOfItsTime(t *testing.T) {
 				"svip":    {Desc: "SVIP", Ratio: 2, MinTopup: 50, CurrentTopup: 20, TopupWindow: operation_setting.TopupWindow{StartsAt: start, EndsAt: end}},
 				"vvip":    {Desc: "VVIP", Ratio: 3, MinTopup: 50, TopupWindow: operation_setting.TopupWindow{EndsAt: start}},
 			}, GetLockedUsableGroups(newGroupAccessContext(), GroupAccessSubject{UserId: 23, Group: "own"}, map[string]string{"default": "Default", "svip": "SVIP", "vvip": "VVIP"}))
-			pay(23, 30, "alipay", now, now)
+			redeem(23, 30*500_000, now)
 			assert.Nil(t, check(newGroupAccessContext(), 23, "svip"))
+
+			// The node that credits may not have loaded the activity yet.
+			model.InvalidateUserTopupTotalCache(24)
+			require.NotNil(t, check(newGroupAccessContext(), 24, "svip"))
+			operation_setting.LoadGroupAccessOption(operation_setting.GroupAccessRulesOptionKey, `[]`)
+			pay(24, 20, "alipay", now, now)
+			redeem(24, 30*500_000, now)
+			operation_setting.LoadGroupAccessOption(operation_setting.GroupAccessRulesOptionKey, rules)
+			assert.Nil(t, check(newGroupAccessContext(), 24, "svip"))
+
 			operation_setting.LoadGroupAccessOption(operation_setting.GroupAccessCountRedemptionOptionKey, "false")
 			assert.NotNil(t, check(newGroupAccessContext(), 22, "svip"), "codes do not count when switched off")
 		})

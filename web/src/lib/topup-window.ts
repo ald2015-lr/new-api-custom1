@@ -34,7 +34,7 @@ export type TopupWindowPhase = 'not_started' | 'active' | 'ended'
 /** Where a window stands at `now` (unix seconds) by the browser clock. */
 export function getTopupWindowPhase(
   window: TopupWindow,
-  now: number
+  now: number = Date.now() / 1000
 ): TopupWindowPhase {
   if (window.starts_at && now < window.starts_at) return 'not_started'
   if (window.ends_at && now >= window.ends_at) return 'ended'

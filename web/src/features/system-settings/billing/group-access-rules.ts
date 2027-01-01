@@ -54,7 +54,7 @@ export type ParsedGroupAccessUsers = {
 }
 
 /** An open side of a window is left out, as the server stores it. */
-function storedWindow(startsAt?: number, endsAt?: number): TopupWindow {
+export function storedWindow(startsAt?: number, endsAt?: number): TopupWindow {
   return {
     ...(startsAt && { starts_at: startsAt }),
     ...(endsAt && { ends_at: endsAt }),

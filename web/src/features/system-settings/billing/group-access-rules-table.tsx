@@ -17,7 +17,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { ShieldCheck } from 'lucide-react'
-import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -47,8 +46,6 @@ type GroupAccessRulesTableProps = {
 export function GroupAccessRulesTable(props: GroupAccessRulesTableProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-
-  const [now] = useState(() => Date.now() / 1000)
 
   return (
     <StaticDataTable
@@ -85,15 +82,22 @@ export function GroupAccessRulesTable(props: GroupAccessRulesTableProps) {
         {
           id: 'time',
           header: t('Counted top-ups'),
-          cell: (rule) =>
-            rule.starts_at || rule.ends_at ? (
-              <div className='flex flex-wrap items-center gap-x-2 gap-y-1'>
-                <span className='text-sm'>{formatTopupWindow(t, rule)}</span>
-                <TopupPhaseBadge phase={getTopupWindowPhase(rule, now)} />
-              </div>
-            ) : (
-              <span className='text-muted-foreground'>{t('All top-ups')}</span>
-            ),
+          cell: (rule) => {
+            if (rule.starts_at || rule.ends_at) {
+              return (
+                <div className='flex flex-wrap items-center gap-x-2 gap-y-1'>
+                  <span className='text-sm'>{formatTopupWindow(t, rule)}</span>
+                  <TopupPhaseBadge phase={getTopupWindowPhase(rule)} />
+                </div>
+              )
+            }
+            // No top-up opens a whitelist-only group.
+            return (
+              <span className='text-muted-foreground'>
+                {rule.min_topup > 0 ? t('All top-ups') : '-'}
+              </span>
+            )
+          },
         },
         {
           id: 'users',

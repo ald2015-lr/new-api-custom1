@@ -60,7 +60,14 @@ const ACTIVITY_RULES = JSON.stringify([
     ends_at: 1_000_100_000,
     users: [],
   },
-  { group: 'later', min_topup: 10, starts_at: FUTURE_START, users: [] },
+  {
+    group: 'later',
+    min_topup: 10,
+    starts_at: FUTURE_START,
+    ends_at: FUTURE_START + 10 * 86_400,
+    users: [],
+  },
+  { group: 'partner', min_topup: 0, users: [] },
 ])
 
 let savedOptions: Array<{ key: string; value: string }> = []
@@ -196,7 +203,8 @@ describe('group access rules option value', () => {
 
   it('keeps the activity time and leaves out an open side', () => {
     const stored =
-      '[{"group":"svip","min_topup":5,"starts_at":1800000000,"users":[]}]'
+      '[{"group":"svip","min_topup":5,"starts_at":1800000000,"ends_at":1800000060,"users":[]},' +
+      '{"group":"vip","min_topup":5,"ends_at":1800000000,"users":[]}]'
 
     expect(serializeGroupAccessRules(parseGroupAccessRules(stored))).toBe(
       stored
@@ -314,6 +322,7 @@ describe('group access settings section', () => {
       group: 'later',
       min_topup: 10,
       starts_at: picked.getTime() / 1000,
+      ends_at: FUTURE_START + 10 * 86_400,
       users: [],
     })
   })
@@ -324,7 +333,45 @@ describe('group access settings section', () => {
     const rows = screen.getAllByRole('row').slice(1)
     expect(rows[0]).toHaveTextContent('All top-ups')
     expect(rows[1]).toHaveTextContent(/2001-\d\d-\d\d .*Ended/)
-    expect(rows[2]).toHaveTextContent(/From 2096-\d\d-\d\d .*Not started/)
+    expect(rows[2]).toHaveTextContent(/2096-\d\d-\d\d .*Not started/)
+    // No top-up opens a whitelist-only group.
+    expect(rows[3]).not.toHaveTextContent('All top-ups')
+  })
+
+  it.each([0, 1, 2])(
+    'has nothing to save after rule %i is updated without a change',
+    async (index) => {
+      const user = userEvent.setup()
+      render(<SectionFixture rules={ACTIVITY_RULES} />)
+
+      await user.click(screen.getAllByRole('button', { name: 'Edit' })[index])
+      const dialog = await screen.findByRole('dialog')
+      await user.click(within(dialog).getByRole('button', { name: 'Update' }))
+
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      expect(
+        screen.getByRole('button', { name: 'Save group access' })
+      ).toBeDisabled()
+    }
+  )
+
+  it('refuses an activity that ends before it starts', async () => {
+    const user = userEvent.setup()
+    render(<SectionFixture rules={ACTIVITY_RULES} />)
+
+    await user.click(screen.getAllByRole('button', { name: 'Edit' })[2])
+    const dialog = await screen.findByRole('dialog')
+    await user.click(
+      within(dialog).getByRole('button', { name: /^Starts at 2096/ })
+    )
+    const lastDay = (await screen.findAllByRole('gridcell')).at(-1)
+    if (!lastDay) throw new Error('no day to pick')
+    await user.click(within(lastDay).getByRole('button'))
+    await user.click(within(dialog).getByRole('button', { name: 'Update' }))
+
+    expect(
+      await within(dialog).findByText('The end must be later than the start')
+    ).toBeInTheDocument()
   })
 
   it('refuses an activity time without a threshold', async () => {

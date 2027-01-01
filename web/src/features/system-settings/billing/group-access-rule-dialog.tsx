@@ -45,6 +45,7 @@ import {
   formatGroupAccessUsersText,
   groupAccessRuleFormSchema,
   parseGroupAccessUsers,
+  storedWindow,
   type GroupAccessRule,
   type GroupAccessRuleFormValues,
 } from './group-access-rules'
@@ -121,8 +122,7 @@ export function GroupAccessRuleDialog(props: GroupAccessRuleDialogProps) {
     props.onSave({
       group: values.group,
       min_topup: values.minTopup,
-      starts_at: unixSeconds(values.startsAt),
-      ends_at: unixSeconds(values.endsAt),
+      ...storedWindow(unixSeconds(values.startsAt), unixSeconds(values.endsAt)),
       users: previewUsers,
     })
     props.onOpenChange(false)
@@ -218,7 +218,7 @@ export function GroupAccessRuleDialog(props: GroupAccessRuleDialogProps) {
           />
 
           <fieldset
-            className='space-y-3 rounded-lg border p-3'
+            className='min-w-0 space-y-3 rounded-lg border p-3'
             aria-describedby={timeDescriptionId}
           >
             <legend className='px-1 text-sm font-medium'>
@@ -227,8 +227,7 @@ export function GroupAccessRuleDialog(props: GroupAccessRuleDialogProps) {
             <p id={timeDescriptionId} className='text-muted-foreground text-sm'>
               {t(
                 'With a start or end time, only top-ups paid in that time count toward the threshold. Users who reach it keep access after the end.'
-              )}{' '}
-              {t('Time zone: {{zone}}', { zone: getLocalTimeZoneLabel() })}
+              )}
             </p>
             <div className='grid gap-4'>
               <FormField
@@ -239,12 +238,18 @@ export function GroupAccessRuleDialog(props: GroupAccessRuleDialogProps) {
                     <FormLabel>{t('Starts at')}</FormLabel>
                     <FormControl>
                       <DateTimePicker
+                        className='flex-wrap'
                         label={t('Starts at')}
                         value={field.value ?? undefined}
                         onChange={(date) => field.onChange(date ?? null)}
                         placeholder={t('No start time')}
                       />
                     </FormControl>
+                    <FormDescription>
+                      {t('Time zone: {{zone}}', {
+                        zone: getLocalTimeZoneLabel(field.value ?? undefined),
+                      })}
+                    </FormDescription>
                     <FormMessage />
                   </FormItem>
                 )}
@@ -257,12 +262,18 @@ export function GroupAccessRuleDialog(props: GroupAccessRuleDialogProps) {
                     <FormLabel>{t('Ends at')}</FormLabel>
                     <FormControl>
                       <DateTimePicker
+                        className='flex-wrap'
                         label={t('Ends at')}
                         value={field.value ?? undefined}
                         onChange={(date) => field.onChange(date ?? null)}
                         placeholder={t('No end time')}
                       />
                     </FormControl>
+                    <FormDescription>
+                      {t('Time zone: {{zone}}', {
+                        zone: getLocalTimeZoneLabel(field.value ?? undefined),
+                      })}
+                    </FormDescription>
                     <FormMessage />
                   </FormItem>
                 )}

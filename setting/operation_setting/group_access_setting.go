@@ -82,9 +82,8 @@ type groupAccessGate struct {
 // groupAccessSnapshot is replaced atomically so request paths read a
 // consistent rule set without locking.
 type groupAccessSnapshot struct {
-	rules   string
-	gates   map[string]groupAccessGate
-	windows []TopupWindow
+	rules string
+	gates map[string]groupAccessGate
 }
 
 var groupAccessSetting = GroupAccessSetting{
@@ -216,7 +215,6 @@ func LoadGroupAccessOption(key string, value string) {
 			return
 		}
 		gates := make(map[string]groupAccessGate, len(rules))
-		var windows []TopupWindow
 		for _, rule := range rules {
 			users := make(map[int]struct{}, len(rule.Users))
 			for _, user := range rule.Users {
@@ -226,12 +224,9 @@ func LoadGroupAccessOption(key string, value string) {
 				requirement: GroupAccessRequirement{MinTopup: rule.MinTopup, WhitelistOnly: rule.MinTopup == 0, TopupWindow: rule.TopupWindow},
 				users:       users,
 			}
-			if rule.TopupWindow != (TopupWindow{}) && !slices.Contains(windows, rule.TopupWindow) {
-				windows = append(windows, rule.TopupWindow)
-			}
 		}
 		groupAccessSetting.Rules = value
-		groupAccessCurrent.Store(&groupAccessSnapshot{rules: value, gates: gates, windows: windows})
+		groupAccessCurrent.Store(&groupAccessSnapshot{rules: value, gates: gates})
 	case GroupAccessCountRedemptionOptionKey:
 		countRedemption, err := strconv.ParseBool(value)
 		if err != nil {
@@ -262,12 +257,6 @@ func GetGroupAccessRequirements() map[string]GroupAccessRequirement {
 		requirements[group] = gate.requirement
 	}
 	return requirements
-}
-
-// GroupAccessTopupWindows returns the distinct times the rules restrict their
-// thresholds to. The result must not be modified.
-func GroupAccessTopupWindows() []TopupWindow {
-	return groupAccessCurrent.Load().windows
 }
 
 // GroupAccessRulesJSON returns the stored form of the rules currently in effect.

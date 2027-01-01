@@ -35,7 +35,7 @@ export function getApiKeyGroupLockReason(
   locale: string | undefined
 ): string {
   if (lock.whitelist_only) return t('Only available to specific users')
-  if (getTopupWindowPhase(lock, Date.now() / 1000) === 'ended') {
+  if (getTopupWindowPhase(lock) === 'ended') {
     return t('The top-up activity has ended')
   }
   const requirement = t(

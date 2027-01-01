@@ -62,14 +62,12 @@ func getUserTopupTotalCache() *cachex.HybridCache[string] {
 	return userTopupTotalCache
 }
 
-// userTopupTotalCacheKeys returns the keys of a user's two components for
-// window.
-func userTopupTotalCacheKeys(userId int, window operation_setting.TopupWindow) (topup string, redemption string) {
-	suffix := strconv.Itoa(userId)
-	if window != (operation_setting.TopupWindow{}) {
-		suffix = fmt.Sprintf("%d:%d-%d", userId, window.StartsAt, window.EndsAt)
-	}
-	return "topup:" + suffix, "redemption:" + suffix
+func userTopupCacheKey(userId int) string {
+	return "topup:" + strconv.Itoa(userId)
+}
+
+func userRedemptionCacheKey(userId int) string {
+	return "redemption:" + strconv.Itoa(userId)
 }
 
 // withinTopupWindow keeps the rows whose time lies in window. timeSQL is a
@@ -90,12 +88,7 @@ func InvalidateUserTopupTotalCache(userId int) {
 	if userId <= 0 {
 		return
 	}
-	var keys []string
-	for _, window := range append([]operation_setting.TopupWindow{{}}, operation_setting.GroupAccessTopupWindows()...) {
-		topup, redemption := userTopupTotalCacheKeys(userId, window)
-		keys = append(keys, topup, redemption)
-	}
-	if _, err := getUserTopupTotalCache().DeleteMany(keys); err != nil {
+	if _, err := getUserTopupTotalCache().DeleteMany([]string{userTopupCacheKey(userId), userRedemptionCacheKey(userId)}); err != nil {
 		common.SysLog(fmt.Sprintf("failed to invalidate top-up total cache for user %d: %s", userId, err.Error()))
 	}
 }
@@ -108,16 +101,26 @@ func quotaToTopupUnits(quota decimal.Decimal) decimal.Decimal {
 	return quota.Div(decimal.NewFromFloat(common.QuotaPerUnit))
 }
 
-// cachedTopupComponent returns a cached component or computes and caches it.
-// Cache failures fall back to the database.
-func cachedTopupComponent(key string, compute func() (decimal.Decimal, error)) (decimal.Decimal, error) {
+// cachedTopupComponent returns a cached component of window or computes and
+// caches it. Cache failures fall back to the database.
+func cachedTopupComponent(key string, window operation_setting.TopupWindow, compute func(operation_setting.TopupWindow) (decimal.Decimal, error)) (decimal.Decimal, error) {
+	if window != (operation_setting.TopupWindow{}) {
+		// The key names the total of all time. A credit raises that total, so
+		// dropping it retires what is cached for every window, whatever rules
+		// the node that credits has loaded.
+		all, err := cachedTopupComponent(key, operation_setting.TopupWindow{}, compute)
+		if err != nil {
+			return decimal.Zero, err
+		}
+		key = fmt.Sprintf("%s:%d-%d:%s", key, window.StartsAt, window.EndsAt, all)
+	}
 	cache := getUserTopupTotalCache()
 	if raw, found, err := cache.Get(key); err == nil && found {
 		if value, parseErr := decimal.NewFromString(raw); parseErr == nil {
 			return value, nil
 		}
 	}
-	value, err := compute()
+	value, err := compute(window)
 	if err != nil {
 		return decimal.Zero, err
 	}
@@ -135,8 +138,7 @@ func GetUserTopupTotal(userId int, countRedemption bool, window operation_settin
 	if userId <= 0 {
 		return decimal.Zero, nil
 	}
-	topupKey, redemptionKey := userTopupTotalCacheKeys(userId, window)
-	total, err := cachedTopupComponent(topupKey, func() (decimal.Decimal, error) {
+	total, err := cachedTopupComponent(userTopupCacheKey(userId), window, func(window operation_setting.TopupWindow) (decimal.Decimal, error) {
 		var units, rawQuota decimal.Decimal
 		// Early versions completed orders without storing when.
 		err := withinTopupWindow(DB.Model(&TopUp{}), "CASE WHEN complete_time > 0 THEN complete_time ELSE create_time END", window).
@@ -151,7 +153,7 @@ func GetUserTopupTotal(userId int, countRedemption bool, window operation_settin
 	if err != nil || !countRedemption {
 		return total, err
 	}
-	redeemed, err := cachedTopupComponent(redemptionKey, func() (decimal.Decimal, error) {
+	redeemed, err := cachedTopupComponent(userRedemptionCacheKey(userId), window, func(window operation_setting.TopupWindow) (decimal.Decimal, error) {
 		var quota decimal.Decimal
 		// Used codes count even after an administrator deletes them.
 		err := withinTopupWindow(DB.Unscoped().Model(&Redemption{}), "redeemed_time", window).
