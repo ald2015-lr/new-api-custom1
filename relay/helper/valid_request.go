@@ -8,13 +8,18 @@ import (
 	"math"
 	"mime"
 	"mime/multipart"
+	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -32,9 +37,12 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 		request, err = GetAndValidateTextRequest(c, relayMode)
 	case types.RelayFormatGemini:
 		if strings.HasPrefix(c.Request.URL.Path, "/v1beta/models/") || strings.HasPrefix(c.Request.URL.Path, "/v1/models/") {
-			_, _, action, ok := common.ParseGeminiModelActionURL(c.Request.URL)
+			_, modelName, action, ok := common.ParseGeminiModelActionURL(c.Request.URL)
 			if !ok {
 				return nil, errors.New("invalid Gemini model path")
+			}
+			if (action == "embedContent" || action == "batchEmbedContents") && !canEmbed(c, modelName) {
+				return nil, chatModelForEmbedding(c, modelName)
 			}
 			switch action {
 			case "embedContent":
@@ -132,7 +140,40 @@ func GetAndValidateEmbeddingRequest(c *gin.Context, relayMode int) (*dto.Embeddi
 	if relayMode == relayconstant.RelayModeEmbeddings && embeddingRequest.Model == "" {
 		embeddingRequest.Model = c.Param("model")
 	}
+	if relayMode == relayconstant.RelayModeEmbeddings && !canEmbed(c, embeddingRequest.Model) {
+		return nil, chatModelForEmbedding(c, embeddingRequest.Model)
+	}
 	return embeddingRequest, nil
+}
+
+// canEmbed is false for a chat model. Clients with a vector memory send every
+// message to the chat model that was entered there, which answers it like a
+// question and is charged for it. An administrator can give a model whose name
+// misleads the embeddings endpoint, and the routes of a channel that has its own
+// say themselves what it answers.
+func canEmbed(c *gin.Context, modelName string) bool {
+	if !common.IsChatOnlyModel(modelName) {
+		return true
+	}
+	switch common.GetContextKeyInt(c, constant.ContextKeyChannelType) {
+	case constant.ChannelTypeAdvancedCustom, constant.ChannelTypeTaskPlugin, constant.ChannelTypeVLLM, constant.ChannelTypeSGLang:
+		return true
+	}
+	return slices.Contains(model.GetModelSupportEndpointTypes(modelName), constant.EndpointTypeEmbeddings)
+}
+
+func chatModelForEmbedding(c *gin.Context, modelName string) error {
+	return errors.New(i18n.T(c, i18n.MsgEmbeddingChatModel, map[string]any{"Model": modelName}))
+}
+
+// EmbeddingAnswerError is the error for an embedding request that a chat model
+// answered, which the name did not show: the answer has a text and no vector. It
+// is refunded, and no other channel is tried, which would answer the same.
+func EmbeddingAnswerError(c *gin.Context, info *relaycommon.RelayInfo, body []byte) *types.NewAPIError {
+	if !ojson.GetBytes(body, "choices").IsArray() && !ojson.GetBytes(body, "candidates").IsArray() {
+		return nil
+	}
+	return types.NewErrorWithStatusCode(chatModelForEmbedding(c, info.OriginModelName), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 }
 
 // maxTokensLimit bounds user-supplied max token fields. These values feed

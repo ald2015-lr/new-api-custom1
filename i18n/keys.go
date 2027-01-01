@@ -67,6 +67,7 @@ const (
 	// NovelAI native image routes (/ai/generate-image and /v1/ai/generate-image)
 	MsgNovelAIRequestInvalid      = "novelai.request_invalid"
 	MsgNovelAIContentTypeInvalid  = "novelai.content_type_invalid"
+	MsgEmbeddingChatModel         = "embedding.chat_model"
 	MsgNovelAIRequestFieldMissing = "novelai.request_field_missing"
 	MsgNovelAIMultipartInvalid    = "novelai.multipart_invalid"
 	MsgNovelAIFieldRepeated       = "novelai.field_repeated"

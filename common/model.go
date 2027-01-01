@@ -34,7 +34,17 @@ var (
 		"flux-",
 		"flux.1-",
 	}
+	// chatOnlyModels are families that nobody makes embeddings with. Open
+	// models are not among them: servers such as Ollama embed with any of them.
+	chatOnlyModels = []string{"gemini-", "claude-", "gpt-3.5", "gpt-4", "gpt-5", "gpt-6", "chatgpt-", "grok-"}
 )
+
+// IsChatOnlyModel reports whether the name is that of a chat model that cannot
+// answer an embedding request. gemini-embedding-001 is none.
+func IsChatOnlyModel(modelName string) bool {
+	modelName = strings.ToLower(modelName)
+	return match.Contains.Any(modelName, chatOnlyModels) && !match.Contains.Match(modelName, "embed")
+}
 
 func IsOpenAIResponseOnlyModel(modelName string) bool {
 	return match.Contains.Any(modelName, OpenAIResponseOnlyModels)

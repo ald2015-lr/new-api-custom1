@@ -4131,6 +4131,127 @@ func (c *freeKeyClock) Add(d time.Duration) {
 	c.now = c.now.Add(d)
 }
 
+// A client with a vector memory sends each message to the chat model that was
+// entered as its embedding model. That is refused and costs nothing: by the
+// name, before anything is sent, and otherwise by the answer, which has a text
+// and no vector and is not asked for again on another channel.
+func TestEmbeddingsOfChatModelsAreRefusedAndFree(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}, &model.Log{}, &model.UserSubscription{}, &model.Model{}, &model.Vendor{}))
+	require.NoError(t, model.InitLogDB())
+	require.NoError(t, i18n.Init())
+	service.InitHttpClient()
+	logConsume, batchUpdate, retryTimes, savedPrices := common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes, ratio_setting.ModelPrice2JSONString()
+	savedOptions := config.GlobalConfig.ExportAllConfigs()
+	t.Cleanup(func() {
+		assert.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+		common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes = logConsume, batchUpdate, retryTimes
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+		require.NoError(t, config.GlobalConfig.LoadFromDB(savedOptions))
+		model.RefreshPricing()
+	})
+	common.LogConsumeEnabled, common.BatchUpdateEnabled, common.RetryTimes = true, false, 2
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false"}))
+
+	const (
+		chat       = `{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4}}`
+		candidates = `{"candidates":[{"content":{"role":"model","parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4}}`
+		vectors    = `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"model":"m","usage":{"prompt_tokens":3,"total_tokens":3}}`
+		gemini     = `{"embeddings":[{"values":[0.5]}],"embedding":{"values":[0.5]},"usageMetadata":{"promptTokenCount":3}}`
+	)
+	answer, calls := "", 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, answer)
+	}))
+	t.Cleanup(upstream.Close)
+
+	user := model.User{Id: 6900000 + int(relayRouterTestUsers.Add(1)), Username: "embedder", AffCode: "embedder", Status: common.UserStatusEnabled, Group: "default", Quota: 10_000_000}
+	require.NoError(t, model.DB.Create(&user).Error)
+	require.NoError(t, model.DB.Create(&model.Token{UserId: user.Id, Key: "embedkey", Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}).Error)
+	prices := map[string]float64{}
+	create := func(channelType int, models string) {
+		// Two channels: a refused answer must not go to the second one.
+		for range 2 {
+			channel := model.Channel{Name: models, Key: "sk", Status: common.ChannelStatusEnabled, Type: channelType, Group: "default", Models: models, BaseURL: &upstream.URL, AutoBan: common.GetPointer(1)}
+			require.NoError(t, model.DB.Create(&channel).Error)
+			for _, name := range channel.GetModels() {
+				prices[name] = 0.01
+				require.NoError(t, model.DB.Create(&model.Ability{ChannelId: channel.Id, Model: name, Group: "default", Enabled: true}).Error)
+			}
+		}
+	}
+	create(constant.ChannelTypeOpenAI, "[once]gemini-3.8-flash,[once]GPT-5.5,claude-vectors,house-chat,text-embedding-3-small")
+	create(constant.ChannelTypeGemini, "gemini-3.8-pro,house-gemini,gemini-embedding-001")
+	priceJSON, err := common.Marshal(prices)
+	require.NoError(t, err)
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(string(priceJSON)))
+	// The administrator says that this one makes embeddings, whatever its name.
+	require.NoError(t, model.DB.Create(&model.Model{ModelName: "claude-vectors", Endpoints: `{"embeddings":"/v1/embeddings"}`, Status: 1}).Error)
+	model.RefreshPricing()
+
+	engine := gin.New()
+	engine.Use(middleware.PanicRecover(), middleware.RequestId())
+	SetRelayRouter(engine)
+	balance := func() int {
+		require.Eventually(t, func() bool { return gopool.WorkerCount() == 0 }, 5*time.Second, 5*time.Millisecond)
+		quota, err := model.GetUserQuota(user.Id, true)
+		require.NoError(t, err)
+		return quota
+	}
+	native := func(name, action string) string {
+		return "/v1beta/models/" + url.PathEscape(name) + ":" + action
+	}
+	for _, tc := range []struct {
+		name, path, model, answer string
+		sent                      int
+		refused                   bool
+	}{
+		{name: "chat model by its name", path: "/v1/embeddings", model: "[once]gemini-3.8-flash", answer: candidates, refused: true},
+		{name: "in capitals", path: "/v1/embeddings", model: "[once]GPT-5.5", answer: chat, refused: true},
+		{name: "native", path: native("gemini-3.8-pro", "embedContent"), answer: candidates, refused: true},
+		{name: "native batch", path: native("gemini-3.8-pro", "batchEmbedContents"), answer: candidates, refused: true},
+		{name: "another name, answered by a chat", path: "/v1/embeddings", model: "house-chat", answer: chat, sent: 1, refused: true},
+		{name: "another name, answered by Gemini", path: "/v1/embeddings", model: "house-chat", answer: candidates, sent: 1, refused: true},
+		{name: "another name on a Gemini channel", path: "/v1/embeddings", model: "house-gemini", answer: candidates, sent: 1, refused: true},
+		{name: "another name, native", path: native("house-gemini", "embedContent"), answer: candidates, sent: 1, refused: true},
+		{name: "embedding model", path: "/v1/embeddings", model: "text-embedding-3-small", answer: vectors, sent: 1},
+		{name: "Gemini embedding model", path: "/v1/embeddings", model: "gemini-embedding-001", answer: gemini, sent: 1},
+		{name: "Gemini embedding model, native", path: native("gemini-embedding-001", "embedContent"), answer: gemini, sent: 1},
+		{name: "allowed by the administrator", path: "/v1/embeddings", model: "claude-vectors", answer: vectors, sent: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer, calls = tc.answer, 0
+			before := balance()
+			body, err := common.Marshal(map[string]any{"model": tc.model, "input": "hi", "content": map[string]any{"parts": []any{map[string]any{"text": "hi"}}}})
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(body))
+			request.Header.Set("Content-Type", "application/json")
+			request.Header.Set("Authorization", "Bearer embedkey")
+			request.Header.Set("Accept-Language", "zh-CN")
+
+			engine.ServeHTTP(recorder, request)
+
+			assert.Equal(t, tc.sent, calls, "requests to the upstream")
+			if !tc.refused {
+				assert.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				assert.Contains(t, recorder.Body.String(), "0.5")
+				assert.Equal(t, before-5000, balance())
+				return
+			}
+			assert.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			assert.Contains(t, recorder.Body.String(), "是聊天模型，不能生成向量")
+			assert.Equal(t, before, balance(), "not charged")
+		})
+	}
+	var disabled int64
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("status <> ?", common.ChannelStatusEnabled).Count(&disabled).Error)
+	assert.Zero(t, disabled, "the channels are not to blame")
+}
+
 // A Gemini channel in free key mode in front of a paid channel, with one
 // retry: OpenAI, Gemini, Claude and embedding requests go to a free key with
 // room; a request larger than the model's tokens per minute, one every key

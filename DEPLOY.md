@@ -374,6 +374,7 @@ rc.52 → v1.0.0（2027-01-01）：150 个提交，166 个文件冲突（后端�
 - web/src/features/usage-logs/lib/export.ts（exportsOneUser、withUsage 参数）、web/src/features/channels（BalanceCell、channel-card、限额窗口、标签行）、web/src/features/users、web/src/features/models 的排序窗口、web/src/features/system-settings 的性能和退款概况：字段没有时不显示，不要改回当作 0。
 - `model/user_cache.go`（`syncChargedQuotaCache`）、`common/redis_pause.go`（`RedisPaused`）、`model/quota_settlement.go`：扣费后同步 Redis 里的余额最多等 1 秒，Redis 刚刚没有回应时不等。上游是一直等，Redis 卡住时每个请求都会多等几秒；
 - `relay/channel/gemini/relay-gemini.go`（`billFailedGeminiStream`）：流中途报错，有输出的按输出扣费，没有的返回错误；`relay/channel/openai/relay_responses.go`（`MaskResponsesQuotaError`，以及第一个事件就失败、又没有用量时返回错误去重试）；
+- `common/model.go`（`IsChatOnlyModel`）、`relay/helper/valid_request.go`（`canEmbed`、`EmbeddingAnswerError`），以及调用它的 `relay/channel/openai/relay-openai.go`（`OpenaiHandler`）和 `relay/channel/gemini/relay-gemini.go`、`relay-gemini-native.go` 的两个向量处理函数：聊天模型收到向量请求时拒绝、不收费（第五十三节）。上游出了新一代聊天模型时，把名字加进 `chatOnlyModels`；
 - `middleware/auth.go`（`CallerHas`）、`controller/channel.go`、`controller/channel_upstream_update.go`、`controller/model_meta.go`：处理函数里判断渠道敏感权限时，访问令牌的范围也要有，不要改回 `authz.Can`；
 - `model/twofa.go`（`consumeTOTP`）：上一个 30 秒的验证码不接受，也不算猜错；`model/user.go`（`CheckLoginPassword`）：每次登录都做一次 argon2id 和一次 bcrypt 比较。
 
@@ -2598,6 +2599,7 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 
 - 连续的「第 1 次、第 2 次、第 3 次……」就是同一次提问里的多次请求。每次请求都要把前面的内容再发一遍，所以输入通常一次比一次多。Claude 渠道用了缓存时，前面的内容记在「缓存读取」和「缓存写入」里，「输入 Token」可能只有几个，要把它们加起来看。
 - 出现两条相同的「第 N 次」：客户端把同一轮请求又发了一次（超时或断线后自动重试、用户点了重试），或者同时跑着几个对话或子任务。请求 ID 不同就是两次真实的请求，各自计费。
+- 每次聊天前都多出一条输入很少的记录（例如输入 22，后面那条输入几万）：多半是客户端的「向量记忆」，把用户这句话发给了填在那里的聊天模型。现在会直接拒绝、不收费，见第五十三节。
 - 没有标记的记录是普通请求，或属于下面「看不出来」的情况。
 
 **说明：**
@@ -3891,3 +3893,28 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 **自己写的脚本：** 用访问令牌改渠道密钥、API 地址或各种覆盖的，令牌要加上「编辑敏感渠道设置」（`channel:sensitive_write`）范围，以前只有 `channel:write` 也能改。
 
 **表结构：** `midjourneys` 多一列 `channel_key`（多密钥渠道记下提交用的密钥，备份要和 `channels` 表一样保密）；`quota_data` 的模型名从 64 个字符加长到 255 个，MySQL 上如果日志提示没有加长成功，按日志里给的那一句在人少的时候手动执行，不执行也不影响其他功能。回滚时都不用管。
+
+---
+
+## 五十三、聊天模型收到向量（Embedding）请求时直接拒绝，不收费
+
+**为什么：** 有些聊天软件（例如「小手机」这类角色扮演客户端）有「向量记忆」功能：每次聊天前，先把用户刚说的话发去生成向量，用来查找以前的记忆。用户常常在向量模型那里填了聊天模型，例如按次收费的 Gemini。上游把它当成一句普通的话来回答，于是**每说一句话收两次钱**，而记忆功能拿不到向量，其实没有起作用。
+
+**现在：** 返回 400，不收费，用户在客户端里看到：
+
+> … 是聊天模型，不能生成向量（Embedding）。请在客户端的向量或记忆设置里换成向量模型，或者关闭这个功能。本次请求没有扣费。
+
+分两道检查：
+
+1. **发送之前看模型名：** 名字里有 `gemini-`、`claude-`、`gpt-3.5`、`gpt-4`、`gpt-5`、`gpt-6`、`chatgpt-` 或 `grok-`（大小写和前后缀不限，例如 `[按次]gemini-3.8-flash`），又没有 `embed` 的，直接拒绝。不会发给上游，你也不花钱；
+2. **名字看不出来的，看上游的回答：** 要的是向量，回来的却是聊天内容，就报错并把预扣的额度退给用户，也不换渠道重试。这种情况上游可能已经收了你的钱，可以把这个模型从用户能用的分组里拿掉，或者改一个带上面这些字的名字。
+
+管的接口：`/v1/embeddings`，和 Gemini 原生的 `:embedContent`、`:batchEmbedContents`。没有开关，更新后就生效，不改表结构。
+
+**不受影响的：** 真正的向量模型（例如 `text-embedding-3-small`、`gemini-embedding-001`、`bge-m3`）；高级自定义、vLLM、SGLang 渠道不看模型名，只做第 2 道检查；任务插件渠道由插件自己决定，两道都不做。
+
+**名字像聊天模型、其实能生成向量的：** 在「模型」页编辑它，在「端点配置」里加上 `embeddings`，就不会被第 1 道检查拦住。
+
+**用户问起时怎么回答：** 在客户端设置里找「向量」「记忆」或「Embedding」，关掉，或者换成本站的向量模型。
+
+**拦不到的：** 客户端用 `/v1/responses` 或 `/v1/chat/completions` 多发的请求。这两个本来就是聊天接口，多发一次就是一次真实的对话，照常收费。可以在详细日志（第五十一节）里看「路径」区分。
