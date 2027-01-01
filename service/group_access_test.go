@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -18,6 +20,8 @@ import (
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/mysql"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -155,6 +159,136 @@ func TestCheckGroupAccess(t *testing.T) {
 		"svip": {Desc: "SVIP", Ratio: 2, MinTopup: 50, CurrentTopup: 49},
 		"vvip": {Desc: "VVIP", Ratio: 3, MinTopup: 0, CurrentTopup: 49, WhitelistOnly: true},
 	}, locked)
+}
+
+// A rule with a time is a new top-up activity: what users paid before it does
+// not count, and who reached the threshold in time keeps access afterwards.
+func TestNewTopupActivityCountsOnlyTheTopupsOfItsTime(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	dialectors := map[string]func() gorm.Dialector{
+		"sqlite":   func() gorm.Dialector { return nil },
+		"mysql":    func() gorm.Dialector { return mysql.Open(os.Getenv("TEST_MYSQL_DSN")) },
+		"postgres": func() gorm.Dialector { return postgres.Open(os.Getenv("TEST_POSTGRES_DSN")) },
+	}
+	for name, dialector := range dialectors {
+		t.Run(name, func(t *testing.T) {
+			if name != "sqlite" && os.Getenv("TEST_"+strings.ToUpper(name)+"_DSN") == "" {
+				t.Skip("no test database is configured")
+			}
+			now := common.GetTimestamp()
+			start, end := now-1000, now+1000
+			rules := fmt.Sprintf(`[
+				{"group":"default","min_topup":100,"users":[]},
+				{"group":"svip","min_topup":50,"starts_at":%d,"ends_at":%d,"users":[{"id":3,"username":"listed"}]},
+				{"group":"vvip","min_topup":50,"ends_at":%d,"users":[]}
+			]`, start, end, start)
+			db := setupGroupAccessTest(t, rules)
+			if name != "sqlite" {
+				other, err := gorm.Open(dialector(), &gorm.Config{})
+				require.NoError(t, err)
+				tables := []any{&model.TopUp{}, &model.Redemption{}}
+				require.NoError(t, other.Migrator().DropTable(tables...))
+				require.NoError(t, other.AutoMigrate(tables...))
+				t.Cleanup(func() {
+					assert.NoError(t, other.Migrator().DropTable(tables...))
+					if sqlDB, err := other.DB(); err == nil {
+						assert.NoError(t, sqlDB.Close())
+					}
+				})
+				db, model.DB = other, other
+			}
+			pay := func(userId int, amount int64, method string, created int64, completed int64) {
+				t.Helper()
+				require.NoError(t, db.Create(&model.TopUp{
+					UserId: userId, Amount: amount, PaymentMethod: method, TradeNo: common.GetRandomString(20),
+					CreateTime: created, CompleteTime: completed, Status: common.TopUpStatusSuccess,
+				}).Error)
+				model.InvalidateUserTopupTotalCache(userId)
+			}
+			redeem := func(userId int, quota int, redeemed int64) {
+				t.Helper()
+				require.NoError(t, db.Create(&model.Redemption{
+					Key: common.GetRandomString(32), Status: common.RedemptionCodeStatusUsed, Quota: quota,
+					UsedUserId: userId, RedeemedTime: redeemed,
+				}).Error)
+				model.InvalidateUserTopupTotalCache(userId)
+			}
+			// User 21 is an old customer: nothing of it was paid during the activity.
+			pay(21, 300, "alipay", start-20, start-1)
+			pay(21, 300, "alipay", end, end)
+			redeem(21, 300*500_000, start-1)
+			redeem(21, 300*500_000, end)
+			// User 22 reaches exactly 50 in it: ordered before and paid in it, the
+			// first second, an early order without a completion time, Creem and a code.
+			pay(22, 10, "alipay", start-20, start+5)
+			pay(22, 10, "wxpay", start, start)
+			pay(22, 10, "alipay", end-1, 0)
+			pay(22, 10*500_000, model.PaymentMethodCreem, now, now)
+			redeem(22, 10*500_000, now)
+
+			check := func(c *gin.Context, userId int, group string) *GroupAccessDenial {
+				t.Helper()
+				denial, err := CheckGroupAccess(c, GroupAccessSubject{UserId: userId, Group: "own"}, group)
+				require.NoError(t, err)
+				return denial
+			}
+			// One request can check groups with different times.
+			c := newGroupAccessContext()
+			assert.Nil(t, check(c, 21, "default"), "all top-ups count without a time")
+			denial := check(c, 21, "svip")
+			require.NotNil(t, denial)
+			format := func(at int64) string { return time.Unix(at, 0).Format("2006-01-02 15:04 UTC-07:00") }
+			assert.Equal(t, fmt.Sprintf("Group svip requires a cumulative top-up of at least 50 from %s until %s (current: 0)", format(start), format(end)), denial.Message(c))
+			assert.Nil(t, check(c, 21, "vvip"), "reached before the end, so access stays")
+			assert.Nil(t, check(newGroupAccessContext(), 22, "svip"))
+			assert.Nil(t, check(newGroupAccessContext(), 3, "svip"), "the whitelist works without a top-up")
+
+			// User 23 joins: every top-up counts at once. The databases share the cache.
+			model.InvalidateUserTopupTotalCache(23)
+			c = newGroupAccessContext()
+			require.NotNil(t, check(c, 23, "svip"))
+			denial = check(c, 23, "vvip")
+			require.NotNil(t, denial)
+			assert.Equal(t, fmt.Sprintf("The top-up activity for group vvip ended at %s. Topping up now does not give access", format(start)), denial.Message(c))
+			pay(23, 20, "alipay", now, now)
+			assert.Equal(t, map[string]LockedGroup{
+				"default": {Desc: "Default", Ratio: 1, MinTopup: 100, CurrentTopup: 20},
+				"svip":    {Desc: "SVIP", Ratio: 2, MinTopup: 50, CurrentTopup: 20, TopupWindow: operation_setting.TopupWindow{StartsAt: start, EndsAt: end}},
+				"vvip":    {Desc: "VVIP", Ratio: 3, MinTopup: 50, TopupWindow: operation_setting.TopupWindow{EndsAt: start}},
+			}, GetLockedUsableGroups(newGroupAccessContext(), GroupAccessSubject{UserId: 23, Group: "own"}, map[string]string{"default": "Default", "svip": "SVIP", "vvip": "VVIP"}))
+			redeem(23, 30*500_000, now)
+			assert.Nil(t, check(newGroupAccessContext(), 23, "svip"))
+
+			// The node that credits may not have loaded the activity yet.
+			model.InvalidateUserTopupTotalCache(24)
+			require.NotNil(t, check(newGroupAccessContext(), 24, "svip"))
+			operation_setting.LoadGroupAccessOption(operation_setting.GroupAccessRulesOptionKey, `[]`)
+			pay(24, 20, "alipay", now, now)
+			redeem(24, 30*500_000, now)
+			operation_setting.LoadGroupAccessOption(operation_setting.GroupAccessRulesOptionKey, rules)
+			assert.Nil(t, check(newGroupAccessContext(), 24, "svip"))
+
+			operation_setting.LoadGroupAccessOption(operation_setting.GroupAccessCountRedemptionOptionKey, "false")
+			assert.NotNil(t, check(newGroupAccessContext(), 22, "svip"), "codes do not count when switched off")
+		})
+	}
+}
+
+func TestGroupAccessRulesKeepAndCheckTheActivityTime(t *testing.T) {
+	setupGroupAccessTest(t, `[]`)
+	stored, err := model.NormalizeGroupAccessRulesInput(`[{"group":"svip","min_topup":10,"starts_at":1800000000,"ends_at":1800000060,"users":[]},{"group":"vvip","min_topup":5,"users":[]}]`)
+	require.NoError(t, err)
+	assert.Equal(t, `[{"group":"svip","min_topup":10,"starts_at":1800000000,"ends_at":1800000060,"users":[]},{"group":"vvip","min_topup":5,"users":[]}]`, stored)
+
+	for _, rule := range []string{
+		`"min_topup":10,"starts_at":1800000000,"ends_at":1800000000`, // empty
+		`"min_topup":10,"starts_at":-1`,
+		`"min_topup":10,"ends_at":1800000000000`, // milliseconds
+		`"min_topup":0,"starts_at":1800000000`,   // whitelist only: top-ups do not matter
+	} {
+		_, err := model.NormalizeGroupAccessRulesInput(`[{"group":"svip",` + rule + `,"users":[]}]`)
+		assert.Error(t, err, rule)
+	}
 }
 
 func TestNormalizeGroupAccessRulesInputResolvesWhitelistUsers(t *testing.T) {

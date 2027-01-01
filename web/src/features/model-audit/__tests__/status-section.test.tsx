@@ -272,6 +272,15 @@ function rowOf(name: string): HTMLElement {
 }
 
 describe('site-name table', () => {
+  // The sentences name a day of 2026, with its year only in another one.
+  beforeEach(() => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 13, 12), toFake: ['Date'] })
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
   it('shows the public state exactly as users see it, with its sentence', async () => {
     serve({ targets: [listedTarget()] })
     renderWithClient(<StatusSection />)

@@ -196,11 +196,7 @@ export function ApiKeysMutateDrawer({
         label: key,
         desc: info.desc || key,
         ratio: info.ratio,
-        locked: {
-          min_topup: info.min_topup,
-          current_topup: info.current_topup,
-          whitelist_only: info.whitelist_only,
-        },
+        locked: info,
       })),
     [groupsData]
   )

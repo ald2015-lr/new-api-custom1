@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 import { StatusBadge } from '@/components/status-badge'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
+import { formatTopupWindow, getTopupWindowPhase } from '@/lib/topup-window'
 
 import type { GroupAccessRequirement } from '../types'
 
@@ -36,16 +37,34 @@ export function GroupAccessBadge(props: GroupAccessBadgeProps) {
   if (!props.requirement) return null
 
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const label = props.requirement.whitelist_only
-    ? t('Restricted')
-    : t('Top-up ≥ {{amount}}', {
-        amount: formatNumber(props.requirement.min_topup, locale),
-      })
+  const amount = formatNumber(props.requirement.min_topup, locale)
+  const phase = getTopupWindowPhase(props.requirement)
+  let label = t('Top-up ≥ {{amount}}', { amount })
+  if (props.requirement.starts_at) {
+    label = t('New top-up ≥ {{amount}}', { amount })
+  }
+  let title = label
+  if (props.requirement.starts_at || props.requirement.ends_at) {
+    title = t('Only top-ups in this time count: {{time}}', {
+      time: formatTopupWindow(t, props.requirement),
+    })
+  }
+  if (props.requirement.whitelist_only) {
+    label = t('Restricted')
+    title = label
+  } else if (phase === 'ended') {
+    label = t('Restricted')
+    title = t('The top-up activity has ended')
+  } else if (phase === 'not_started') {
+    // A top-up paid now would not count.
+    label = `${label} · ${t('Not started')}`
+  }
 
   return (
     <StatusBadge
       data-group-access-badge=''
       label={label}
+      title={title}
       icon={Lock}
       variant='warning'
       copyable={false}

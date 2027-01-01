@@ -268,6 +268,39 @@ describe('API key group combobox locked groups', () => {
     )
   })
 
+  test('says which top-ups count for a new top-up activity, and that an ended one is over', () => {
+    const lock = { min_topup: 50, current_topup: 20, whitelist_only: false }
+    render(
+      <Harness
+        initialValue='default'
+        options={[
+          lockedGroupOptions[0],
+          {
+            value: 'event',
+            label: 'event',
+            desc: 'Running activity',
+            locked: { ...lock, starts_at: 1_000_000_000 },
+          },
+          {
+            value: 'past',
+            label: 'past',
+            desc: 'Past activity',
+            locked: { ...lock, ends_at: 1_000_000_000 },
+          },
+        ]}
+      />
+    )
+
+    fireEvent.click(getTrigger())
+
+    expect(getCommandItem('Running activity')).toHaveTextContent(
+      /Requires cumulative top-up of 50 \(current 20\) · Only top-ups in this time count: From 2001-\d\d-\d\d/
+    )
+    const past = getCommandItem('Past activity')
+    expect(past).toHaveTextContent('The top-up activity has ended')
+    expect(past).not.toHaveTextContent('Requires cumulative top-up')
+  })
+
   test('ignores clicks on a locked option and keeps the popup open', () => {
     const { container } = render(
       <Harness initialValue='default' options={lockedGroupOptions} />

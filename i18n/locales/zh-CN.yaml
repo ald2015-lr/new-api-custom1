@@ -134,7 +134,8 @@ moderation.unsupported: "开启内容审查的渠道不支持此接口"
 moderation.unsupported_input: "请求包含内容审查无法检查的内容，未发送"
 
 # 分组充值门槛消息
-group_access.topup_required: "分组 {{.Group}} 需要累计充值满 {{.Required}} 才能使用（当前累计 {{.Current}}）"
+group_access.topup_required: "分组 {{.Group}} 需要{{if .Start}}从 {{.Start}} 起{{end}}{{if .End}}到 {{.End}} 前{{end}}累计充值满 {{.Required}} 才能使用（当前累计 {{.Current}}）"
+group_access.topup_ended: "分组 {{.Group}} 的充值活动已于 {{.End}} 结束，现在充值不能获得使用权限"
 group_access.whitelist_only: "分组 {{.Group}} 仅限指定用户使用"
 channel_quota.exhausted: "该分组已达限额，请切换为其它分组"
 

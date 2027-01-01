@@ -104,6 +104,52 @@ describe('pricing controls', () => {
     expect(screen.getByRole('button', { name: /^default\s*x1$/ })).toBeVisible()
   })
 
+  it('marks a new top-up activity before, during and after its time', () => {
+    vi.useFakeTimers({ now: Date.UTC(2026, 11, 31), toFake: ['Date'] })
+    const start = Date.UTC(2027, 0, 5) / 1000
+    const access = {
+      event: {
+        min_topup: 50,
+        whitelist_only: false,
+        starts_at: start,
+        ends_at: start + 86_400,
+      },
+    }
+    const view = () => (
+      <PricingSidebar
+        {...toolbarProps()}
+        groups={['event']}
+        groupAccess={access}
+      />
+    )
+    try {
+      const { rerender } = render(view())
+      const badge = () => {
+        const element = screen
+          .getByRole('button', { name: /^event/ })
+          .querySelector<HTMLElement>('[data-group-access-badge]')
+        if (!element) throw new Error('no badge')
+        return element
+      }
+
+      expect(badge()).toHaveTextContent('New top-up ≥ 50 · Not started')
+
+      vi.setSystemTime(start * 1000)
+      rerender(view())
+      expect(badge().textContent).toBe('New top-up ≥ 50')
+      expect(badge().title).toMatch(
+        /^Only top-ups in this time count: 2027-01-0\d .* to 2027-01-0\d /
+      )
+
+      vi.setSystemTime((start + 86_400) * 1000)
+      rerender(view())
+      expect(badge().textContent).toBe('Restricted')
+      expect(badge().title).toBe('The top-up activity has ended')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('marks recharge-gated groups in the table view Groups column', () => {
     const model: PricingModel = {
       id: 1,

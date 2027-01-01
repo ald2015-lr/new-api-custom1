@@ -51,3 +51,8 @@ export function createArrayValidator<T>(
     return data.every(itemValidator)
   }
 }
+
+/** A number of parsed JSON; anything else, and infinity, reads as 0. */
+export function finiteNumber(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : 0
+}

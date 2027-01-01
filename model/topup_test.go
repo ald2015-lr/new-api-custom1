@@ -253,7 +253,7 @@ func TestOncePerUserPromotionAppliesOnce(t *testing.T) {
 	recharge, err := GetUsersRechargeQuota([]int{userId})
 	require.NoError(t, err)
 	assert.Equal(t, int64(2*50_000_000), recharge[userId])
-	total, err := GetUserTopupTotal(userId, false)
+	total, err := GetUserTopupTotal(userId, false, operation_setting.TopupWindow{})
 	require.NoError(t, err)
 	assert.Equal(t, "200", total.String())
 	var qualifying int64

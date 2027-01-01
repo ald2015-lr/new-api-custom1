@@ -29,11 +29,13 @@ import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge } from '@/components/status-badge'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
+import { formatTopupWindow, getTopupWindowPhase } from '@/lib/topup-window'
 
 import {
   formatGroupAccessUser,
   type GroupAccessRule,
 } from './group-access-rules'
+import { TopupPhaseBadge } from './topup-phase-badge'
 
 type GroupAccessRulesTableProps = {
   rules: GroupAccessRule[]
@@ -76,6 +78,26 @@ export function GroupAccessRulesTable(props: GroupAccessRulesTableProps) {
                 {t('Whitelist only')}
               </span>
             ),
+        },
+        {
+          id: 'time',
+          header: t('Counted top-ups'),
+          cell: (rule) => {
+            if (rule.starts_at || rule.ends_at) {
+              return (
+                <div className='flex flex-wrap items-center gap-x-2 gap-y-1'>
+                  <span className='text-sm'>{formatTopupWindow(t, rule)}</span>
+                  <TopupPhaseBadge phase={getTopupWindowPhase(rule)} />
+                </div>
+              )
+            }
+            // No top-up opens a whitelist-only group.
+            return (
+              <span className='text-muted-foreground'>
+                {rule.min_topup > 0 ? t('All top-ups') : '-'}
+              </span>
+            )
+          },
         },
         {
           id: 'users',

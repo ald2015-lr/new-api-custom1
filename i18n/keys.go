@@ -253,6 +253,7 @@ const (
 // Recharge-gated group messages
 const (
 	MsgGroupAccessTopupRequired = "group_access.topup_required"
+	MsgGroupAccessTopupEnded    = "group_access.topup_ended"
 	MsgGroupAccessWhitelistOnly = "group_access.whitelist_only"
 
 	// Channel quota limit

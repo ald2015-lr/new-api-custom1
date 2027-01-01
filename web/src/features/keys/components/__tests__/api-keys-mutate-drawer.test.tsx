@@ -586,6 +586,25 @@ describe('API keys mutate drawer recharge-gated groups', () => {
     expect(candidates.some((text) => text.includes('Gated access'))).toBe(false)
   })
 
+  test('says which top-ups count when the locked group is a new top-up activity', async () => {
+    installApiFixtures([])
+    const svip = USER_GROUPS_WITH_LOCKED.locked.svip
+    await renderDrawer({
+      userGroups: {
+        ...USER_GROUPS_WITH_LOCKED,
+        locked: {
+          ...USER_GROUPS_WITH_LOCKED.locked,
+          svip: { ...svip, starts_at: 1_000_000_000, ends_at: 4_000_000_000 },
+        },
+      },
+      currentRow: buildExistingKey({ group: 'svip' }),
+    })
+
+    expect(getControlByLabel('Group')).toHaveTextContent(
+      /Only top-ups in this time count: 2001-\d\d-\d\d .* to 2096-\d\d-\d\d/
+    )
+  })
+
   test('keeps the locked group of an existing key selected with a warning', async () => {
     installApiFixtures([])
     await renderDrawer({

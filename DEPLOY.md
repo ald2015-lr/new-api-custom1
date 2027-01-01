@@ -149,8 +149,8 @@ git merge <新的 release tag>   # 上游最新的那个，例如 v1.0.1；不�
 | `model/log.go`（`LogCountCap`、`countLogsUpToCap`、`boundLogPage`，`GetAllLogs` / `GetUserLogs` 多返回 `totalCapped`）、`controller/log.go`（`logPage`、`logPageQuery`）；前端 `web/src/components/data-table/hooks/use-data-table.ts`（`totalCountCapped`、`isPlaceholderData`，跳转完成前不重复调 `ensurePageInRange`）、`web/src/hooks/use-table-url-state.ts`（`ensurePageInRange` 用 `useCallback` 保持同一个函数，并返回是否跳转）、`core/pagination.tsx`、`web/src/tanstack-table.d.ts`（`TableMeta`，`ColumnMeta` 改用库自己的类型参数）、`features/usage-logs/components/usage-logs-table.tsx`（把 `total_capped` 和 `isPlaceholderData` 交给表格；同一文件还有第二十节第 9 条的加载失败重试和 `other` 只解析一次）、`web/src/routes/_authenticated/usage-logs/$section.tsx`（`pageSize` 最多 100） | 使用日志列表最多数 1 万条，超过时返回 `total_capped`、显示「10,000+」并可继续往后翻页（见第二十一节）；页码或每页条数小于 1 时按默认值，不会一次返回全部日志；上游改这两个列表函数时保留有上限的计数和每页条数；上游改这两个分页 hook 时保留「只跳一次」的写法，否则打开最后一页之后的页会卡住标签页 |
 | `model/quota_settlement.go`（上游 1.0 的新文件：`quotaSettlement`、`SettleWalletQuota` 的 `chargedAt` 参数，定制的 `SubscriptionPayer.Settle`）、`model/subscription.go`、`service/{billing_session,funding_source,quota,task_billing}.go`、`relay/common/relay_info.go`、`service/log_info_generate.go` | 余额（或订阅）和令牌的结算在上游的同一个事务里；结算超出订阅剩余额度时，订阅扣满、超出部分按套餐设置转扣钱包（见第九节），请求、任务和 `PostConsumeQuota` 都走 `SubscriptionPayer.Settle`，不要换回上游只封顶、不转扣的写法；订阅优先回退钱包：`user_subscriptions` 只按列更新（不再整行 `Save`），「是否允许回退钱包」看套餐当前设置而不是购买时的快照（见第九节） |
 | 新文件 `model/batch_flush.go`（`FlushBatchUpdates`、`flushUserBatchedDeltas`；1.0 起队列用上游的结构 `batchRow`、`batchDelta`、`writingBatch`、`batchGeneration`，怎么写库是定制的）、`model/postgres_conn.go`（`model/main.go` 用 `openPostgres` 连接 PostgreSQL，不让 pgx 把丢了回答的语句报成没发出去）、`model/shutdown_save.go`、`service/server_stop.go`（停机时等退款和结算；`middleware.TrackRequest` 在 `router/relay-router.go` 最前面和 `controller/responses_websocket.go`，`main.go` 的 `ConnContext`）、`model/subscription_active.go`（`HasActiveUserSubscription` 从 `model/subscription.go` 搬来加了缓存）、`common/redis_pause.go`；`model/user.go`（`updateUserQuotaUsedQuotaAndRequestCount`、`flushUserRefundsLocked` 返回错误）、`model/usedata.go`（`SaveQuotaDataCache`）、`model/subscription.go`（预扣、结算、重置套餐）、`model/channel_quota_limit.go`、`model/audit_log.go`（`RecordAuditLogForUsers`）、`main.go`（停机）、`common/redis.go`（`ParseRedisOption`）、`common/init.go`（`RELAY_HTTP2_PING_IDLE_TIMEOUT` 默认 30）、`relay/helper/stream_scanner.go`（`RenewStreamWriteDeadline`，由 `controller.Relay` 最后调用）、`pkg/cachex/hybrid_cache.go`、`middleware/rate-limit.go`（`common.RedisWithFallback`）；测试 `model/batch_update_flush_test.go`、`model/subscription_reset_test.go`、`model/channel_quota_limit_snapshot_test.go`、`common/redis_test.go`、`service/billing_session_test.go` | 用量不丢、不重复，请求不排队等数据库（见第四十四节）。写库只有 `FlushBatchUpdates` 一个入口：上游的 `flushBatch`、`drainBatch`、`InitBatchUpdater` 返回的停止函数和 `WaitBillingRefunds` 不要合并回来，否则会有两套写库、两套等退款；上游给 `batchDelta` 加字段时，同时加进 `mergeBatchDelta` 和 `model/user.go` 的 `batchedUserDeltas`。上游改了这几个函数时，保留「一行一条语句、不包默认事务」「结果不明的语句不重复执行」「数据库出错不当成没有订阅」「退款做完才退出」四点 |
-| 新文件 `setting/operation_setting/group_access_setting.go`、`model/group_access.go`、`service/group_access.go`、`middleware/group_access.go`，以及 `middleware/auth.go`、`middleware/distributor.go`、`service/group.go`、`controller/{group,pricing,token,option}.go`、`model/{option,user_cache}.go`、`constant/context_key.go`、`i18n/` 里的小钩子 | 分组充值门槛 + 白名单（见第八节） |
-| `web/src/features/system-settings/billing/group-access-*`、`features/keys/*`、`features/pricing/*` | 分组充值门槛的后台设置页、令牌分组锁定显示、模型广场门槛标记 |
+| 新文件 `setting/operation_setting/group_access_setting.go`、`model/group_access.go`、`service/group_access.go`、`middleware/group_access.go`，以及 `middleware/auth.go`、`middleware/distributor.go`、`service/group.go`、`controller/{group,pricing,token,option}.go`、`model/{option,user_cache}.go`、`constant/context_key.go`、`i18n/` 里的小钩子 | 分组充值门槛 + 白名单（见第八节）；规则的 `starts_at` / `ends_at`（`TopupWindow`，见第八节「新充值活动」）只算这段时间到账的充值，活动时间的缓存键里带着全部累计金额，所以每次到账后 `InvalidateUserTopupTotalCache` 只清两个键就够，测试是 `TestNewTopupActivityCountsOnlyTheTopupsOfItsTime` |
+| `web/src/features/system-settings/billing/group-access-*`、`features/keys/*`、`features/pricing/*`，新文件 `web/src/lib/topup-window.ts`、`web/src/features/system-settings/billing/topup-phase-badge.tsx` | 分组充值门槛的后台设置页、令牌分组锁定显示、模型广场门槛标记；新充值活动的时间和状态（与第三十一节的充值活动共用） |
 | `web/src/components/layout/components/public-header.tsx` | 手机端首页顶栏直接显示「模型广场」和公告铃铛；平板横屏后不再锁死页面滚动 |
 | `model/topup.go` | 重复补单不再给用户 0 记日志。Creem 订单按额度原样入账这一处，1.0 起用上游自己的 `creditedQuota()` |
 | `middleware/task_plugin.go`、`relay/relay_task.go`、`relay/mjproxy_handler.go` | 基于旧任务的续作/放大请求也受分组准入限制 |
@@ -570,12 +570,13 @@ docker compose logs new-api 2>&1 | grep -E 'relay error:|stream ended: reason=|s
 
 ## 八、分组充值门槛（只有累计充值够的用户才能用某个分组）
 
-**在哪设置：** 系统设置 → 计费 →「分组准入」。每条规则包括三项：
+**在哪设置：** 系统设置 → 计费 →「分组准入」。每条规则包括：
 
 | 字段 | 含义 |
 |---|---|
 | 分组 | 要限制的分组（下拉选择，不能选 `auto`） |
 | 累计充值门槛 | 和充值页输入的「充值数量」同一个单位（例如「最低充值 50」的那个 50）。填 `0` 表示**只有白名单里的用户能用** |
+| 开始时间、结束时间（可选） | 只算这段时间内到账的充值。**办新充值活动要填开始时间**，见下面「新充值活动」。都不填就是一直以来的全部充值 |
 | 白名单用户 | 每行一个，或用逗号、空格分隔。纯数字按**用户 ID** 处理，其它按**用户名**处理；用户名本身是数字时在前面加 `@`（`@123` 表示用户名 123）。保存时服务器把用户名换成 ID，之后**只按 ID 判断**（用户改名不影响，别人改成同名也冒充不了） |
 
 另有一个开关「兑换码计入充值」（默认开）：用户兑换过的兑换码按额度折算后计入累计充值。卡密是靠卖的就保持开启；如果兑换码多是免费发放的，可以关掉，再把需要的人加白名单。
@@ -584,13 +585,25 @@ docker compose logs new-api 2>&1 | grep -E 'relay error:|stream ended: reason=|s
 1. 管理员和超级管理员；
 2. 用户自己的分组就是这个分组（你在用户管理里把他设成这个分组，或订阅套餐把他升级到了这个分组）；
 3. 在这条规则的白名单里；
-4. 累计充值 ≥ 门槛。
+4. 累计充值 ≥ 门槛（规则有活动时间的，只算活动时间内的充值）。
 
 **累计充值怎么算：** `top_ups` 表里所有**成功**订单的充值数量之和（Creem 订单按额度折算；订阅套餐的购买记录不算），加上（开关开启时）用过的兑换码额度。`top_ups` 表不受「清理历史日志」影响，清日志不会让用户的累计充值清零。**后台手动给用户加的额度不算**：线下收款、手动加额度的用户请加白名单。充值活动（第三十一节）赠送的额度也不算：订单只按充值数量计入，用了活动折扣的订单同样按充值数量计入。
 
+**新充值活动（2027-01 起）：** 例如「1 月 1 日 0:00 起新充值满 10，就能用限免分组」：编辑这个分组的规则（或添加一条），门槛填 10，开始时间选 1 月 1 日 00:00，保存。
+
+- 按**到账时间**算：开始那一秒起算，到结束时间为止（结束那一秒不算）。开始前下单、活动期间付款的算；后台补单按补单的时间算。很早的版本没有记到账时间的订单，按下单时间算；
+- 兑换码按兑换的时间算，同样受「兑换码计入充值」开关控制；
+- 填了开始时间，**所有用户都从 0 开始算**，以前充过多少都不算（只填结束时间的，结束前的所有充值都算，包括以前充的）。给正在用的分组加上开始时间，老用户会立刻用不了，要新充值达到门槛才恢复。不想影响老用户，就给活动单独建一个分组；
+- 活动开始之前就保存了规则的，这个分组从保存起就锁住，到开始时间后充值才能解锁；
+- 结束后没参与的人不能再参与，**已经达到门槛的人可以继续用**（只要这条规则的时间和门槛不再改）。要全部关掉，把门槛改成 0 并清空两个时间（只有白名单能用）。**不要直接删掉规则**，删掉就等于没有限制，所有人都能用；
+- 一个分组只能有一条规则，不能同时要求「累计充值」和「新充值」。再办一次活动，要把开始时间和结束时间一起改成新的；保存后上次达标的人也从 0 开始算，会立刻用不了。想保留他们，就保留原来的规则，给新活动单独建一个分组，或先把他们加进白名单；
+- 时间按你浏览器的时区填写和显示，页面上写明了时区；调用接口时的报错按服务器时区（`TZ`）显示；
+- 退回旧版本（`custom-4e4ead1` 及以前）时，旧程序不认识活动时间，会按全部累计充值判断。
+
 **用户那边看到什么：**
+- 有活动时间的规则：创建令牌时显示「需累计充值 10（当前 3） · 只计算这段时间的充值：2027-01-01 00:00:00 UTC+08:00 起」，模型广场显示「新充值 ≥ 10」（还没开始时带「未开始」），接口报错 `分组 限免分组 需要从 2027-01-01 00:00 UTC+08:00 起累计充值满 10 才能使用（当前累计 3）`。结束后，创建令牌时显示「充值活动已结束」，模型广场显示「受限」，接口报错说明活动已于何时结束；
 - 创建/编辑令牌时，不满足条件的分组显示为灰色锁定，并写明原因（例如「需累计充值 50（当前 30）」）；
-- 模型广场里被限制的分组带「累计充值 ≥ 50」或「受限」（仅白名单）标记，价格照常展示；
+- 模型广场里被限制的分组带「累计充值 ≥ 50」或「受限」（仅白名单，或充值活动已结束）标记，价格照常展示；
 - 已有令牌绑定在被限制的分组上、但用户不满足条件时，调用返回 HTTP 403：`分组 svip 需要累计充值满 50 才能使用（当前累计 30）`。**开启规则前想清楚这一点。**
 - 令牌选 `auto`（自动分组）时，不满足条件的分组会被自动跳过。
 - 视频续作、Midjourney 放大/变换等基于旧任务的请求会沿用原任务的渠道；如果这个渠道只服务于用户当前无权使用的分组，请求同样会被拒绝。

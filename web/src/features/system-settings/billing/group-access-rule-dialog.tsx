@@ -17,10 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useEffect, useMemo } from 'react'
+import { useEffect, useId, useMemo } from 'react'
 import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
+import { DateTimePicker } from '@/components/datetime-picker'
 import { Dialog } from '@/components/dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -36,6 +37,7 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
+import { getLocalTimeZoneLabel } from '@/lib/time'
 
 import {
   GROUP_ACCESS_MAX_MIN_TOPUP,
@@ -43,9 +45,11 @@ import {
   formatGroupAccessUsersText,
   groupAccessRuleFormSchema,
   parseGroupAccessUsers,
+  storedWindow,
   type GroupAccessRule,
   type GroupAccessRuleFormValues,
 } from './group-access-rules'
+import { unixSeconds } from './topup-promotions'
 
 const GROUP_ACCESS_RULE_FORM_ID = 'group-access-rule-form'
 
@@ -59,13 +63,24 @@ type GroupAccessRuleDialogProps = {
   onSave: (rule: GroupAccessRule) => void
 }
 
+function pickedTime(unix: number | undefined): Date | null {
+  return unix ? new Date(unix * 1000) : null
+}
+
 export function GroupAccessRuleDialog(props: GroupAccessRuleDialogProps) {
   const { t } = useTranslation()
   const isEditMode = props.rule !== null
+  const timeDescriptionId = useId()
 
   const form = useForm<GroupAccessRuleFormValues>({
     resolver: zodResolver(groupAccessRuleFormSchema),
-    defaultValues: { group: '', minTopup: 0, users: '' },
+    defaultValues: {
+      group: '',
+      minTopup: 0,
+      startsAt: null,
+      endsAt: null,
+      users: '',
+    },
   })
 
   useEffect(() => {
@@ -73,6 +88,8 @@ export function GroupAccessRuleDialog(props: GroupAccessRuleDialogProps) {
     form.reset({
       group: props.rule?.group ?? '',
       minTopup: props.rule?.min_topup ?? 0,
+      startsAt: pickedTime(props.rule?.starts_at),
+      endsAt: pickedTime(props.rule?.ends_at),
       users: formatGroupAccessUsersText(props.rule?.users ?? []),
     })
   }, [form, props.open, props.rule])
@@ -105,6 +122,7 @@ export function GroupAccessRuleDialog(props: GroupAccessRuleDialogProps) {
     props.onSave({
       group: values.group,
       min_topup: values.minTopup,
+      ...storedWindow(unixSeconds(values.startsAt), unixSeconds(values.endsAt)),
       users: previewUsers,
     })
     props.onOpenChange(false)
@@ -198,6 +216,70 @@ export function GroupAccessRuleDialog(props: GroupAccessRuleDialogProps) {
               </FormItem>
             )}
           />
+
+          <fieldset
+            className='min-w-0 space-y-3 rounded-lg border p-3'
+            aria-describedby={timeDescriptionId}
+          >
+            <legend className='px-1 text-sm font-medium'>
+              {t('New top-up activity (optional)')}
+            </legend>
+            <p id={timeDescriptionId} className='text-muted-foreground text-sm'>
+              {t(
+                'With a start or end time, only top-ups paid in that time count toward the threshold. Users who reach it keep access after the end.'
+              )}
+            </p>
+            <div className='grid gap-4'>
+              <FormField
+                control={form.control}
+                name='startsAt'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Starts at')}</FormLabel>
+                    <FormControl>
+                      <DateTimePicker
+                        className='flex-wrap'
+                        label={t('Starts at')}
+                        value={field.value ?? undefined}
+                        onChange={(date) => field.onChange(date ?? null)}
+                        placeholder={t('No start time')}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t('Time zone: {{zone}}', {
+                        zone: getLocalTimeZoneLabel(field.value ?? undefined),
+                      })}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+              <FormField
+                control={form.control}
+                name='endsAt'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Ends at')}</FormLabel>
+                    <FormControl>
+                      <DateTimePicker
+                        className='flex-wrap'
+                        label={t('Ends at')}
+                        value={field.value ?? undefined}
+                        onChange={(date) => field.onChange(date ?? null)}
+                        placeholder={t('No end time')}
+                      />
+                    </FormControl>
+                    <FormDescription>
+                      {t('Time zone: {{zone}}', {
+                        zone: getLocalTimeZoneLabel(field.value ?? undefined),
+                      })}
+                    </FormDescription>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+            </div>
+          </fieldset>
 
           <FormField
             control={form.control}

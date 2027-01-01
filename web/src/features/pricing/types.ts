@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { TopupWindow } from '@/lib/topup-window'
+
 // ----------------------------------------------------------------------------
 // Pricing Types
 // ----------------------------------------------------------------------------
@@ -129,7 +131,7 @@ export type ModelCapability =
   | 'embeddings'
 
 /** Public requirement of a recharge-gated group. */
-export type GroupAccessRequirement = {
+export type GroupAccessRequirement = TopupWindow & {
   /** Cumulative top-up required, in top-up units. 0 with whitelist_only. */
   min_topup: number
   whitelist_only: boolean

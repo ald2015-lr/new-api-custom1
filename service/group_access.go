@@ -3,6 +3,7 @@ package service
 import (
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -50,6 +51,7 @@ type GroupAccessDenial struct {
 	CurrentTopup  decimal.Decimal
 	WhitelistOnly bool
 	UserDenied    bool
+	operation_setting.TopupWindow
 }
 
 // Message returns the localized denial shown to the requester.
@@ -60,12 +62,25 @@ func (denial *GroupAccessDenial) Message(c *gin.Context) string {
 	if denial.WhitelistOnly {
 		return i18n.T(c, i18n.MsgGroupAccessWhitelistOnly, map[string]any{"Group": denial.Group})
 	}
-	return i18n.T(c, i18n.MsgGroupAccessTopupRequired, map[string]any{
+	params := map[string]any{
 		"Group":    denial.Group,
 		"Required": decimal.NewFromFloat(denial.MinTopup).Round(2).String(),
 		"Current":  denial.CurrentTopup.Truncate(2).String(),
-	})
+	}
+	if denial.StartsAt > 0 {
+		params["Start"] = time.Unix(denial.StartsAt, 0).Format(groupAccessTimeLayout)
+	}
+	if denial.EndsAt > 0 {
+		params["End"] = time.Unix(denial.EndsAt, 0).Format(groupAccessTimeLayout)
+	}
+	if denial.EndedAt(common.GetTimestamp()) {
+		return i18n.T(c, i18n.MsgGroupAccessTopupEnded, params)
+	}
+	return i18n.T(c, i18n.MsgGroupAccessTopupRequired, params)
 }
+
+// groupAccessTimeLayout names the offset: a client may be in another zone.
+const groupAccessTimeLayout = "2006-01-02 15:04 UTC-07:00"
 
 type groupAccessTopupMemo struct {
 	userId          int
@@ -73,19 +88,21 @@ type groupAccessTopupMemo struct {
 	total           decimal.Decimal
 }
 
-// requestUserTopupTotal memoizes the cumulative top-up in the request context
-// so repeated group checks (for example Auto group filtering) share one lookup.
-func requestUserTopupTotal(c *gin.Context, userId int) (decimal.Decimal, error) {
+// requestUserTopupTotal memoizes the cumulative top-up of a window in the
+// request context so repeated group checks (for example Auto group filtering)
+// share one lookup.
+func requestUserTopupTotal(c *gin.Context, userId int, window operation_setting.TopupWindow) (decimal.Decimal, error) {
 	countRedemption := operation_setting.GroupAccessCountsRedemption()
-	memo, ok := common.GetContextKeyType[groupAccessTopupMemo](c, constant.ContextKeyGroupAccessTopupTotal)
+	memoKey := constant.ContextKey(fmt.Sprintf("%s:%d-%d", constant.ContextKeyGroupAccessTopupTotal, window.StartsAt, window.EndsAt))
+	memo, ok := common.GetContextKeyType[groupAccessTopupMemo](c, memoKey)
 	if ok && memo.userId == userId && memo.countRedemption == countRedemption {
 		return memo.total, nil
 	}
-	total, err := model.GetUserTopupTotal(userId, countRedemption)
+	total, err := model.GetUserTopupTotal(userId, countRedemption, window)
 	if err != nil {
 		return decimal.Zero, err
 	}
-	common.SetContextKey(c, constant.ContextKeyGroupAccessTopupTotal, groupAccessTopupMemo{
+	common.SetContextKey(c, memoKey, groupAccessTopupMemo{
 		userId: userId, countRedemption: countRedemption, total: total,
 	})
 	return total, nil
@@ -106,11 +123,11 @@ func CheckGroupAccess(c *gin.Context, subject GroupAccessSubject, group string) 
 	if !gated || subject.Role >= common.RoleAdminUser || group == subject.Group || whitelisted {
 		return nil, nil
 	}
-	denial := &GroupAccessDenial{Group: group, MinTopup: requirement.MinTopup, WhitelistOnly: requirement.WhitelistOnly}
+	denial := &GroupAccessDenial{Group: group, MinTopup: requirement.MinTopup, WhitelistOnly: requirement.WhitelistOnly, TopupWindow: requirement.TopupWindow}
 	if requirement.WhitelistOnly {
 		return denial, nil
 	}
-	total, err := requestUserTopupTotal(c, subject.UserId)
+	total, err := requestUserTopupTotal(c, subject.UserId, requirement.TopupWindow)
 	if err != nil {
 		return denial, err
 	}
@@ -144,12 +161,13 @@ type LockedGroup struct {
 	MinTopup      float64 `json:"min_topup"`
 	CurrentTopup  float64 `json:"current_topup"`
 	WhitelistOnly bool    `json:"whitelist_only"`
+	operation_setting.TopupWindow
 }
 
 // GetLockedUsableGroups returns the selectable groups among usableGroups
 // (group -> description) that subject cannot use yet because of their gate.
 // Groups denied to this user are never listed: no top-up unlocks them. The
-// cumulative top-up is only loaded when at least one group is locked.
+// cumulative top-up is only loaded for locked groups.
 func GetLockedUsableGroups(c *gin.Context, subject GroupAccessSubject, usableGroups map[string]string) map[string]LockedGroup {
 	locked := make(map[string]LockedGroup)
 	for group, desc := range usableGroups {
@@ -163,24 +181,18 @@ func GetLockedUsableGroups(c *gin.Context, subject GroupAccessSubject, usableGro
 		if denial == nil || denial.UserDenied {
 			continue
 		}
+		total, err := requestUserTopupTotal(c, subject.UserId, denial.TopupWindow)
+		if err != nil {
+			common.SysError(fmt.Sprintf("failed to load cumulative top-up for user %d: %v", subject.UserId, err))
+		}
 		locked[group] = LockedGroup{
 			Desc:          desc,
 			Ratio:         GetUserGroupRatio(subject.Group, group),
 			MinTopup:      denial.MinTopup,
+			CurrentTopup:  total.Truncate(2).InexactFloat64(),
 			WhitelistOnly: denial.WhitelistOnly,
+			TopupWindow:   denial.TopupWindow,
 		}
-	}
-	if len(locked) == 0 {
-		return locked
-	}
-	total, err := requestUserTopupTotal(c, subject.UserId)
-	if err != nil {
-		common.SysError(fmt.Sprintf("failed to load cumulative top-up for user %d: %v", subject.UserId, err))
-	}
-	current := total.Truncate(2).InexactFloat64()
-	for group, info := range locked {
-		info.CurrentTopup = current
-		locked[group] = info
 	}
 	return locked
 }
