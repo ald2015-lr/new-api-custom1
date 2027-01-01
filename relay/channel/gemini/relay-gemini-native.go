@@ -59,6 +59,9 @@ func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *rel
 	}
 
 	logger.LogDebug(c, "Gemini native embedding response body: %s", responseBody)
+	if apiErr := helper.EmbeddingAnswerError(c, info, responseBody); apiErr != nil {
+		return nil, apiErr
+	}
 
 	var metadata *dto.GeminiEmbeddingUsageMetadata
 	if info.IsGeminiBatchEmbedding {
