@@ -109,13 +109,19 @@ export function SubscriptionPlansCard({
 }: SubscriptionPlansCardProps) {
   const { t } = useTranslation()
 
+  // The plans on sale, and those the user subscribed to, on sale or not.
   const [plans, setPlans] = useState<PlanRecord[]>([])
+  const [subscribedPlans, setSubscribedPlans] = useState<PlanRecord[]>([])
+  /** Whether the plans on sale are known: a failed read says nothing. */
+  const [plansRead, setPlansRead] = useState(false)
   const [activeSubscriptions, setActiveSubscriptions] = useState<
     UserSubscriptionRecord[]
   >([])
   const [allSubscriptions, setAllSubscriptions] = useState<
     UserSubscriptionRecord[]
   >([])
+  /** When the subscriptions were read, in unix seconds. */
+  const [readAt, setReadAt] = useState(0)
   const [billingPreference, setBillingPreference] =
     useState('subscription_first')
   const [loading, setLoading] = useState(true)
@@ -138,10 +144,10 @@ export function SubscriptionPlansCard({
       const res = requireServerSuccess(await getPublicPlans())
       if (res.success) {
         setPlans(res.data || [])
+        setPlansRead(true)
       }
     } catch (error) {
       handleServerError(error)
-      setPlans([])
     }
   }, [])
 
@@ -154,25 +160,32 @@ export function SubscriptionPlansCard({
         )
         setActiveSubscriptions(res.data.subscriptions || [])
         setAllSubscriptions(res.data.all_subscriptions || [])
+        setSubscribedPlans(res.data.plans || [])
+        setReadAt(Date.now() / 1000)
       }
     } catch (error) {
       handleServerError(error)
     }
   }, [])
 
+  // Both, as a plan may have been taken off sale in between.
+  const reload = useCallback(async () => {
+    await Promise.all([fetchPlans(), fetchSelfSubscription()])
+  }, [fetchPlans, fetchSelfSubscription])
+
   useEffect(() => {
     const init = async () => {
       setLoading(true)
-      await Promise.all([fetchPlans(), fetchSelfSubscription()])
+      await reload()
       setLoading(false)
     }
     init()
-  }, [fetchPlans, fetchSelfSubscription])
+  }, [reload])
 
   const handleRefresh = async () => {
     setRefreshing(true)
     try {
-      await fetchSelfSubscription()
+      await reload()
     } finally {
       setRefreshing(false)
     }
@@ -221,19 +234,34 @@ export function SubscriptionPlansCard({
 
   const planTitleMap = useMemo(() => {
     const map = new Map<number, string>()
-    for (const p of plans) {
+    for (const p of [...subscribedPlans, ...plans]) {
       if (p?.plan?.id) {
         map.set(p.plan.id, p.plan.title || '')
       }
     }
     return map
-  }, [plans])
+  }, [subscribedPlans, plans])
+
+  // A plan taken off sale stays visible while the user's subscription to it
+  // runs. The list of plans on sale decides, as the other answer may be older.
+  const shownPlans = useMemo(() => {
+    const onSaleIds = new Set(plans.map((p) => p?.plan?.id))
+    const activeIds = new Set(
+      activeSubscriptions.map((sub) => sub?.subscription?.plan_id)
+    )
+    const offSale = subscribedPlans.filter(
+      (p) =>
+        (plansRead || !p.plan.enabled) &&
+        activeIds.has(p.plan.id) &&
+        !onSaleIds.has(p.plan.id)
+    )
+    return [...plans, ...offSale]
+  }, [plans, plansRead, subscribedPlans, activeSubscriptions])
 
   const getRemainingDays = (sub: UserSubscriptionRecord) => {
     const endTime = sub?.subscription?.end_time || 0
     if (!endTime) return 0
-    const now = Date.now() / 1000
-    return Math.max(0, Math.ceil((endTime - now) / 86400))
+    return Math.max(0, Math.ceil((endTime - readAt) / 86400))
   }
 
   const getUsagePercent = (sub: UserSubscriptionRecord) => {
@@ -377,6 +405,7 @@ export function SubscriptionPlansCard({
                 variant='ghost'
                 size='icon'
                 className='h-8 w-8'
+                aria-label={t('Refresh')}
                 onClick={handleRefresh}
                 disabled={refreshing}
               >
@@ -415,8 +444,7 @@ export function SubscriptionPlansCard({
                     planTitleMap.get(subscription?.plan_id) || ''
                   const remainDays = getRemainingDays(sub)
                   const usagePercent = getUsagePercent(sub)
-                  const now = Date.now() / 1000
-                  const isExpired = (subscription?.end_time || 0) < now
+                  const isExpired = (subscription?.end_time || 0) < readAt
                   const isCancelled = subscription?.status === 'cancelled'
                   const isActive =
                     subscription?.status === 'active' && !isExpired
@@ -530,9 +558,9 @@ export function SubscriptionPlansCard({
         </div>
 
         {/* Available plans grid */}
-        {plans.length > 0 ? (
+        {shownPlans.length > 0 ? (
           <div className='grid grid-cols-1 gap-3 2xl:grid-cols-2 2xl:gap-4'>
-            {plans.map((p, index) => {
+            {shownPlans.map((p, index) => {
               const plan = p?.plan
               if (!plan) return null
               const totalAmount = Number(plan.total_amount || 0)
@@ -555,6 +583,40 @@ export function SubscriptionPlansCard({
                   ? `${t('Upgrade Group')}: ${plan.upgrade_group}`
                   : null,
               ].filter(Boolean) as string[]
+
+              let purchaseButton = (
+                <Button
+                  variant='outline'
+                  className='w-full'
+                  onClick={() => {
+                    setSelectedPlan(p)
+                    setPurchaseOpen(true)
+                  }}
+                >
+                  {t('Subscribe Now')}
+                </Button>
+              )
+              // The plans on sale come first.
+              if (index >= plans.length) {
+                purchaseButton = (
+                  <Button variant='outline' className='w-full' disabled>
+                    {t('No longer for sale')}
+                  </Button>
+                )
+              } else if (reached) {
+                purchaseButton = (
+                  <Tooltip>
+                    <TooltipTrigger render={<div />}>
+                      <Button variant='outline' className='w-full' disabled>
+                        {t('Limit Reached')}
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {t('Purchase limit reached')} ({count}/{limit})
+                    </TooltipContent>
+                  </Tooltip>
+                )
+              }
 
               return (
                 <Card
@@ -606,29 +668,7 @@ export function SubscriptionPlansCard({
 
                     <Separator className='mb-3' />
 
-                    {reached ? (
-                      <Tooltip>
-                        <TooltipTrigger render={<div />}>
-                          <Button variant='outline' className='w-full' disabled>
-                            {t('Limit Reached')}
-                          </Button>
-                        </TooltipTrigger>
-                        <TooltipContent>
-                          {t('Purchase limit reached')} ({count}/{limit})
-                        </TooltipContent>
-                      </Tooltip>
-                    ) : (
-                      <Button
-                        variant='outline'
-                        className='w-full'
-                        onClick={() => {
-                          setSelectedPlan(p)
-                          setPurchaseOpen(true)
-                        }}
-                      >
-                        {t('Subscribe Now')}
-                      </Button>
-                    )}
+                    {purchaseButton}
                   </CardContent>
                 </Card>
               )
@@ -646,7 +686,7 @@ export function SubscriptionPlansCard({
         onOpenChange={(open) => {
           setPurchaseOpen(open)
           if (!open) {
-            fetchSelfSubscription()
+            void reload()
           }
         }}
         plan={selectedPlan}

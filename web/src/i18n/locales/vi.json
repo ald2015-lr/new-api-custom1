@@ -589,7 +589,6 @@
     "After conversion, expression reservation and rounding rules apply. Effective unit prices are preserved; individual rounded charges may differ.": "Sau khi chuyển đổi, áp dụng quy tắc tạm trừ và làm tròn của biểu thức. Giữ nguyên đơn giá hiện hành nhưng số tiền làm tròn của từng lần tính phí có thể khác.",
     "After deleting it, {{count}} references cannot get a key and their registrations and drift checks will fail.": "Sau khi xóa, {{count}} nguồn tham chiếu sẽ không lấy được khóa và các lượt đăng ký cũng như kiểm tra độ trôi của chúng sẽ thất bại.",
     "After deleting it, the built-in plugin of the same name takes over.": "Sau khi xóa, plugin tích hợp cùng tên sẽ thay thế.",
-    "After disabling, it will no longer be shown to users, but historical orders are not affected. Continue?": "Sau khi vô hiệu hóa, sẽ không hiển thị cho người dùng nữa, nhưng đơn hàng lịch sử không bị ảnh hưởng. Tiếp tục?",
     "After enabling, client request headers are forwarded to the upstream, excluding standard authentication headers, cookies and transport headers:": "Khi bật, tiêu đề yêu cầu của ứng dụng khách được chuyển đến thượng nguồn, ngoại trừ tiêu đề xác thực tiêu chuẩn, Cookie và tiêu đề điều khiển truyền tải:",
     "After enabling, the original request body is forwarded to the upstream without gateway rewriting:": "Khi bật, nội dung yêu cầu gốc được chuyển đến thượng nguồn mà không bị cổng viết lại:",
     "After enabling, the plan will be shown to users. Continue?": "Sau khi kích hoạt, gói sẽ được hiển thị cho người dùng. Tiếp tục?",
@@ -10571,6 +10570,8 @@
     "Group {{group}}: start and end must be valid times, and the end must be later than the start": "Nhóm {{group}}: thời gian bắt đầu và kết thúc phải hợp lệ, và kết thúc phải sau bắt đầu",
     "New top-up ≥ {{amount}}": "Nạp mới ≥ {{amount}}",
     "New top-up activity (optional)": "Hoạt động nạp mới (không bắt buộc)",
+    "No longer for sale": "Ngừng bán",
+    "Nobody can buy this plan once it is disabled, and users without it no longer see it. Users who have it still see it and can use it until it ends. Continue?": "Sau khi tắt, không ai có thể mua gói này nữa và người dùng chưa có gói sẽ không còn thấy nó. Người dùng đang có gói vẫn thấy và có thể dùng đến khi hết hạn. Tiếp tục?",
     "Only top-ups in this time count: {{time}}": "Chỉ tính các khoản nạp trong thời gian này: {{time}}",
     "too many emails were being sent": "có quá nhiều email đang được gửi",
     "password login was turned off": "đăng nhập bằng mật khẩu đã bị tắt"

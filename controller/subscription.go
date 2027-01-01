@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -40,6 +41,12 @@ func GetSubscriptionPlans(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	common.ApiSuccess(c, plansForUser(plans))
+}
+
+// plansForUser prepares plans for the wallet page: what the balance can pay
+// for also depends on the site's setting.
+func plansForUser(plans []model.SubscriptionPlan) []SubscriptionPlanDTO {
 	result := make([]SubscriptionPlanDTO, 0, len(plans))
 	balancePayEnabled := operation_setting.GetQuotaSetting().EnableSubscriptionBalancePay
 	for _, p := range plans {
@@ -51,7 +58,7 @@ func GetSubscriptionPlans(c *gin.Context) {
 			Plan: p,
 		})
 	}
-	common.ApiSuccess(c, result)
+	return result
 }
 
 func GetSubscriptionSelf(c *gin.Context) {
@@ -71,10 +78,26 @@ func GetSubscriptionSelf(c *gin.Context) {
 		activeSubscriptions = []model.SubscriptionSummary{}
 	}
 
+	// Subscribers keep seeing their plan after it is taken off sale, when
+	// GetSubscriptionPlans no longer lists it.
+	planIds := make([]int, 0, len(allSubscriptions))
+	for _, summary := range allSubscriptions {
+		planIds = append(planIds, summary.Subscription.PlanId)
+	}
+	slices.Sort(planIds)
+	planIds = slices.Compact(planIds)
+	var plans []model.SubscriptionPlan
+	if len(planIds) > 0 {
+		if err := model.DB.Where("id IN ?", planIds).Order("sort_order desc, id desc").Find(&plans).Error; err != nil {
+			common.SysError(common.LogText("failed to load the plans of user %d's subscriptions: %s", userId, err.Error()))
+		}
+	}
+
 	common.ApiSuccess(c, gin.H{
 		"billing_preference": pref,
 		"subscriptions":      activeSubscriptions, // all active subscriptions
 		"all_subscriptions":  allSubscriptions,    // all subscriptions including expired
+		"plans":              plansForUser(plans), // the plans of these subscriptions, on sale or not
 	})
 }
 

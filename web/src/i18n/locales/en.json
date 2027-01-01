@@ -589,7 +589,6 @@
     "After conversion, expression reservation and rounding rules apply. Effective unit prices are preserved; individual rounded charges may differ.": "After conversion, expression reservation and rounding rules apply. Effective unit prices are preserved; individual rounded charges may differ.",
     "After deleting it, {{count}} references cannot get a key and their registrations and drift checks will fail.": "After deleting it, {{count}} references cannot get a key and their registrations and drift checks will fail.",
     "After deleting it, the built-in plugin of the same name takes over.": "After deleting it, the built-in plugin of the same name takes over.",
-    "After disabling, it will no longer be shown to users, but historical orders are not affected. Continue?": "After disabling, it will no longer be shown to users, but historical orders are not affected. Continue?",
     "After enabling, client request headers are forwarded to the upstream, excluding standard authentication headers, cookies and transport headers:": "After enabling, client request headers are forwarded to the upstream, excluding standard authentication headers, cookies and transport headers:",
     "After enabling, the original request body is forwarded to the upstream without gateway rewriting:": "After enabling, the original request body is forwarded to the upstream without gateway rewriting:",
     "After enabling, the plan will be shown to users. Continue?": "After enabling, the plan will be shown to users. Continue?",
@@ -10571,6 +10570,8 @@
     "Group {{group}}: start and end must be valid times, and the end must be later than the start": "Group {{group}}: start and end must be valid times, and the end must be later than the start",
     "New top-up ≥ {{amount}}": "New top-up ≥ {{amount}}",
     "New top-up activity (optional)": "New top-up activity (optional)",
+    "No longer for sale": "No longer for sale",
+    "Nobody can buy this plan once it is disabled, and users without it no longer see it. Users who have it still see it and can use it until it ends. Continue?": "Nobody can buy this plan once it is disabled, and users without it no longer see it. Users who have it still see it and can use it until it ends. Continue?",
     "Only top-ups in this time count: {{time}}": "Only top-ups in this time count: {{time}}",
     "too many emails were being sent": "too many emails were being sent",
     "password login was turned off": "password login was turned off"

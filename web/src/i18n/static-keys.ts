@@ -703,7 +703,7 @@ export const STATIC_I18N_KEYS = [
   'Click "Create Plan" to create your first subscription plan',
   'Confirm disable',
   'Confirm enable',
-  'After disabling, it will no longer be shown to users, but historical orders are not affected. Continue?',
+  'Nobody can buy this plan once it is disabled, and users without it no longer see it. Users who have it still see it and can use it until it ends. Continue?',
   'After enabling, the plan will be shown to users. Continue?',
   'Has been disabled',
   'Has been enabled',
