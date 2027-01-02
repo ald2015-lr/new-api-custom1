@@ -298,7 +298,8 @@ type LatePaymentTerms struct {
 	OfferPrice decimal.Decimal
 	// OfferRateBp is the pay rate of its own discount now.
 	OfferRateBp int
-	// BonusQuota is what its own bonus adds now, 0 once it ended.
+	// BonusQuota is what its own bonus still adds to the whole order, 0 once it
+	// ended.
 	BonusQuota int64
 	// FixedFee is the part of the prices that does not grow with the purchase.
 	FixedFee decimal.Decimal
@@ -318,7 +319,7 @@ func (late *LatePaymentTerms) price(offerApplied bool) decimal.Decimal {
 // The bonus shrinks with the purchase.
 func (late *LatePaymentTerms) credit(topUp *TopUp, ordered, credited int, offerApplied bool) (bought int, bonus int64, err error) {
 	if offerApplied {
-		bonus = min(topUp.PromotionBonusQuota, late.BonusQuota)
+		bonus = late.BonusQuota
 	}
 	paid, price := decimal.NewFromFloat(topUp.PaymentAmount()), late.price(offerApplied)
 	if !paid.IsPositive() || !price.IsPositive() {

@@ -695,10 +695,17 @@ func latePaymentTerms(tradeNo string, paidAt int64) (*model.LatePaymentTerms, er
 			terms.OfferPrice, terms.OfferRateBp = priceWith(own), own.Applied.RateBp
 		}
 	case operation_setting.TopUpPromotionKindBonus:
-		// The bonus comes in place of a discount. Whether the user may still
-		// use it is checked when the order is settled.
-		own := best(operation_setting.TopUpPromotionHistory{}, nil, isOwn)
-		if terms.BonusQuota = int64(own.BonusQuota()); terms.BonusQuota > 0 {
+		// The bonus comes in place of a discount. The limits it had when the
+		// order was placed are checked when it is settled; here are those that
+		// it got since.
+		if order.PromotionOncePerUser == 1 {
+			history.UsedOfferIds = nil
+		}
+		if order.PromotionNewUsersOnly == 1 {
+			history.HasSuccessfulTopUp = false
+		}
+		own := best(history, nil, isOwn)
+		if terms.BonusQuota = min(int64(own.BonusQuota()), order.PromotionBonusQuota); terms.BonusQuota > 0 {
 			terms.OfferPrice = priceWith(own)
 			if order.CreditQuota != nil && *order.CreditQuota > 0 {
 				// A discount that is worth more than the bonus now: the money buys

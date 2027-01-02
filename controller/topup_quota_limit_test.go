@@ -1010,6 +1010,7 @@ func TestLatePaymentIsCreditedAtTheCurrentPrice(t *testing.T) {
 		}, want: 100, wantUnits: 100},
 		{name: "a bonus comes in place of the discount", amount: 100, activities: activities(bonusActivity, 20), discount: map[int]float64{100: 0.9}, age: 90, minutes: 5, change: func(*testing.T, *gorm.DB) { operation_setting.Price = 1.25 }, want: 96, wantUnits: 80, wantStatus: model.TopUpPromotionStatusApplied, wantLog: "The price went up before this order was paid"},
 		{name: "a discount is worth more than the bonus now", amount: 100, activities: activities(bonusActivity, 25), age: 90, minutes: 5, change: func(*testing.T, *gorm.DB) {
+			operation_setting.LoadTopUpPromotions(activities(bonusActivity, 50)) // more than the order was promised
 			operation_setting.GetPaymentSetting().AmountDiscount = map[int]float64{100: 0.5}
 			operation_setting.Price = 1.76
 		}, want: 100, wantUnits: 80, wantStatus: model.TopUpPromotionStatusApplied, wantLog: "The price went up before this order was paid"},
@@ -1128,6 +1129,38 @@ func TestLateOrdersShareAOncePerUserDiscount(t *testing.T) {
 	units, status = settle("third", late)
 	assert.Equal(t, 40.0, units)
 	assert.Equal(t, model.TopUpPromotionStatusForfeitedUsed, status)
+}
+
+// A bonus that became once per user after the orders were placed counts for one
+// of them, like a discount does.
+func TestLateOrdersShareABonusThatBecameOncePerUser(t *testing.T) {
+	const activity = `[{"id":"aaaaaaaaaaaaaaa1","name":"A","enabled":true,"starts_at":0,"ends_at":0,"offers":[{"id":"bbbbbbbbbbbbbbb1","kind":"bonus","min_amount":1,"max_amount":0,"rate":0,"bonus":50,"once_per_user":%t,"new_users_only":%t}]}]`
+	for name, limits := range map[string][]any{"once per user": {true, false}, "new users only": {false, true}} {
+		t.Run(name, func(t *testing.T) {
+			db := setupTopUpPromotionTest(t, fmt.Sprintf(activity, limits...))
+			operation_setting.Price, operation_setting.GetPaymentSetting().AmountDiscount = 1, nil
+			credit := 100 * 500000
+			var got []string
+			for _, tradeNo := range []string{"first", "second", "third"} {
+				require.NoError(t, db.Create(&model.TopUp{UserId: topUpPromotionTestUser, Amount: 100, Money: 100, CreditQuota: &credit, TradeNo: tradeNo, PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusPending, CreateTime: common.GetTimestamp() - 3600,
+					PromotionActivityId: "aaaaaaaaaaaaaaa1", PromotionOfferId: "bbbbbbbbbbbbbbb1", PromotionKind: operation_setting.TopUpPromotionKindBonus, PromotionBonusQuota: 50 * 500000, PromotionStatus: model.TopUpPromotionStatusPending}).Error)
+			}
+			for _, tradeNo := range []string{"first", "second", "third"} {
+				before, err := model.GetUserQuota(topUpPromotionTestUser, true)
+				require.NoError(t, err)
+				late, err := latePaymentTerms(tradeNo, common.GetTimestamp())
+				require.NoError(t, err)
+				_, err = model.RechargeEpay(tradeNo, "alipay", "127.0.0.1", late)
+				require.NoError(t, err)
+				after, err := model.GetUserQuota(topUpPromotionTestUser, true)
+				require.NoError(t, err)
+				order, err := model.GetTopUpByTradeNo(tradeNo)
+				require.NoError(t, err)
+				got = append(got, fmt.Sprintf("%d %s", (after-before)/500000, order.PromotionStatus))
+			}
+			assert.Equal(t, []string{"150 applied", "100 forfeited_late", "100 forfeited_late"}, got)
+		})
+	}
 }
 
 // The other gateways price a late order like their own quotes.
