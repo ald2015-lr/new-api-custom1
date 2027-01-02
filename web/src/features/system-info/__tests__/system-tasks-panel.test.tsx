@@ -353,3 +353,31 @@ it('opens recovery diagnostics by keyboard for channel tests and accepts old res
   await userEvent.keyboard('{Escape}')
   await waitFor(() => expect(trigger).toHaveAttribute('aria-expanded', 'false'))
 })
+
+it('shows how many orders an Epay check asked about and credited', () => {
+  const check = { ...task, type: 'epay_check' }
+  render(
+    <SystemTasksTable
+      tasks={[
+        {
+          ...check,
+          status: 'succeeded',
+          result: { checked: 12, credited: 1, unpaid: 11, failed: 0 },
+        },
+        {
+          ...check,
+          task_id: 'failed-task',
+          status: 'failed',
+          result: { checked: 3, credited: 0, unpaid: 0, failed: 3 },
+          error: 'epay answered the query with HTTP 403',
+        },
+      ]}
+    />
+  )
+
+  expect(screen.getByText('12 orders checked, 1 credited')).toBeVisible()
+  expect(
+    screen.getByText('epay answered the query with HTTP 403')
+  ).toBeVisible()
+  expect(screen.queryByText(/^3 orders checked/)).not.toBeInTheDocument()
+})

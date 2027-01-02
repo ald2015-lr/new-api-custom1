@@ -198,6 +198,13 @@ export function SystemTasksTable(props: SystemTasksTableProps) {
             task.type === 'channel_test'
               ? task.result?.recovery_failures
               : undefined
+          const summary =
+            task.type === 'epay_check' && task.result
+              ? t('{{checked}} orders checked, {{credited}} credited', {
+                  checked: Number(task.result.checked ?? 0),
+                  credited: Number(task.result.credited ?? 0),
+                })
+              : '-'
           return (
             <TableRow key={task.task_id} className='hover:bg-muted/30'>
               <TableCell className='px-4 py-3 align-middle'>
@@ -260,7 +267,7 @@ export function SystemTasksTable(props: SystemTasksTableProps) {
                       omitted={Number(task.result?.omitted_failures ?? 0)}
                     />
                   ) : (
-                    '-'
+                    <span className='text-muted-foreground'>{summary}</span>
                   ))}
               </TableCell>
             </TableRow>

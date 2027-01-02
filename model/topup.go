@@ -758,7 +758,7 @@ func UnpaidEpayOrders(now int64, limit int) ([]UnpaidEpayOrder, error) {
 			Where("create_time > ? AND create_time <= ?", now-epayCheckFor, now-epayCheckAfter).
 			Where("payment_provider = ? AND status = ?", PaymentProviderEpay, common.TopUpStatusPending).
 			Where("epay_checked_at <= ? AND epay_checked_at - create_time <= 2 * (? - epay_checked_at)", now-epayCheckAfter, now).
-			Order("id DESC").Limit(limit).Find(&orders).Error
+			Order("create_time DESC, id DESC").Limit(limit).Find(&orders).Error // by the index, also when nothing is due
 		if err != nil {
 			return nil, err
 		}

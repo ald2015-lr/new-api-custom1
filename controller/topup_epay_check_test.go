@@ -6,9 +6,12 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -25,6 +28,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -194,11 +198,17 @@ func TestEpayCheckKeepsAskingUntilEpayAnswers(t *testing.T) {
 			redirected = redirected || r.URL.Path == "/elsewhere"
 			http.Redirect(w, r, "/elsewhere?"+r.URL.RawQuery, http.StatusFound)
 		},
+		func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "https://pay.example.com:{port}"+r.URL.RequestURI())
+			w.WriteHeader(http.StatusMovedPermanently)
+		},
 	} {
 		server := httptest.NewServer(answer)
 		operation_setting.PayAddress = server.URL
 		_, err := checkEpayOrders(context.Background())
-		assert.Error(t, err)
+		if assert.Error(t, err) {
+			assert.NotContains(t, err.Error(), "synthetic-epay-key", "the error is shown and logged")
+		}
 		server.Close()
 	}
 	assert.False(t, redirected, "the key is not sent to another address")
@@ -224,6 +234,91 @@ func TestEpayCheckKeepsAskingUntilEpayAnswers(t *testing.T) {
 
 	operation_setting.GetPaymentSetting().EpayAutoCheck = false
 	assert.False(t, epayCheckHandler{}.Enabled())
+}
+
+// Whoever answers for Epay gets the merchant key and decides what is credited.
+func TestEpayCheckNeedsATrustedCertificate(t *testing.T) {
+	db, _ := setupEpayCheckTest(t, nil)
+	asked := false
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = true
+		_, _ = w.Write([]byte(`{"code":1,"out_trade_no":"order","money":"88","status":1}`))
+	}))
+	t.Cleanup(server.Close)
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	operation_setting.PayAddress = server.URL
+	transport := http.DefaultTransport.(*http.Transport)
+	previous := transport.TLSClientConfig
+	t.Cleanup(func() { transport.TLSClientConfig = previous })
+	transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // TLS_INSECURE_SKIP_VERIFY
+	placeEpayOrder(t, db, "order", 60)
+
+	summary, err := checkEpayOrders(context.Background())
+
+	assert.ErrorContains(t, err, "certificate")
+	assert.Zero(t, summary.Credited)
+	assert.False(t, asked)
+}
+
+func TestEpayCheckLeavesTheOrderToItsNotification(t *testing.T) {
+	db, _ := setupEpayCheckTest(t, nil)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := model.RechargeEpay("order", "alipay", "", nil) // the notification
+		assert.NoError(t, err)
+		_, _ = w.Write([]byte(`{"code":1,"out_trade_no":"order","money":"88","status":1}`))
+	}))
+	t.Cleanup(server.Close)
+	operation_setting.PayAddress = server.URL
+	placeEpayOrder(t, db, "order", 60)
+
+	summary, err := checkEpayOrders(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, epayCheckSummary{Checked: 1}, summary, "it was not lost")
+}
+
+// A paid order is tried again at once when the database failed, whatever its age.
+func TestEpayCheckTriesAgainAfterADatabaseFailure(t *testing.T) {
+	now := common.GetTimestamp()
+	db, _ := setupEpayCheckTest(t, map[string]epayAnswer{"order": {1, "88", epayClock(now - 60)}})
+	placeEpayOrder(t, db, "order", 2*86400+3600)
+	down := true
+	require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:down", func(tx *gorm.DB) {
+		if down && tx.Statement.Table == "users" {
+			_ = tx.AddError(mysqldriver.ErrInvalidConn)
+		}
+	}))
+
+	summary, err := checkEpayOrders(context.Background())
+	require.Error(t, err)
+	assert.Equal(t, epayCheckSummary{Checked: 1, Failed: 1}, summary)
+	down = false
+	summary, err = checkEpayOrders(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, 1, summary.Credited)
+}
+
+func TestEpayCheckWaitsLongerWhileNothingCanBeChecked(t *testing.T) {
+	const now = 1_800_000_000
+	latest := &model.SystemTask{Status: model.SystemTaskStatusSucceeded, UpdatedAt: now}
+	waits := func() (waits int64) {
+		for ; ; waits++ {
+			if _, due := (epayCheckHandler{}).NextRun(latest, now+waits); due {
+				return waits
+			}
+		}
+	}
+	assert.EqualValues(t, 15, waits())
+	latest.Status, latest.Result = model.SystemTaskStatusFailed, `{"checked":3,"failed":3}`
+	var got []int64
+	for range 6 {
+		got = append(got, waits())
+		payload, _ := epayCheckHandler{}.NextRun(latest, now)
+		latest.Payload = common.GetJsonString(payload)
+	}
+	assert.Equal(t, []int64{30, 60, 120, 240, 300, 300}, got)
+	latest.Result = `{"checked":9,"unpaid":8,"failed":1}`
+	assert.EqualValues(t, 15, waits(), "one order that fails does not delay the others")
 }
 
 // The notification of a payment that was made in time can arrive hours later,

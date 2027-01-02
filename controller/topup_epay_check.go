@@ -3,6 +3,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -40,6 +41,22 @@ var (
 	// errEpayRefused wraps what Epay answers instead of an order.
 	errEpayRefused = errors.New("epay refused the query")
 )
+
+// epayTransport always verifies who answers, also when
+// TLS_INSECURE_SKIP_VERIFY is set for AI upstreams: an unsigned answer credits
+// an order, and the query contains the merchant key. A query of the local
+// network, which may be plain http, does not leave it through a proxy.
+var epayTransport = &http.Transport{
+	Proxy: func(req *http.Request) (*url.URL, error) {
+		if isLocalHost(req.URL.Hostname()) {
+			return nil, nil
+		}
+		return http.ProxyFromEnvironment(req)
+	},
+	TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+	TLSHandshakeTimeout: epayQueryTimeout,
+	IdleConnTimeout:     30 * time.Second,
+}
 
 // epayField reads a string, a number or null: gateways differ in the types they
 // send.
@@ -149,14 +166,10 @@ func doEpayQuery(ctx context.Context, method string, target *url.URL, form url.V
 		req.Body, req.ContentLength = io.NopCloser(strings.NewReader(encoded)), int64(len(encoded))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	httpClient := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := httpClient.Do(req)
+	// Not through an http.Client: that reads redirects, and names the URL with
+	// the merchant key in its errors.
+	resp, err := epayTransport.RoundTrip(req)
 	if err != nil {
-		// The URL in the error contains the merchant key.
-		var withURL *url.Error
-		if errors.As(err, &withURL) {
-			err = withURL.Err
-		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -235,9 +248,30 @@ func (epayCheckHandler) Enabled() bool {
 	return err == nil && len(due) > 0
 }
 
-func (epayCheckHandler) Interval() time.Duration { return 15 * time.Second }
+// epayCheckPayload counts the runs in a row before this one in which nothing
+// could be checked.
+type epayCheckPayload struct {
+	Failures int `json:"failures,omitempty"`
+}
 
-func (epayCheckHandler) NewPayload() any { return nil }
+// NextRun waits longer after every run in which nothing could be checked, up to
+// five minutes, so that an Epay which never answers does not fill the task list.
+func (epayCheckHandler) NextRun(latest *model.SystemTask, now int64) (any, bool) {
+	const interval, maxInterval = 15, 5 * 60
+	next := epayCheckPayload{}
+	if latest == nil {
+		return next, true
+	}
+	var summary epayCheckSummary
+	if latest.Status == model.SystemTaskStatusFailed && (common.UnmarshalJsonStr(latest.Result, &summary) != nil || summary.Failed == summary.Checked) {
+		if err := latest.DecodePayload(&next); err != nil {
+			next = epayCheckPayload{}
+		}
+		next.Failures++
+	}
+	wait := min(int64(interval)<<min(next.Failures, 10), maxInterval)
+	return next, now-latest.UpdatedAt >= wait
+}
 
 type epayCheckSummary struct {
 	Checked  int `json:"checked"`
@@ -277,14 +311,18 @@ func checkEpayOrders(ctx context.Context) (epayCheckSummary, error) {
 		order := &orders[i]
 		summary.Checked++
 		paid, err := queryEpayOrder(ctx, client, order.TradeNo, order.Money)
-		// An order that Epay could not be asked about stays due.
-		answered := err == nil || errors.Is(err, errEpayOrderUnpaid) || errors.Is(err, errEpayRefused)
+		// An order stays due when Epay could not be asked about it, or when it is
+		// paid and the database failed.
+		finished := errors.Is(err, errEpayOrderUnpaid) || errors.Is(err, errEpayRefused)
 		if err == nil {
-			if err = settlePaidEpayOrder(order, paid); err == nil {
+			var alreadyDone bool
+			alreadyDone, err = settlePaidEpayOrder(order, paid)
+			finished = err == nil || model.PaymentOrderRefused(err)
+			if err != nil {
+				err = fmt.Errorf("order %s is paid but could not be credited: %w", order.TradeNo, err)
+			} else if !alreadyDone {
 				summary.Credited++
 				common.SysLog(common.LogText("epay order %s was paid without a notification and is credited now", order.TradeNo))
-			} else {
-				err = fmt.Errorf("order %s is paid but could not be credited: %w", order.TradeNo, err)
 			}
 		}
 		if errors.Is(err, errEpayOrderUnpaid) {
@@ -298,7 +336,7 @@ func checkEpayOrders(ctx context.Context) (epayCheckSummary, error) {
 			summary.Failed++
 			failure = err
 		}
-		if answered {
+		if finished {
 			if err := order.SetEpayChecked(common.GetTimestamp()); err != nil {
 				failure = err
 			}
@@ -308,18 +346,21 @@ func checkEpayOrders(ctx context.Context) (epayCheckSummary, error) {
 }
 
 // settlePaidEpayOrder does what the notification of the payment would have
-// done. The settlement locks the order, so a notification that arrives at the
-// same time does not credit it twice.
-func settlePaidEpayOrder(order *model.UnpaidEpayOrder, paid *epayOrder) error {
+// done, unless that arrived in the meantime. The settlement locks the order, so
+// the two do not credit it twice.
+func settlePaidEpayOrder(order *model.UnpaidEpayOrder, paid *epayOrder) (alreadyDone bool, err error) {
 	LockOrder(order.TradeNo)
 	defer UnlockOrder(order.TradeNo)
 	if order.IsSubscription {
-		return model.CompleteSubscriptionOrder(order.TradeNo, common.GetJsonString(paid), model.PaymentProviderEpay, paid.method())
+		current, err := model.FindSubscriptionOrder(order.TradeNo)
+		if err != nil || current.Status == common.TopUpStatusSuccess {
+			return err == nil, err
+		}
+		return false, model.CompleteSubscriptionOrder(order.TradeNo, common.GetJsonString(paid), model.PaymentProviderEpay, paid.method())
 	}
 	late, err := latePaymentTerms(order.TradeNo, paid.paidAt(order.CreateTime))
 	if err != nil {
-		return err
+		return false, err
 	}
-	_, err = model.RechargeEpay(order.TradeNo, paid.method(), "", late)
-	return err
+	return model.RechargeEpay(order.TradeNo, paid.method(), "", late)
 }

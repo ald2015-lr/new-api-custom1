@@ -3,6 +3,7 @@
     "360": "360",
     "1000": "1000",
     "10000": "10000",
+    "{{checked}} orders checked, {{credited}} credited": "Проверено заказов: {{checked}}, зачислено: {{credited}}",
     "{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}": "Не удалено каналов: {{failed}} из {{total}}, остальные удалены. {{errors}}",
     "{{failed}} of {{total}} channels were not saved, the others were. {{errors}}": "Не сохранено каналов: {{failed}} из {{total}}, остальные сохранены. {{errors}}",
     "{{value}} item(s)": "{{value}}",

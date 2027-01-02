@@ -3,6 +3,7 @@
     "360": "360",
     "1000": "1000",
     "10000": "10000",
+    "{{checked}} orders checked, {{credited}} credited": "查了 {{checked}} 单，补到账 {{credited}} 单",
     "{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}": "{{total}} 个渠道中有 {{failed}} 个没有删除，其余已删除。{{errors}}",
     "{{failed}} of {{total}} channels were not saved, the others were. {{errors}}": "{{total}} 个渠道中有 {{failed}} 个没有保存，其余已保存。{{errors}}",
     "{{value}} item(s)": "{{value}} 个",

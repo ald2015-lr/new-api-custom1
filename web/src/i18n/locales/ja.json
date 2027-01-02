@@ -3,6 +3,7 @@
     "360": "360",
     "1000": "1000",
     "10000": "10000",
+    "{{checked}} orders checked, {{credited}} credited": "{{checked}} 件を確認、{{credited}} 件にチャージ",
     "{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}": "{{total}} 件中 {{failed}} 件のチャネルは削除されませんでした。残りは削除されました。{{errors}}",
     "{{failed}} of {{total}} channels were not saved, the others were. {{errors}}": "{{total}} 件中 {{failed}} 件のチャネルは保存されませんでした。残りは保存されました。{{errors}}",
     "{{value}} item(s)": "{{value}} 件",

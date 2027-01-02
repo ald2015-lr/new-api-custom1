@@ -3,6 +3,7 @@
     "360": "360",
     "1000": "1000",
     "10000": "10000",
+    "{{checked}} orders checked, {{credited}} credited": "{{checked}} orders checked, {{credited}} credited",
     "{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}": "{{failed}} of {{total}} channels were not deleted, the others were. {{errors}}",
     "{{failed}} of {{total}} channels were not saved, the others were. {{errors}}": "{{failed}} of {{total}} channels were not saved, the others were. {{errors}}",
     "{{value}} item(s)": "{{value}} item(s)",
