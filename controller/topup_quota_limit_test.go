@@ -1008,6 +1008,20 @@ func TestLatePaymentIsCreditedAtTheCurrentPrice(t *testing.T) {
 		{name: "a bonus activity is no higher price", amount: 100, discount: map[int]float64{100: 0.9}, age: 90, minutes: 5, change: func(*testing.T, *gorm.DB) {
 			operation_setting.LoadTopUpPromotions(activities(bonusActivity, 20))
 		}, want: 100, wantUnits: 100},
+		{name: "a bonus comes in place of the discount", amount: 100, activities: activities(bonusActivity, 20), discount: map[int]float64{100: 0.9}, age: 90, minutes: 5, change: func(*testing.T, *gorm.DB) { operation_setting.Price = 1.25 }, want: 96, wantUnits: 80, wantStatus: model.TopUpPromotionStatusApplied, wantLog: "The price went up before this order was paid"},
+		{name: "a discount is worth more than the bonus now", amount: 100, activities: activities(bonusActivity, 25), age: 90, minutes: 5, change: func(*testing.T, *gorm.DB) {
+			operation_setting.GetPaymentSetting().AmountDiscount = map[int]float64{100: 0.5}
+			operation_setting.Price = 1.76
+		}, want: 100, wantUnits: 80, wantStatus: model.TopUpPromotionStatusApplied, wantLog: "The price went up before this order was paid"},
+		{name: "the bonus ended and the price is unknown", amount: 100, activities: activities(bonusActivity, 20), age: 90, minutes: 5, change: func(*testing.T, *gorm.DB) {
+			operation_setting.LoadTopUpPromotions("[]")
+			operation_setting.Price = 0
+		}, want: 100, wantUnits: 100, wantStatus: model.TopUpPromotionStatusForfeitedLate, wantLog: "paid after the offer had changed or ended"},
+		{name: "a used offer that everybody gets again", amount: 100, activities: activities(discountActivity, true), age: 90, minutes: 5, change: func(t *testing.T, db *gorm.DB) {
+			require.NoError(t, db.Create(&model.TopUp{UserId: topUpPromotionTestUser, Amount: 1, Money: 1, TradeNo: "other", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusSuccess, PromotionOfferId: "bbbbbbbbbbbbbbb1", PromotionStatus: model.TopUpPromotionStatusApplied}).Error)
+			operation_setting.LoadTopUpPromotions(activities(discountActivity, false))
+			operation_setting.Price = 1.25
+		}, want: 50, wantUnits: 100, wantStatus: model.TopUpPromotionStatusForfeitedUsed, wantLog: "this offer was already used"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1161,7 +1175,23 @@ func TestLatePaymentTermsOfEveryGateway(t *testing.T) {
 	assert.Equal(t, 40.0, topUpHistory([]*model.TopUp{order})[0].Amount)
 	assert.Equal(t, 400.0, order.PaymentAmount())
 
-	// Stripe stores no units for a fraction of one, only what it credits.
+	// A part of a Stripe order counts as the units bought, like the whole order
+	// would, not as what the group ratio credits for them.
+	previousPrice := setting.StripeUnitPrice
+	setting.StripeUnitPrice = 11
+	require.NoError(t, db.Create(&model.TopUp{UserId: topUpPromotionTestUser, Amount: 100, Money: 50, CheckoutMoney: &checkout, CreditQuota: &credit, TradeNo: "part", PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending, CreateTime: now - 3600}).Error)
+	terms, err = latePaymentTerms("part", now)
+	require.NoError(t, err)
+	before, err := model.GetUserTopupTotal(topUpPromotionTestUser, false, operation_setting.TopupWindow{})
+	require.NoError(t, err)
+	require.NoError(t, model.Recharge("part", "cus", "127.0.0.1", terms))
+	after, err := model.GetUserTopupTotal(topUpPromotionTestUser, false, operation_setting.TopupWindow{})
+	require.NoError(t, err)
+	assert.Equal(t, "72.73", after.Sub(before).Round(2).String()) // 400 at 5.5 a unit
+	setting.StripeUnitPrice = previousPrice
+
+	// Orders of Stripe placed before this had no units for a fraction of one,
+	// only what they credit.
 	fraction, fractionPaid := 5250000, 84.0
 	require.NoError(t, db.Create(&model.TopUp{UserId: topUpPromotionTestUser, Money: 10.5, CheckoutMoney: &fractionPaid, CreditQuota: &fraction, TradeNo: "fraction", PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending, CreateTime: now - 3600}).Error)
 	assert.Equal(t, "105", price("fraction", now))
@@ -1179,6 +1209,22 @@ func TestLatePaymentTermsOfEveryGateway(t *testing.T) {
 	order, err = model.GetTopUpByTradeNo("fee")
 	require.NoError(t, err)
 	assert.Equal(t, 5*500000, *order.CreditQuota)
+
+	// Waffo rounds an amount in yen to whole ones, which is no higher price for
+	// an order that loses its discount.
+	previousCurrency := setting.WaffoCurrency
+	t.Cleanup(func() { setting.WaffoCurrency = previousCurrency })
+	setting.WaffoCurrency, setting.WaffoUnitPrice = "JPY", 300
+	yen := 3 * 500000
+	require.NoError(t, db.Create(&model.TopUp{UserId: topUpPromotionTestUser, Amount: 3, Money: 382, CreditQuota: &yen, TradeNo: "yen", PaymentProvider: model.PaymentProviderWaffo, Status: common.TopUpStatusPending, CreateTime: now - 3600,
+		PromotionActivityId: "aaaaaaaaaaaaaaa1", PromotionOfferId: "bbbbbbbbbbbbbbb1", PromotionKind: operation_setting.TopUpPromotionKindDiscount, PromotionRateBp: 8500, PromotionNewUsersOnly: 1, PromotionStatus: model.TopUpPromotionStatusPending}).Error)
+	terms, err = latePaymentTerms("yen", now)
+	require.NoError(t, err)
+	require.NoError(t, model.RechargeWaffo("yen", "127.0.0.1", terms))
+	order, err = model.GetTopUpByTradeNo("yen")
+	require.NoError(t, err)
+	assert.Equal(t, model.TopUpPromotionStatusForfeitedNotNew, order.PromotionStatus)
+	assert.Equal(t, yen, *order.CreditQuota, "the order was not cut")
 
 	// A read that failed is no refusal: the gateway has to call again.
 	operation_setting.LoadTopUpPromotions(`[{"id":"aaaaaaaaaaaaaaa1","name":"A","enabled":true,"starts_at":0,"ends_at":0,"offers":[{"id":"bbbbbbbbbbbbbbb1","kind":"bonus","min_amount":1,"max_amount":0,"rate":0,"bonus":1,"once_per_user":false,"new_users_only":false}]}]`)
@@ -1550,18 +1596,27 @@ func TestPaymentCallbacksComeAgainOnlyAfterADatabaseFailure(t *testing.T) {
 			result := &core.PaymentNotificationResult{MerchantOrderID: tradeNo, OrderStatus: core.OrderStatusPaySuccess, OrderCurrency: "JPY"}
 			return strings.Contains(call(func(c *gin.Context) { handleWaffoPayment(c, core.NewWebhookHandler(&config.WaffoConfig{}), result) }, "", nil).Body.String(), "success")
 		}
+		priceRises := func(string) bool {
+			setting.StripeUnitPrice = 2
+			return true
+		}
+		stillCheap := func(string) bool {
+			setting.StripeUnitPrice = 1
+			return true
+		}
 		for name, tt := range map[string]struct {
 			provider  string
 			callbacks []func(string) bool
 			want      int
 		}{
-			"stripe card in time":                    {model.PaymentProviderStripe, []func(string) bool{stripeAt("checkout.session.completed", `"status":"complete","payment_status":"paid"`, now-3500)}, 10},
-			"stripe card late":                       {model.PaymentProviderStripe, []func(string) bool{stripeAt("checkout.session.completed", `"status":"complete","payment_status":"paid"`, now)}, 5},
-			"bank debit confirmed in time":           {model.PaymentProviderStripe, []func(string) bool{confirmed(now - 3500), arrived}, 10},
-			"bank debit confirmed late":              {model.PaymentProviderStripe, []func(string) bool{confirmed(now), arrived}, 5},
-			"bank debit whose time was not recorded": {model.PaymentProviderStripe, []func(string) bool{arrived}, 10},
-			"waffo late":                             {model.PaymentProviderWaffo, []func(string) bool{waffoEvent(core.OrderStatusPaySuccess)}, 5},
-			"waffo in another currency":              {model.PaymentProviderWaffo, []func(string) bool{inYen}, 10},
+			"bank debit confirmed before the price went up": {model.PaymentProviderStripe, []func(string) bool{stillCheap, confirmed(now), priceRises, arrived}, 10},
+			"stripe card in time":                           {model.PaymentProviderStripe, []func(string) bool{stripeAt("checkout.session.completed", `"status":"complete","payment_status":"paid"`, now-3500)}, 10},
+			"stripe card late":                              {model.PaymentProviderStripe, []func(string) bool{stripeAt("checkout.session.completed", `"status":"complete","payment_status":"paid"`, now)}, 5},
+			"bank debit confirmed in time":                  {model.PaymentProviderStripe, []func(string) bool{confirmed(now - 3500), arrived}, 10},
+			"bank debit confirmed late":                     {model.PaymentProviderStripe, []func(string) bool{confirmed(now), arrived}, 5},
+			"bank debit whose time was not recorded":        {model.PaymentProviderStripe, []func(string) bool{arrived}, 10},
+			"waffo late":                                    {model.PaymentProviderWaffo, []func(string) bool{waffoEvent(core.OrderStatusPaySuccess)}, 5},
+			"waffo in another currency":                     {model.PaymentProviderWaffo, []func(string) bool{inYen}, 10},
 		} {
 			before, id := balance(), order(tt.provider)
 			for _, callback := range tt.callbacks {

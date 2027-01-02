@@ -3957,6 +3957,7 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 | 价格没变，或者降了 | 和下单时一样 |
 | 涨价了（价格、充值分组倍率、「充值金额折扣」改了，或者折扣活动结束了） | 按实付的钱折算。例如下单 100、付了 88，现在单价 1，到账 88 |
 | 赠送活动结束了 | 只到账充值数量，不送；赠送改少了的，按现在的送；同时又涨价、只到账一部分的，赠送按同样比例减少 |
+| 下单时带赠送、赠送还在进行，但涨价了 | 按没打折的现价折算，赠送同比例减少；赠送和折扣本来就不能一起用 |
 | 下单时用的折扣还在进行，但涨价了 | 按现在的单价打这个折扣，再折算；「每人限一次」的照样算用过 |
 
 - 用户的钱不会白付，也不用你退款。订单上记录的是实际到账的数量，累计充值、分组准入、邀请返利都按它算；
@@ -3970,20 +3971,21 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 **要知道的：**
 
 - 付款时间按收到支付平台通知的时间算（Stripe 按它记录的付款时间）。平时通知是几秒内到的。如果用户按时付了款，但你的服务器正好停了几分钟、通知晚到，而这期间又涨了价，会按新价格到账。遇到时在用户管理里补上差额；
-- Stripe 的银行转账这类几天后才到账的付款，以用户在 Stripe 页面确认的时间为准，不看到账时间；
+- Stripe 的银行转账这类几天后才到账的付款，看用户在 Stripe 页面确认的那一刻：当时没涨价、优惠还在的，之后再怎么改都按下单时的到账；
 - 换了收款币种（Waffo 的币种，或 Stripe 价格的币种）时，Waffo 的旧订单按下单时的数量到账；Stripe 换币种前下的单，请自己核对；
 - 别的「每人限一次」折扣不会用在没带它下单的旧订单上；新开的赠送活动也不影响旧订单；
 - 改价后，正在付款的用户在保留时间内仍按原价，这是正常的。不想留这几分钟就填 0，但要准备好回答「为什么付了 88 只到账 88，不是 100」。
 
-**查以前有没有人用旧订单付款**（MySQL，只查不改）。把两处时间换成你改价的时间，**按数据库的时区写**：先执行 `SELECT NOW()`，如果比北京时间慢 8 小时，改价时间也要减 8 小时；查出来的 `placed`（下单）、`paid`（付款）也是这个时区：
+**查以前有没有人用旧订单付款**（MySQL，只查不改）。把 `2027-01-01 12:00:00` 换成你改价的北京时间；查出来的 `placed`（下单）、`paid`（付款）也是北京时间，和数据库的时区无关：
 
 ```sql
 SELECT id, user_id, amount, money, ROUND(money / amount, 4) AS unit_price,
-       FROM_UNIXTIME(create_time) AS placed, FROM_UNIXTIME(complete_time) AS paid
-FROM top_ups
+       DATE_ADD('1970-01-01 08:00:00', INTERVAL create_time SECOND) AS placed,
+       DATE_ADD('1970-01-01 08:00:00', INTERVAL complete_time SECOND) AS paid
+FROM top_ups,
+     (SELECT TIMESTAMPDIFF(SECOND, '1970-01-01 08:00:00', '2027-01-01 12:00:00') AS changed) c
 WHERE status = 'success' AND amount > 0 AND payment_provider = 'epay'
-  AND create_time < UNIX_TIMESTAMP('2027-01-01 12:00:00')
-  AND complete_time > UNIX_TIMESTAMP('2027-01-01 12:00:00')
+  AND create_time < changed AND complete_time > changed
 ORDER BY complete_time;
 ```
 

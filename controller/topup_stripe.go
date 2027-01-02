@@ -53,6 +53,7 @@ type StripeAdaptor struct {
 
 type stripeTopUpQuote struct {
 	amount      int64
+	units       decimal.Decimal
 	creditQuota int
 	creditUnits float64
 	unitPrice   decimal.Decimal
@@ -91,6 +92,7 @@ func quoteStripeTopUp(userID int, amount int64, group string) (stripeTopUpQuote,
 	}
 	return stripeTopUpQuote{
 		amount:      q.wholeUnits(),
+		units:       q.units,
 		creditUnits: q.units.Mul(ratio).InexactFloat64(),
 		creditQuota: quota,
 		unitPrice:   decimal.NewFromFloat(unitPrice),
@@ -218,6 +220,9 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}
+	if topUp.Amount == 0 {
+		topUp.FractionalUnits = new(quote.units.InexactFloat64())
+	}
 	topUp.SetPromotion(quote.promotion.Applied)
 	err = topUp.Insert()
 	if err != nil {
@@ -338,7 +343,11 @@ func sessionCompleted(ctx context.Context, event stripe.Event, referenceId, call
 	paymentStatus := event.GetObjectValue("payment_status")
 	if paymentStatus != "paid" {
 		logger.LogInfo(ctx, common.LogText("Stripe Checkout payment not completed, waiting for async result trade_no=%s payment_status=%s client_ip=%s", referenceId, paymentStatus, callerIp))
-		return model.RecordTopUpConfirmed(referenceId, event.Created)
+		late, err := latePaymentTerms(referenceId, event.Created)
+		if err != nil {
+			return err
+		}
+		return model.RecordTopUpConfirmed(referenceId, event.Created, late)
 	}
 
 	return fulfillOrder(ctx, event, referenceId, customerId, callerIp)
@@ -415,8 +424,8 @@ func fulfillOrder(ctx context.Context, event stripe.Event, referenceId string, c
 
 	paidAt := event.Created
 	if event.Type == stripe.EventTypeCheckoutSessionAsyncPaymentSucceeded {
-		// A bank debit arrives days after the buyer agreed to it. That time was
-		// recorded then (sessionCompleted); without it the order keeps its price.
+		// A bank debit arrives days after the buyer agreed to it. If the order
+		// bought less already then, that time was recorded (sessionCompleted).
 		paidAt = 0
 	}
 	late, err := latePaymentTerms(referenceId, paidAt)

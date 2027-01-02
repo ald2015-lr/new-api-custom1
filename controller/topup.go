@@ -622,8 +622,7 @@ func latePaymentTerms(tradeNo string, paidAt int64) (*model.LatePaymentTerms, er
 		requested = units.Mul(decimal.NewFromFloat(common.QuotaPerUnit)).Round(0)
 	}
 
-	now := common.GetTimestamp()
-	live := operation_setting.LiveTopUpPromotions(now)
+	live := operation_setting.LiveTopUpPromotions(paidAt)
 	var history operation_setting.TopUpPromotionHistory
 	if len(live) > 0 {
 		if history, err = model.GetTopUpPromotionHistory(order.UserId); err != nil {
@@ -632,49 +631,84 @@ func latePaymentTerms(tradeNo string, paidAt int64) (*model.LatePaymentTerms, er
 			return nil, fmt.Errorf("top-up promotions of order %s: %s", tradeNo, err.Error())
 		}
 	}
-	// A bonus is no lower price, and settling this order does not use up a
-	// once-per-user offer of another one, which every old order could get then.
-	discounts := offersOf(live, func(offer operation_setting.TopUpPromotionOffer) bool {
-		return offer.Kind == operation_setting.TopUpPromotionKindDiscount && (!offer.OncePerUser || offer.Id == order.PromotionOfferId)
-	})
-	q := topUpQuantity{units: units}
-	q.promotion = operation_setting.SelectTopUpPromotion(discounts, requested.IntPart(), now, history, operation_setting.GetPaymentSetting().AmountDiscount)
+	best := func(history operation_setting.TopUpPromotionHistory, preset map[int]float64, keep func(operation_setting.TopUpPromotionOffer) bool) operation_setting.TopUpPromotionSelection {
+		return operation_setting.SelectTopUpPromotion(offersOf(live, keep), requested.IntPart(), paidAt, history, preset)
+	}
+	isOwn := func(offer operation_setting.TopUpPromotionOffer) bool {
+		return offer.Id == order.PromotionOfferId && offer.Kind == order.PromotionKind
+	}
+	// What lowers the price although the order does not get its own offer. A
+	// bonus does not, and settling this order does not use up a once-per-user
+	// offer of another one, which every old order could get then.
+	lowersPrice := func(offer operation_setting.TopUpPromotionOffer) bool {
+		return offer.Kind == operation_setting.TopUpPromotionKindDiscount && !offer.OncePerUser && !(offer.NewUsersOnly && isOwn(offer))
+	}
+	presets := operation_setting.GetPaymentSetting().AmountDiscount
 
-	terms := &model.LatePaymentTerms{}
+	terms := &model.LatePaymentTerms{Rounding: decimal.New(1, -2)}
+	var priceWith func(promotion operation_setting.TopUpPromotionSelection) decimal.Decimal
 	switch order.PaymentProvider {
 	case model.PaymentProviderEpay:
-		_, terms.Price, _ = q.paymentTerms(operation_setting.Price, group)
+		priceWith = func(promotion operation_setting.TopUpPromotionSelection) decimal.Decimal {
+			_, total, _ := topUpQuantity{units: units, promotion: promotion}.paymentTerms(operation_setting.Price, group)
+			return total
+		}
 	case model.PaymentProviderStripe:
 		if order.CheckoutMoney == nil {
 			return nil, nil
 		}
 		// The group ratio multiplies the price and the credit, and this order
 		// credits Money units whatever the ratio is now.
-		ratio, total, _ := q.paymentTerms(setting.StripeUnitPrice, group)
-		if total.IsPositive() {
-			terms.Price = total.Mul(decimal.NewFromFloat(order.Money)).Div(units.Mul(ratio))
+		priceWith = func(promotion operation_setting.TopUpPromotionSelection) decimal.Decimal {
+			ratio, total, _ := topUpQuantity{units: units, promotion: promotion}.paymentTerms(setting.StripeUnitPrice, group)
+			if !total.IsPositive() {
+				return decimal.Zero
+			}
+			return total.Mul(decimal.NewFromFloat(order.Money)).Div(units.Mul(ratio))
 		}
 	case model.PaymentProviderWaffo:
-		_, money, _ := q.waffoAmount(group, getWaffoCurrency())
-		terms.Price = decimal.NewFromFloat(money)
+		currency := getWaffoCurrency()
+		if zeroDecimalCurrencies[currency] {
+			terms.Rounding = decimal.NewFromInt(1)
+		}
+		priceWith = func(promotion operation_setting.TopUpPromotionSelection) decimal.Decimal {
+			_, money, _ := topUpQuantity{units: units, promotion: promotion}.waffoAmount(group, currency)
+			return decimal.NewFromFloat(money)
+		}
 	case model.PaymentProviderWaffoPancake:
-		money, _ := getWaffoPancakePayMoney(q, group)
-		terms.Price = decimal.NewFromFloat(money)
 		if kept := decimal.NewFromInt(1).Sub(decimal.NewFromFloat(setting.WaffoPancakeFeeRate)); setting.WaffoPancakeFeePassThrough && kept.IsPositive() {
 			terms.FixedFee = decimal.NewFromFloat(setting.WaffoPancakeFeeFixed).Div(kept)
 		}
-	}
-	if !terms.Price.IsPositive() {
+		priceWith = func(promotion operation_setting.TopUpPromotionSelection) decimal.Decimal {
+			money, _ := getWaffoPancakePayMoney(topUpQuantity{units: units, promotion: promotion}, group)
+			return decimal.NewFromFloat(money)
+		}
+	default:
 		return nil, nil
 	}
-	if applied := q.promotion.Applied; applied != nil && applied.Offer.Id == order.PromotionOfferId {
-		terms.OwnDiscount = decimal.New(int64(applied.RateBp), -4)
+
+	terms.Price = priceWith(best(history, presets, lowersPrice))
+	switch order.PromotionKind {
+	case operation_setting.TopUpPromotionKindDiscount:
+		own := best(history, presets, func(offer operation_setting.TopUpPromotionOffer) bool { return isOwn(offer) || lowersPrice(offer) })
+		if own.Applied != nil && isOwn(own.Applied.Offer) {
+			terms.OfferPrice, terms.OfferRateBp = priceWith(own), own.Applied.RateBp
+		}
+	case operation_setting.TopUpPromotionKindBonus:
+		// The bonus comes in place of a discount. Whether the user may still
+		// use it is checked when the order is settled.
+		own := best(operation_setting.TopUpPromotionHistory{}, nil, isOwn)
+		if terms.BonusQuota = int64(own.BonusQuota()); terms.BonusQuota > 0 {
+			terms.OfferPrice = priceWith(own)
+			if order.CreditQuota != nil && *order.CreditQuota > 0 {
+				// A discount that is worth more than the bonus now: the money buys
+				// as much as it does with that.
+				ordered := decimal.NewFromInt(int64(*order.CreditQuota))
+				withBonus := ordered.Add(decimal.NewFromInt(terms.BonusQuota))
+				terms.OfferPrice = decimal.Min(terms.OfferPrice, terms.Price.Sub(terms.FixedFee).Mul(withBonus).Div(ordered).Add(terms.FixedFee))
+			}
+		}
 	}
-	// Whether the user may still use the bonus is checked when it is settled.
-	own := offersOf(live, func(offer operation_setting.TopUpPromotionOffer) bool {
-		return offer.Kind == operation_setting.TopUpPromotionKindBonus && offer.Id == order.PromotionOfferId
-	})
-	terms.BonusQuota = int64(operation_setting.SelectTopUpPromotion(own, requested.IntPart(), now, operation_setting.TopUpPromotionHistory{}, nil).BonusQuota())
 	return terms, nil
 }
 

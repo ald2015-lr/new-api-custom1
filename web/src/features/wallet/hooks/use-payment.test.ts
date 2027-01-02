@@ -115,8 +115,8 @@ describe('payment quote state', () => {
     )
     const { result } = renderHook(() => usePayment())
 
-    let first: Promise<number> = Promise.resolve(0)
-    let second: Promise<number> = Promise.resolve(0)
+    let first: Promise<number | null> = Promise.resolve(0)
+    let second: Promise<number | null> = Promise.resolve(0)
     act(() => {
       first = result.current.calculatePaymentAmount(10, PAYMENT_TYPES.ALIPAY)
       second = result.current.calculatePaymentAmount(50, PAYMENT_TYPES.ALIPAY)
@@ -157,7 +157,7 @@ test.each(['success', 'failure'])(
       })
       .mockResolvedValueOnce({ data: { success: true, data: '1.50' } })
     const { result } = renderHook(usePayment)
-    let first!: Promise<number>
+    let first!: Promise<number | null>
     await act(async () => {
       first = result.current.calculatePaymentAmount(
         2500000,

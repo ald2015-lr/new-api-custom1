@@ -288,24 +288,61 @@ func GetTopUpPromotionHistory(userId int) (operation_setting.TopUpPromotionHisto
 }
 
 // LatePaymentTerms settle a top-up order that is paid after it stopped keeping
-// the price it was placed at.
+// the price it was placed at. Prices are in the currency it was paid in.
 type LatePaymentTerms struct {
-	// Price is what the same order costs now, in the currency it was paid in.
+	// Price is what the same order costs now without an offer of its own. At 0
+	// it cannot be told, and only the bonus is settled anew.
 	Price decimal.Decimal
-	// FixedFee is the part of Price that does not grow with the purchase.
-	FixedFee decimal.Decimal
-	// OwnDiscount is the pay rate of the order's own discount offer when Price
-	// has it, 0 when the offer ended or something else is worth more.
-	OwnDiscount decimal.Decimal
-	// BonusQuota is what the order's bonus offer adds now, 0 once it ended.
+	// OfferPrice is what it costs with its own offer, 0 once that ended or
+	// something else is worth more.
+	OfferPrice decimal.Decimal
+	// OfferRateBp is the pay rate of its own discount now.
+	OfferRateBp int
+	// BonusQuota is what its own bonus adds now, 0 once it ended.
 	BonusQuota int64
+	// FixedFee is the part of the prices that does not grow with the purchase.
+	FixedFee decimal.Decimal
+	// Rounding is the smallest amount of the currency.
+	Rounding decimal.Decimal
+}
+
+func (late *LatePaymentTerms) price(offerApplied bool) decimal.Decimal {
+	if offerApplied && late.OfferPrice.IsPositive() {
+		return late.OfferPrice
+	}
+	return late.Price
+}
+
+// credit returns what the order gets: all of credited, or the part of the
+// ordered quota that the money buys now when credited costs more than was paid.
+// The bonus shrinks with the purchase.
+func (late *LatePaymentTerms) credit(topUp *TopUp, ordered, credited int, offerApplied bool) (bought int, bonus int64, err error) {
+	if offerApplied {
+		bonus = min(topUp.PromotionBonusQuota, late.BonusQuota)
+	}
+	paid, price := decimal.NewFromFloat(topUp.PaymentAmount()), late.price(offerApplied)
+	if !paid.IsPositive() || !price.IsPositive() {
+		return credited, bonus, nil
+	}
+	if paid.GreaterThan(late.FixedFee) && price.GreaterThan(late.FixedFee) {
+		paid, price = paid.Sub(late.FixedFee), price.Sub(late.FixedFee)
+	}
+	whole := decimal.NewFromInt(int64(ordered))
+	costs := price.Mul(decimal.NewFromInt(int64(credited))).Div(whole)
+	if costs.Sub(paid).LessThanOrEqual(late.Rounding) {
+		return credited, bonus, nil
+	}
+	bought, err = common.WalletQuotaFromDecimalStrict(whole.Mul(paid).Div(price).Floor())
+	if err != nil {
+		return 0, 0, ErrInvalidTopUpQuota
+	}
+	bought = max(bought, 1)
+	return bought, decimal.NewFromInt(bonus).Mul(decimal.NewFromInt(int64(bought))).Div(whole).IntPart(), nil
 }
 
 // settleTopUpCredit returns the quota a paid order gets and records on topUp
-// how it came about. With late terms, money that no longer pays for the order
-// buys a part of it in proportion, and the order then stores what was bought,
-// so everything that adds up top-ups counts that. An order that costs the same
-// or less now keeps what was ordered.
+// how it came about. An order that buys less than was ordered stores what was
+// bought, so everything that adds up top-ups counts that.
 func settleTopUpCredit(tx *gorm.DB, topUp *TopUp, late *LatePaymentTerms) (int, error) {
 	baseQuota, err := topUp.creditedQuota()
 	if err != nil {
@@ -317,51 +354,29 @@ func settleTopUpCredit(tx *gorm.DB, topUp *TopUp, late *LatePaymentTerms) (int, 
 	}
 
 	applied := topUp.PromotionStatus == TopUpPromotionStatusApplied
-	var bonus int64
-	if applied && topUp.PromotionKind == operation_setting.TopUpPromotionKindBonus {
+	isBonus := topUp.PromotionKind == operation_setting.TopUpPromotionKindBonus
+	if applied && isBonus {
 		credited -= int(topUp.PromotionBonusQuota)
-		if late.BonusQuota > 0 {
-			bonus = min(topUp.PromotionBonusQuota, late.BonusQuota)
-			topUp.PromotionBonusQuota = bonus
-		} else {
-			topUp.PromotionStatus = TopUpPromotionStatusForfeitedLate
-		}
 	}
-
-	ordered := decimal.NewFromInt(int64(baseQuota))
-	paid, price := decimal.NewFromFloat(topUp.PaymentAmount()), late.Price
-	if !applied && late.OwnDiscount.IsPositive() {
-		// Another order used the offer up after the price was asked for.
-		price = price.Div(late.OwnDiscount)
-	}
-	if paid.GreaterThan(late.FixedFee) && price.GreaterThan(late.FixedFee) {
-		paid, price = paid.Sub(late.FixedFee), price.Sub(late.FixedFee)
-	}
-	// What the credit costs now. A difference of a cent is only rounding.
-	costs := price.Mul(decimal.NewFromInt(int64(credited))).Div(ordered)
-	if !paid.IsPositive() || costs.Sub(paid).LessThanOrEqual(decimal.New(1, -2)) {
-		return credited + int(bonus), nil
-	}
-	bought, err := common.WalletQuotaFromDecimalStrict(ordered.Mul(paid).Div(price).Floor())
+	bought, bonus, err := late.credit(topUp, baseQuota, credited, applied)
 	if err != nil {
-		return 0, ErrInvalidTopUpQuota
+		return 0, err
 	}
-	bought = max(bought, 1)
-	topUp.orderedQuota = baseQuota
-	topUp.storeCredit(bought, ordered)
-	if bonus > 0 {
-		// A part of the purchase gets that part of the bonus.
-		bonus = decimal.NewFromInt(bonus).Mul(decimal.NewFromInt(int64(bought))).Div(ordered).IntPart()
+	switch {
+	case !applied:
+	case isBonus && late.BonusQuota > 0:
 		topUp.PromotionBonusQuota = bonus
+	case !isBonus && bought == credited: // it costs no more without the offer
+	case !isBonus && late.OfferPrice.IsPositive():
+		topUp.PromotionRateBp = late.OfferRateBp
+	default:
+		topUp.PromotionStatus = TopUpPromotionStatusForfeitedLate
 	}
-	if applied && topUp.PromotionKind == operation_setting.TopUpPromotionKindDiscount {
-		if late.OwnDiscount.IsPositive() {
-			topUp.PromotionRateBp = int(late.OwnDiscount.Shift(4).Round(0).IntPart())
-		} else {
-			topUp.PromotionStatus = TopUpPromotionStatusForfeitedLate
-		}
+	if bought < credited {
+		topUp.orderedQuota = baseQuota
+		topUp.storeCredit(bought, decimal.NewFromInt(int64(baseQuota)))
+		common.SysLog(common.LogText("top-up order paid late, credited at the current price trade_no=%s user_id=%d ordered_quota=%d credited_quota=%d paid=%.2f price_now=%s", topUp.TradeNo, topUp.UserId, baseQuota, bought, topUp.PaymentAmount(), late.price(applied).StringFixed(2)))
 	}
-	common.SysLog(common.LogText("top-up order paid late, credited at the current price trade_no=%s user_id=%d ordered_quota=%d credited_quota=%d paid=%.2f price_now=%s", topUp.TradeNo, topUp.UserId, baseQuota, bought, topUp.PaymentAmount(), late.Price.StringFixed(2)))
 	return bought + int(bonus), nil
 }
 
@@ -588,9 +603,26 @@ func settleTopUpOrder(topUp *TopUp, settle func(tx *gorm.DB) error) error {
 	return nil
 }
 
-// RecordTopUpConfirmed stores when the buyer agreed to a payment of Stripe that
-// arrives days later. That time decides whether the order still had its price.
-func RecordTopUpConfirmed(tradeNo string, at int64) error {
+// RecordTopUpConfirmed is called when the buyer agreed to a payment of Stripe
+// that arrives days later, with the terms of that moment. It stores the time
+// only when the order already buys less then. Without it the order keeps its
+// price, whatever changes until the money arrives.
+func RecordTopUpConfirmed(tradeNo string, at int64, late *LatePaymentTerms) error {
+	if late == nil {
+		return nil
+	}
+	topUp, err := GetTopUpByTradeNo(tradeNo)
+	if err != nil {
+		return err
+	}
+	ordered, err := topUp.creditedQuota()
+	if err != nil {
+		return nil // the settlement reports it
+	}
+	bought, bonus, err := late.credit(topUp, ordered, ordered, topUp.PromotionKind != "")
+	if err == nil && bought == ordered && bonus == topUp.PromotionBonusQuota {
+		return nil
+	}
 	return DB.Model(&TopUp{}).
 		Where("trade_no = ? AND payment_provider = ? AND status = ? AND complete_time = 0", tradeNo, PaymentProviderStripe, common.TopUpStatusPending).
 		Update("complete_time", at).Error

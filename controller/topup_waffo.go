@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 	"github.com/thanhpk/randstr"
 	waffo "github.com/waffo-com/waffo-go"
 	"github.com/waffo-com/waffo-go/config"
@@ -383,8 +384,9 @@ func handleWaffoPayment(c *gin.Context, wh *core.WebhookHandler, result *core.Pa
 	defer UnlockOrder(merchantOrderId)
 
 	late, err := latePaymentTerms(merchantOrderId, common.GetTimestamp())
-	if result.OrderCurrency != "" && !strings.EqualFold(result.OrderCurrency, getWaffoCurrency()) {
-		late = nil // what was paid cannot be compared with a price in another currency
+	if late != nil && result.OrderCurrency != "" && !strings.EqualFold(result.OrderCurrency, getWaffoCurrency()) {
+		// What was paid cannot be compared with a price in another currency.
+		late.Price, late.OfferPrice = decimal.Zero, decimal.Zero
 	}
 	if err == nil {
 		err = model.RechargeWaffo(merchantOrderId, c.ClientIP(), late)

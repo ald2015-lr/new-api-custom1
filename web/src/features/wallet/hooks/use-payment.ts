@@ -105,7 +105,8 @@ export function usePayment() {
   const [calculating, setCalculating] = useState(false)
   const [processing, setProcessing] = useState(false)
 
-  // Typing a new quantity or choosing another method supersedes an in-flight quote.
+  // Typing a new quantity or choosing another method supersedes an in-flight
+  // quote, which then returns null. 0 means that there is no quote.
   const latestQuote = useRef(0)
   const calculatePaymentAmount = useCallback(
     async (
@@ -122,15 +123,14 @@ export function usePayment() {
       setCalculating(true)
       try {
         const next = await requestPaymentQuote(topupAmount, paymentType)
-        if (id !== latestQuote.current) return 0
+        if (id !== latestQuote.current) return null
         setQuote(next)
         return next.amount
       } catch (error) {
-        if (id === latestQuote.current) {
-          setQuote(EMPTY_QUOTE)
-          if (confirm) {
-            handleServerError(error, i18next.t('Payment request failed'))
-          }
+        if (id !== latestQuote.current) return null
+        setQuote(EMPTY_QUOTE)
+        if (confirm) {
+          handleServerError(error, i18next.t('Payment request failed'))
         }
         return 0
       } finally {

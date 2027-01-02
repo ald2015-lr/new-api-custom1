@@ -154,6 +154,34 @@ describe('a price change while the wallet is open', () => {
     expect(await screen.findByRole('alertdialog')).toBeVisible()
   })
 
+  it('keeps the confirmation open when a refresh asks for the new amount first', async () => {
+    openWallet()
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: /^100/ }))
+    await user.click(screen.getByRole('button', { name: /Alipay/ }))
+    const dialog = await screen.findByRole('alertdialog')
+
+    // The quote after the refusal is still on its way when the page is focused.
+    price = 1
+    const answer = vi.mocked(api.post).getMockImplementation()
+    let focused = false
+    vi.mocked(api.post).mockImplementation(async (url, body, config) => {
+      if (url === '/api/user/amount' && !focused) {
+        focused = true
+        window.dispatchEvent(new Event('focus'))
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      return answer?.(url, body, config)
+    })
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Confirm Payment' })
+    )
+
+    expect(await within(dialog).findByText('100')).toBeVisible()
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(screen.getByRole('alertdialog')).toBeVisible()
+  })
+
   it('shows the new price of the amounts when the user comes back to the page', async () => {
     openWallet()
     const preset = await screen.findByRole('button', { name: /^100/ })

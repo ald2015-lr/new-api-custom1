@@ -240,7 +240,7 @@ export function Wallet(props: WalletProps) {
     try {
       // Calculate payment amount and show confirmation dialog
       const quote = await calculatePaymentAmount(topupAmount, method.type, true)
-      if (quote > 0) setConfirmDialogOpen(true)
+      if (quote) setConfirmDialogOpen(true)
     } finally {
       setPaymentLoading(null)
     }
@@ -276,7 +276,7 @@ export function Wallet(props: WalletProps) {
       calculatePaymentAmount(topupAmount, selectedPaymentMethod.type),
       refreshTopupInfo(),
     ])
-    if (quote <= 0) setConfirmDialogOpen(false)
+    if (quote === 0) setConfirmDialogOpen(false)
   }
 
   // Handle redemption
