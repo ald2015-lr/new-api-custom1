@@ -494,6 +494,7 @@ export type BillingSettings = {
   /** JSON array of top-up promotions */
   'payment_setting.topup_promotions': string
   'payment_setting.epay_sign_type': string
+  'payment_setting.epay_auto_check': boolean
   'payment_setting.epay_merchant_private_key': string
   'payment_setting.epay_platform_public_key': string
   'payment_setting.compliance_confirmed': boolean

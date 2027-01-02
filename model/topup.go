@@ -32,9 +32,11 @@ type TopUp struct {
 	TradeNo         string   `json:"trade_no" gorm:"unique;type:varchar(255);index"`
 	PaymentMethod   string   `json:"payment_method" gorm:"type:varchar(50)"`
 	PaymentProvider string   `json:"payment_provider" gorm:"type:varchar(50);default:''"`
-	CreateTime      int64    `json:"create_time"`
+	CreateTime      int64    `json:"create_time" gorm:"index"`
 	CompleteTime    int64    `json:"complete_time"`
 	Status          string   `json:"status"`
+	// EpayCheckedAt is when Epay was last asked whether the order is paid.
+	EpayCheckedAt int64 `json:"-" gorm:"type:bigint;not null;default:0"`
 
 	// Promotion snapshot taken when the order was created (empty when no
 	// activity offer applied). Settlement reads only these columns, so later
@@ -716,6 +718,61 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string, l
 	common.SysLog(common.LogText("Epay top-up succeeded trade_no=%s user_id=%d quota_to_add=%d money=%.2f", topUp.TradeNo, topUp.UserId, quotaToAdd, topUp.Money))
 	RecordTopupLog(topUp.UserId, topUpSuccessLogContent(topUp, common.NewMessage("Online top-up succeeded, amount added: {{quota}}, payment amount: {{amount}}", map[string]any{"quota": logger.FormatQuota(quotaToAdd), "amount": fmt.Sprintf("%f", topUp.Money)})), callerIp, topUp.PaymentMethod, PaymentProviderEpay)
 	return false, nil
+}
+
+const (
+	// A notification that arrives takes a few seconds, so Epay is asked about
+	// an order only after epayCheckAfter.
+	epayCheckAfter = 30
+	// epayCheckFor is how long an unpaid order is asked about.
+	epayCheckFor = 3 * 24 * 60 * 60
+)
+
+// UnpaidEpayOrder is a top-up or subscription order that Epay has not reported
+// as paid.
+type UnpaidEpayOrder struct {
+	Id             int
+	TradeNo        string
+	Money          float64
+	CreateTime     int64
+	IsSubscription bool `gorm:"-"`
+}
+
+func (order *UnpaidEpayOrder) table() any {
+	if order.IsSubscription {
+		return &SubscriptionOrder{}
+	}
+	return &TopUp{}
+}
+
+// UnpaidEpayOrders returns the unpaid orders that Epay is to be asked about at
+// now, the newest first, at most limit of each kind. The time between two
+// questions grows with the age of the order: half of what it was at the last
+// one, at least epayCheckAfter.
+func UnpaidEpayOrders(now int64, limit int) ([]UnpaidEpayOrder, error) {
+	var due []UnpaidEpayOrder
+	for _, isSubscription := range []bool{false, true} {
+		var orders []UnpaidEpayOrder
+		err := DB.Model((&UnpaidEpayOrder{IsSubscription: isSubscription}).table()).
+			Select("id", "trade_no", "money", "create_time").
+			Where("create_time > ? AND create_time <= ?", now-epayCheckFor, now-epayCheckAfter).
+			Where("payment_provider = ? AND status = ?", PaymentProviderEpay, common.TopUpStatusPending).
+			Where("epay_checked_at <= ? AND epay_checked_at - create_time <= 2 * (? - epay_checked_at)", now-epayCheckAfter, now).
+			Order("id DESC").Limit(limit).Find(&orders).Error
+		if err != nil {
+			return nil, err
+		}
+		for i := range orders {
+			orders[i].IsSubscription = isSubscription
+		}
+		due = append(due, orders...)
+	}
+	return due, nil
+}
+
+// SetEpayChecked stores that Epay answered about the order at now.
+func (order *UnpaidEpayOrder) SetEpayChecked(now int64) error {
+	return DB.Model(order.table()).Where("id = ?", order.Id).Update("epay_checked_at", now).Error
 }
 
 func Recharge(referenceId string, customerId string, callerIp string, late *LatePaymentTerms) (err error) {

@@ -86,6 +86,7 @@ const defaultBillingSettings: BillingSettings = {
   'payment_setting.order_price_minutes': 5,
   'payment_setting.topup_promotions': '[]',
   'payment_setting.epay_sign_type': 'MD5',
+  'payment_setting.epay_auto_check': true,
   'payment_setting.epay_merchant_private_key': '',
   'payment_setting.epay_platform_public_key': '',
   'payment_setting.compliance_confirmed': false,

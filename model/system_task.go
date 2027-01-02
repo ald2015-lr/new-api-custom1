@@ -27,6 +27,7 @@ const (
 	SystemTaskTypeChannelBalance = "channel_balance"
 	SystemTaskTypeCleanup        = "system_task_cleanup"
 	SystemTaskTypeLogHours       = "log_hours"
+	SystemTaskTypeEpayCheck      = "epay_check"
 	// SystemTaskTypeChannelSaveWithdrawn marks a channel save that will never
 	// be stored, see WithdrawChannelSave. Nothing runs it.
 	SystemTaskTypeChannelSaveWithdrawn = "channel_save_withdrawn"

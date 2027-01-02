@@ -125,6 +125,7 @@ const paymentSchema = z.object({
   EpaySignType: z.string(),
   EpayMerchantPrivateKey: z.string(),
   EpayPlatformPublicKey: z.string(),
+  EpayAutoCheck: z.boolean(),
   Price: z.coerce.number().min(0),
   MinTopUp: z.coerce.number().min(0),
   OrderPriceMinutes: integerRangeSchema(
@@ -469,6 +470,7 @@ export function PaymentSettingsSection({
       EpaySignType: values.EpaySignType,
       EpayMerchantPrivateKey: values.EpayMerchantPrivateKey.trim(),
       EpayPlatformPublicKey: values.EpayPlatformPublicKey.trim(),
+      EpayAutoCheck: values.EpayAutoCheck,
       Price: values.Price,
       MinTopUp: values.MinTopUp,
       OrderPriceMinutes: values.OrderPriceMinutes,
@@ -519,6 +521,7 @@ export function PaymentSettingsSection({
       EpaySignType: initialRef.current.EpaySignType,
       EpayMerchantPrivateKey: initialRef.current.EpayMerchantPrivateKey.trim(),
       EpayPlatformPublicKey: initialRef.current.EpayPlatformPublicKey.trim(),
+      EpayAutoCheck: initialRef.current.EpayAutoCheck,
       Price: initialRef.current.Price,
       MinTopUp: initialRef.current.MinTopUp,
       OrderPriceMinutes: initialRef.current.OrderPriceMinutes,
@@ -612,6 +615,13 @@ export function PaymentSettingsSection({
 
     if (sanitized.MinTopUp !== initial.MinTopUp) {
       updates.push({ key: 'MinTopUp', value: sanitized.MinTopUp })
+    }
+
+    if (sanitized.EpayAutoCheck !== initial.EpayAutoCheck) {
+      updates.push({
+        key: 'payment_setting.epay_auto_check',
+        value: sanitized.EpayAutoCheck,
+      })
     }
 
     if (sanitized.OrderPriceMinutes !== initial.OrderPriceMinutes) {
@@ -1510,6 +1520,31 @@ export function PaymentSettingsSection({
                     />
                   </div>
                 )}
+
+                <FormField
+                  control={form.control}
+                  name='EpayAutoCheck'
+                  render={({ field }) => (
+                    <SettingsSwitchItem>
+                      <SettingsSwitchContent>
+                        <FormLabel>
+                          {t('Check unpaid orders automatically')}
+                        </FormLabel>
+                        <FormDescription>
+                          {t(
+                            'Asks Epay about unpaid orders and credits those that have been paid, for payments whose notification did not arrive. With MD5 the Epay endpoint must use https.'
+                          )}
+                        </FormDescription>
+                      </SettingsSwitchContent>
+                      <FormControl>
+                        <Switch
+                          checked={field.value}
+                          onCheckedChange={field.onChange}
+                        />
+                      </FormControl>
+                    </SettingsSwitchItem>
+                  )}
+                />
               </div>
             </TabsContent>
 
