@@ -28,6 +28,10 @@ const (
 	// epayOrderPaid is the only status of an order whose money is there. 0 is
 	// unpaid, 2 refunded, 3 frozen and 4 authorized.
 	epayOrderPaid = "1"
+	// epayReportAge is how old, in seconds, an order can be for a report of its
+	// payment to be believed without asking. A report does not expire, and the
+	// payment may have been refunded since.
+	epayReportAge = 5 * 60
 	// epayCheckBatch limits how long one run takes. What is left is due in the
 	// next one.
 	epayCheckBatch = 50
@@ -37,7 +41,10 @@ const (
 
 var (
 	errEpayOrderUnpaid = errors.New("the order is not paid")
-	errEpayQueryHTTPS  = errors.New("the Epay endpoint must use https, because a query contains the merchant key")
+	// errEpayOrderReversed is an order that was paid and has been refunded or
+	// frozen.
+	errEpayOrderReversed = fmt.Errorf("%w: it is refunded or frozen", errEpayOrderUnpaid)
+	errEpayQueryHTTPS    = errors.New("the Epay endpoint must use https, because a query contains the merchant key")
 	// errEpayRefused wraps what Epay answers instead of an order.
 	errEpayRefused = errors.New("epay refused the query")
 )
@@ -145,6 +152,9 @@ func queryEpayOrder(ctx context.Context, client *epay.Client, tradeNo string, mo
 	if string(order.OutTradeNo) != tradeNo || (order.PartnerID != "" && string(order.PartnerID) != client.Config.PartnerID) {
 		return nil, errors.New("epay answered with another order")
 	}
+	if order.Status == "2" || order.Status == "3" {
+		return nil, errEpayOrderReversed
+	}
 	if order.Status != epayOrderPaid {
 		return nil, errEpayOrderUnpaid
 	}
@@ -213,19 +223,30 @@ func (order *epayOrder) method() string {
 	return ""
 }
 
-// epayLatePaymentTerms are the terms of an order whose notification arrives now.
-// A notification can come long after the payment, so Epay is asked for the time
-// of the payment when the terms depend on it.
-func epayLatePaymentTerms(ctx context.Context, client *epay.Client, tradeNo string) (*model.LatePaymentTerms, error) {
-	late, err := latePaymentTerms(tradeNo, common.GetTimestamp())
-	if err != nil || late == nil {
-		return late, err
-	}
-	topUp, err := model.GetTopUpByTradeNo(tradeNo)
+// epayReportTerms are the terms of a top-up order that a signed report says is
+// paid. A report can arrive long after the payment, so Epay is asked about an
+// order that is not new: when it was paid, which decides its price, and whether
+// the payment still stands. The report is believed when Epay cannot be asked.
+func epayReportTerms(ctx context.Context, client *epay.Client, tradeNo string) (*model.LatePaymentTerms, error) {
+	now := common.GetTimestamp()
+	late, err := latePaymentTerms(tradeNo, now)
 	if err != nil {
 		return nil, err
 	}
+	topUp, err := model.GetTopUpByTradeNo(tradeNo)
+	if errors.Is(err, model.ErrTopUpNotFound) {
+		return nil, nil // the settlement reports it
+	}
+	if err != nil {
+		return nil, err
+	}
+	if topUp.Status != common.TopUpStatusPending || (late == nil && now-topUp.CreateTime < epayReportAge) {
+		return late, nil
+	}
 	order, err := queryEpayOrder(ctx, client, tradeNo, topUp.Money)
+	if errors.Is(err, errEpayOrderReversed) {
+		return nil, err
+	}
 	if err != nil {
 		common.SysLog(common.LogText("epay order %s is settled by the time of its notification, the time of the payment is unknown: %v", tradeNo, err))
 		return late, nil

@@ -64,6 +64,7 @@
   "Epay duplicate callback ignored trade_no=%s callback_type=%s client_ip=%s": "易支付 重复回调幂等忽略 trade_no=%s callback_type=%s client_ip=%s",
   "Epay failed to create top-up order user_id=%d trade_no=%s payment_method=%s amount=%d error=%q": "易支付 创建充值订单失败 user_id=%d trade_no=%s payment_method=%s amount=%d error=%q",
   "Epay failed to start payment user_id=%d trade_no=%s payment_method=%s amount=%d error=%q": "易支付 拉起支付失败 user_id=%d trade_no=%s payment_method=%s amount=%d error=%q",
+  "Epay order is refunded or frozen and is not credited trade_no=%s client_ip=%s": "易支付订单已退款或被冻结，不到账 trade_no=%s client_ip=%s",
   "Epay order payment gateway mismatch trade_no=%s callback_type=%s client_ip=%s": "易支付 订单支付网关不匹配 trade_no=%s callback_type=%s client_ip=%s",
   "Epay order status invalid trade_no=%s callback_type=%s client_ip=%s": "易支付 订单状态非法 trade_no=%s callback_type=%s client_ip=%s",
   "Epay subscription failed to start payment user_id=%d trade_no=%s payment_method=%s plan_id=%d error=%q": "易支付 订阅拉起支付失败 user_id=%d trade_no=%s payment_method=%s plan_id=%d error=%q",

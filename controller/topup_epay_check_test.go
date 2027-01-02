@@ -355,11 +355,15 @@ func TestEpayCheckWaitsLongerWhileNothingCanBeChecked(t *testing.T) {
 func TestLateEpayReportIsSettledByTheTimeOfThePayment(t *testing.T) {
 	now := common.GetTimestamp()
 	db, _ := setupEpayCheckTest(t, map[string]epayAnswer{
-		"in-time": {1, "88.00", epayClock(now - 7100)},
-		"late":    {1, "88.00", epayClock(now - 60)},
-		"unknown": {0, "88.00", ""},
+		"in-time":  {1, "88.00", epayClock(now - 7100)},
+		"late":     {1, "88.00", epayClock(now - 60)},
+		"unknown":  {0, "88.00", ""},
+		"refunded": {2, "88.00", epayClock(now - 7100)},
+		"frozen":   {3, "88.00", epayClock(now - 7100)},
 	})
-	for tradeNo, units := range map[string]int{"in-time": 100, "late": 88, "unknown": 88} {
+	left, leave := context.WithCancel(context.Background())
+	leave() // the browser does not wait for the answer
+	for tradeNo, units := range map[string]int{"in-time": 100, "late": 88, "unknown": 88, "refunded": 0, "frozen": 0} {
 		placeEpayOrder(t, db, tradeNo, 7200)
 		before, err := model.GetUserQuota(topUpPromotionTestUser, true)
 		require.NoError(t, err)
@@ -375,13 +379,21 @@ func TestLateEpayReportIsSettledByTheTimeOfThePayment(t *testing.T) {
 		for _, callback := range []gin.HandlerFunc{EpayReturn, EpayNotify} {
 			recorder := httptest.NewRecorder()
 			ctx, _ := gin.CreateTestContext(recorder)
-			ctx.Request = httptest.NewRequest(http.MethodGet, "/?"+form.Encode(), nil)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/?"+form.Encode(), nil).WithContext(left)
 			callback(ctx)
 			after, err := model.GetUserQuota(topUpPromotionTestUser, true)
 			require.NoError(t, err)
 			assert.Equal(t, units*500000, after-before, "%s: credited by the first report and not by the second", tradeNo)
 		}
 	}
+	var addresses []string
+	require.NoError(t, db.Model(&model.Log{}).Where("type = ?", model.LogTypeTopup).Distinct().Pluck("ip", &addresses).Error)
+	assert.Equal(t, []string{""}, addresses, "the address of the user is not logged")
+
+	// Nor is a refunded order credited while orders keep their price for longer.
+	operation_setting.GetPaymentSetting().OrderPriceMinutes = operation_setting.MaxOrderPriceMinutes
+	_, err := epayReportTerms(context.Background(), GetEpayClient(), "refunded")
+	assert.ErrorIs(t, err, errEpayOrderReversed)
 }
 
 func TestEpayCheckVerifiesRSAAnswers(t *testing.T) {

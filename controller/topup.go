@@ -855,7 +855,7 @@ func UnlockOrder(tradeNo string) {
 // EpayNotify answers the request by which Epay reports a payment.
 func EpayNotify(c *gin.Context) {
 	answer := "fail"
-	if settleEpayCallback(c) {
+	if settleEpayCallback(c, c.ClientIP()) {
 		answer = "success"
 	}
 	if _, err := c.Writer.Write([]byte(answer)); err != nil {
@@ -867,14 +867,15 @@ func EpayNotify(c *gin.Context) {
 // same signed report as in its notification. It credits the payment when Epay
 // cannot reach this server itself.
 func EpayReturn(c *gin.Context) {
-	settleEpayCallback(c)
+	// The caller is the user, whose address does not belong in the top-up log.
+	settleEpayCallback(c, "")
 	c.Redirect(http.StatusFound, paymentReturnPath("/usage-logs"))
 }
 
 // settleEpayCallback credits the top-up order that a signed report of Epay says
-// is paid. It returns false when Epay has to send the report again or nobody
-// can use it.
-func settleEpayCallback(c *gin.Context) bool {
+// is paid, and logs callerIp as its sender. It returns false when Epay has to
+// send the report again or nobody can use it.
+func settleEpayCallback(c *gin.Context, callerIp string) bool {
 	if !isEpayWebhookEnabled() {
 		logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook rejected reason=webhook_disabled path=%q client_ip=%s", c.Request.RequestURI, c.ClientIP()))
 		return false
@@ -922,16 +923,20 @@ func settleEpayCallback(c *gin.Context) bool {
 		logger.LogInfo(c.Request.Context(), common.LogText("Epay webhook ignored event trade_no=%s callback_type=%s trade_status=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, verifyInfo.TradeStatus, c.ClientIP(), common.GetJsonString(verifyInfo)))
 		return true
 	}
-	late, err := epayLatePaymentTerms(c.Request.Context(), client, verifyInfo.ServiceTradeNo)
+	// Not cut short by a browser that leaves: the payment would be settled
+	// without the answer.
+	late, err := epayReportTerms(context.WithoutCancel(c.Request.Context()), client, verifyInfo.ServiceTradeNo)
 	// 进程内锁只是优化；重复/并发回调的正确性由 RechargeEpay 的
 	// 数据库行锁 + 事务内状态校验保证（多实例部署下同样安全）。
 	LockOrder(verifyInfo.ServiceTradeNo)
 	defer UnlockOrder(verifyInfo.ServiceTradeNo)
 	var alreadyDone bool
 	if err == nil {
-		alreadyDone, err = model.RechargeEpay(verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP(), late)
+		alreadyDone, err = model.RechargeEpay(verifyInfo.ServiceTradeNo, verifyInfo.Type, callerIp, late)
 	}
 	switch {
+	case errors.Is(err, errEpayOrderReversed):
+		logger.LogWarn(c.Request.Context(), common.LogText("Epay order is refunded or frozen and is not credited trade_no=%s client_ip=%s", verifyInfo.ServiceTradeNo, c.ClientIP()))
 	case errors.Is(err, model.ErrTopUpNotFound):
 		logger.LogWarn(c.Request.Context(), common.LogText("Epay callback order not found trade_no=%s callback_type=%s client_ip=%s verify_info=%q", verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP(), common.GetJsonString(verifyInfo)))
 	case errors.Is(err, model.ErrPaymentMethodMismatch):
