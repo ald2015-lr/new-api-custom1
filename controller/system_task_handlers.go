@@ -17,7 +17,7 @@ import (
 
 // RegisterScheduledSystemTasks wires the periodic channel test, balance update,
 // upstream model update, async task polling (Midjourney / Suno / video), task
-// history cleanup and usage log totals jobs into the system task framework so a
+// history cleanup, usage log totals and Epay order check jobs into the system task framework so a
 // DB lease dedups execution across multiple master instances and each run is recorded
 // as one task row. It also configures the model fingerprint package, registers
 // its manual and scheduled tasks, and starts this node's passive aggregator as
@@ -31,6 +31,7 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
 	service.RegisterSystemTaskHandler(logHoursHandler{})
+	service.RegisterSystemTaskHandler(epayCheckHandler{})
 	fingerprint.Configure(fingerprintDeps(os.Getenv("FINGERPRINT_E2E_LAB_ORIGIN")))
 	for _, h := range fingerprintSystemTaskHandlers() {
 		service.RegisterSystemTaskHandler(h)

@@ -219,6 +219,7 @@ git merge <新的 release tag>   # 上游最新的那个，例如 v1.0.1；不�
 | 新文件 `controller/user_batch.go`、`web/src/features/users/{components/users-batch-dialog.tsx,lib/batch.ts}`，以及 `controller/user.go`（抽出 `changeUserStatus`、`deleteUserAccount`）、`model/invite_abuse.go`（`LinkedInviteAbuseUserIds`）、`model/user.go`（列表的 `linked_ban_count`）、`features/users/components/{data-table-bulk-actions,data-table-row-actions,users-columns,users-provider,users-table}.tsx`；测试 `user_manage_test.go` 的 `TestManageUserBatch*`、`batch-actions.test.tsx` | 用户列表的批量启用、禁用、删除和连带解封（见第三十三节）。上游的多选工具栏是空的 |
 | `web/src/features/system-settings/integrations/monitoring-settings-section.tsx`（「状态条时间范围（小时）」输入框，复用 `integerRangeSchema`，指标关闭时禁用）、`system-settings/{types.ts,operations/index.tsx,operations/section-registry.tsx}`（默认 6）、`web/src/features/performance-metrics/types.ts`（`status_window_hours`；检测结果的 `counts_as_success`）、`pricing/components/model-perf-probe.tsx`（`counts_as_success` 为真而测试失败的渠道标「已回答（上游拒绝）」并算进成功数）、`pricing/components/model-card-grid.tsx`（随 `bucket_seconds` 一起传给卡片）、`pricing/components/model-perf-badge.tsx`（说明文字写明最近 N 小时和新的判定，服务器没返回时按 6）、`pricing/components/model-details-performance.tsx`（可用率说明换成新的判定）、7 个语言文件；测试 `system-settings/integrations/__tests__/monitoring-settings-section.test.tsx`、`pricing/__tests__/status-bars.test.tsx` | 设置页可改时间范围，卡片和抽屉的说明与新规则一致。合并上游时保留 `status_window_hours` 的传递和这两段说明文字。2026-12 起设置页的说明改为「分成最多 72 个时段」（不再说只统计最新的 72 个有请求的时段） |
 | 新文件 `setting/operation_setting/topup_promotion_setting.go`（`payment_setting.topup_promotions` 的结构，`NormalizeTopUpPromotionsInput`：保存时补 id 并规范化，`ValidateTopUpPromotionsOption`，原子快照 `LoadTopUpPromotions` / `LiveTopUpPromotions`，选优惠的纯函数 `SelectTopUpPromotion`，1.0 起不再区分支付方式）和测试 `topup_promotion_setting_test.go`（共用向量 V1–V24、校验与规范化），以及 `model/option.go`（默认值 `[]`、保存前校验、`handleConfigUpdate` 里加载）、`controller/option.go`（`UpdateOption` 保存前规范化） | 「充值活动」设置（第三十一节）：整份活动列表存为一个选项键，`payment_setting.` 前缀使它和支付网关同权限；保存时服务器分配 id 并校验，库里的值坏了时不生效、继续用之前的列表 |
+| `controller/topup_epay_check.go`、`controller/topup.go`（`EpayNotify` 改用 `epayLatePaymentTerms`）、`controller/system_task_handlers.go`、`model/topup.go`（`UnpaidEpayOrders`；`TopUp` 和 `SubscriptionOrder` 的 `epay_checked_at` 列、`create_time` 索引）、`model/system_task.go`、`setting/operation_setting/payment_setting.go`（`EpayAutoCheck`）；`web/src/features/system-settings/integrations/payment-settings-section.tsx`、`web/src/features/system-info/constants.ts` | 易支付通知丢了也能自动到账（第五十五节）。上游如果自己加了易支付查单，比较后只留一个，避免两边都查。测试是 `controller/topup_epay_check_test.go` |
 | `model/topup.go`（`LatePaymentTerms`、`settleTopUpCredit`、`storeCredit`，五个入账函数都改为调用它，四个支付回调用的函数多一个 `late` 参数）、`controller/topup.go`（`latePaymentTerms`、`shownQuote`）、`controller/topup_{stripe,waffo,waffo_pancake}.go` 的下单和回调、`setting/operation_setting/payment_setting.go`（`OrderPriceMinutes`）、`model/option.go`；`web/src/features/wallet/`（`use-promotion-refresh.ts`、`index.tsx`、三个支付 hook、`payment-confirm-dialog.tsx`）、`web/src/features/system-settings/integrations/payment-settings-section.tsx` | 改价后付款的旧订单按付款时的价格到账，页面上的旧价格不能下单（第五十四节）。上游改入账函数时保留 `settleTopUpCredit`；新增支付方式时，下单要调用 `refuseChangedQuote`，回调要先取 `latePaymentTerms`，并在里面加上它的价格算法。测试是 `TestLatePaymentIsCreditedAtTheCurrentPrice`、`TestLatePaymentTermsOfEveryGateway`、`TestPaymentIsRefusedWhenTheShownQuoteChanged` 和 `web/src/features/wallet/__tests__/price-change.test.tsx` |
 | `model/topup.go`（`TopUp` 的 9 个 `promotion_*` 列、`SetPromotion`、`GetTopUpPromotionHistory`、`settleTopUpPromotion`、`topUpSuccessLogContent`；`RechargeEpay`、`Recharge`、`RechargeWaffo`、`RechargeWaffoPancake`、`ManualCompleteTopUp` 先用上游 1.0 的 `creditedQuota()` 取下单时记下的到账额度（不含赠送），再经 `settleTopUpPromotion` 加上赠送、经 `creditTopUpOrder` 入账，`RechargeCreem` 不参加活动，其余一样）、`model/main.go`（`addTopUpPromotionColumns`）、`model/log.go`（`RecordLog`、`RecordTopupLog` 的内容可以有多段）、`common/log_text.zh-CN.json`（5 行），测试 `model/topup_test.go` | 下单时把选中的活动优惠快照到订单上，到账只看快照（超过保留时间才付款的除外，见第五十四节）：先锁订单行再锁用户行，再查这个优惠是否已用过、用户是否已有别的成功充值；赠送额度单独一列，不计入任何累计充值；充值日志多一段说明优惠是否生效。MySQL / PostgreSQL 在 AutoMigrate 之前用一条 `ALTER TABLE` 加齐新列（整型列用 `bigint`，和 AutoMigrate 新建表时一致），SQLite 交给 AutoMigrate。上游把直接入账的写法带回来时能编译，但不返利、不算活动。判断「充值过」要写 `amount > 0 OR credit_quota > 0`（`model/topup.go`、`model/bonus.go`、`model/group_access.go`）：不是整数份的 Tokens 充值，上游把 `amount` 存成 0 |
 | `controller/topup.go`（`resolveTopUpPromotion`、`writeTopUpQuote`、`GetTopUpInfo` 的 `promotions`；1.0 起选中的优惠存在上游的 `topUpQuantity` 里，报价和收款（`paymentTerms`、`payMoney`）、钱包上限（`checkedTopUpQuantity`，含赠送）、下单（`pendingOrder`）都从这里取）、`controller/topup_stripe.go`（`quoteStripeTopUp`）、`controller/topup_waffo.go`、`controller/topup_waffo_pancake.go`，测试 `controller/topup_quota_limit_test.go`、`controller/option_access_test.go`、`controller/topup_waffo_pancake_test.go` | 报价和下单用同一个函数选优惠，下单时重新选、不信任页面；所有按金额充值的支付方式都用折扣和赠送；没有进行中的活动时不查数据库；`GetTopUpInfo` 读用户的活动记录失败时只是不带 `promotions`（服务器日志记一行），其余充值信息照常返回，报价和下单照旧拒绝。上游新增支付方式时用 `pendingOrder` 下单，否则订单不记活动。上游的测试调用 `parseTopUpQuantity`、`quoteStripeTopUp` 时要多传一个用户 ID，Pancake 的用例要先关掉手续费转嫁 |
@@ -3970,7 +3971,7 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 
 **要知道的：**
 
-- 付款时间按收到支付平台通知的时间算（Stripe 按它记录的付款时间）。平时通知是几秒内到的。如果用户按时付了款，但你的服务器正好停了几分钟、通知晚到，而这期间又涨了价，会按新价格到账。遇到时在用户管理里补上差额；
+- 付款时间按收到支付平台通知的时间算（Stripe 按它记录的付款时间）。平时通知是几秒内到的。易支付的通知晚到时，会先向易支付查真正的付款时间，按那个时间算（第五十五节）；查不到时，以及 Waffo、Waffo Pancake，按收到通知的时间算，这期间涨了价的会少到账，在用户管理里补上差额；
 - Stripe 的银行转账这类几天后才到账的付款，看用户在 Stripe 页面确认的那一刻：当时没涨价、优惠还在的，之后再怎么改都按下单时的到账；
 - 换了收款币种（Waffo 的币种，或 Stripe 价格的币种）时，Waffo 的旧订单按下单时的数量到账；Stripe 换币种前下的单，请自己核对；
 - 别的「每人限一次」折扣不会用在没带它下单的旧订单上；新开的赠送活动也不影响旧订单；
@@ -3990,3 +3991,42 @@ ORDER BY complete_time;
 ```
 
 **升级与回滚：** 不改表结构。升级后马上生效，升级前就下好、还没付款的旧订单也按新规则处理。回滚到旧版本后，旧订单又会按下单时的价格到账。
+
+## 五十五、易支付通知丢了也能自动到账：自动查单
+
+**以前的问题：** 用户付款后，要等易支付通知你的服务器，才会到账。彩虹易支付的通知最多重试 5 次（约 1 分钟、3 分钟、20 分钟、1 小时、2 小时后），还要靠它自己的定时任务。你的服务器或网络波动时，几次都没送到，用户就一直不到账，只能去易支付后台点「补单」。
+
+**现在：** 服务器自己定时问易支付「这单付了吗」，已付款的自动到账，充值和订阅套餐都适用。
+
+- 下单 30 秒后还没到账的开始查，之后越查越慢：距离上次查询的时间，是那时订单年龄的一半（最少 30 秒）。例如下单 2 分钟时查过，下一次在 3 分钟时；下单 1 小时时查过，下一次在 1.5 小时时。**查 3 天**，之后不再查，需要时在易支付后台点「补单」；
+- 服务器停机期间付的款，重新启动后很快就会补上；易支付暂时连不上时不算查过，恢复后最多几分钟就接着查；
+- 只有易支付返回「已支付」（`status` 为 1）、订单号和商户 ID 对得上、金额不少于订单金额的才到账。已退款、冻结、预授权的都不到账；
+- 通知和查单同时到，也只到账一次（数据库行锁）；
+- **按真正的付款时间算价格：** 易支付会返回付款时间。用户按时付了款、但到账晚了，即使这期间涨了价，也按下单时的价格到账。你手动点「补单」时也一样。
+
+**设置：** 系统设置 → 计费与支付 → 支付网关 → Epay → 「自动查询未到账的订单」（`payment_setting.epay_auto_check`），默认打开。
+
+**怎么看有没有在工作：** 系统信息 → 系统任务，类型是「易支付查单」，详情里写着查了几单、补到账几单，失败时写着原因。没有该查的订单时不会产生任务；一单都查不了时，下一次会隔久一点再试，最多隔 5 分钟。服务器日志里补到账的有一行 `易支付订单 … 已付款但没收到通知，现已自动到账`。
+
+| 任务里的错误 | 原因和处理 |
+|---|---|
+| `the Epay endpoint must use https` | Epay 端点是 http 的。查单要把商户密钥放在网址里，明文传输会泄露密钥，别人就能伪造到账通知，所以不查。给易支付网站加上 https，再把 Epay 端点改成 https。同一台机器或内网地址可以用 http；用 RSA 签名的不受影响 |
+| `epay answered the query with HTTP 403`（或 5xx） | 易支付网站的防火墙拦截了你的服务器，把服务器 IP 加入白名单 |
+| `epay did not answer the query with an order` | 返回的不是订单，多半是防火墙的验证页面，处理同上；也可能这家易支付没有 `api.php` 查单接口 |
+| `tls: failed to verify certificate …` | 易支付网站的 https 证书过期、域名不对或是自签的。查单必须确认对方是谁，所以这里不受 `TLS_INSECURE_SKIP_VERIFY` 影响，请换成有效的证书 |
+| `epay refused the query: … 商户密钥错误` | Epay 商户 ID 或密钥填错了 |
+| `the order is over …, Epay reports …` | 易支付记录的金额比订单少，没有自动到账，请人工核对 |
+| `order … is paid but could not be credited` | 已付款，但入账失败，错误后面有原因，例如订阅套餐已达购买上限 |
+
+**安全：** 商户密钥只发给你填的 Epay 端点，不跟随跳转，也不写进日志和错误信息。
+
+**升级：** `top_ups` 和 `subscription_orders` 各加一列 `epay_checked_at` 和一个 `create_time` 索引，启动时自动完成，几十万行的表一般几秒。**升级后第一次启动就会查最近 3 天所有没到账的易支付订单**，真的付过款的会补到账。如果你曾经用「用户管理 → 加额度」给其中的人手动补过（不是点「补单」），他会再到账一次。有这种情况的，升级**前**在数据库里先关掉（MySQL），升级后核对完再到设置里打开：
+
+```sql
+INSERT INTO options (`key`, value) VALUES ('payment_setting.epay_auto_check', 'false')
+  ON DUPLICATE KEY UPDATE value = 'false';
+```
+
+以后遇到没到账的也一样：点「补单」，不要用「加额度」代替，否则查单时会再到账一次。
+
+**回滚：** 旧版本不认识新的列，可以直接回滚，只是不再自动查单。

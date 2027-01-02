@@ -37,6 +37,7 @@ const defaults: PaymentValues = {
   EpaySignType: 'MD5',
   EpayMerchantPrivateKey: '',
   EpayPlatformPublicKey: '',
+  EpayAutoCheck: true,
   Price: 7.3,
   MinTopUp: 1,
   CustomCallbackAddress: '',
@@ -286,6 +287,29 @@ describe('Top-up amounts', () => {
       await screen.findByText('Amount must be a whole number')
     ).toBeVisible()
     expect(request).not.toHaveBeenCalled()
+  })
+})
+
+describe('automatic check of unpaid orders', () => {
+  it('is saved as off when the administrator turns it off', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = await openEpayTab()
+    const toggle = screen.getByRole('switch', {
+      name: 'Check unpaid orders automatically',
+    })
+    expect(toggle).toBeChecked()
+
+    await user.click(toggle)
+    await user.click(screen.getByRole('button', { name: 'Save all settings' }))
+
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    const saved = request.mock.calls[0]?.[1] as { key: string; value: unknown }
+    expect([saved.key, String(saved.value)]).toEqual([
+      'payment_setting.epay_auto_check',
+      'false',
+    ])
   })
 })
 

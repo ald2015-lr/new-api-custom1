@@ -63,6 +63,9 @@ type PaymentSetting struct {
 	EpaySignType           string `json:"epay_sign_type"`
 	EpayMerchantPrivateKey string `json:"epay_merchant_private_key"`
 	EpayPlatformPublicKey  string `json:"epay_platform_public_key"`
+	// EpayAutoCheck asks Epay about unpaid orders, and credits those it reports
+	// as paid, for payments whose notification got lost.
+	EpayAutoCheck bool `json:"epay_auto_check"`
 }
 
 const CurrentComplianceTermsVersion = "v1"
@@ -92,6 +95,8 @@ var paymentSetting = PaymentSetting{
 	OrderPriceMinutes: 5,
 	// 没有保存过签名方式的站点按 MD5 运行，升级后行为不变。
 	EpaySignType: EpaySignTypeMD5,
+
+	EpayAutoCheck: true,
 }
 
 func init() {

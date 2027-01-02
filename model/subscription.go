@@ -267,8 +267,10 @@ type SubscriptionOrder struct {
 	PaymentMethod   string `json:"payment_method" gorm:"type:varchar(50)"`
 	PaymentProvider string `json:"payment_provider" gorm:"type:varchar(50);default:''"`
 	Status          string `json:"status"`
-	CreateTime      int64  `json:"create_time"`
+	CreateTime      int64  `json:"create_time" gorm:"index"`
 	CompleteTime    int64  `json:"complete_time"`
+	// EpayCheckedAt is when Epay was last asked whether the order is paid.
+	EpayCheckedAt int64 `json:"-" gorm:"type:bigint;not null;default:0"`
 
 	ProviderPayload string `json:"provider_payload" gorm:"type:text"`
 }
