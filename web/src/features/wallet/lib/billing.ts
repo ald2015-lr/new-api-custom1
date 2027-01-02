@@ -103,6 +103,8 @@ export function getPromotionStatusBadge(
         variant: 'warning',
         label: t('Not applied: not a new user'),
       }
+    case 'forfeited_late':
+      return { variant: 'warning', label: t('Not applied: paid too late') }
     case 'pending':
       return record.status === 'pending'
         ? { variant: 'neutral', label: t('Checked when paid') }

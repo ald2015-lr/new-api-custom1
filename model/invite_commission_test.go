@@ -72,7 +72,7 @@ func TestInviteCommission(t *testing.T) {
 			}
 			pay := func(t *testing.T, tradeNo string) {
 				t.Helper()
-				_, err := RechargeEpay(tradeNo, "alipay", "127.0.0.1")
+				_, err := RechargeEpay(tradeNo, "alipay", "127.0.0.1", nil)
 				require.NoError(t, err)
 			}
 			topUpLogs := func(t *testing.T, userId int, key string) int64 {
@@ -111,10 +111,10 @@ func TestInviteCommission(t *testing.T) {
 				settle func(tradeNo string) error
 				want   int64
 			}{
-				{"stripe", TopUp{Amount: 10, Money: 8, PaymentMethod: PaymentMethodStripe, PaymentProvider: PaymentProviderStripe}, func(tradeNo string) error { return Recharge(tradeNo, "customer", "127.0.0.1") }, 8 * unit},
+				{"stripe", TopUp{Amount: 10, Money: 8, PaymentMethod: PaymentMethodStripe, PaymentProvider: PaymentProviderStripe}, func(tradeNo string) error { return Recharge(tradeNo, "customer", "127.0.0.1", nil) }, 8 * unit},
 				{"creem", TopUp{Amount: 3 * unit, Money: 30, PaymentMethod: PaymentMethodCreem, PaymentProvider: PaymentProviderCreem}, func(tradeNo string) error { return RechargeCreem(tradeNo, "", "", "127.0.0.1") }, 3 * unit},
-				{"waffo", TopUp{Amount: 10, Money: 10, PaymentMethod: PaymentMethodWaffo, PaymentProvider: PaymentProviderWaffo}, func(tradeNo string) error { return RechargeWaffo(tradeNo, "127.0.0.1") }, 10 * unit},
-				{"waffo pancake", TopUp{Amount: 10, Money: 10, PaymentMethod: PaymentMethodWaffoPancake, PaymentProvider: PaymentProviderWaffoPancake}, RechargeWaffoPancake, 10 * unit},
+				{"waffo", TopUp{Amount: 10, Money: 10, PaymentMethod: PaymentMethodWaffo, PaymentProvider: PaymentProviderWaffo}, func(tradeNo string) error { return RechargeWaffo(tradeNo, "127.0.0.1", nil) }, 10 * unit},
+				{"waffo pancake", TopUp{Amount: 10, Money: 10, PaymentMethod: PaymentMethodWaffoPancake, PaymentProvider: PaymentProviderWaffoPancake}, func(tradeNo string) error { return RechargeWaffoPancake(tradeNo, nil) }, 10 * unit},
 				{"admin completion", TopUp{Amount: 10, Money: 70, PaymentMethod: "alipay", PaymentProvider: PaymentProviderEpay}, func(tradeNo string) error { return ManualCompleteTopUp(tradeNo, "127.0.0.1") }, 10 * unit},
 			} {
 				t.Run("a top-up settled by "+tc.name+" pays", func(t *testing.T) {
@@ -373,7 +373,7 @@ func TestInviteCommission(t *testing.T) {
 				var wg sync.WaitGroup
 				for _, tradeNo := range trades {
 					wg.Go(func() {
-						_, err := RechargeEpay(tradeNo, "alipay", "127.0.0.1")
+						_, err := RechargeEpay(tradeNo, "alipay", "127.0.0.1", nil)
 						assert.NoError(t, err)
 					})
 					wg.Go(func() {

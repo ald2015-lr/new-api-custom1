@@ -38,12 +38,12 @@ type settleTopUpForTest func(tradeNo string) error
 
 var (
 	settleByEpay = func(tradeNo string) error {
-		_, err := RechargeEpay(tradeNo, "", "127.0.0.1")
+		_, err := RechargeEpay(tradeNo, "", "127.0.0.1", nil)
 		return err
 	}
-	settleByStripe       = func(tradeNo string) error { return Recharge(tradeNo, "", "127.0.0.1") }
-	settleByWaffo        = func(tradeNo string) error { return RechargeWaffo(tradeNo, "127.0.0.1") }
-	settleByWaffoPancake = func(tradeNo string) error { return RechargeWaffoPancake(tradeNo) }
+	settleByStripe       = func(tradeNo string) error { return Recharge(tradeNo, "", "127.0.0.1", nil) }
+	settleByWaffo        = func(tradeNo string) error { return RechargeWaffo(tradeNo, "127.0.0.1", nil) }
+	settleByWaffoPancake = func(tradeNo string) error { return RechargeWaffoPancake(tradeNo, nil) }
 	settleByAdmin        = func(tradeNo string) error { return ManualCompleteTopUp(tradeNo, "127.0.0.1") }
 )
 
@@ -205,7 +205,7 @@ func TestTopUpPromotionInvalidSnapshotStaysPending(t *testing.T) {
 	createTopUpPromotionUser(t, 9201)
 	order := createTopUpPromotionOrder(t, 9201, TopUp{Amount: 10, Money: 73}, bonusOffer("b000000000000005", 0, false, false))
 
-	_, err := RechargeEpay(order.TradeNo, "", "127.0.0.1")
+	_, err := RechargeEpay(order.TradeNo, "", "127.0.0.1", nil)
 	require.ErrorIs(t, err, ErrInvalidTopUpQuota)
 	stored, err := GetTopUpByTradeNo(order.TradeNo)
 	require.NoError(t, err)

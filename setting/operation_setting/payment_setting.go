@@ -3,6 +3,7 @@ package operation_setting
 import (
 	"encoding/json"
 	"math"
+	"strconv"
 	"strings"
 
 	"github.com/Calcium-Ion/go-epay/epay"
@@ -48,6 +49,10 @@ type PaymentSetting struct {
 	AmountOptions  AmountList      `json:"amount_options"`
 	AmountDiscount map[int]float64 `json:"amount_discount"` // 充值金额对应的折扣，例如 100 元 0.9 表示 100 元充值享受 9 折优惠
 
+	// OrderPriceMinutes is how long an unpaid top-up order keeps the price it
+	// was placed at. Paid later, it is settled by the price at payment.
+	OrderPriceMinutes int `json:"order_price_minutes"`
+
 	ComplianceConfirmed    bool   `json:"compliance_confirmed"`
 	ComplianceTermsVersion string `json:"compliance_terms_version"`
 	ComplianceConfirmedAt  int64  `json:"compliance_confirmed_at"`
@@ -65,6 +70,12 @@ const CurrentComplianceTermsVersion = "v1"
 const AmountOptionsOptionKey = "payment_setting.amount_options"
 
 const (
+	OrderPriceMinutesOptionKey = "payment_setting.order_price_minutes"
+	// MaxOrderPriceMinutes is 30 days.
+	MaxOrderPriceMinutes = 30 * 24 * 60
+)
+
+const (
 	EpaySignTypeMD5 = "MD5"
 	EpaySignTypeRSA = "RSA"
 
@@ -77,6 +88,8 @@ const (
 var paymentSetting = PaymentSetting{
 	AmountOptions:  []int{10, 20, 50, 100, 200, 500},
 	AmountDiscount: map[int]float64{},
+
+	OrderPriceMinutes: 5,
 	// 没有保存过签名方式的站点按 MD5 运行，升级后行为不变。
 	EpaySignType: EpaySignTypeMD5,
 }
@@ -88,6 +101,13 @@ func init() {
 
 func GetPaymentSetting() *PaymentSetting {
 	return &paymentSetting
+}
+
+func ValidateOrderPriceMinutes(value string) error {
+	if minutes, err := strconv.Atoi(value); err != nil || minutes < 0 || minutes > MaxOrderPriceMinutes {
+		return common.NewMessage("The minutes an unpaid order keeps its price must be a whole number from 0 to {{max}}", map[string]any{"max": MaxOrderPriceMinutes})
+	}
+	return nil
 }
 
 func IsPaymentComplianceConfirmed() bool {

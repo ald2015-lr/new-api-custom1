@@ -43,6 +43,7 @@ import {
 import type {
   AmountRequest,
   AmountResponse,
+  ShownQuote,
   TopupPromotionQuote,
 } from '../types'
 
@@ -141,7 +142,7 @@ export function usePayment() {
 
   // Process payment
   const processPayment = useCallback(
-    async (topupAmount: number, paymentType: string) => {
+    async (topupAmount: number, paymentType: string, shown: ShownQuote) => {
       try {
         setProcessing(true)
 
@@ -152,10 +153,12 @@ export function usePayment() {
           ? await requestStripePayment({
               amount,
               payment_method: 'stripe',
+              ...shown,
             })
           : await requestPayment({
               amount,
               payment_method: paymentType,
+              ...shown,
             })
 
         if (!isApiSuccess(response)) {

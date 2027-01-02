@@ -35,15 +35,16 @@ type PromotionRefreshCallbacks = {
 }
 
 /**
- * Keeps the promotions on the wallet current while it lists any. A payment
- * finished in its own tab can use up a once-per-user offer or end the user's
- * new-user standing, and an activity can end while the page is open, so the
- * info is read again when the page is shown or focused again and once the
- * earliest listed activity has ended. One refresh runs at a time; the latest
+ * Keeps the price and the promotions on the wallet current. The price can
+ * change while the page is open, a payment finished in its own tab can use up
+ * a once-per-user offer or end the user's new-user standing, and an activity
+ * can end, so the info is read again when the page is shown or focused again
+ * and once the earliest listed activity has ended. `promotions` is null until
+ * the info was read for the first time. One refresh runs at a time; the latest
  * callbacks are used, so `onRefreshed` sees the amount in the field now.
  */
 export function usePromotionRefresh(
-  promotions: readonly TopupPromotionActivity[] | undefined,
+  promotions: readonly TopupPromotionActivity[] | null,
   callbacks: PromotionRefreshCallbacks
 ): void {
   const callbacksRef = useRef(callbacks)
@@ -60,7 +61,7 @@ export function usePromotionRefresh(
   }, [])
 
   useEffect(() => {
-    if (!promotions || promotions.length === 0) return
+    if (!promotions) return
 
     // The refresh itself replaces the promotions and so this effect; the
     // running flag and the follow-up outlive it.

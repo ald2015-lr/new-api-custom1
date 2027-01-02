@@ -415,6 +415,9 @@ func validateOptionValue(key string, value string) error {
 	if key == operation_setting.TopUpPromotionsOptionKey {
 		return operation_setting.ValidateTopUpPromotionsOption(value)
 	}
+	if key == operation_setting.OrderPriceMinutesOptionKey {
+		return operation_setting.ValidateOrderPriceMinutes(value)
+	}
 	if key == billing_setting.NovelAIPricingOptionKey {
 		return billing_setting.ValidateNovelAIPricingJSON(value)
 	}

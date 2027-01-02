@@ -68,7 +68,11 @@ import {
 import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useUpdateOption } from '../hooks/use-update-option'
-import { safeNumberFieldProps } from '../utils/numeric-field'
+import {
+  clearableNumberChange,
+  integerRangeSchema,
+  safeNumberFieldProps,
+} from '../utils/numeric-field'
 import { AmountDiscountVisualEditor } from './amount-discount-visual-editor'
 import { AmountOptionsVisualEditor } from './amount-options-visual-editor'
 import { CreemProductsVisualEditor } from './creem-products-visual-editor'
@@ -107,6 +111,9 @@ function isHttpOriginUrl(value: string) {
   }
 }
 
+/** 30 days, the most the server accepts. */
+const MAX_ORDER_PRICE_MINUTES = 30 * 24 * 60
+
 const paymentSchema = z.object({
   PayAddress: z.string().refine((value) => {
     const trimmed = value.trim()
@@ -120,6 +127,11 @@ const paymentSchema = z.object({
   EpayPlatformPublicKey: z.string(),
   Price: z.coerce.number().min(0),
   MinTopUp: z.coerce.number().min(0),
+  OrderPriceMinutes: integerRangeSchema(
+    0,
+    MAX_ORDER_PRICE_MINUTES,
+    'The minutes an unpaid order keeps its price must be a whole number from 0 to {{max}}'
+  ),
   CustomCallbackAddress: z
     .string()
     .refine(
@@ -459,6 +471,7 @@ export function PaymentSettingsSection({
       EpayPlatformPublicKey: values.EpayPlatformPublicKey.trim(),
       Price: values.Price,
       MinTopUp: values.MinTopUp,
+      OrderPriceMinutes: values.OrderPriceMinutes,
       CustomCallbackAddress: removeTrailingSlash(values.CustomCallbackAddress),
       PayMethods: values.PayMethods.trim(),
       AmountOptions: values.AmountOptions.trim(),
@@ -508,6 +521,7 @@ export function PaymentSettingsSection({
       EpayPlatformPublicKey: initialRef.current.EpayPlatformPublicKey.trim(),
       Price: initialRef.current.Price,
       MinTopUp: initialRef.current.MinTopUp,
+      OrderPriceMinutes: initialRef.current.OrderPriceMinutes,
       CustomCallbackAddress: removeTrailingSlash(
         initialRef.current.CustomCallbackAddress
       ),
@@ -598,6 +612,13 @@ export function PaymentSettingsSection({
 
     if (sanitized.MinTopUp !== initial.MinTopUp) {
       updates.push({ key: 'MinTopUp', value: sanitized.MinTopUp })
+    }
+
+    if (sanitized.OrderPriceMinutes !== initial.OrderPriceMinutes) {
+      updates.push({
+        key: 'payment_setting.order_price_minutes',
+        value: sanitized.OrderPriceMinutes,
+      })
     }
 
     if (sanitized.CustomCallbackAddress !== initial.CustomCallbackAddress) {
@@ -1062,6 +1083,37 @@ export function PaymentSettingsSection({
                         </FormControl>
                         <FormDescription>
                           {t('Smallest USD amount users can recharge (Epay)')}
+                        </FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+
+                  <FormField
+                    control={form.control}
+                    name='OrderPriceMinutes'
+                    render={({ field }) => (
+                      <FormItem className='md:col-span-2'>
+                        <FormLabel>
+                          {t('Minutes an unpaid order keeps its price')}
+                        </FormLabel>
+                        <FormControl>
+                          <Input
+                            type='number'
+                            step='1'
+                            min={0}
+                            max={MAX_ORDER_PRICE_MINUTES}
+                            value={field.value ?? ''}
+                            onChange={clearableNumberChange(field.onChange)}
+                            name={field.name}
+                            onBlur={field.onBlur}
+                            ref={field.ref}
+                          />
+                        </FormControl>
+                        <FormDescription>
+                          {t(
+                            'An order that is paid later, after the price went up or its offer ended, is credited at the price at payment. 0 applies a new price to every unpaid order at once.'
+                          )}
                         </FormDescription>
                         <FormMessage />
                       </FormItem>
