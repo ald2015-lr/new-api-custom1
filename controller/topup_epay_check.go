@@ -41,8 +41,8 @@ const (
 
 var (
 	errEpayOrderUnpaid = errors.New("the order is not paid")
-	// errEpayOrderReversed is an order that was paid and has been refunded or
-	// frozen.
+	// errEpayOrderReversed is an order that was paid and has been refunded, in
+	// full or in part, or frozen.
 	errEpayOrderReversed = fmt.Errorf("%w: it is refunded or frozen", errEpayOrderUnpaid)
 	errEpayQueryHTTPS    = errors.New("the Epay endpoint must use https, because a query contains the merchant key")
 	// errEpayRefused wraps what Epay answers instead of an order.
@@ -93,6 +93,8 @@ type epayOrder struct {
 	Money      epayField `json:"money"`
 	Status     epayField `json:"status"`
 	EndTime    epayField `json:"endtime"`
+	// RefundMoney is there when a part was refunded. The status stays 1 then.
+	RefundMoney epayField `json:"refundmoney"`
 }
 
 // queryEpayOrder asks Epay about an order and returns it when it is paid in
@@ -152,7 +154,8 @@ func queryEpayOrder(ctx context.Context, client *epay.Client, tradeNo string, mo
 	if string(order.OutTradeNo) != tradeNo || (order.PartnerID != "" && string(order.PartnerID) != client.Config.PartnerID) {
 		return nil, errors.New("epay answered with another order")
 	}
-	if order.Status == "2" || order.Status == "3" {
+	refunded, _ := decimal.NewFromString(string(order.RefundMoney)) // 0 without one
+	if order.Status == "2" || order.Status == "3" || refunded.IsPositive() {
 		return nil, errEpayOrderReversed
 	}
 	if order.Status != epayOrderPaid {
