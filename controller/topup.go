@@ -779,6 +779,9 @@ func RequestEpay(c *gin.Context) {
 		return
 	}
 	topUp := quantity.pendingOrder(id, tradeNo, model.PaymentProviderEpay, req.PaymentMethod, payMoney)
+	if operation_setting.GetPaymentSetting().EpayAutoCheck {
+		topUp.EpayCheckedAt = topUp.CreateTime
+	}
 	err = topUp.Insert()
 	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Epay failed to create top-up order user_id=%d trade_no=%s payment_method=%s amount=%d error=%q", id, tradeNo, req.PaymentMethod, req.Amount, err.Error()))

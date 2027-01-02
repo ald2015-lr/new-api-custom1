@@ -35,7 +35,10 @@ type TopUp struct {
 	CreateTime      int64    `json:"create_time" gorm:"index"`
 	CompleteTime    int64    `json:"complete_time"`
 	Status          string   `json:"status"`
-	// EpayCheckedAt is when Epay was last asked whether the order is paid.
+	// EpayCheckedAt is when Epay was last asked whether the order is paid,
+	// CreateTime before the first question. Epay is not asked about an order
+	// that has 0: it was placed before this existed or while the check was
+	// turned off, and an administrator may have made up for it by hand.
 	EpayCheckedAt int64 `json:"-" gorm:"type:bigint;not null;default:0"`
 
 	// Promotion snapshot taken when the order was created (empty when no
@@ -757,7 +760,7 @@ func UnpaidEpayOrders(now int64, limit int) ([]UnpaidEpayOrder, error) {
 			Select("id", "trade_no", "money", "create_time").
 			Where("create_time > ? AND create_time <= ?", now-epayCheckFor, now-epayCheckAfter).
 			Where("payment_provider = ? AND status = ?", PaymentProviderEpay, common.TopUpStatusPending).
-			Where("epay_checked_at <= ? AND epay_checked_at - create_time <= 2 * (? - epay_checked_at)", now-epayCheckAfter, now).
+			Where("epay_checked_at > 0 AND epay_checked_at <= ? AND epay_checked_at - create_time <= 2 * (? - epay_checked_at)", now-epayCheckAfter, now).
 			Order("create_time DESC, id DESC").Limit(limit).Find(&orders).Error // by the index, also when nothing is due
 		if err != nil {
 			return nil, err
