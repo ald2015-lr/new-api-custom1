@@ -263,7 +263,7 @@ func setupEpayCallbackTest(t *testing.T) {
 
 // assertEpayCallbacksVerifyBeforeSettlement sends each callback to the top-up
 // and subscription endpoints by GET and POST. Only a valid pending callback is
-// accepted; every other callback is rejected.
+// accepted; every other callback is rejected. None may reach the settlement.
 func assertEpayCallbacksVerifyBeforeSettlement(t *testing.T, cases []epayCallbackCase) {
 	t.Helper()
 	endpoints := []struct {
@@ -279,6 +279,12 @@ func assertEpayCallbacksVerifyBeforeSettlement(t *testing.T, cases []epayCallbac
 		{
 			name: "topup notify", path: "/api/user/epay/notify", handler: EpayNotify,
 			status: http.StatusOK, rejectedBody: "fail", pendingBody: "success",
+		},
+		{
+			name: "topup return", path: "/api/user/epay/return", handler: EpayReturn,
+			status:           http.StatusFound,
+			rejectedLocation: "https://dashboard.example.com/usage-logs",
+			pendingLocation:  "https://dashboard.example.com/usage-logs",
 		},
 		{
 			name: "subscription notify", path: "/api/subscription/epay/notify", handler: SubscriptionEpayNotify,

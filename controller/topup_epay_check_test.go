@@ -350,16 +350,20 @@ func TestEpayCheckWaitsLongerWhileNothingCanBeChecked(t *testing.T) {
 	assert.EqualValues(t, 15, waits(), "one order that fails does not delay the others")
 }
 
-// The notification of a payment that was made in time can arrive hours later,
-// for example when the administrator has Epay send it again.
-func TestLateEpayNotificationIsSettledByTheTimeOfThePayment(t *testing.T) {
+// The report of a payment that was made in time can arrive hours later, for
+// example when the administrator has Epay send it again.
+func TestLateEpayReportIsSettledByTheTimeOfThePayment(t *testing.T) {
 	now := common.GetTimestamp()
 	db, _ := setupEpayCheckTest(t, map[string]epayAnswer{
-		"in-time": {1, "88.00", epayClock(now - 7100)},
-		"late":    {1, "88.00", epayClock(now - 60)},
-		"unknown": {0, "88.00", ""},
+		"in-time":  {1, "88.00", epayClock(now - 7100)},
+		"late":     {1, "88.00", epayClock(now - 60)},
+		"unknown":  {0, "88.00", ""},
+		"refunded": {2, "88.00", epayClock(now - 7100)},
+		"frozen":   {3, "88.00", epayClock(now - 7100)},
 	})
-	for tradeNo, units := range map[string]int{"in-time": 100, "late": 88, "unknown": 88} {
+	left, leave := context.WithCancel(context.Background())
+	leave() // the browser does not wait for the answer
+	for tradeNo, units := range map[string]int{"in-time": 100, "late": 88, "unknown": 88, "refunded": 0, "frozen": 0} {
 		placeEpayOrder(t, db, tradeNo, 7200)
 		before, err := model.GetUserQuota(topUpPromotionTestUser, true)
 		require.NoError(t, err)
@@ -371,17 +375,25 @@ func TestLateEpayNotificationIsSettledByTheTimeOfThePayment(t *testing.T) {
 		for key, value := range params {
 			form.Set(key, value)
 		}
-		recorder := httptest.NewRecorder()
-		ctx, _ := gin.CreateTestContext(recorder)
-		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/user/epay/notify?"+form.Encode(), nil)
-
-		EpayNotify(ctx)
-
-		assert.Equal(t, "success", recorder.Body.String())
-		after, err := model.GetUserQuota(topUpPromotionTestUser, true)
-		require.NoError(t, err)
-		assert.Equal(t, units*500000, after-before, tradeNo)
+		// The browser of the user who paid comes back with the same report.
+		for _, callback := range []gin.HandlerFunc{EpayReturn, EpayNotify} {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/?"+form.Encode(), nil).WithContext(left)
+			callback(ctx)
+			after, err := model.GetUserQuota(topUpPromotionTestUser, true)
+			require.NoError(t, err)
+			assert.Equal(t, units*500000, after-before, "%s: credited by the first report and not by the second", tradeNo)
+		}
 	}
+	var addresses []string
+	require.NoError(t, db.Model(&model.Log{}).Where("type = ?", model.LogTypeTopup).Distinct().Pluck("ip", &addresses).Error)
+	assert.Equal(t, []string{""}, addresses, "the address of the user is not logged")
+
+	// Nor is a refunded order credited while orders keep their price for longer.
+	operation_setting.GetPaymentSetting().OrderPriceMinutes = operation_setting.MaxOrderPriceMinutes
+	_, err := epayReportTerms(context.Background(), GetEpayClient(), "refunded")
+	assert.ErrorIs(t, err, errEpayOrderReversed)
 }
 
 func TestEpayCheckVerifiesRSAAnswers(t *testing.T) {
@@ -399,23 +411,41 @@ func TestEpayCheckVerifiesRSAAnswers(t *testing.T) {
 	require.NoError(t, err)
 	paymentSetting.EpaySignType = operation_setting.EpaySignTypeRSA
 	paymentSetting.EpayMerchantPrivateKey, paymentSetting.EpayPlatformPublicKey = base64.StdEncoding.EncodeToString(privateKey), base64.StdEncoding.EncodeToString(publicKey)
-	forged := true
+	// The request and the answer are those of the documentation of Epay.
+	forged, refunded := true, ""
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/pay/query" || r.PostFormValue("pid") != "1000" || r.PostFormValue("sign") == "" {
+		assert.NoError(t, r.ParseForm())
+		request := make(map[string]string, len(r.PostForm))
+		for name := range r.PostForm {
+			request[name] = r.PostForm.Get(name)
+		}
+		keys, values := epay.ParamsSort(epay.ParamsFilter(request))
+		digest := sha256.Sum256([]byte(epay.CreateUrlString(keys, values)))
+		signature, err := base64.StdEncoding.DecodeString(request["sign"])
+		if r.Method != http.MethodPost || r.URL.Path != "/api/pay/query" || request["pid"] != "1000" || request["sign_type"] != "RSA" || request["timestamp"] == "" ||
+			err != nil || rsa.VerifyPKCS1v15(&key.PublicKey, crypto.SHA256, digest[:], signature) != nil {
 			_, _ = w.Write([]byte(`{"code":-1,"msg":"签名校验失败"}`))
 			return
 		}
-		fields := map[string]string{"code": "0", "pid": "1000", "out_trade_no": r.PostFormValue("out_trade_no"), "type": "alipay", "money": "88.00", "status": "1",
-			"endtime": epayClock(common.GetTimestamp() - 30), "timestamp": fmt.Sprint(common.GetTimestamp())}
-		keys, values := epay.ParamsSort(epay.ParamsFilter(fields))
-		digest := sha256.Sum256([]byte(epay.CreateUrlString(keys, values)))
-		signature, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
+		now := common.GetTimestamp()
+		fields := map[string]string{"code": "0", "trade_no": "20160806151343349", "out_trade_no": request["out_trade_no"], "api_trade_no": "40001249985198893", "type": "alipay", "status": "1", "pid": "1000",
+			"addtime": epayClock(now - 60), "endtime": epayClock(now - 30), "name": "TUC100", "money": "88.00", "refundmoney": refunded, "buyer": "openid", "clientip": "203.0.113.7", "timestamp": fmt.Sprint(now)}
+		keys, values = epay.ParamsSort(epay.ParamsFilter(fields))
+		digest = sha256.Sum256([]byte(epay.CreateUrlString(keys, values)))
+		signature, err = rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, digest[:])
 		assert.NoError(t, err)
-		if forged {
-			fields["money"] = "88.01"
+		answer := make(map[string]any, len(fields))
+		for name, value := range fields {
+			if value != "" {
+				answer[name] = value
+			}
 		}
-		fields["sign"], fields["sign_type"] = base64.StdEncoding.EncodeToString(signature), "RSA"
-		_, _ = w.Write([]byte(common.GetJsonString(fields)))
+		answer["code"], answer["status"], answer["pid"] = 0, 1, 1000
+		if forged {
+			answer["money"] = "88.01"
+		}
+		answer["sign"], answer["sign_type"] = base64.StdEncoding.EncodeToString(signature), "RSA"
+		_, _ = w.Write([]byte(common.GetJsonString(answer)))
 	}))
 	t.Cleanup(server.Close)
 	operation_setting.PayAddress = server.URL
@@ -425,7 +455,13 @@ func TestEpayCheckVerifiesRSAAnswers(t *testing.T) {
 	assert.ErrorIs(t, err, epay.ErrInvalidSignature)
 	assert.Zero(t, summary.Credited)
 
-	forged = false
+	forged, refunded = false, "8.00"
+	summary, err = checkEpayOrders(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, epayCheckSummary{Checked: 1, Unpaid: 1}, summary, "a part was refunded")
+
+	refunded = ""
+	require.NoError(t, db.Model(&model.TopUp{}).Where("1 = 1").Update("epay_checked_at", gorm.Expr("create_time")).Error)
 	summary, err = checkEpayOrders(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, 1, summary.Credited)
