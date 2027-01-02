@@ -350,9 +350,9 @@ func TestEpayCheckWaitsLongerWhileNothingCanBeChecked(t *testing.T) {
 	assert.EqualValues(t, 15, waits(), "one order that fails does not delay the others")
 }
 
-// The notification of a payment that was made in time can arrive hours later,
-// for example when the administrator has Epay send it again.
-func TestLateEpayNotificationIsSettledByTheTimeOfThePayment(t *testing.T) {
+// The report of a payment that was made in time can arrive hours later, for
+// example when the administrator has Epay send it again.
+func TestLateEpayReportIsSettledByTheTimeOfThePayment(t *testing.T) {
 	now := common.GetTimestamp()
 	db, _ := setupEpayCheckTest(t, map[string]epayAnswer{
 		"in-time": {1, "88.00", epayClock(now - 7100)},
@@ -371,16 +371,16 @@ func TestLateEpayNotificationIsSettledByTheTimeOfThePayment(t *testing.T) {
 		for key, value := range params {
 			form.Set(key, value)
 		}
-		recorder := httptest.NewRecorder()
-		ctx, _ := gin.CreateTestContext(recorder)
-		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/user/epay/notify?"+form.Encode(), nil)
-
-		EpayNotify(ctx)
-
-		assert.Equal(t, "success", recorder.Body.String())
-		after, err := model.GetUserQuota(topUpPromotionTestUser, true)
-		require.NoError(t, err)
-		assert.Equal(t, units*500000, after-before, tradeNo)
+		// The browser of the user who paid comes back with the same report.
+		for _, callback := range []gin.HandlerFunc{EpayReturn, EpayNotify} {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/?"+form.Encode(), nil)
+			callback(ctx)
+			after, err := model.GetUserQuota(topUpPromotionTestUser, true)
+			require.NoError(t, err)
+			assert.Equal(t, units*500000, after-before, "%s: credited by the first report and not by the second", tradeNo)
+		}
 	}
 }
 
