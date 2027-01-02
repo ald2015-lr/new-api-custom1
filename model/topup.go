@@ -38,8 +38,9 @@ type TopUp struct {
 
 	// Promotion snapshot taken when the order was created (empty when no
 	// activity offer applied). Settlement reads only these columns, so later
-	// edits of the activity never change a pending order. The bonus lives in
-	// its own column and never counts as recharge.
+	// edits of the activity do not change an order that is paid while it keeps
+	// its price; a later payment is settled by LatePaymentTerms. The bonus
+	// lives in its own column and never counts as recharge.
 	PromotionActivityId   string `json:"promotion_activity_id,omitempty" gorm:"type:varchar(32);not null;default:''"`
 	PromotionOfferId      string `json:"promotion_offer_id,omitempty" gorm:"type:varchar(32);not null;default:''"`
 	PromotionName         string `json:"promotion_name,omitempty" gorm:"type:varchar(64);not null;default:''"`
@@ -49,6 +50,10 @@ type TopUp struct {
 	PromotionOncePerUser  int    `json:"-" gorm:"type:int;not null;default:0"`
 	PromotionNewUsersOnly int    `json:"-" gorm:"type:int;not null;default:0"`
 	PromotionStatus       string `json:"promotion_status,omitempty" gorm:"type:varchar(32);not null;default:''"`
+
+	// orderedQuota is the credit that was ordered when a late payment bought
+	// less (settleTopUpCredit), for the log of the settlement.
+	orderedQuota int
 }
 
 // Promotion statuses of a top-up order. Failed and expired orders keep
@@ -59,6 +64,7 @@ const (
 	TopUpPromotionStatusApplied         = "applied"
 	TopUpPromotionStatusForfeitedUsed   = "forfeited_used"
 	TopUpPromotionStatusForfeitedNotNew = "forfeited_not_new"
+	TopUpPromotionStatusForfeitedLate   = "forfeited_late"
 )
 
 const (
@@ -281,6 +287,124 @@ func GetTopUpPromotionHistory(userId int) (operation_setting.TopUpPromotionHisto
 	return history, nil
 }
 
+// LatePaymentTerms settle a top-up order that is paid after it stopped keeping
+// the price it was placed at. Prices are in the currency it was paid in.
+type LatePaymentTerms struct {
+	// Price is what the same order costs now without an offer of its own. At 0
+	// it cannot be told, and only the bonus is settled anew.
+	Price decimal.Decimal
+	// OfferPrice is what it costs with its own offer, 0 once that ended or
+	// something else is worth more.
+	OfferPrice decimal.Decimal
+	// OfferRateBp is the pay rate of its own discount now.
+	OfferRateBp int
+	// BonusQuota is what its own bonus still adds to the whole order, 0 once it
+	// ended.
+	BonusQuota int64
+	// FixedFee is the part of the prices that does not grow with the purchase.
+	FixedFee decimal.Decimal
+	// Rounding is the smallest amount of the currency.
+	Rounding decimal.Decimal
+}
+
+func (late *LatePaymentTerms) price(offerApplied bool) decimal.Decimal {
+	if offerApplied && late.OfferPrice.IsPositive() {
+		return late.OfferPrice
+	}
+	return late.Price
+}
+
+// credit returns what the order gets: all of credited, or the part of the
+// ordered quota that the money buys now when credited costs more than was paid.
+// The bonus shrinks with the purchase.
+func (late *LatePaymentTerms) credit(topUp *TopUp, ordered, credited int, offerApplied bool) (bought int, bonus int64, err error) {
+	if offerApplied {
+		bonus = late.BonusQuota
+	}
+	paid, price := decimal.NewFromFloat(topUp.PaymentAmount()), late.price(offerApplied)
+	if !paid.IsPositive() || !price.IsPositive() {
+		return credited, bonus, nil
+	}
+	if paid.GreaterThan(late.FixedFee) && price.GreaterThan(late.FixedFee) {
+		paid, price = paid.Sub(late.FixedFee), price.Sub(late.FixedFee)
+	}
+	whole := decimal.NewFromInt(int64(ordered))
+	costs := price.Mul(decimal.NewFromInt(int64(credited))).Div(whole)
+	if costs.Sub(paid).LessThanOrEqual(late.Rounding) {
+		return credited, bonus, nil
+	}
+	bought, err = common.WalletQuotaFromDecimalStrict(whole.Mul(paid).Div(price).Floor())
+	if err != nil {
+		return 0, 0, ErrInvalidTopUpQuota
+	}
+	bought = max(bought, 1)
+	return bought, decimal.NewFromInt(bonus).Mul(decimal.NewFromInt(int64(bought))).Div(whole).IntPart(), nil
+}
+
+// settleTopUpCredit returns the quota a paid order gets and records on topUp
+// how it came about. An order that buys less than was ordered stores what was
+// bought, so everything that adds up top-ups counts that.
+func settleTopUpCredit(tx *gorm.DB, topUp *TopUp, late *LatePaymentTerms) (int, error) {
+	baseQuota, err := topUp.creditedQuota()
+	if err != nil {
+		return 0, err
+	}
+	credited, err := settleTopUpPromotion(tx, topUp, baseQuota)
+	if err != nil || late == nil {
+		return credited, err
+	}
+
+	applied := topUp.PromotionStatus == TopUpPromotionStatusApplied
+	isBonus := topUp.PromotionKind == operation_setting.TopUpPromotionKindBonus
+	if applied && isBonus {
+		credited -= int(topUp.PromotionBonusQuota)
+	}
+	bought, bonus, err := late.credit(topUp, baseQuota, credited, applied)
+	if err != nil {
+		return 0, err
+	}
+	switch {
+	case !applied:
+	case isBonus && late.BonusQuota > 0:
+		topUp.PromotionBonusQuota = bonus
+	case !isBonus && bought == credited: // it costs no more without the offer
+	case !isBonus && late.OfferPrice.IsPositive():
+		topUp.PromotionRateBp = late.OfferRateBp
+	default:
+		topUp.PromotionStatus = TopUpPromotionStatusForfeitedLate
+	}
+	if bought < credited {
+		topUp.orderedQuota = baseQuota
+		topUp.storeCredit(bought, decimal.NewFromInt(int64(baseQuota)))
+		common.SysLog(common.LogText("top-up order paid late, credited at the current price trade_no=%s user_id=%d ordered_quota=%d credited_quota=%d paid=%.2f price_now=%s", topUp.TradeNo, topUp.UserId, baseQuota, bought, topUp.PaymentAmount(), late.price(applied).StringFixed(2)))
+	}
+	return bought + int(bonus), nil
+}
+
+// storeCredit makes the order one of quota instead of the ordered quota. Units
+// that are no longer whole are stored like those of a token purchase.
+func (topUp *TopUp) storeCredit(quota int, ordered decimal.Decimal) {
+	share := func(units decimal.Decimal) decimal.Decimal {
+		return units.Mul(decimal.NewFromInt(int64(quota))).Div(ordered)
+	}
+	units := decimal.NewFromInt(topUp.Amount)
+	if topUp.Amount == 0 && topUp.FractionalUnits != nil {
+		units = decimal.NewFromFloat(*topUp.FractionalUnits)
+	}
+	units = share(units)
+	topUp.Amount, topUp.FractionalUnits = 0, nil
+	if units.IsInteger() {
+		topUp.Amount = units.IntPart()
+	} else {
+		topUp.FractionalUnits = new(units.InexactFloat64())
+	}
+	topUp.CreditQuota = &quota
+	if topUp.PaymentProvider == PaymentProviderStripe {
+		// The units credited; what was paid is in CheckoutMoney.
+		topUp.Money = share(decimal.NewFromFloat(topUp.Money)).InexactFloat64()
+	}
+}
+
 // settleTopUpPromotion decides, in the settlement transaction that already
 // holds the order row lock, whether the order's promotion snapshot applies,
 // records the outcome on topUp and returns the quota to credit. baseQuota is
@@ -350,11 +474,17 @@ func settleTopUpPromotion(tx *gorm.DB, topUp *TopUp, baseQuota int) (int, error)
 }
 
 // topUpSuccessLogContent returns the content parts of a settled order's
-// success log: the path's own message, then the promotion outcome when the
-// order carried one. It also writes the promotion outcome to the server log.
+// success log: the path's own message, what a late payment bought, then the
+// promotion outcome when the order carried one. It also writes the promotion outcome to the server log.
 func topUpSuccessLogContent(topUp *TopUp, message *common.Message) []*common.Message {
+	content := []*common.Message{message}
+	if topUp.orderedQuota > 0 {
+		content = append(content, common.NewMessage("The price went up before this order was paid, so the payment was credited at the price at payment: {{ordered}} ordered, {{credited}} credited", map[string]any{
+			"ordered": logger.FormatQuota(topUp.orderedQuota), "credited": logger.FormatQuota(*topUp.CreditQuota),
+		}))
+	}
 	if topUp.PromotionKind == "" {
-		return []*common.Message{message}
+		return content
 	}
 	isDiscount := topUp.PromotionKind == operation_setting.TopUpPromotionKindDiscount
 	params := map[string]any{"name": topUp.PromotionName}
@@ -370,9 +500,11 @@ func topUpSuccessLogContent(topUp *TopUp, message *common.Message) []*common.Mes
 			params["bonus"] = logger.FormatQuota(int(topUp.PromotionBonusQuota))
 			outcome = common.NewMessage("Promotion {{name}}: includes a bonus of {{bonus}}", params)
 		}
-	case TopUpPromotionStatusForfeitedUsed, TopUpPromotionStatusForfeitedNotNew:
+	case TopUpPromotionStatusForfeitedUsed, TopUpPromotionStatusForfeitedNotNew, TopUpPromotionStatusForfeitedLate:
 		common.SysLog(common.LogText("top-up promotion not applied trade_no=%s user_id=%d offer_id=%s reason=%s", topUp.TradeNo, topUp.UserId, topUp.PromotionOfferId, topUp.PromotionStatus))
 		switch {
+		case topUp.PromotionStatus == TopUpPromotionStatusForfeitedLate:
+			outcome = common.NewMessage("Promotion {{name}} not applied: the order was paid after the offer had changed or ended", params)
 		case topUp.PromotionStatus == TopUpPromotionStatusForfeitedUsed && isDiscount:
 			outcome = common.NewMessage("Promotion {{name}} not applied: this offer was already used, so the payment was credited at the regular price", params)
 		case topUp.PromotionStatus == TopUpPromotionStatusForfeitedUsed:
@@ -383,9 +515,9 @@ func topUpSuccessLogContent(topUp *TopUp, message *common.Message) []*common.Mes
 			outcome = common.NewMessage("Promotion {{name}} not applied: the account already had a successful top-up, so no bonus was added", params)
 		}
 	default:
-		return []*common.Message{message}
+		return content
 	}
-	return []*common.Message{message, outcome}
+	return append(content, outcome)
 }
 
 func (topUp *TopUp) Update() error {
@@ -472,6 +604,31 @@ func settleTopUpOrder(topUp *TopUp, settle func(tx *gorm.DB) error) error {
 	return nil
 }
 
+// RecordTopUpConfirmed is called when the buyer agreed to a payment of Stripe
+// that arrives days later, with the terms of that moment. It stores the time
+// only when the order already buys less then. Without it the order keeps its
+// price, whatever changes until the money arrives.
+func RecordTopUpConfirmed(tradeNo string, at int64, late *LatePaymentTerms) error {
+	if late == nil {
+		return nil
+	}
+	topUp, err := GetTopUpByTradeNo(tradeNo)
+	if err != nil {
+		return err
+	}
+	ordered, err := topUp.creditedQuota()
+	if err != nil {
+		return nil // the settlement reports it
+	}
+	bought, bonus, err := late.credit(topUp, ordered, ordered, topUp.PromotionKind != "")
+	if err == nil && bought == ordered && bonus == topUp.PromotionBonusQuota {
+		return nil
+	}
+	return DB.Model(&TopUp{}).
+		Where("trade_no = ? AND payment_provider = ? AND status = ? AND complete_time = 0", tradeNo, PaymentProviderStripe, common.TopUpStatusPending).
+		Update("complete_time", at).Error
+}
+
 func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, targetStatus string) error {
 	if tradeNo == "" {
 		return errors.New("payment order number not provided")
@@ -503,7 +660,8 @@ func UpdatePendingTopUpStatus(tradeNo string, expectedPaymentProvider string, ta
 // 在同一个事务内完成，因此同一订单的并发/重复回调（包括多实例部署下）最多充值一次。
 // alreadyDone=true 表示订单此前已完成，本次为幂等重复回调。
 // 进程内的 LockOrder 只是优化，正确性由本函数的数据库行锁保证。
-func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (alreadyDone bool, err error) {
+// late 不为 nil 时订单已过价格保留时间，按付款时的价格到账。
+func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string, late *LatePaymentTerms) (alreadyDone bool, err error) {
 	if tradeNo == "" {
 		return false, errors.New("payment order number not provided")
 	}
@@ -532,14 +690,10 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 		if actualPaymentMethod != "" && topUp.PaymentMethod != actualPaymentMethod {
 			topUp.PaymentMethod = actualPaymentMethod
 		}
-		baseQuota, quotaErr := topUp.creditedQuota()
-		if quotaErr != nil {
-			return quotaErr
-		}
-		var promotionErr error
-		quotaToAdd, promotionErr = settleTopUpPromotion(tx, topUp, baseQuota)
-		if promotionErr != nil {
-			return promotionErr
+		var creditErr error
+		quotaToAdd, creditErr = settleTopUpCredit(tx, topUp, late)
+		if creditErr != nil {
+			return creditErr
 		}
 		topUp.CompleteTime = common.GetTimestamp()
 		topUp.Status = common.TopUpStatusSuccess
@@ -564,7 +718,7 @@ func RechargeEpay(tradeNo string, actualPaymentMethod string, callerIp string) (
 	return false, nil
 }
 
-func Recharge(referenceId string, customerId string, callerIp string) (err error) {
+func Recharge(referenceId string, customerId string, callerIp string, late *LatePaymentTerms) (err error) {
 	if referenceId == "" {
 		return errors.New("payment order number not provided")
 	}
@@ -595,11 +749,7 @@ func Recharge(referenceId string, customerId string, callerIp string) (err error
 			return ErrTopUpStatusInvalid
 		}
 
-		baseQuota, err := topUp.creditedQuota()
-		if err != nil {
-			return err
-		}
-		quota, err = settleTopUpPromotion(tx, topUp, baseQuota)
+		quota, err = settleTopUpCredit(tx, topUp, late)
 		if err != nil {
 			return err
 		}
@@ -761,14 +911,12 @@ func ManualCompleteTopUp(tradeNo string, callerIp string) error {
 		}
 
 		// 与各支付渠道回调共用同一额度换算，避免补单与回调入账不一致
-		baseQuota, quotaErr := topUp.creditedQuota()
-		if quotaErr != nil {
-			return quotaErr
-		}
-		var promotionErr error
-		quotaToAdd, promotionErr = settleTopUpPromotion(tx, topUp, baseQuota)
-		if promotionErr != nil {
-			return promotionErr
+		// The order keeps its price: nobody knows when it was paid, and the
+		// administrator sees what it credits.
+		var creditErr error
+		quotaToAdd, creditErr = settleTopUpCredit(tx, topUp, nil)
+		if creditErr != nil {
+			return creditErr
 		}
 
 		// 标记完成
@@ -880,7 +1028,7 @@ func RechargeCreem(referenceId string, customerEmail string, customerName string
 	return nil
 }
 
-func RechargeWaffo(tradeNo string, callerIp string) (err error) {
+func RechargeWaffo(tradeNo string, callerIp string, late *LatePaymentTerms) (err error) {
 	if tradeNo == "" {
 		return errors.New("payment order number not provided")
 	}
@@ -911,11 +1059,7 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 			return ErrTopUpStatusInvalid
 		}
 
-		baseQuota, err := topUp.creditedQuota()
-		if err != nil {
-			return err
-		}
-		quotaToAdd, err = settleTopUpPromotion(tx, topUp, baseQuota)
+		quotaToAdd, err = settleTopUpCredit(tx, topUp, late)
 		if err != nil {
 			return err
 		}
@@ -942,7 +1086,7 @@ func RechargeWaffo(tradeNo string, callerIp string) (err error) {
 	return nil
 }
 
-func RechargeWaffoPancake(tradeNo string) (err error) {
+func RechargeWaffoPancake(tradeNo string, late *LatePaymentTerms) (err error) {
 	if tradeNo == "" {
 		return errors.New("payment order number not provided")
 	}
@@ -973,11 +1117,7 @@ func RechargeWaffoPancake(tradeNo string) (err error) {
 			return ErrTopUpStatusInvalid
 		}
 
-		baseQuota, err := topUp.creditedQuota()
-		if err != nil {
-			return err
-		}
-		quotaToAdd, err = settleTopUpPromotion(tx, topUp, baseQuota)
+		quotaToAdd, err = settleTopUpCredit(tx, topUp, late)
 		if err != nil {
 			return err
 		}

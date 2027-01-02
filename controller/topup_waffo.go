@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/gin-gonic/gin"
+	"github.com/shopspring/decimal"
 	"github.com/thanhpk/randstr"
 	waffo "github.com/waffo-com/waffo-go"
 	"github.com/waffo-com/waffo-go/config"
@@ -98,6 +99,7 @@ type WaffoPayRequest struct {
 	PayMethodIndex *int   `json:"pay_method_index"` // 服务端支付方式列表的索引，nil 表示由 Waffo 自动选择
 	PayMethodType  string `json:"pay_method_type"`  // Deprecated: 兼容旧前端，优先使用 pay_method_index
 	PayMethodName  string `json:"pay_method_name"`  // Deprecated: 兼容旧前端，优先使用 pay_method_index
+	shownQuote
 }
 
 func RequestWaffoAmount(c *gin.Context) {
@@ -188,6 +190,9 @@ func RequestWaffoPay(c *gin.Context) {
 	amount, payMoney, _ := quantity.waffoAmount(user.Group, currency)
 	if amount == "" {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
+		return
+	}
+	if req.refuseChangedQuote(c, payMoney, quantity.promotion) {
 		return
 	}
 
@@ -378,7 +383,15 @@ func handleWaffoPayment(c *gin.Context, wh *core.WebhookHandler, result *core.Pa
 	LockOrder(merchantOrderId)
 	defer UnlockOrder(merchantOrderId)
 
-	if err := model.RechargeWaffo(merchantOrderId, c.ClientIP()); err != nil {
+	late, err := latePaymentTerms(merchantOrderId, common.GetTimestamp())
+	if late != nil && result.OrderCurrency != "" && !strings.EqualFold(result.OrderCurrency, getWaffoCurrency()) {
+		// What was paid cannot be compared with a price in another currency.
+		late.Price, late.OfferPrice = decimal.Zero, decimal.Zero
+	}
+	if err == nil {
+		err = model.RechargeWaffo(merchantOrderId, c.ClientIP(), late)
+	}
+	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Waffo top-up processing failed trade_no=%s client_ip=%s error=%q", merchantOrderId, c.ClientIP(), err.Error()))
 		sendWaffoWebhookResponse(c, wh, model.PaymentOrderRefused(err), "retry")
 		return

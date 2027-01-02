@@ -145,6 +145,13 @@ export interface TopupInfo {
   discount: Record<number, number>
   /** Optional topup link for purchasing codes */
   topup_link?: string
+  /** What an amount unit costs (Epay); absent on older backends */
+  price?: number
+  /**
+   * How many minutes an unpaid order keeps its price; absent on older
+   * backends, where it does for good.
+   */
+  order_price_minutes?: number
   /** Whether Creem topup is enabled */
   enable_creem_topup?: boolean
   /** Available Creem products */
@@ -243,6 +250,7 @@ export type TopupPromotionStatus =
   | 'applied'
   | 'forfeited_used'
   | 'forfeited_not_new'
+  | 'forfeited_late'
 
 /**
  * Preset amount option with optional discount
@@ -263,9 +271,18 @@ export interface RedemptionRequest {
 }
 
 /**
+ * The quote the user confirmed. The server refuses the order when it has
+ * changed since, e.g. because the page is open since before a price change.
+ */
+export interface ShownQuote {
+  quoted_money?: number
+  quoted_bonus_quota?: number
+}
+
+/**
  * Payment request parameters
  */
-export interface PaymentRequest {
+export interface PaymentRequest extends ShownQuote {
   /** Topup amount */
   amount: number
   /** Payment method identifier */
@@ -275,7 +292,7 @@ export interface PaymentRequest {
 /**
  * Waffo payment request parameters
  */
-export interface WaffoPaymentRequest {
+export interface WaffoPaymentRequest extends ShownQuote {
   /** Topup amount */
   amount: number
   /** Optional server-side Waffo payment method index */
@@ -285,7 +302,7 @@ export interface WaffoPaymentRequest {
 /**
  * Waffo Pancake payment request parameters
  */
-export interface WaffoPancakePaymentRequest {
+export interface WaffoPancakePaymentRequest extends ShownQuote {
   /** Topup amount */
   amount: number
 }

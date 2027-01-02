@@ -328,7 +328,7 @@ export function TopupPromotionsSection(props: TopupPromotionsSectionProps) {
         }}
         title={t('Delete promotion')}
         desc={t(
-          'Delete the promotion {{name}}? The change applies after you save. Orders already placed keep their offer.',
+          'Delete the promotion {{name}}? The change applies after you save. Orders already placed keep their offer only if they are paid in time.',
           { name: deletingName }
         )}
         confirmText={t('Delete')}

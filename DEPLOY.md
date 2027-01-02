@@ -219,7 +219,8 @@ git merge <新的 release tag>   # 上游最新的那个，例如 v1.0.1；不�
 | 新文件 `controller/user_batch.go`、`web/src/features/users/{components/users-batch-dialog.tsx,lib/batch.ts}`，以及 `controller/user.go`（抽出 `changeUserStatus`、`deleteUserAccount`）、`model/invite_abuse.go`（`LinkedInviteAbuseUserIds`）、`model/user.go`（列表的 `linked_ban_count`）、`features/users/components/{data-table-bulk-actions,data-table-row-actions,users-columns,users-provider,users-table}.tsx`；测试 `user_manage_test.go` 的 `TestManageUserBatch*`、`batch-actions.test.tsx` | 用户列表的批量启用、禁用、删除和连带解封（见第三十三节）。上游的多选工具栏是空的 |
 | `web/src/features/system-settings/integrations/monitoring-settings-section.tsx`（「状态条时间范围（小时）」输入框，复用 `integerRangeSchema`，指标关闭时禁用）、`system-settings/{types.ts,operations/index.tsx,operations/section-registry.tsx}`（默认 6）、`web/src/features/performance-metrics/types.ts`（`status_window_hours`；检测结果的 `counts_as_success`）、`pricing/components/model-perf-probe.tsx`（`counts_as_success` 为真而测试失败的渠道标「已回答（上游拒绝）」并算进成功数）、`pricing/components/model-card-grid.tsx`（随 `bucket_seconds` 一起传给卡片）、`pricing/components/model-perf-badge.tsx`（说明文字写明最近 N 小时和新的判定，服务器没返回时按 6）、`pricing/components/model-details-performance.tsx`（可用率说明换成新的判定）、7 个语言文件；测试 `system-settings/integrations/__tests__/monitoring-settings-section.test.tsx`、`pricing/__tests__/status-bars.test.tsx` | 设置页可改时间范围，卡片和抽屉的说明与新规则一致。合并上游时保留 `status_window_hours` 的传递和这两段说明文字。2026-12 起设置页的说明改为「分成最多 72 个时段」（不再说只统计最新的 72 个有请求的时段） |
 | 新文件 `setting/operation_setting/topup_promotion_setting.go`（`payment_setting.topup_promotions` 的结构，`NormalizeTopUpPromotionsInput`：保存时补 id 并规范化，`ValidateTopUpPromotionsOption`，原子快照 `LoadTopUpPromotions` / `LiveTopUpPromotions`，选优惠的纯函数 `SelectTopUpPromotion`，1.0 起不再区分支付方式）和测试 `topup_promotion_setting_test.go`（共用向量 V1–V24、校验与规范化），以及 `model/option.go`（默认值 `[]`、保存前校验、`handleConfigUpdate` 里加载）、`controller/option.go`（`UpdateOption` 保存前规范化） | 「充值活动」设置（第三十一节）：整份活动列表存为一个选项键，`payment_setting.` 前缀使它和支付网关同权限；保存时服务器分配 id 并校验，库里的值坏了时不生效、继续用之前的列表 |
-| `model/topup.go`（`TopUp` 的 9 个 `promotion_*` 列、`SetPromotion`、`GetTopUpPromotionHistory`、`settleTopUpPromotion`、`topUpSuccessLogContent`；`RechargeEpay`、`Recharge`、`RechargeWaffo`、`RechargeWaffoPancake`、`ManualCompleteTopUp` 先用上游 1.0 的 `creditedQuota()` 取下单时记下的到账额度（不含赠送），再经 `settleTopUpPromotion` 加上赠送、经 `creditTopUpOrder` 入账，`RechargeCreem` 不参加活动，其余一样）、`model/main.go`（`addTopUpPromotionColumns`）、`model/log.go`（`RecordLog`、`RecordTopupLog` 的内容可以有多段）、`common/log_text.zh-CN.json`（5 行），测试 `model/topup_test.go` | 下单时把选中的活动优惠快照到订单上，到账只看快照：先锁订单行再锁用户行，再查这个优惠是否已用过、用户是否已有别的成功充值；赠送额度单独一列，不计入任何累计充值；充值日志多一段说明优惠是否生效。MySQL / PostgreSQL 在 AutoMigrate 之前用一条 `ALTER TABLE` 加齐新列（整型列用 `bigint`，和 AutoMigrate 新建表时一致），SQLite 交给 AutoMigrate。上游把直接入账的写法带回来时能编译，但不返利、不算活动。判断「充值过」要写 `amount > 0 OR credit_quota > 0`（`model/topup.go`、`model/bonus.go`、`model/group_access.go`）：不是整数份的 Tokens 充值，上游把 `amount` 存成 0 |
+| `model/topup.go`（`LatePaymentTerms`、`settleTopUpCredit`、`storeCredit`，五个入账函数都改为调用它，四个支付回调用的函数多一个 `late` 参数）、`controller/topup.go`（`latePaymentTerms`、`shownQuote`）、`controller/topup_{stripe,waffo,waffo_pancake}.go` 的下单和回调、`setting/operation_setting/payment_setting.go`（`OrderPriceMinutes`）、`model/option.go`；`web/src/features/wallet/`（`use-promotion-refresh.ts`、`index.tsx`、三个支付 hook、`payment-confirm-dialog.tsx`）、`web/src/features/system-settings/integrations/payment-settings-section.tsx` | 改价后付款的旧订单按付款时的价格到账，页面上的旧价格不能下单（第五十四节）。上游改入账函数时保留 `settleTopUpCredit`；新增支付方式时，下单要调用 `refuseChangedQuote`，回调要先取 `latePaymentTerms`，并在里面加上它的价格算法。测试是 `TestLatePaymentIsCreditedAtTheCurrentPrice`、`TestLatePaymentTermsOfEveryGateway`、`TestPaymentIsRefusedWhenTheShownQuoteChanged` 和 `web/src/features/wallet/__tests__/price-change.test.tsx` |
+| `model/topup.go`（`TopUp` 的 9 个 `promotion_*` 列、`SetPromotion`、`GetTopUpPromotionHistory`、`settleTopUpPromotion`、`topUpSuccessLogContent`；`RechargeEpay`、`Recharge`、`RechargeWaffo`、`RechargeWaffoPancake`、`ManualCompleteTopUp` 先用上游 1.0 的 `creditedQuota()` 取下单时记下的到账额度（不含赠送），再经 `settleTopUpPromotion` 加上赠送、经 `creditTopUpOrder` 入账，`RechargeCreem` 不参加活动，其余一样）、`model/main.go`（`addTopUpPromotionColumns`）、`model/log.go`（`RecordLog`、`RecordTopupLog` 的内容可以有多段）、`common/log_text.zh-CN.json`（5 行），测试 `model/topup_test.go` | 下单时把选中的活动优惠快照到订单上，到账只看快照（超过保留时间才付款的除外，见第五十四节）：先锁订单行再锁用户行，再查这个优惠是否已用过、用户是否已有别的成功充值；赠送额度单独一列，不计入任何累计充值；充值日志多一段说明优惠是否生效。MySQL / PostgreSQL 在 AutoMigrate 之前用一条 `ALTER TABLE` 加齐新列（整型列用 `bigint`，和 AutoMigrate 新建表时一致），SQLite 交给 AutoMigrate。上游把直接入账的写法带回来时能编译，但不返利、不算活动。判断「充值过」要写 `amount > 0 OR credit_quota > 0`（`model/topup.go`、`model/bonus.go`、`model/group_access.go`）：不是整数份的 Tokens 充值，上游把 `amount` 存成 0 |
 | `controller/topup.go`（`resolveTopUpPromotion`、`writeTopUpQuote`、`GetTopUpInfo` 的 `promotions`；1.0 起选中的优惠存在上游的 `topUpQuantity` 里，报价和收款（`paymentTerms`、`payMoney`）、钱包上限（`checkedTopUpQuantity`，含赠送）、下单（`pendingOrder`）都从这里取）、`controller/topup_stripe.go`（`quoteStripeTopUp`）、`controller/topup_waffo.go`、`controller/topup_waffo_pancake.go`，测试 `controller/topup_quota_limit_test.go`、`controller/option_access_test.go`、`controller/topup_waffo_pancake_test.go` | 报价和下单用同一个函数选优惠，下单时重新选、不信任页面；所有按金额充值的支付方式都用折扣和赠送；没有进行中的活动时不查数据库；`GetTopUpInfo` 读用户的活动记录失败时只是不带 `promotions`（服务器日志记一行），其余充值信息照常返回，报价和下单照旧拒绝。上游新增支付方式时用 `pendingOrder` 下单，否则订单不记活动。上游的测试调用 `parseTopUpQuantity`、`quoteStripeTopUp` 时要多传一个用户 ID，Pancake 的用例要先关掉手续费转嫁 |
 | 新文件 `web/src/features/system-settings/billing/{topup-promotions.ts,topup-promotions-section.tsx,topup-promotion-dialog.tsx,topup-promotion-offer-fields.tsx}` 和测试 `web/src/features/system-settings/__tests__/topup-promotions.test.tsx`，以及 `billing/{section-meta.ts,section-registry.tsx,index.tsx}`、`system-settings/types.ts`、`__tests__/section-meta.test.tsx` | 系统设置 → 计费与支付 →「充值活动」（在「支付网关」之后，查看和保存都要支付网关权限）：活动列表、新增 / 编辑对话框、删除确认；保存整份列表后重新读取服务器分配的 id |
 | 新文件 `web/src/features/wallet/lib/promotion.ts`（和后端同一选择规则，精确小数比较；`promotionBonusQuota` 按后端算法把赠送换算成额度，设置对话框用它校验）、`web/src/features/wallet/components/{preset-amount-button,topup-promotions-banner,promotion-quote-details,promotion-offer-tags}.tsx`、`web/src/features/wallet/hooks/use-promotion-refresh.ts`，以及 `wallet/{types.ts,index.tsx,lib/index.ts,lib/billing.ts}`、`wallet/hooks/{index.ts,use-payment.ts,use-topup-info.ts}`、`wallet/components/recharge-form-card.tsx`、`wallet/components/dialogs/{payment-confirm-dialog,billing-history-dialog}.tsx`，测试 `wallet/lib/__tests__/promotion-selection.test.ts`、`wallet/__tests__/{promotions,billing-history,promotion-refresh}.test.tsx`、`wallet/hooks/use-payment.test.ts` | 钱包页的活动横幅、档位上的优惠标签，报价和确认框里的实付 / 到账 / 其中赠送，账单记录里订单的活动和是否生效；连续改金额时只采用最新一次报价，等报价时活动说明占着位置不跳动；切回页面或活动到点时静默重新读取（`useTopupInfo().refresh`）并重新报价。`use-payment.ts` 保留 `requestPaymentQuote`（金额和活动一起返回），上游的 `requestPaymentAmount` 不要合并回来；1.0 起 `promotion.ts` 不再区分 Stripe |
@@ -2551,7 +2552,7 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 **用户看到什么：**
 
 - 钱包页：每个进行中的活动一条横幅（名称、结束时间及其 UTC 偏移、优惠）；每个预设档位标出会用到的优惠（「送 X」或「X 折」，没有活动优惠时照旧显示永久折扣）；横幅里用过的「每人限一次」优惠标「已使用」并变灰，「新用户专享」的优惠对老用户变灰。
-- 有进行中的活动时，用户切回钱包页（例如在新标签页付完款回来）或页面上最早结束的活动到点时，钱包页重新读取活动和用户的使用情况并重新报价，不用手动刷新。
+- 用户切回钱包页（例如在新标签页付完款回来）或页面上最早结束的活动到点时，钱包页重新读取活动和用户的使用情况并重新报价，不用手动刷新。
 - 选好金额后：报价和支付确认框显示实付、到账、其中赠送和活动名称；用了活动折扣时显示原价并划掉，不再显示永久折扣。
 - 账单记录（用户自己的和管理员看的同一个对话框）：订单带活动名、优惠和状态（已生效 / 未生效：已使用过 / 未生效：非新用户；还没付款的订单显示「支付后确认」）。
 - 充值日志：原来那一句后面多一段，例如「活动「双十二」：含赠送 …」「活动「首充」：8 折」，没生效时写明原因。
@@ -2565,24 +2566,24 @@ SELECT v1, v2 FROM casbin_rule WHERE ptype = 'p' AND v0 = 'role:admin' ORDER BY 
 
 **下单、未付款的订单和并发：**
 
-- 下单时服务器重新选一次优惠（不信任页面上显示的），把选中的优惠记在订单上（活动名、优惠、折扣率或赠送额度、限制）。之后改活动、关活动、删活动都不影响这张订单：**活动期间下的单，活动结束后才付款也照样有优惠**（易支付的订单没有过期时间）。
+- 下单时服务器重新选一次优惠（不信任页面上显示的），把选中的优惠记在订单上（活动名、优惠、折扣率或赠送额度、限制）。之后几分钟内（默认 5 分钟）改活动、关活动、删活动都不影响这张订单。**超过这个时间才付款，按付款时的价格和活动重新算**，活动已经结束的就没有优惠了，见第五十四节。
 - 到账时再查一次：「每人限一次」的优惠已经在这个用户的另一笔成功订单上用过，或者「新用户专享」的用户已经有了另一笔成功充值，这笔订单的优惠**不生效**：赠送不发，只到账充值数量；折扣订单按实付的钱在原价下能买到的额度到账（充值数量对应的额度 × 折扣率，向下取整，至少 1），折扣不会给第二次。充值日志写明未生效和原因，账单记录显示「未生效」。
 - 并发：付款前对同一个「每人限一次」优惠下了两笔单，两笔都显示有优惠；先到账的那笔生效，后到账的那笔按上一条处理。到账时先锁订单再锁用户，多个节点同时收到回调也只会生效一次。
-- 管理员在充值记录里「补单」时，和支付回调一样处理优惠。
+- 管理员在充值记录里「补单」时，和支付回调一样检查「每人限一次」和「新用户专享」，但不按付款太晚处理：价格和优惠都以下单时为准。
 - 赠送额度和充值数量一起受钱包上限约束：报价和下单前的检查已经算上赠送，超出上限的会被拒绝。
 
 **累计充值不含赠送：** 分组准入（第八节）、签到的付费用户和邀请奖励门槛（第十六节）、邀请防刷里「充值过」的判断，都只按订单的充值数量或支付金额算，赠送的额度不计入；折扣订单按充值数量计入。
 
 **修改与重跑：** 编辑活动会保留活动和优惠的 id，已经用过「每人限一次」优惠的用户仍然算用过。想让所有人再用一次，请新建一个活动，不要改旧活动。删除活动不会删掉订单上的记录。
 
-**多节点：** 设置最多 `SYNC_FREQUENCY` 秒后同步到其它节点，这期间一个节点上的报价可能和另一个节点下的单不同；收款和到账以下单的节点选中、记在订单上的优惠为准。
+**多节点：** 设置最多 `SYNC_FREQUENCY` 秒后同步到其它节点，这期间一个节点上的报价可能和另一个节点下的单不同；收款和到账以下单的节点选中、记在订单上的优惠为准（超过保留时间才付款的除外，见第五十四节）。
 
 **检查：**
 
 - 充值信息 `GET /api/user/topup/info`：已确认支付合规且有进行中的活动时多返回 `promotions`，每个优惠带 `user_status`（`available` / `used` / `not_new`）；否则响应和以前一样。
 - 四个报价接口 `POST /api/user/amount`、`/api/user/stripe/amount`、`/api/user/waffo/amount`、`/api/user/waffo-pancake/amount`：用了活动优惠时多返回 `promotion`（活动、优惠、`bonus_quota`、原价 `regular_money`），`data` 仍是实付金额；没用活动优惠时和以前一样。
-- 服务器日志（`DEFAULT_LANGUAGE=zh-CN`）：`充值活动已生效 trade_no=… user_id=… offer_id=… kind=… bonus_quota=…`、`充值活动未生效 trade_no=… reason=forfeited_used`（或 `forfeited_not_new`）。
-- 数据库 `top_ups.promotion_status`：`pending`（还没到账）、`applied`、`forfeited_used`、`forfeited_not_new`；没有活动的订单为空。
+- 服务器日志（`DEFAULT_LANGUAGE=zh-CN`）：`充值活动已生效 trade_no=… user_id=… offer_id=… kind=… bonus_quota=…`、`充值活动未生效 trade_no=… reason=forfeited_used`（或 `forfeited_not_new`、`forfeited_late`）。
+- 数据库 `top_ups.promotion_status`：`pending`（还没到账）、`applied`、`forfeited_used`、`forfeited_not_new`、`forfeited_late`（付款太晚，第五十四节）；没有活动的订单为空。
 
 **升级：** `top_ups` 表加 9 列（`promotion_activity_id`、`promotion_offer_id`、`promotion_name`、`promotion_kind`、`promotion_rate_bp`、`promotion_bonus_quota`、`promotion_once_per_user`、`promotion_new_users_only`、`promotion_status`），都是 NOT NULL 带默认值，启动时自动加：MySQL / PostgreSQL 用一条 `ALTER TABLE` 加齐（MySQL 5.7、PostgreSQL 10 及以下会因此重写一次 `top_ups` 表，表很大时这次启动慢一些），SQLite 由 AutoMigrate 加；第二次启动不再改表。照常先备份数据库。新设置项 `payment_setting.topup_promotions` 默认 `[]`：没有配置活动时，价格、报价、充值信息和到账都和以前一样，也不多查数据库。
 
@@ -3938,3 +3939,54 @@ UPDATE logs SET ip = '' WHERE id IN (SELECT id FROM logs WHERE ip <> '' AND othe
 **用户问起时怎么回答：** 在客户端设置里找「向量」「记忆」或「Embedding」，关掉，或者换成本站的向量模型。
 
 **拦不到的：** 客户端用 `/v1/responses` 或 `/v1/chat/completions` 多发的请求。这两个本来就是聊天接口，多发一次就是一次真实的对话，照常收费。可以在详细日志（第五十一节）里看「路径」区分。
+
+---
+
+## 五十四、改价立刻生效：改价前没付款的旧订单，按付款时的价格到账
+
+**以前的漏洞：** 下单时价格就定在订单上，而订单没有有效期。用户在 0.88 的时候点过支付、没付款，过几个小时甚至几天再付，仍然付 0.88、到账给足，即使价格早就改成了 1。活动也一样：活动结束后才付款，优惠照给。有人可以趁低价多下几张订单，以后慢慢付。
+
+**现在：**
+
+- 订单的价格只保留几分钟，**默认 5 分钟**。在系统设置 → 计费与支付 → 支付网关 → 常规里改：「未付款订单保留价格的时间（分钟）」（`payment_setting.order_price_minutes`），0 到 43200。**填 0 表示改价后立即对所有未付款的订单生效**；
+- 在这个时间内付款的，按下单时的价格到账，和页面上说的一样；
+- 超过这个时间才付款的，按**付款时**的价格算：
+
+| 付款时 | 到账 |
+|---|---|
+| 价格没变，或者降了 | 和下单时一样 |
+| 涨价了（价格、充值分组倍率、「充值金额折扣」改了，或者折扣活动结束了） | 按实付的钱折算。例如下单 100、付了 88，现在单价 1，到账 88 |
+| 赠送活动结束了 | 只到账充值数量，不送；赠送改少了的，按现在的送；同时又涨价、只到账一部分的，赠送按同样比例减少 |
+| 下单时带赠送、赠送还在进行，但涨价了 | 按没打折的现价折算，赠送同比例减少；赠送和折扣本来就不能一起用 |
+| 下单时用的折扣还在进行，但涨价了 | 按现在的单价打这个折扣，再折算；「每人限一次」的照样算用过 |
+
+- 用户的钱不会白付，也不用你退款。订单上记录的是实际到账的数量，累计充值、分组准入、邀请返利都按它算；
+- 充值日志写明「付款前价格已上调，按付款时的价格到账：下单 …，到账 …」，订单历史里活动显示「未生效：付款太晚」。服务器日志有一行 `充值订单付款太晚，按当前价格到账`；
+- 付款确认框提前告诉用户：「请在 5 分钟内付款。超时付款时如果已经涨价或活动已结束，到账额度按付款时的价格计算。」
+
+**用户页面上的旧价格：** 下单时服务器一直是按当前价格算的，页面停着没刷新也不会按旧价格收钱。现在切回钱包页会自动刷新价格；页面上还是旧金额就点「确认付款」的，不会下单，而是显示新金额让用户再确认一次。
+
+**适用于：** 易支付、Stripe、Waffo、Waffo Pancake 的充值。**不适用：** Creem（商品价格在 Creem 那边定）、订阅套餐（价格按下单时的，额度、时长和分组按付款时套餐里的设置，而且易支付的旧订单没有有效期。要同时涨价和加额度时，请新建一个套餐，把旧套餐禁用，不要直接改旧套餐）、管理员「补单」（以下单时的价格为准，点之前请自己看一下下单时间和金额）。
+
+**要知道的：**
+
+- 付款时间按收到支付平台通知的时间算（Stripe 按它记录的付款时间）。平时通知是几秒内到的。如果用户按时付了款，但你的服务器正好停了几分钟、通知晚到，而这期间又涨了价，会按新价格到账。遇到时在用户管理里补上差额；
+- Stripe 的银行转账这类几天后才到账的付款，看用户在 Stripe 页面确认的那一刻：当时没涨价、优惠还在的，之后再怎么改都按下单时的到账；
+- 换了收款币种（Waffo 的币种，或 Stripe 价格的币种）时，Waffo 的旧订单按下单时的数量到账；Stripe 换币种前下的单，请自己核对；
+- 别的「每人限一次」折扣不会用在没带它下单的旧订单上；新开的赠送活动也不影响旧订单；
+- 改价后，正在付款的用户在保留时间内仍按原价，这是正常的。不想留这几分钟就填 0，但要准备好回答「为什么付了 88 只到账 88，不是 100」。
+
+**查以前有没有人用旧订单付款**（MySQL，只查不改）。把 `2027-01-01 12:00:00` 换成你改价的北京时间；查出来的 `placed`（下单）、`paid`（付款）也是北京时间，和数据库的时区无关：
+
+```sql
+SELECT id, user_id, amount, money, ROUND(money / amount, 4) AS unit_price,
+       DATE_ADD('1970-01-01 08:00:00', INTERVAL create_time SECOND) AS placed,
+       DATE_ADD('1970-01-01 08:00:00', INTERVAL complete_time SECOND) AS paid
+FROM top_ups,
+     (SELECT TIMESTAMPDIFF(SECOND, '1970-01-01 08:00:00', '2027-01-01 12:00:00') AS changed) c
+WHERE status = 'success' AND amount > 0 AND payment_provider = 'epay'
+  AND create_time < changed AND complete_time > changed
+ORDER BY complete_time;
+```
+
+**升级与回滚：** 不改表结构。升级后马上生效，升级前就下好、还没付款的旧订单也按新规则处理。回滚到旧版本后，旧订单又会按下单时的价格到账。

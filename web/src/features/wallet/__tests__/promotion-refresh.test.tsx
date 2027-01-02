@@ -128,9 +128,22 @@ describe('promotion refresh on the wallet', () => {
     expect(quoted).toEqual([50])
   })
 
-  it('does not read again while no promotion is listed', () => {
+  it('reads the price again when no promotion is listed', async () => {
     const refresh = vi.fn().mockResolvedValue(undefined)
-    renderHook(() => usePromotionRefresh([], { refresh, onRefreshed: vi.fn() }))
+    const onRefreshed = vi.fn()
+    renderHook(() => usePromotionRefresh([], { refresh, onRefreshed }))
+
+    act(returnToPage)
+
+    await waitFor(() => expect(onRefreshed).toHaveBeenCalledTimes(1))
+    expect(refresh).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not read again before the info was read for the first time', () => {
+    const refresh = vi.fn().mockResolvedValue(undefined)
+    renderHook(() =>
+      usePromotionRefresh(null, { refresh, onRefreshed: vi.fn() })
+    )
 
     act(() => {
       returnToPage()

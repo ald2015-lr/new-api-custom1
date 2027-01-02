@@ -41,6 +41,7 @@ type StripePayRequest struct {
 	// CancelURL is the optional custom URL to redirect when payment is canceled.
 	// If empty, defaults to the server's console topup page.
 	CancelURL string `json:"cancel_url,omitempty"`
+	shownQuote
 }
 
 type StripeAdaptor struct {
@@ -52,6 +53,7 @@ type StripeAdaptor struct {
 
 type stripeTopUpQuote struct {
 	amount      int64
+	units       decimal.Decimal
 	creditQuota int
 	creditUnits float64
 	unitPrice   decimal.Decimal
@@ -90,6 +92,7 @@ func quoteStripeTopUp(userID int, amount int64, group string) (stripeTopUpQuote,
 	}
 	return stripeTopUpQuote{
 		amount:      q.wholeUnits(),
+		units:       q.units,
 		creditUnits: q.units.Mul(ratio).InexactFloat64(),
 		creditQuota: quota,
 		unitPrice:   decimal.NewFromFloat(unitPrice),
@@ -192,7 +195,7 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		return
 	}
 	quote, ok := checkedStripeQuote(c, id, req.Amount, user.Group)
-	if !ok {
+	if !ok || req.refuseChangedQuote(c, quote.total.InexactFloat64(), quote.promotion) {
 		return
 	}
 
@@ -216,6 +219,9 @@ func (*StripeAdaptor) RequestPay(c *gin.Context, req *StripePayRequest) {
 		PaymentProvider: model.PaymentProviderStripe,
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
+	}
+	if topUp.Amount == 0 {
+		topUp.FractionalUnits = new(quote.units.InexactFloat64())
 	}
 	topUp.SetPromotion(quote.promotion.Applied)
 	err = topUp.Insert()
@@ -337,7 +343,11 @@ func sessionCompleted(ctx context.Context, event stripe.Event, referenceId, call
 	paymentStatus := event.GetObjectValue("payment_status")
 	if paymentStatus != "paid" {
 		logger.LogInfo(ctx, common.LogText("Stripe Checkout payment not completed, waiting for async result trade_no=%s payment_status=%s client_ip=%s", referenceId, paymentStatus, callerIp))
-		return nil
+		late, err := latePaymentTerms(referenceId, event.Created)
+		if err != nil {
+			return err
+		}
+		return model.RecordTopUpConfirmed(referenceId, event.Created, late)
 	}
 
 	return fulfillOrder(ctx, event, referenceId, customerId, callerIp)
@@ -412,7 +422,17 @@ func fulfillOrder(ctx context.Context, event stripe.Event, referenceId string, c
 		return err
 	}
 
-	if err := model.Recharge(referenceId, customerId, callerIp); err != nil {
+	paidAt := event.Created
+	if event.Type == stripe.EventTypeCheckoutSessionAsyncPaymentSucceeded {
+		// A bank debit arrives days after the buyer agreed to it. If the order
+		// bought less already then, that time was recorded (sessionCompleted).
+		paidAt = 0
+	}
+	late, err := latePaymentTerms(referenceId, paidAt)
+	if err == nil {
+		err = model.Recharge(referenceId, customerId, callerIp, late)
+	}
+	if err != nil {
 		logger.LogError(ctx, common.LogText("Stripe top-up processing failed trade_no=%s event_type=%s client_ip=%s error=%q", referenceId, string(event.Type), callerIp, err.Error()))
 		return err
 	}

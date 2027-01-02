@@ -20,6 +20,7 @@ import (
 
 type WaffoPancakePayRequest struct {
 	Amount int64 `json:"amount"`
+	shownQuote
 }
 
 func RequestWaffoPancakeAmount(c *gin.Context) {
@@ -369,6 +370,9 @@ func RequestWaffoPancakePay(c *gin.Context) {
 	}
 
 	amount, payMoney := formatWaffoPancakeAmount(payMoney)
+	if req.refuseChangedQuote(c, payMoney, quantity.promotion) {
+		return
+	}
 	tradeNo := fmt.Sprintf("WAFFO_PANCAKE-%d-%d-%s", id, time.Now().UnixMilli(), randstr.String(6))
 	topUp := quantity.pendingOrder(id, tradeNo, model.PaymentProviderWaffoPancake, model.PaymentMethodWaffoPancake, payMoney)
 	if err := topUp.Insert(); err != nil {
@@ -501,7 +505,11 @@ func handleWaffoPancakeOrderCompleted(c *gin.Context, event *service.WaffoPancak
 		return
 	}
 
-	if err := model.RechargeWaffoPancake(tradeNo); err != nil {
+	late, err := latePaymentTerms(tradeNo, common.GetTimestamp())
+	if err == nil {
+		err = model.RechargeWaffoPancake(tradeNo, late)
+	}
+	if err != nil {
 		logger.LogError(c.Request.Context(), common.LogText("Waffo Pancake top-up processing failed trade_no=%s event_id=%s order_id=%s client_ip=%s error=%q", tradeNo, event.ID, event.Data.OrderID, c.ClientIP(), err.Error()))
 		answerWaffoPancakeFailure(c, err)
 		return

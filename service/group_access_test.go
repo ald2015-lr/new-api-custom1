@@ -218,10 +218,18 @@ func TestNewTopupActivityCountsOnlyTheTopupsOfItsTime(t *testing.T) {
 			pay(21, 300, "alipay", end, end)
 			redeem(21, 300*500_000, start-1)
 			redeem(21, 300*500_000, end)
-			// User 22 reaches exactly 50 in it: ordered before and paid in it, the
+			// User 22 reaches exactly 50 in it: ordered before and paid in it, in the
 			// first second, an early order without a completion time, Creem and a code.
 			pay(22, 10, "alipay", start-20, start+5)
-			pay(22, 10, "wxpay", start, start)
+			// Together 10, by fractions whose sum as floats is less; a group ratio
+			// credited twice as much for them.
+			for _, units := range []float64{0.01, 7.43, 2.56} {
+				credit := int(units * 2 * 500_000)
+				require.NoError(t, db.Create(&model.TopUp{
+					UserId: 22, FractionalUnits: &units, Money: units * 2, CreditQuota: &credit, PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe,
+					TradeNo: common.GetRandomString(20), CreateTime: start, CompleteTime: start, Status: common.TopUpStatusSuccess,
+				}).Error)
+			}
 			pay(22, 10, "alipay", end-1, 0)
 			pay(22, 10*500_000, model.PaymentMethodCreem, now, now)
 			redeem(22, 10*500_000, now)

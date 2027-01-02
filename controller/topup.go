@@ -133,6 +133,8 @@ func GetTopUpInfo(c *gin.Context) {
 		"amount_options":          operation_setting.GetPaymentSetting().AmountOptions,
 		"discount":                operation_setting.GetPaymentSetting().AmountDiscount,
 		"topup_link":              common.TopUpLink,
+		"price":                   operation_setting.Price,
+		"order_price_minutes":     operation_setting.GetPaymentSetting().OrderPriceMinutes,
 	}
 	if complianceConfirmed {
 		if live := operation_setting.LiveTopUpPromotions(common.GetTimestamp()); len(live) > 0 {
@@ -232,6 +234,7 @@ func writeTopUpQuote(c *gin.Context, payMoney string, selection operation_settin
 type EpayRequest struct {
 	Amount        int64  `json:"amount"`
 	PaymentMethod string `json:"payment_method"`
+	shownQuote
 }
 
 type AmountRequest struct {
@@ -554,6 +557,177 @@ func checkedTopUpQuantity(c *gin.Context, userID int, amount, minimum int64) (to
 	return q, true
 }
 
+// shownQuote is what the user saw before paying. A page can be open since
+// before a price change, and the order is placed at the current price, so a
+// quote that changed is refused and the page shows the new one.
+type shownQuote struct {
+	Money      *float64 `json:"quoted_money"`
+	BonusQuota *int     `json:"quoted_bonus_quota"`
+}
+
+// refuseChangedQuote answers the request when the user saw other terms than
+// money and promotion. Clients that do not send what they showed are not
+// checked.
+func (q shownQuote) refuseChangedQuote(c *gin.Context, money float64, promotion operation_setting.TopUpPromotionSelection) bool {
+	// Rounded like the quote and the charge.
+	sameMoney := q.Money == nil || strconv.FormatFloat(*q.Money, 'f', 2, 64) == strconv.FormatFloat(money, 'f', 2, 64)
+	if sameMoney && (q.BonusQuota == nil || *q.BonusQuota == promotion.BonusQuota()) {
+		return false
+	}
+	paymentError(c, common.NewMessage("The price or the offer has changed. Check the new amount and confirm again."))
+	return true
+}
+
+// latePaymentTerms prices the top-up order tradeNo again when it is paid at
+// paidAt, after the minutes an order keeps its price. It returns nil while the
+// order keeps its price, and for an order that cannot be priced again: a
+// product of Creem has its price there, and the oldest Stripe orders do not
+// store what they cost.
+func latePaymentTerms(tradeNo string, paidAt int64) (*model.LatePaymentTerms, error) {
+	order, err := model.GetTopUpByTradeNo(tradeNo)
+	if errors.Is(err, model.ErrTopUpNotFound) {
+		return nil, nil // the settlement reports it
+	}
+	if err != nil {
+		return nil, err
+	}
+	if order.CompleteTime > 0 {
+		paidAt = order.CompleteTime // RecordTopUpConfirmed
+	}
+	keepsPriceUntil := order.CreateTime + int64(operation_setting.GetPaymentSetting().OrderPriceMinutes)*60
+	if order.Status != common.TopUpStatusPending || paidAt < keepsPriceUntil {
+		return nil, nil
+	}
+	group, err := model.GetUserGroup(order.UserId, true)
+	if err != nil {
+		return nil, err
+	}
+	units := decimal.NewFromInt(order.Amount)
+	if order.Amount == 0 && order.FractionalUnits != nil {
+		units = decimal.NewFromFloat(*order.FractionalUnits)
+	}
+	if units.IsZero() && order.PaymentProvider == model.PaymentProviderStripe {
+		// Money is what the order credits, with the group ratio.
+		ratio := common.GetTopupGroupRatio(group)
+		if ratio == 0 {
+			ratio = 1
+		}
+		units = decimal.NewFromFloat(order.Money).Div(decimal.NewFromFloat(ratio))
+	}
+	if !units.IsPositive() {
+		return nil, nil
+	}
+	requested := units
+	if operation_setting.GetQuotaDisplayType() == operation_setting.QuotaDisplayTypeTokens {
+		requested = units.Mul(decimal.NewFromFloat(common.QuotaPerUnit)).Round(0)
+	}
+
+	live := operation_setting.LiveTopUpPromotions(paidAt)
+	var history operation_setting.TopUpPromotionHistory
+	if len(live) > 0 {
+		if history, err = model.GetTopUpPromotionHistory(order.UserId); err != nil {
+			// Its message is for a user who asks for a quote, and would pass for
+			// a refused order here. The gateway has to send the callback again.
+			return nil, fmt.Errorf("top-up promotions of order %s: %s", tradeNo, err.Error())
+		}
+	}
+	best := func(history operation_setting.TopUpPromotionHistory, preset map[int]float64, keep func(operation_setting.TopUpPromotionOffer) bool) operation_setting.TopUpPromotionSelection {
+		return operation_setting.SelectTopUpPromotion(offersOf(live, keep), requested.IntPart(), paidAt, history, preset)
+	}
+	isOwn := func(offer operation_setting.TopUpPromotionOffer) bool {
+		return offer.Id == order.PromotionOfferId && offer.Kind == order.PromotionKind
+	}
+	// What lowers the price although the order does not get its own offer. A
+	// bonus does not, and settling this order does not use up a once-per-user
+	// offer of another one, which every old order could get then.
+	lowersPrice := func(offer operation_setting.TopUpPromotionOffer) bool {
+		return offer.Kind == operation_setting.TopUpPromotionKindDiscount && !offer.OncePerUser && !(offer.NewUsersOnly && isOwn(offer))
+	}
+	presets := operation_setting.GetPaymentSetting().AmountDiscount
+
+	terms := &model.LatePaymentTerms{Rounding: decimal.New(1, -2)}
+	var priceWith func(promotion operation_setting.TopUpPromotionSelection) decimal.Decimal
+	switch order.PaymentProvider {
+	case model.PaymentProviderEpay:
+		priceWith = func(promotion operation_setting.TopUpPromotionSelection) decimal.Decimal {
+			_, total, _ := topUpQuantity{units: units, promotion: promotion}.paymentTerms(operation_setting.Price, group)
+			return total
+		}
+	case model.PaymentProviderStripe:
+		if order.CheckoutMoney == nil {
+			return nil, nil
+		}
+		// The group ratio multiplies the price and the credit, and this order
+		// credits Money units whatever the ratio is now.
+		priceWith = func(promotion operation_setting.TopUpPromotionSelection) decimal.Decimal {
+			ratio, total, _ := topUpQuantity{units: units, promotion: promotion}.paymentTerms(setting.StripeUnitPrice, group)
+			if !total.IsPositive() {
+				return decimal.Zero
+			}
+			return total.Mul(decimal.NewFromFloat(order.Money)).Div(units.Mul(ratio))
+		}
+	case model.PaymentProviderWaffo:
+		currency := getWaffoCurrency()
+		if zeroDecimalCurrencies[currency] {
+			terms.Rounding = decimal.NewFromInt(1)
+		}
+		priceWith = func(promotion operation_setting.TopUpPromotionSelection) decimal.Decimal {
+			_, money, _ := topUpQuantity{units: units, promotion: promotion}.waffoAmount(group, currency)
+			return decimal.NewFromFloat(money)
+		}
+	case model.PaymentProviderWaffoPancake:
+		if kept := decimal.NewFromInt(1).Sub(decimal.NewFromFloat(setting.WaffoPancakeFeeRate)); setting.WaffoPancakeFeePassThrough && kept.IsPositive() {
+			terms.FixedFee = decimal.NewFromFloat(setting.WaffoPancakeFeeFixed).Div(kept)
+		}
+		priceWith = func(promotion operation_setting.TopUpPromotionSelection) decimal.Decimal {
+			money, _ := getWaffoPancakePayMoney(topUpQuantity{units: units, promotion: promotion}, group)
+			return decimal.NewFromFloat(money)
+		}
+	default:
+		return nil, nil
+	}
+
+	terms.Price = priceWith(best(history, presets, lowersPrice))
+	switch order.PromotionKind {
+	case operation_setting.TopUpPromotionKindDiscount:
+		own := best(history, presets, func(offer operation_setting.TopUpPromotionOffer) bool { return isOwn(offer) || lowersPrice(offer) })
+		if own.Applied != nil && isOwn(own.Applied.Offer) {
+			terms.OfferPrice, terms.OfferRateBp = priceWith(own), own.Applied.RateBp
+		}
+	case operation_setting.TopUpPromotionKindBonus:
+		// The bonus comes in place of a discount. The limits it had when the
+		// order was placed are checked when it is settled; here are those that
+		// it got since.
+		if order.PromotionOncePerUser == 1 {
+			history.UsedOfferIds = nil
+		}
+		if order.PromotionNewUsersOnly == 1 {
+			history.HasSuccessfulTopUp = false
+		}
+		own := best(history, nil, isOwn)
+		if terms.BonusQuota = min(int64(own.BonusQuota()), order.PromotionBonusQuota); terms.BonusQuota > 0 {
+			terms.OfferPrice = priceWith(own)
+			if order.CreditQuota != nil && *order.CreditQuota > 0 {
+				// A discount that is worth more than the bonus now: the money buys
+				// as much as it does with that.
+				ordered := decimal.NewFromInt(int64(*order.CreditQuota))
+				withBonus := ordered.Add(decimal.NewFromInt(terms.BonusQuota))
+				terms.OfferPrice = decimal.Min(terms.OfferPrice, terms.Price.Sub(terms.FixedFee).Mul(withBonus).Div(ordered).Add(terms.FixedFee))
+			}
+		}
+	}
+	return terms, nil
+}
+
+// offersOf returns the activities with only the offers that keep wants.
+func offersOf(activities []operation_setting.TopUpPromotion, keep func(operation_setting.TopUpPromotionOffer) bool) []operation_setting.TopUpPromotion {
+	kept := slices.Clone(activities)
+	for i := range kept {
+		kept[i].Offers = lo.Filter(kept[i].Offers, func(offer operation_setting.TopUpPromotionOffer, _ int) bool { return keep(offer) })
+	}
+	return kept
+}
+
 func RequestEpay(c *gin.Context) {
 	if !isPaymentComplianceConfirmed() {
 		paymentError(c, common.NewMessage("Payment, redemption, subscription, and invitation reward features are disabled. The administrator must confirm compliance terms before enabling them."))
@@ -583,6 +757,9 @@ func RequestEpay(c *gin.Context) {
 	payMoney, _ := quantity.payMoney(operation_setting.Price, group)
 	if payMoney < 0.01 {
 		paymentError(c, common.NewMessage("Payment amount is too low"))
+		return
+	}
+	if req.refuseChangedQuote(c, payMoney, quantity.promotion) {
 		return
 	}
 
@@ -741,7 +918,11 @@ func EpayNotify(c *gin.Context) {
 		// 数据库行锁 + 事务内状态校验保证（多实例部署下同样安全）。
 		LockOrder(verifyInfo.ServiceTradeNo)
 		defer UnlockOrder(verifyInfo.ServiceTradeNo)
-		alreadyDone, err := model.RechargeEpay(verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP())
+		var alreadyDone bool
+		late, err := latePaymentTerms(verifyInfo.ServiceTradeNo, common.GetTimestamp())
+		if err == nil {
+			alreadyDone, err = model.RechargeEpay(verifyInfo.ServiceTradeNo, verifyInfo.Type, c.ClientIP(), late)
+		}
 		if err != nil {
 			switch {
 			case errors.Is(err, model.ErrTopUpNotFound):

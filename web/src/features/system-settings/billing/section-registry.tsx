@@ -197,6 +197,7 @@ const BILLING_SECTIONS = [
             settings['payment_setting.epay_platform_public_key'],
           Price: settings.Price,
           MinTopUp: settings.MinTopUp,
+          OrderPriceMinutes: settings['payment_setting.order_price_minutes'],
           CustomCallbackAddress: settings.CustomCallbackAddress,
           PayMethods: settings.PayMethods,
           AmountOptions: settings['payment_setting.amount_options'],

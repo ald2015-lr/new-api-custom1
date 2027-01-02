@@ -24,6 +24,7 @@ import { handleServerError } from '@/lib/handle-server-error'
 
 import { requestWaffoPayment, isApiSuccess } from '../api'
 import { getPaymentErrorTranslation, openCheckoutPage } from '../lib'
+import type { ShownQuote } from '../types'
 
 function getPaymentUrl(data: unknown): string | null {
   if (!data || typeof data !== 'object') {
@@ -55,13 +56,18 @@ export function useWaffoPayment() {
   const [processing, setProcessing] = useState(false)
 
   const processWaffoPayment = useCallback(
-    async (topupAmount: number, payMethodIndex?: number) => {
+    async (
+      topupAmount: number,
+      payMethodIndex: number | undefined,
+      shown: ShownQuote
+    ) => {
       setProcessing(true)
 
       try {
         const response = await requestWaffoPayment({
           amount: Math.floor(topupAmount),
           pay_method_index: payMethodIndex,
+          ...shown,
         })
 
         if (isApiSuccess(response)) {

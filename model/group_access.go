@@ -130,8 +130,9 @@ func cachedTopupComponent(key string, window operation_setting.TopupWindow, comp
 
 // GetUserTopupTotal returns the user's cumulative successful top-up in top-up
 // units: online/manual top-ups (amount is stored in units, except Creem which
-// stores raw quota, and token purchases that are no whole number of units, whose
-// amount is 0 and credit_quota counts), plus used redemption codes when countRedemption is set.
+// stores raw quota, and purchases that are no whole number of units, whose
+// amount is 0 and fractional_units counts, or credit_quota where those are not
+// stored), plus used redemption codes when countRedemption is set.
 // Subscription purchases are mirrored with amount 0 and do not count. Only
 // what was paid or redeemed within window counts.
 func GetUserTopupTotal(userId int, countRedemption bool, window operation_setting.TopupWindow) (decimal.Decimal, error) {
@@ -142,13 +143,14 @@ func GetUserTopupTotal(userId int, countRedemption bool, window operation_settin
 		var units, rawQuota decimal.Decimal
 		// Early versions completed orders without storing when.
 		err := withinTopupWindow(DB.Model(&TopUp{}), "CASE WHEN complete_time > 0 THEN complete_time ELSE create_time END", window).
-			Select("COALESCE(SUM(CASE WHEN payment_method = ? THEN 0 ELSE amount END), 0), COALESCE(SUM(CASE WHEN payment_method = ? THEN amount WHEN amount = 0 THEN credit_quota ELSE 0 END), 0)", PaymentMethodCreem, PaymentMethodCreem).
+			Select("COALESCE(SUM(CASE WHEN payment_method = ? THEN 0 WHEN amount = 0 THEN COALESCE(fractional_units, 0) ELSE amount END), 0), COALESCE(SUM(CASE WHEN payment_method = ? THEN amount WHEN amount = 0 AND fractional_units IS NULL THEN credit_quota ELSE 0 END), 0)", PaymentMethodCreem, PaymentMethodCreem).
 			Where("user_id = ? AND status = ? AND (amount > 0 OR credit_quota > 0)", userId, common.TopUpStatusSuccess).
 			Row().Scan(&units, &rawQuota)
 		if err != nil {
 			return decimal.Zero, err
 		}
-		return units.Add(quotaToTopupUnits(rawQuota)), nil
+		// The sum of fractions has the rounding errors of a float.
+		return units.Round(6).Add(quotaToTopupUnits(rawQuota)), nil
 	})
 	if err != nil || !countRedemption {
 		return total, err

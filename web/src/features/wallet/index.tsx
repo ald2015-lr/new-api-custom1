@@ -59,8 +59,11 @@ import type {
   PaymentMethod,
   PresetAmount,
   CreemProduct,
+  TopupPromotionActivity,
   WaffoPayMethod,
 } from './types'
+
+const NO_PROMOTIONS: TopupPromotionActivity[] = []
 
 interface WalletProps {
   initialShowHistory?: boolean
@@ -191,17 +194,24 @@ export function Wallet(props: WalletProps) {
     return getDefaultPaymentType(topupInfo, amount)
   }
 
-  // A payment finished in its own tab or an activity that ended changes the
-  // offers: read them again and quote the amount in the field again.
-  usePromotionRefresh(topupInfo?.promotions, {
-    refresh: refreshTopupInfo,
-    onRefreshed: () => {
-      void calculatePaymentAmount(
-        topupAmount,
-        getCurrentPaymentType(topupAmount)
-      )
-    },
-  })
+  // A payment finished in its own tab, an activity that ended or a new price
+  // changes what is offered: read it again and quote the amount in the field
+  // again.
+  usePromotionRefresh(
+    topupInfo ? topupInfo.promotions || NO_PROMOTIONS : null,
+    {
+      refresh: refreshTopupInfo,
+      onRefreshed: () => {
+        // The user just asked for the quote to confirm; another one would
+        // supersede it and the dialog would not open.
+        if (paymentLoading) return
+        void calculatePaymentAmount(
+          topupAmount,
+          getCurrentPaymentType(topupAmount)
+        )
+      },
+    }
+  )
 
   // Handle preset selection
   const handleSelectPreset = (preset: PresetAmount) => {
@@ -230,7 +240,7 @@ export function Wallet(props: WalletProps) {
     try {
       // Calculate payment amount and show confirmation dialog
       const quote = await calculatePaymentAmount(topupAmount, method.type, true)
-      if (quote > 0) setConfirmDialogOpen(true)
+      if (quote) setConfirmDialogOpen(true)
     } finally {
       setPaymentLoading(null)
     }
@@ -240,21 +250,33 @@ export function Wallet(props: WalletProps) {
   const handlePaymentConfirm = async () => {
     if (!selectedPaymentMethod) return
 
+    const shown = {
+      quoted_money: paymentAmount,
+      quoted_bonus_quota: paymentPromotion?.bonus_quota ?? 0,
+    }
     const success = await dispatchSelectedPayment(
       selectedPaymentMethod,
       topupAmount,
       selectedWaffoMethodIndex,
       {
-        regular: processPayment,
-        waffo: processWaffoPayment,
-        waffoPancake: processWaffoPancakePayment,
+        regular: (amount, type) => processPayment(amount, type, shown),
+        waffo: (amount, index) => processWaffoPayment(amount, index, shown),
+        waffoPancake: (amount) => processWaffoPancakePayment(amount, shown),
       }
     )
 
     if (success) {
       setConfirmDialogOpen(false)
       await refreshBalances()
+      return
     }
+    // The price may have changed since the page was opened: show the current
+    // one, for the user to confirm or not.
+    const [quote] = await Promise.all([
+      calculatePaymentAmount(topupAmount, selectedPaymentMethod.type),
+      refreshTopupInfo(),
+    ])
+    if (quote === 0) setConfirmDialogOpen(false)
   }
 
   // Handle redemption
@@ -347,7 +369,9 @@ export function Wallet(props: WalletProps) {
                   redeeming={redeeming}
                   topupLink={topupInfo?.topup_link}
                   loading={topupLoading}
-                  priceRatio={(status?.price as number) || 1}
+                  priceRatio={
+                    topupInfo?.price || (status?.price as number) || 1
+                  }
                   usdExchangeRate={effectiveUsdExchangeRate}
                   onOpenBilling={() => setBillingDialogOpen(true)}
                   creemProducts={topupInfo?.creem_products}
@@ -396,6 +420,7 @@ export function Wallet(props: WalletProps) {
         discountRate={getDiscountRate()}
         promotion={paymentPromotion}
         usdExchangeRate={effectiveUsdExchangeRate}
+        orderPriceMinutes={topupInfo?.order_price_minutes}
       />
 
       <TransferDialog

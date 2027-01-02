@@ -53,6 +53,8 @@ interface PaymentConfirmDialogProps {
    */
   promotion?: TopupPromotionQuote | null
   usdExchangeRate?: number
+  /** How long the order keeps its price unpaid; unknown on older backends */
+  orderPriceMinutes?: number
 }
 
 export function PaymentConfirmDialog({
@@ -67,8 +69,20 @@ export function PaymentConfirmDialog({
   discountRate = DEFAULT_DISCOUNT_RATE,
   promotion = null,
   usdExchangeRate = 1,
+  orderPriceMinutes,
 }: PaymentConfirmDialogProps) {
   const { t } = useTranslation()
+  let keepsPrice = ''
+  if (orderPriceMinutes === 0) {
+    keepsPrice = t(
+      'If the price goes up or an offer ends before you pay, the credit is calculated at the price at payment.'
+    )
+  } else if (orderPriceMinutes !== undefined) {
+    keepsPrice = t(
+      'Pay within {{minutes}} minutes. If you pay later and the price has gone up or an offer has ended, the credit is calculated at the price at payment.',
+      { minutes: orderPriceMinutes }
+    )
+  }
   let originalAmount = 0
   if (promotion) {
     // The quote prices the regular amount itself; a bonus keeps the price.
@@ -164,13 +178,20 @@ export function PaymentConfirmDialog({
               </div>
             </div>
           </div>
+
+          {keepsPrice && (
+            <p className='text-muted-foreground text-xs'>{keepsPrice}</p>
+          )}
         </div>
 
         <AlertDialogFooter className='grid grid-cols-2 gap-2 sm:flex'>
           <AlertDialogCancel disabled={processing}>
             {t('Cancel')}
           </AlertDialogCancel>
-          <AlertDialogAction onClick={onConfirm} disabled={processing}>
+          <AlertDialogAction
+            onClick={onConfirm}
+            disabled={processing || calculating}
+          >
             {processing && <Loader2 className='mr-2 h-4 w-4 animate-spin' />}
             {t('Confirm Payment')}
           </AlertDialogAction>

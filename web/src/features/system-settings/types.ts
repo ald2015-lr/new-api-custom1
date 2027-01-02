@@ -490,6 +490,7 @@ export type BillingSettings = {
   PayMethods: string
   'payment_setting.amount_options': string
   'payment_setting.amount_discount': string
+  'payment_setting.order_price_minutes': number
   /** JSON array of top-up promotions */
   'payment_setting.topup_promotions': string
   'payment_setting.epay_sign_type': string

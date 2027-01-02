@@ -43,6 +43,7 @@ const defaults: PaymentValues = {
   PayMethods: '[]',
   AmountOptions: '[]',
   AmountDiscount: '{}',
+  OrderPriceMinutes: 5,
   StripeApiSecret: '',
   StripeWebhookSecret: '',
   StripePriceId: '',
@@ -285,5 +286,29 @@ describe('Top-up amounts', () => {
       await screen.findByText('Amount must be a whole number')
     ).toBeVisible()
     expect(request).not.toHaveBeenCalled()
+  })
+})
+
+describe('how long an unpaid order keeps its price', () => {
+  it('saves 0, which applies a new price to every unpaid order', async () => {
+    const request = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    const user = openPage()
+    const field = screen.getByRole('spinbutton', {
+      name: 'Minutes an unpaid order keeps its price',
+    })
+    expect(field).toHaveValue(5)
+
+    await user.clear(field)
+    await user.type(field, '0')
+    await user.click(screen.getByRole('button', { name: 'Save all settings' }))
+
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1))
+    const saved = request.mock.calls[0]?.[1] as { key: string; value: unknown }
+    expect([saved.key, String(saved.value)]).toEqual([
+      'payment_setting.order_price_minutes',
+      '0',
+    ])
   })
 })

@@ -354,6 +354,7 @@ describe('payment confirmation with a promotion quote', () => {
     topupAmount: number
     paymentAmount: number
     discountRate?: number
+    orderPriceMinutes?: number
   }) {
     render(
       <PaymentConfirmDialog
@@ -367,6 +368,7 @@ describe('payment confirmation with a promotion quote', () => {
         processing={false}
         discountRate={props.discountRate}
         promotion={props.promotion}
+        orderPriceMinutes={props.orderPriceMinutes}
       />
     )
     return screen.getByRole('alertdialog')
@@ -417,5 +419,32 @@ describe('payment confirmation with a promotion quote', () => {
 
     expect(within(dialog).getByText('You save')).toBeVisible()
     expect(within(dialog).queryByText('Credited')).not.toBeInTheDocument()
+  })
+
+  it.each([
+    [5, /^Pay within 5 minutes\./],
+    [0, /^If the price goes up or an offer ends before you pay/],
+  ])(
+    'says before the payment that an order keeps its price for %i minutes',
+    (orderPriceMinutes, notice) => {
+      const dialog = renderDialog({
+        promotion: null,
+        topupAmount: 100,
+        paymentAmount: 88,
+        orderPriceMinutes,
+      })
+
+      expect(within(dialog).getByText(notice)).toBeVisible()
+    }
+  )
+
+  it('promises nothing when the server does not say how long the price holds', () => {
+    const dialog = renderDialog({
+      promotion: null,
+      topupAmount: 100,
+      paymentAmount: 88,
+    })
+
+    expect(within(dialog).queryByText(/price at payment/)).toBeNull()
   })
 })
