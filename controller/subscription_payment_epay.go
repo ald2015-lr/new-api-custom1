@@ -96,6 +96,9 @@ func SubscriptionRequestEpay(c *gin.Context) {
 		CreateTime:      time.Now().Unix(),
 		Status:          common.TopUpStatusPending,
 	}
+	if operation_setting.GetPaymentSetting().EpayAutoCheck {
+		order.EpayCheckedAt = order.CreateTime
+	}
 	if err := order.Insert(); err != nil {
 		common.ApiErrorT(c, "Failed to create order")
 		return

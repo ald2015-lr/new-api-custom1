@@ -1039,6 +1039,7 @@ func TestLatePaymentIsCreditedAtTheCurrentPrice(t *testing.T) {
 			paymentSetting.OrderPriceMinutes = tt.minutes
 			paymentSetting.AmountDiscount = tt.discount
 			operation_setting.PayMethods = []map[string]string{{"name": "Alipay", "type": "alipay"}}
+			operation_setting.PayAddress = "http://pay.example.invalid" // not asked for the time of the payment
 			operation_setting.Price = 0.88
 			if tt.discount != nil {
 				operation_setting.Price = 1

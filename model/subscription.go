@@ -269,7 +269,7 @@ type SubscriptionOrder struct {
 	Status          string `json:"status"`
 	CreateTime      int64  `json:"create_time" gorm:"index"`
 	CompleteTime    int64  `json:"complete_time"`
-	// EpayCheckedAt is when Epay was last asked whether the order is paid.
+	// EpayCheckedAt is like that of a TopUp.
 	EpayCheckedAt int64 `json:"-" gorm:"type:bigint;not null;default:0"`
 
 	ProviderPayload string `json:"provider_payload" gorm:"type:text"`

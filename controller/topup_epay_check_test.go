@@ -101,9 +101,9 @@ func setupEpayCheckTest(t *testing.T, orders map[string]epayAnswer) (*gorm.DB, *
 // placeEpayOrder stores an unpaid order of 100 units for 88, age seconds old.
 func placeEpayOrder(t *testing.T, db *gorm.DB, tradeNo string, age int64) {
 	t.Helper()
-	credit := 100 * 500000
+	credit, createTime := 100*500000, common.GetTimestamp()-age
 	require.NoError(t, db.Create(&model.TopUp{UserId: topUpPromotionTestUser, Amount: 100, Money: 88, CreditQuota: &credit, TradeNo: tradeNo,
-		PaymentMethod: "alipay", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusPending, CreateTime: common.GetTimestamp() - age}).Error)
+		PaymentMethod: "alipay", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusPending, CreateTime: createTime, EpayCheckedAt: createTime}).Error)
 }
 
 func epayClock(at int64) string {
@@ -137,7 +137,7 @@ func TestEpayCheckCreditsOnlyWhatEpayReportsAsPaid(t *testing.T) {
 
 			for range 2 {
 				_, _ = checkEpayOrders(context.Background())
-				require.NoError(t, db.Model(&model.TopUp{}).Where("trade_no = ?", "order").Update("epay_checked_at", 0).Error)
+				require.NoError(t, db.Model(&model.TopUp{}).Where("trade_no = ?", "order").Update("epay_checked_at", gorm.Expr("create_time")).Error)
 			}
 
 			after, err := model.GetUserQuota(topUpPromotionTestUser, true)
@@ -155,13 +155,42 @@ func TestEpayCheckCreditsOnlyWhatEpayReportsAsPaid(t *testing.T) {
 	}
 }
 
+// An administrator may have made up by hand, with a redemption code for
+// example, for a payment that was lost before Epay was asked.
+func TestEpayCheckAsksOnlyAboutOrdersPlacedWhileItIsOn(t *testing.T) {
+	db, asked := setupEpayCheckTest(t, nil)
+	plan := &model.SubscriptionPlan{Title: "Plan", PriceAmount: 10, DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1, Enabled: true, TotalAmount: 1000}
+	require.NoError(t, db.Create(plan).Error)
+	model.InvalidateSubscriptionPlanCache(plan.Id)
+	placeEpayOrder(t, db, "before the upgrade", 60)
+	require.NoError(t, db.Model(&model.TopUp{}).Where("1 = 1").Update("epay_checked_at", 0).Error) // the default of the new column
+	for _, on := range []bool{false, true} {
+		operation_setting.GetPaymentSetting().EpayAutoCheck = on
+		assert.Contains(t, topUpPromotionRequest(RequestEpay, http.MethodPost, `{"amount":5,"payment_method":"alipay"}`).Body.String(), "success")
+		assert.Contains(t, topUpPromotionRequest(SubscriptionRequestEpay, http.MethodPost, fmt.Sprintf(`{"plan_id":%d,"payment_method":"alipay"}`, plan.Id)).Body.String(), "success")
+	}
+	var topUp model.TopUp
+	var subscription model.SubscriptionOrder
+	require.NoError(t, db.Last(&topUp).Error)
+	require.NoError(t, db.Last(&subscription).Error)
+	for _, table := range []any{&model.TopUp{}, &model.SubscriptionOrder{}} { // a minute passes
+		require.NoError(t, db.Model(table).Where("epay_checked_at > 0").Update("epay_checked_at", gorm.Expr("epay_checked_at - 60")).Error)
+		require.NoError(t, db.Model(table).Where("1 = 1").Update("create_time", gorm.Expr("create_time - 60")).Error)
+	}
+
+	_, err := checkEpayOrders(context.Background())
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{topUp.TradeNo, subscription.TradeNo}, *asked)
+}
+
 func TestEpayCheckStartsSubscriptions(t *testing.T) {
 	db, _ := setupEpayCheckTest(t, map[string]epayAnswer{"SUB": {1, "10.00", epayClock(common.GetTimestamp())}})
 	plan := &model.SubscriptionPlan{Title: "Plan", PriceAmount: 10, DurationUnit: model.SubscriptionDurationMonth, DurationValue: 1, Enabled: true, TotalAmount: 1000}
 	require.NoError(t, db.Create(plan).Error)
 	model.InvalidateSubscriptionPlanCache(plan.Id)
 	require.NoError(t, (&model.SubscriptionOrder{UserId: topUpPromotionTestUser, PlanId: plan.Id, Money: 10, TradeNo: "SUB", PaymentMethod: "alipay", PaymentProvider: model.PaymentProviderEpay,
-		Status: common.TopUpStatusPending, CreateTime: common.GetTimestamp() - 60}).Insert())
+		Status: common.TopUpStatusPending, CreateTime: common.GetTimestamp() - 60, EpayCheckedAt: common.GetTimestamp() - 60}).Insert())
 
 	assert.True(t, epayCheckHandler{}.Enabled())
 	summary, err := checkEpayOrders(context.Background())
@@ -228,7 +257,7 @@ func TestEpayCheckKeepsAskingUntilEpayAnswers(t *testing.T) {
 
 	// A wrong key is an answer that the administrator has to see.
 	operation_setting.EpayKey = "another-key"
-	require.NoError(t, db.Model(&model.TopUp{}).Where("1 = 1").Update("epay_checked_at", 0).Error)
+	require.NoError(t, db.Model(&model.TopUp{}).Where("1 = 1").Update("epay_checked_at", gorm.Expr("create_time")).Error)
 	_, err = checkEpayOrders(context.Background())
 	assert.ErrorContains(t, err, "商户密钥错误")
 
@@ -433,15 +462,21 @@ func TestUnpaidEpayOrdersAreDueLessAndLessOften(t *testing.T) {
 				"almost three days old":       {3*86400 - 1, 86400},
 				"three days old":              {3 * 86400, -1},
 			} {
-				checkedAt := int64(0)
+				checkedAt := now - order.age // not asked about yet
 				if order.checked >= 0 {
 					checkedAt = now - order.checked
 				}
 				require.NoError(t, db.Create(&model.TopUp{UserId: 1, TradeNo: tradeNo, PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusPending, CreateTime: now - order.age, EpayCheckedAt: checkedAt}).Error)
 			}
-			require.NoError(t, db.Create(&model.TopUp{TradeNo: "another gateway", PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending, CreateTime: now - 60}).Error)
-			require.NoError(t, db.Create(&model.TopUp{TradeNo: "paid", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusSuccess, CreateTime: now - 60}).Error)
-			require.NoError(t, db.Create(&model.SubscriptionOrder{TradeNo: "subscription", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusPending, CreateTime: now - 60}).Error)
+			for tradeNo, order := range map[string]model.TopUp{
+				"another gateway":    {PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending, EpayCheckedAt: now - 60},
+				"paid":               {PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusSuccess, EpayCheckedAt: now - 60},
+				"before the upgrade": {PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusPending},
+			} {
+				order.TradeNo, order.CreateTime = tradeNo, now-60
+				require.NoError(t, db.Create(&order).Error)
+			}
+			require.NoError(t, db.Create(&model.SubscriptionOrder{TradeNo: "subscription", PaymentProvider: model.PaymentProviderEpay, Status: common.TopUpStatusPending, CreateTime: now - 60, EpayCheckedAt: now - 60}).Error)
 
 			orders, err := model.UnpaidEpayOrders(now, 50)
 			require.NoError(t, err)
